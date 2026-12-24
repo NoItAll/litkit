@@ -1573,7 +1573,7 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
                           </label>
                         </div>
                         @if (extractChanged()) {
-                          <button type="button" class="link-btn extract-hint" title="Ticked from now on in every source, and used by Extract on add" (click)="saveExtractDefaults()">Make this my default</button>
+                          <button type="button" class="link-btn extract-hint" title="Ticked fields from now on in every source, and used by Extract on add (search/full applies to this run only)" (click)="saveExtractDefaults()">Make this my default</button>
                         }
                         }
                         <div class="extract-model-row">

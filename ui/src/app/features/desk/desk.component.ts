@@ -751,9 +751,6 @@ const FIELD_LABELS: Record<string, string> = {
           <div class="jobs-preview">
             <div class="row between mb-xs">
               <h3>Active &amp; Recent Jobs</h3>
-              <button type="button" class="link-btn muted" (click)="ws.openSettings()">
-                Open Settings &amp; Jobs →
-              </button>
             </div>
             @if (undoError()) {
               <div class="alert warn row between mb-xs" role="alert">

@@ -1,5 +1,6 @@
 import { Component, ElementRef, HostListener, afterRenderEffect, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
 import { ApiService } from '../core/api.service';
+import { EventsService } from '../core/events.service';
 import { ToastService } from '../core/toast.service';
 import { EmbeddingModelOption, WorkspaceStateService } from '../core/workspace-state.service';
 import { ModelPickerComponent } from './model-picker.component';
@@ -674,6 +675,7 @@ const FOCUSABLE_SELECTOR =
 export class SettingsDrawerComponent {
   readonly ws = inject(WorkspaceStateService);
   private readonly api = inject(ApiService);
+  private readonly events = inject(EventsService);
   private readonly toast = inject(ToastService);
   readonly String = String;
   readonly Boolean = Boolean;
@@ -722,8 +724,12 @@ export class SettingsDrawerComponent {
     });
 
     effect(() => {
-      if (!this.ws.settingsOpen()) return;
+      const open = this.ws.settingsOpen();
+      this.events.jobsRevision();
+      this.events.revision();
+      if (!open) return;
       untracked(() => {
+        void this.ws.refreshAgent();
         if (!this.wasOpen && typeof document !== 'undefined') {
           this.prevFocused =
             this.ws.lastSettingsTrigger ??
