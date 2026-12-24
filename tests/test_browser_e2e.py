@@ -150,6 +150,7 @@ class TestBrowserE2E(unittest.TestCase):
         _wait_health(self.base_url)
 
     def tearDown(self) -> None:
+        self.app.state.runner.hub.close()
         self._server.should_exit = True
         self._thread.join(timeout=10)
         self.oc.__exit__(None, None, None)
@@ -816,8 +817,8 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator("button", has_text="Project").click()
         expect(page.locator("lk-paper-map-canvas svg")).to_be_visible(timeout=10000)
 
-        # 6. Visualizations Studio: both overviews, then an evidence map with zero errors
-        page.locator("nav.subnav button.subnav-tab", has_text="Visualizations").click()
+        # 6. Evidence Map tab: both overviews, then an evidence map with zero errors
+        page.locator("nav.subnav button.subnav-tab", has_text="Evidence Map").click()
         for preset in ("Timeline", "Matrix"):
             page.locator("div.preset-grid button", has_text=preset).click()
             shape = "table" if preset == "Matrix" else "svg"
@@ -925,7 +926,7 @@ class TestBrowserE2E(unittest.TestCase):
 
         page.goto(f"{self.base_url}/knowledge/viz?viz=flow", wait_until="domcontentloaded")
         expect(page).to_have_url(f"{self.base_url}/synth?viz=flow", timeout=10000)
-        page.get_by_role("button", name="Rename").click(timeout=10000)
+        page.get_by_role("button", name="Rename", exact=True).click(timeout=10000)
         page.get_by_label("New figure title").fill("Renamed graph")
         page.get_by_role("button", name="Save", exact=True).click()
         expect(page.get_by_role("heading", name="Renamed graph")).to_be_visible(timeout=10000)

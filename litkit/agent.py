@@ -1,5 +1,5 @@
 """OpenCode v2 bridge for litdesk: HTTP client (Docker-to-sandbox routing, `OpenCode.here`); the event Hub is hub.py."""
-import base64, contextlib, ipaddress, json, math, os, re, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, contextlib, ipaddress, json, math, os, re, socket, threading, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from .model_spec import MODEL_RE, model_ref, normalize_model, parse_model_spec, parse_thinking_variant
 DEFAULT_URL = os.environ.get("LITDESK_AGENT_URL", "http://127.0.0.1:4096").rstrip("/")
@@ -207,7 +207,13 @@ class OpenCode:
         return data if isinstance(data, dict) else {}
     def close_stream(self):
         s, self._stream = self._stream, None
-        with contextlib.suppress(Exception): s and s.close()
+        if not s: return
+        # Calling HTTPResponse.close() deadlocks if events() is blocked in readinto(); shut down the socket to wake it.
+        sock = getattr(getattr(getattr(s, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            with contextlib.suppress(Exception): sock.shutdown(socket.SHUT_RDWR)
+            return
+        with contextlib.suppress(Exception): s.close()
     def events(self):
         with self._req("GET", "/api/event", timeout=None) as r:
             self._stream, data = r, []
