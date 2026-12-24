@@ -498,7 +498,7 @@ up() {
   set --
   # Allow-listed env vars for the app container (never LITELLM_*, LITDESK_MODEL, LITKIT_SMALL_MODEL, LITKIT_EMBED_PROVIDER, or OPENCODE_SERVER_PASSWORD):
   for v in OPENCODE_SERVER_USERNAME LITDESK_SANDBOX LITKIT_EMBED_MODEL LITKIT_QUERY_PREFIX \
-    LITKIT_DOC_PREFIX LITKIT_EXTRACTOR LITKIT_AUTO_NAME_ON_UPLOAD LITKIT_EXTRACT_ON_ADD LITKIT_EXTRACT_MODE; do
+    LITKIT_DOC_PREFIX LITKIT_EXTRACTOR LITKIT_AUTO_NAME_ON_UPLOAD LITKIT_EXTRACT_ON_ADD; do
     eval "[ -z \"\${$v:-}\" ]" || set -- "$@" -e "$v"
   done
   if [ -f "$vault/.litkit/vault-id" ] && [ ! -L "$vault/.litkit/vault-id" ]; then

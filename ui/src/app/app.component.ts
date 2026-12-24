@@ -235,8 +235,8 @@ function readRailCollapsed(): boolean {
           <button
             type="button"
             class="rail-btn rail-status rail-status-btn"
-            (click)="ws.openSettings('settings')"
-            [attr.aria-label]="ws.online() ? 'Agent online — open Settings & Jobs' : 'Agent offline — open Settings & Jobs'"
+            (click)="ws.openSettings()"
+            [attr.aria-label]="ws.online() ? 'Agent online — open Settings' : 'Agent offline — open Settings'"
             [title]="agentStatusTitle()"
           >
             <span class="agent-dot" [class.online]="ws.online()" aria-hidden="true"></span>
@@ -247,25 +247,17 @@ function readRailCollapsed(): boolean {
 
           <button
             type="button"
-            class="rail-btn settings-jobs-btn"
-            (click)="openSettingsOrJobs()"
-            [attr.aria-label]="collapsed() ? settingsBtnLabel() : null"
-            [title]="settingsBtnLabel()"
+            class="rail-btn"
+            (click)="ws.openSettings()"
+            [attr.aria-label]="collapsed() ? 'Settings' : null"
+            title="Settings"
           >
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
               <path d="M6.6 1.8h2.8l.4 1.6c.4.1.8.3 1.2.6l1.5-.6 1.4 2.4-1.2 1.1c.1.4.1.8 0 1.2l1.2 1.1-1.4 2.4-1.5-.6c-.4.3-.8.5-1.2.6l-.4 1.6H6.6l-.4-1.6c-.4-.1-.8-.3-1.2-.6l-1.5.6-1.4-2.4 1.2-1.1a4.7 4.7 0 0 1 0-1.2L2.1 5.8l1.4-2.4 1.5.6c.4-.3.8-.5 1.2-.6l.4-1.6z" />
               <circle cx="8" cy="8" r="2.1" />
             </svg>
             @if (!collapsed()) {
-              <span class="rail-btn-label">Settings &amp; Jobs</span>
-            }
-            @if (ws.runningJobCount() > 0) {
-              <span class="job-pill running" [attr.aria-label]="ws.runningJobCount() + ' running'">
-                <span class="job-spinner" aria-hidden="true"></span>
-                <span>{{ ws.runningJobCount() }}</span>
-              </span>
-            } @else if (ws.unseenFailedCount() > 0) {
-              <span class="job-pill failed" [attr.aria-label]="ws.unseenFailedCount() + ' failed'">! {{ ws.unseenFailedCount() }}</span>
+              <span class="rail-btn-label">Settings</span>
             }
           </button>
 
@@ -550,43 +542,6 @@ function readRailCollapsed(): boolean {
     .rail-btn.mode-mini-btn.grading-active { background: var(--accent); color: var(--accent-ink); }
     .rail-btn.mode-mini-btn.grading-active:hover { background: var(--accent-hover); color: var(--accent-ink); }
     .rail-btn-label { flex: 1 1 auto; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .job-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.25rem;
-      padding: 0.06rem 0.4rem;
-      border-radius: 999px;
-      font-family: var(--font-mono);
-      font-size: 0.7rem;
-      font-weight: 650;
-      flex: 0 0 auto;
-    }
-    .job-pill.running {
-      background: var(--rail-active);
-      color: var(--rail-active-text, var(--rail-text));
-    }
-    .job-pill.failed {
-      background: var(--danger);
-      color: var(--accent-ink);
-    }
-    .collapsed .job-pill {
-      position: absolute;
-      top: 2px;
-      right: 4px;
-      padding: 0 0.28rem;
-      font-size: 0.64rem;
-    }
-    .job-spinner {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      border: 1.5px solid var(--rail-divider, rgba(255, 255, 255, 0.35));
-      border-top-color: var(--rail-active-text, var(--rail-text));
-      animation: lk-rail-spin 0.85s linear infinite;
-    }
-    @keyframes lk-rail-spin {
-      to { transform: rotate(360deg); }
-    }
     .shell-body {
       display: flex;
       flex-direction: column;
@@ -684,22 +639,6 @@ export class AppComponent {
     const err = this.ws.agentError();
     return err ? `OpenCode offline: ${err}` : 'OpenCode offline';
   });
-  readonly settingsBtnLabel = computed(() => {
-    const running = this.ws.runningJobCount();
-    const failed = this.ws.unseenFailedCount();
-    if (running > 0) return `Settings & Jobs (${running} running)`;
-    if (failed > 0) return `Settings & Jobs (${failed} failed)`;
-    return 'Settings & Jobs';
-  });
-
-  openSettingsOrJobs(): void {
-    if (this.ws.runningJobCount() > 0 || this.ws.unseenFailedCount() > 0) {
-      this.ws.openSettings('jobs');
-    } else {
-      this.ws.openSettings();
-    }
-  }
-
   constructor() {
     this.router.events
       .pipe(

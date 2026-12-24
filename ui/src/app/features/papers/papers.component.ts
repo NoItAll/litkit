@@ -3252,8 +3252,6 @@ export class PapersComponent {
       if (!this.userToggledExtract) {
         this.extractOnly.set(new Set(this.extractDefaults()));
       }
-      const em = String(cfg['extract_mode'] ?? '');
-      if (em === 'search' || em === 'full') this.extractMode.set(em);
       this.autoNameInspectMore.set(Boolean(cfg['auto_name_inspect_more']));
     });
 
@@ -4431,17 +4429,16 @@ export class PapersComponent {
     return (saved.length > 0 ? saved : DEFAULT_EXTRACT_ONLY).flatMap((k) => (k === 'claims' ? ['findings', 'cited'] : [k]));
   }
 
-  /** The ticks or the mode differ from the saved default; no ticks at all cannot be a default. */
+  /** The ticks differ from the saved default; no ticks at all cannot be a default. */
   readonly extractChanged = computed(() => {
     const now = this.extractOnly();
     const saved = new Set(this.extractDefaults());
-    const mode = String(this.ws.settings()?.['extract_mode'] || 'search');
-    return now.size > 0 && (mode !== this.extractMode() || now.size !== saved.size || [...now].some((k) => !saved.has(k)));
+    return now.size > 0 && (now.size !== saved.size || [...now].some((k) => !saved.has(k)));
   });
 
   saveExtractDefaults(): void {
     const keys = EXTRACT_TARGETS.map((t) => t.key).filter((k) => this.extractOnly().has(k));
-    void this.ws.updateSettings({ extract_defaults: keys, extract_mode: this.extractMode() });
+    void this.ws.updateSettings({ extract_defaults: keys });
   }
 
   extractKeys(sel: Record<string, unknown>): string[] { return this.extractTargets(sel).map((t) => t.key).filter((k) => this.extractOnly().has(k)); }

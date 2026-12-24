@@ -12433,21 +12433,6 @@
               }
             ],
             "title": "Extract Defaults"
-          },
-          "extract_mode": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "search",
-                  "full"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Extract Mode"
           }
         },
         "additionalProperties": false,

@@ -2651,7 +2651,7 @@ export class SourceViewerComponent implements OnDestroy {
   }
 
   openEmbeddingSettings(): void {
-    this.ws.openSettings('settings');
+    this.ws.openSettings();
   }
 
   onPaperSearchInput(val: string, sel: Record<string, unknown>): void {

@@ -499,7 +499,6 @@ class SettingsUpdateBody(StrictModel):
     extract_on_add: bool | None = None
     verify_after_read: bool | None = None
     extract_defaults: list[str] | None = None
-    extract_mode: Literal["search", "full"] | None = None
 
 
 class ClusterEditBody(StrictModel):

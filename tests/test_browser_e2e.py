@@ -967,24 +967,21 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator("section.input-card button.primary", has_text="Allow once").click()
         expect(page.locator("div.waiting-strip")).to_have_count(0, timeout=15000)
 
-        # 3. Settings & Jobs drawer: view recent jobs and update workspace settings
-        page.locator("aside.rail button.rail-btn", has_text="Settings & Jobs").click()
-        drawer = page.locator('aside.drawer[aria-label="Settings and Jobs"]')
+        # 3. Settings drawer: update workspace settings (no Jobs tab, no Extract mode)
+        page.locator("aside.rail button.rail-btn", has_text="Settings").click()
+        drawer = page.locator('aside.drawer[aria-label="Settings"]')
         expect(drawer).to_be_visible(timeout=10000)
-        expect(drawer.locator("div.job-card")).to_have_count(2, timeout=10000)
-
-        drawer.locator("div.drawer-tabs button", has_text="Settings").click()
+        expect(drawer.locator("div.drawer-tabs")).to_have_count(0)
+        expect(drawer.locator("div.job-card")).to_have_count(0)
+        expect(drawer.locator("label.field-row", has_text="Extract mode")).to_have_count(0)
         primary_sel = drawer.locator("label.field-row", has_text="Primary LLM").first.locator("select")
         primary_sel.select_option("litellm/mock-strong")
         page.wait_for_timeout(300)
         self.assertEqual(self.app.state.runner.get_settings()["default_model"], "litellm/mock-strong")
-        drawer.locator("label.field-row", has_text="Extract mode").locator("select").select_option("full")
-        page.wait_for_timeout(300)
-        self.assertEqual(self.app.state.runner.get_settings()["extract_mode"], "full")
         drawer.locator('button[aria-label="Close drawer"]').click()
 
-        # Reopen Settings & Jobs -> Primary LLM must remain selected (not reset to default)
-        page.locator("aside.rail button.rail-btn", has_text="Settings & Jobs").click()
+        # Reopen Settings -> Primary LLM must remain selected (not reset to default)
+        page.locator("aside.rail button.rail-btn", has_text="Settings").click()
         expect(drawer).to_be_visible(timeout=10000)
         expect(drawer.locator("label.field-row", has_text="Primary LLM").first.locator("select")).to_have_value(
             "litellm/mock-strong", timeout=10000
@@ -1768,10 +1765,9 @@ class TestBrowserE2E(unittest.TestCase):
         expect(page.locator("table tbody")).not_to_contain_text("Beta reached 84% accuracy.")
 
         # 4. Settings drawer: search balance presets & Reset defaults persist cleanly
-        page.locator("aside.rail button.rail-btn", has_text="Settings & Jobs").click()
-        drawer = page.locator('aside.drawer[aria-label="Settings and Jobs"]')
+        page.locator("aside.rail button.rail-btn", has_text="Settings").click()
+        drawer = page.locator('aside.drawer[aria-label="Settings"]')
         expect(drawer).to_be_visible(timeout=10000)
-        drawer.locator("div.drawer-tabs button", has_text="Settings").click()
         drawer.locator('div[aria-label="Search balance presets"] button', has_text="Lexical").click()
         page.wait_for_timeout(300)
         self.assertAlmostEqual(float(self.app.state.runner.get_settings()["search_semantic_weight"]), 0.0, places=2)
