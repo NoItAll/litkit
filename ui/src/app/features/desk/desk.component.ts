@@ -1,5 +1,4 @@
 import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
-import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { ApiService } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
@@ -9,7 +8,6 @@ import { diffWords, WordSegment } from '../../core/text-diff';
 import { ToastService } from '../../core/toast.service';
 import { extractError } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
-import { ModelPickerComponent } from '../../shared/model-picker.component';
 
 const DESK_SSE_TABLES = new Set([
   'proposals',
@@ -108,7 +106,7 @@ const FIELD_LABELS: Record<string, string> = {
 @Component({
   selector: 'lk-desk',
   standalone: true,
-  imports: [FormsModule, RouterLink, ModelPickerComponent],
+  imports: [RouterLink],
   template: `
     <div class="page-wrap">
       <header class="page-head row between">
@@ -695,59 +693,7 @@ const FIELD_LABELS: Record<string, string> = {
       </section>
       }
 
-      <section class="card" aria-label="Run a job">
-        <h2>Run a job</h2>
-          <form class="row launch-row" (ngSubmit)="launchJob()">
-            <select [(ngModel)]="jobCmd" name="jobCmd" aria-label="Agent command">
-              <option value="read">/read</option>
-              <option value="code">/code</option>
-              <option value="inbox">/inbox</option>
-              <option value="verify">/verify</option>
-              <option value="propose">/propose</option>
-              <option value="query">/query</option>
-              <option value="discuss">/discuss</option>
-              <option value="brainstorm">/brainstorm</option>
-              <option value="criticize">/criticize</option>
-              <option value="counterfactual">/counterfactual</option>
-              <option value="devil">/devil</option>
-              <option value="lint">/lint</option>
-            </select>
-
-            @if (sources().length > 0) {
-              <select
-                class="paper-pick"
-                [value]="quickPaperSlug()"
-                aria-label="Quick-pick source"
-                (change)="applyPaperPick($any($event.target).value)"
-              >
-                <option value="">Source…</option>
-                @for (src of sources(); track String(src['id'])) {
-                  <option [value]="String(src['slug'])">{{ src['slug'] }}</option>
-                }
-              </select>
-            }
-
-            <input
-              type="text"
-              [(ngModel)]="jobArgs"
-              name="jobArgs"
-              class="grow"
-              placeholder="Arguments (e.g. slug --full, --blind…)"
-              aria-label="Job arguments"
-            />
-
-            <lk-model-picker [model]="selectedModel()" (modelChange)="selectedModel.set($event)" />
-
-            <button
-              type="submit"
-              class="primary"
-              [disabled]="launching() || !ws.online()"
-              [title]="ws.online() ? 'Start background agent job' : 'Agent offline'"
-            >
-              {{ launching() ? 'Starting…' : 'Start Job' }}
-            </button>
-          </form>
-
+      <section class="card" aria-label="Jobs">
           <div class="jobs-preview">
             <div class="row between mb-xs">
               <h3>Active &amp; Recent Jobs</h3>
@@ -996,9 +942,6 @@ const FIELD_LABELS: Record<string, string> = {
     .check-why { font-size: 0.84rem; }
     .minw0 { min-width: 0; }
     .nowrap { white-space: nowrap; }
-    .launch-row { margin-bottom: 1.1rem; }
-    .paper-pick { max-width: 185px; }
-    .jobs-preview { padding-top: 0.85rem; border-top: 1px solid var(--border); }
     .job-list { display: flex; flex-direction: column; }
     .job-row {
       padding: 0.5rem 0;
@@ -1051,7 +994,6 @@ export class DeskComponent {
   readonly check = inject(CheckService);
   readonly sources = signal<Record<string, unknown>[]>([]);
   readonly jobs = signal<Record<string, unknown>[]>([]);
-  readonly launching = signal(false);
   readonly busyId = signal('');
   readonly bulkBusy = signal(false);
   readonly confirmDropId = signal('');
@@ -1062,11 +1004,7 @@ export class DeskComponent {
   readonly loaded = signal(false);
   readonly loadError = signal('');
   readonly proposalsError = signal('');
-  readonly selectedModel = signal('');
-  readonly quickPaperSlug = signal('');
 
-  jobCmd: 'read' | 'code' | 'propose' | 'verify' | 'query' | 'discuss' | 'brainstorm' | 'criticize' | 'counterfactual' | 'devil' | 'inbox' | 'lint' = 'read';
-  jobArgs = '';
   rejectReason = '';
 
   private readonly denyReasons = signal<Record<string, string>>({});
@@ -1718,42 +1656,6 @@ export class DeskComponent {
       await Promise.all([this.loadJobs(), this.loadWorkspaceData(), this.ws.refresh()]);
     } finally {
       this.undoingJobId.set('');
-    }
-  }
-
-  // --- Spot-Check 5 ---
-  applyPaperPick(slug: string): void {
-    this.quickPaperSlug.set(slug);
-    if (!slug) return;
-    const cur = this.jobArgs.trim();
-    if (!cur) {
-      this.jobArgs = slug;
-    } else if (!cur.split(/\s+/).includes(slug)) {
-      this.jobArgs = `${cur} ${slug}`;
-    }
-  }
-
-  async launchJob(): Promise<void> {
-    if (this.launching() || !this.ws.online()) return;
-    this.launching.set(true);
-    try {
-      const res = await this.api.client.POST('/api/jobs', {
-        body: {
-          cmd: this.jobCmd,
-          text: this.jobArgs.trim(),
-          model: this.selectedModel() || null,
-        },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Failed to start job'), 'error');
-        return;
-      }
-      this.toast.show(`Started /${this.jobCmd}`, 'success');
-      this.jobArgs = '';
-      this.quickPaperSlug.set('');
-      await this.loadJobs();
-    } finally {
-      this.launching.set(false);
     }
   }
 

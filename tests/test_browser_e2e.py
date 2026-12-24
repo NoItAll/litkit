@@ -943,11 +943,10 @@ class TestBrowserE2E(unittest.TestCase):
 
         _, page, page_errors, console_errors, external_requests = self._open_authenticated_page()
 
-        # 1. Interactive Question form via Desk job form
+        # 1. Interactive Question form (job started via the runner; Desk has no launcher)
         self.oc.ask = "question"
         self.oc.answer = "Scoped verification finished."
-        page.locator('select[aria-label="Agent command"]').select_option("lint")
-        page.locator('button[type="submit"]', has_text="Start Job").click()
+        self.app.state.runner.start_job(cmd="lint")
 
         expect(page.locator("div.waiting-strip")).to_contain_text("Agent waiting for input", timeout=15000)
         expect(page.locator('section.input-card')).to_contain_text("Which <b>scope</b>?", timeout=10000)
@@ -958,10 +957,10 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator("section.input-card button.primary", has_text="Send answer").click()
         expect(page.locator("div.waiting-strip")).to_have_count(0, timeout=15000)
 
-        # 2. Interactive Permission prompt via Desk Launch Job
+        # 2. Interactive Permission prompt
         self.oc.ask = True
         self.oc.answer = "Permission-approved job finished."
-        page.locator('button[type="submit"]', has_text="Start Job").click()
+        self.app.state.runner.start_job(cmd="lint")
         expect(page.locator("div.waiting-strip")).to_contain_text("Agent waiting for input", timeout=15000)
         expect(page.locator("section.input-card")).to_contain_text("Permission", timeout=10000)
         page.locator("section.input-card button.primary", has_text="Allow once").click()
