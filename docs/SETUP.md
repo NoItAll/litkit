@@ -15,7 +15,7 @@ Clone outside cloud-synced folders (Docker binds and SQLite WAL need local POSIX
 ## Steps (on your machine, in the checkout)
 1. **Workspace**: `cp .env.example .env` and set `LITKIT_WORKSPACE` (or `LITKIT_VAULT`) to a dedicated folder outside
    this checkout (created if missing). Workspaces inside the checkout or mixed with unrelated files are refused.
-2. **Sandbox**: `bin/litkit-sbx setup [--kit <name>]` creates sandbox `litkit` (`LITDESK_SANDBOX` renames it; default kit `opencode`, override via `--kit` or `LITKIT_SBX_KIT`):
+2. **Sandbox**: `bin/litkit-sbx setup [--kit <name>]` creates sandbox `litkit` (`LITDESK_SANDBOX` renames it; default kit `opencode`, override via `--kit` or `LITKIT_SBX_KIT`). `sbx` needs a default-deny policy that still allows `registry.npmjs.org` during setup:
    - mounts ONLY `$LITKIT_WORKSPACE/sources:/workspace/sources:ro` and `/opt/litkit/{bin,litkit,opencode}:ro` (no `.litkit/litkit.db` or `inbox/` in `sbx`);
    - installs SHA-512-pinned OpenCode 2.5.1 and uses system `/usr/bin/python3` for stdlib `litkit/mcp_proxy.py` (zero Python venv in `sbx`);
    - generates `OPENCODE_SERVER_PASSWORD` & `LITKIT_AGENT_TOKEN` in `~/.config/litkit/env` (`0600`) with
@@ -40,10 +40,30 @@ Clone outside cloud-synced folders (Docker binds and SQLite WAL need local POSIX
   ```
   Opens `http://127.0.0.1:8765/?token=…` and exposes `agent-mcp` on `127.0.0.1:8766`.
 - **First build**: builds Angular 21 in a Node 22 build stage (discarded from the Python-only runtime image) and bakes
-  offline Docling + Tesseract (several GB). `bin/litkit-docker build --no-docling` builds a smaller PyMuPDF-only image.
+  offline Docling + Tesseract (several GB). `bin/litkit-docker build --no-docling` builds a smaller PyMuPDF-only image;
+  `bin/litkit-docker build --fresh` rebuilds with `--no-cache` for fresh OS security updates.
 - **CLI**: `bin/litkit-docker litkit <cmd>` proxies via `/tmp/litdesk-cli/sock` to the live server when running. Put
   files to ingest in `$LITKIT_WORKSPACE/inbox/`.
 - **Stop**: `bin/litkit-docker stop`; `.litkit/litkit.db`, `sources/`, and state persist ([DATA_ACCESS](DATA_ACCESS.md)).
+
+## Environment variables
+Read from the environment or `$LITKIT_ENV` (default `<checkout>/.env`, template [.env.example](../.env.example)).
+`OPENCODE_SERVER_PASSWORD` and `LITKIT_AGENT_TOKEN` live only in `bin/litkit-sbx env` (`0600`), never `.env`. A rotated password needs ≥ 16 non-whitespace chars and must not look like a placeholder (e.g. contain "replace").
+
+| Variable | Default | Use |
+|---|---|---|
+| `LITKIT_WORKSPACE` (`LITKIT_VAULT`) | none (required) | Dedicated workspace outside this checkout (`.litkit/litkit.db`, `sources/`, `inbox/`, `exports/`) |
+| `LITKIT_EMBED_MODEL` | `embeddinggemma-2:740m` | Host Ollama embedding model (re-run `litkit index` after changing) |
+| `LITKIT_OLLAMA_URL` | `http://localhost:11434` (`http://host.docker.internal:<port>` in container/sbx) | Host Ollama endpoint for embeddings and local chat discovery |
+| `LITKIT_QUERY_PREFIX`, `LITKIT_DOC_PREFIX` | none (Qwen3 query prefix auto) | Optional embedding prefixes for query and document text |
+| `LITKIT_EXTRACTOR` | `auto` | PDF backend: `auto` (Docling if installed, else PyMuPDF), `pymupdf`, or `docling` |
+| `LITKIT_PORT` | `8765` | Host loopback port for the `litdesk` browser UI |
+| `LITKIT_MCP_PORT` | `8766` | Host loopback port for the sandbox-to-backend MCP endpoint |
+| `LITKIT_OPENCODE_PORT` | `4096` | Host loopback port publishing `sbx` OpenCode |
+| `LITDESK_AGENT_URL` | `LITDESK_SANDBOX` port, else `LITKIT_OPENCODE_PORT`/`4096` | Override OpenCode URL routed through `litkit-gate` |
+| `LITDESK_SANDBOX` | `litkit` (`bin/litkit-sbx`); unset fallback in `bin/litkit-docker` | Name of the `sbx` sandbox running OpenCode |
+| `LITKIT_STATE_DIR` | Docker volume `litkit-state-<id>` | Optional host folder for container caches/state |
+| `OPENCODE_SERVER_USERNAME` | `opencode` | OpenCode Basic Auth username held by `litkit-gate` |
 
 ## Filing PDFs from `inbox/`
 Drop PDFs into `$LITKIT_WORKSPACE/inbox/` (or upload in `litdesk`), then run `/inbox` (`litkit_inbox_list` returns

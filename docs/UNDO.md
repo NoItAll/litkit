@@ -10,7 +10,7 @@ How agent mutations are attributed, audited, and atomically undone via SQLite's 
   and `reverted_by_rev_id`.
 - **Exact row-level deltas**: each `insert`, `update`, and `delete` on domain tables records `{"op", "table", "pk", "before", "after"}`
   inside `deltas_json` (unlogged index/meta tables — `revisions`, `meta_schema`, `search_units`, `search_fts`,
-  `embeddings` — do not recursively log revisions).
+  `embeddings`, `jobs` — do not recursively log revisions).
 - **Session attribution**: every mutating MCP tool call from `sbx` carries `X-OpenCode-Session`, verified server-side
   against OpenCode's `GET /api/session/<sid>` (`litkit/api/agent_app.py`), and executes under a serialized `write_lock`.
   Calls without a valid session are refused (`403`).
@@ -28,7 +28,10 @@ How agent mutations are attributed, audited, and atomically undone via SQLite's 
   would delete, because the foreign key would silently delete or unlink it (your quote on an agent-filed paper, a finding
   from a later session). The message counts your rows, which you remove or unlink first, and names the agent sessions,
   which you undo first or together. Foreign keys are read from the live schema; `manuscript_citations` are re-derived by
-  code and do not block.
+  code and `basis` objections do not block.
+- **Running work and restores**: Undo is refused while a job or chat turn of those sessions is running. Restoring a
+  deleted row is skipped if its required parent is gone; nullable foreign keys are set to `NULL`. Search index rows
+  (`search_units`, `search_fts`) are rebuilt for touched records.
 - **All-or-nothing transaction**: when conflict-free, Undo replays every delta in reverse chronological order inside a
   single `BEGIN IMMEDIATE` transaction (`insert` -> `delete`, `delete` -> `insert` of `before`, `update` -> restore
   `before`), records the Undo itself as a `human` revision (`tool = "undo"`), and marks each undone revision row with

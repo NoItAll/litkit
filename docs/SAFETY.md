@@ -14,7 +14,7 @@ Verified on OpenCode 2.5.1.
   scrubbing `PYTHONPATH`, `PYTHONINSPECT`, and `OPENCODE_CONFIG_CONTENT` for `mcp`).
 - **Launch & egress**: `bin/opencode-litkit` checks OpenCode 2.5.1 first, sets `OPENCODE_DISABLE_PROJECT_CONFIG=1` and
   `OPENCODE_DISABLE_CLAUDE_CODE=1`, scrubs secrets before `debug config`, forwards only safe model/provider keys
-  (`providers`, `provider`, `model`, `enabled_providers`, `disabled_providers`) while keeping `{env:...}` unexpanded in
+  (`providers`, `provider`, `model`, `enabled_providers`, `disabled_providers`, `small_model`, `agents.title.model`) while keeping `{env:...}` unexpanded in
   `OPENCODE_CONFIG_CONTENT` (stripping untrusted permissions, policies, MCP, plugins, and cloud/registry Ollama models;
   unsetting `OPENCODE_CONFIG`), discovers models directly from OpenAI-compatible HTTPS providers (`/model/info` /
   `/v1/models`) and host Ollama (`/api/tags`) without contacting `models.opencode.ai`, and requires

@@ -12,8 +12,8 @@
 
 ## Layering
 Enforced by `tests/test_architecture.py` (no import cycles; network clients restricted to `embeddings.py`, `agent.py`,
-`mcp_proxy.py`, and `cli.py` session lookup; subprocesses restricted to isolated `grep` in `services/search.py`;
-library code returns data or raises typed errors instead of printing/exiting).
+`mcp_proxy.py`, `cli.py` session lookup, and `api/` (UDS bridge); subprocesses restricted to `services/` (isolated `grep`, PDF extraction workers);
+also module docstrings, no SQLite extension loading, Angular XSS/CSP rules, npm lockfile integrity).
 
 ```text
 Entry / Proxy    __main__.py · cli.py · mcp_proxy.py (stdlib-only in sbx)
@@ -30,7 +30,7 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 |---|---|---|
 | Primitives | `grounding.py` | verbatim quote matching (`norm`, `fold`, `find`), `support`, `remote_embeds`/`sanitize_gfm` |
 | Primitives | `anchor.py`, `cleanup.py`, `model_spec.py` | PDF word alignment & fractional `page_rects`, lossless extraction cleanup, `provider/model` specs |
-| Primitives | `docling_md.py`, `embeddings.py` | offline Docling PDF backend (PyMuPDF fallback); Ollama embedding HTTP client (no redirects) |
+| Primitives | `docling_md.py`, `embeddings.py` | offline Docling PDF backend (TableFormer tables, Tesseract EN/DE/FR/ES OCR, figure captions; no EasyOCR/RapidOCR/local VLMs; PyMuPDF fallback); Ollama embedding HTTP client (no redirects) |
 | Primitives | `cluster_tree.py`, `viz_spec.py`, `viz_engine.py`, `viz_export.py` | grouping by similarity; viz spec schema/bounds, NetworkX/NumPy layouts & analytics, offline SVG/GraphML |
 | Models | `models/common.py` | `StrictModel` (`extra="forbid"`, `allow_inf_nan=False`), `Actor` (`human\|agent`), UTC ISO-8601 `now_iso()`, `CheckInfo` (`○ ⚠ ✓ ✗ ↻`), `Provenance`, `GradeAssessment`, `forbid_user_keys()` |
 | Models | `models/entities.py` | single-source read/response models for all entities (sources, blocks, quotes, items, reviews, proposals, notes, chats, visualizations) |
@@ -48,7 +48,8 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 | Services | `services/search.py`, `services/synthesis.py`, `services/notes_chats.py` | `--in` scope resolution, embedding indexing, `glob_sources`, subprocess-isolated `grep`; clusters, paper maps, RQ tracking, open questions, visualizations; notes, marks, chats, Undo |
 | Export | `export/registry.py`, `renderers.py`, `bundles.py` | extensible registry for 26 artifact kinds + `export_scoped_bundle` + `export_workspace_bundle`, ZIP-slip validation, `sanitize_gfm()`, formula-safe `csv_cell()` |
 | API | `api/human_app.py` | `:8765` FastAPI app (Angular SPA + typed REST + `/api/events` SSE + `/api/export/*`; runtime `/docs`, `/redoc`, `/openapi.json` disabled) |
-| API | `api/agent_app.py` | `:8766` FastAPI app mounting ONLY `/agent-mcp/tools` and `/agent-mcp/call` with `X-OpenCode-Session` verification, per-agent allowlists, serialized write lock |
+| API | `api/agent_app.py` | `:8766` FastAPI app mounting ONLY `/agent-mcp/tools` and `/agent-mcp/call` with `X-OpenCode-Session` verification on `/call`, per-agent allowlists, serialized write lock for mutating tools |
+| API | `api/agent_runner.py` | `AgentRunner`: OpenCode jobs and live chat turns, per-chat session policy and permissions, model routing, job reconciliation |
 | API | `api/middleware.py`, `events.py`, `cli_sock.py` | `HumanSecurityMiddleware` (Host, cookie, CSRF, CSP nonce, body caps); bounded SSE `EventBus` (32 subs, 256 queue, 6 h cap); `/tmp/litdesk-cli/sock` (`0700` dir, `0600` sock) |
 | Integration | `agent.py`, `hub.py`, `cli.py`, `__main__.py`, `mcp_proxy.py` | OpenCode v2 HTTP/SSE clients; dual-port `serve`, offline `openapi`, CLI commands & UDS proxy; stdlib stdio MCP proxy for `sbx` |
 | UI & Ops | `ui/`, `bin/`, `docker/`, `opencode/` | Angular 21+ SPA (`Desk · Sources · Collections · Coding · Synth & Notes · Reviews · Knowledge`; `Grading`: `Dossiers · Rubrics`, `SourceViewer`, `ChatPanel` w/ variants & linking); POSIX launchers; `gate.py`; OpenCode v2 |
@@ -81,3 +82,7 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
   `tests/test_e2e_fullstack.py`; opt-in `LITKIT_BROWSER_E2E=1` Playwright SPA E2E in `tests/test_browser_e2e.py`,
   `LITKIT_REAL_DOCKER=1`); Angular unit tests: `cd ui && npm test` (Vitest); OpenAPI schema
   refresh: `bin/litkit-docker litkit openapi > ui/openapi.json && cd ui && npm run codegen`.
+- Dependencies & images: regenerate `requirements.txt` with
+  `uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.12 -o requirements.txt`
+  (`requirements-docling.txt` per its header). Audit with `pip-audit -r requirements.txt`, scan images with
+  `trivy`/`grype`, and run `bin/litkit-docker build --fresh` (`--no-cache`) for fresh OS security updates.

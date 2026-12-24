@@ -13,7 +13,7 @@ Access is enforced in **two independent layers**:
 ## Rules for every agent
 
 - **No shell, web, code mode, plugins, or file edits**: `policies` deny them after all rules, and `sbx` mounts only `sources/` `:ro` at `/workspace/sources:ro`. Neither `.litkit/litkit.db`, `inbox/`, nor `exports/` is mounted in `sbx`.
-- **All state changes go through `litkit_*` MCP tools**: `litkit/mcp_proxy.py` (stdlib, system `python3`) forwards JSON-RPC `tools/list` and `tools/call` over `127.0.0.1:8766` (`litkit-gate`) with `X-Agent-Token` and `X-OpenCode-Session`.
+- **All state changes go through `litkit_*` MCP tools**: `litkit/mcp_proxy.py` (stdlib, system `python3`) forwards JSON-RPC `tools/list` and `tools/call` over `host.docker.internal:8766` (`litkit-gate`, host `127.0.0.1:8766`) with `X-Agent-Token` and `X-OpenCode-Session`.
 - **Authority-free inputs**: every mutating tool validates against a strict `Agent*Input` Pydantic v2 DTO
   (`litkit/models/agent_inputs.py`, `extra="forbid"`, `allow_inf_nan=False`) that physically omits `owner`,
   `origin_*`, `approved_at`, `check_*`, and `retracted*`. Free-form JSON dicts also run `forbid_user_keys()` and
@@ -48,7 +48,7 @@ Access is enforced in **two independent layers**:
 | `visualizer` | Subagent for Research chat `/viz`: builds & patches figures (`litkit_viz_*`) from parent chat's grounded brief | none (reads via `litkit_viz_*`) | none | `lit-viz` |
 
 Blind readers (`second-reader`, `blind-auditor`) have only `blind_search`, `blind_grep`, and `quote` (plus `blind_write`
-or `objection`): they never see items, checks, descriptions, notes, or first-reader review cells.
+or `objection`; `second-reader` also `blind_review_check`, `blind-auditor` also `blind_claims`, bare claim statements only): they never see checks, descriptions, notes, or first-reader review cells.
 
 ## Server-enforced tools per agent (`agent_app.py`)
 

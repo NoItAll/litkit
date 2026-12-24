@@ -6,13 +6,13 @@ Setup and environment variables: [README](../README.md) and [SETUP.md](SETUP.md)
 ## Slash-command arguments
 
 Run in OpenCode (`bin/litkit-sbx tui` attached to `serve`) or via `litdesk`. `<scope>` combines collections, sources,
-clusters, or a review (manuscripts are always excluded).
+clusters, codebooks, studies, or a review (manuscripts are always excluded).
 
 | Command | Arguments |
 |---|---|
 | `/read <source>` | `--only <fields>` (default `paper_rqs,findings,limitations`) · `--full` (whole text instead of search) · `--for <rq-id>` (what it says about your question) |
 | `/code <codebook>` | `[--mode deductive\|style-guided\|hybrid] [--in <scope>] [--source <slug\|id>]` (leaf-only, up to 3 tiers) |
-| `/inbox` | files waiting PDFs in `inbox/` via server-side `litkit_inbox_list` & `litkit_inbox_file` |
+| `/inbox` | files waiting PDFs/transcripts in `inbox/` via server-side `litkit_inbox_list` & `litkit_inbox_file` |
 | `/query <question>` | `[--in <scope>]` (read-only grounded answer via `analyst`) |
 | `/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil` | Read-only discussion modes via `analyst` (also triggerable via `/` in chat) |
 | `/propose question` | `[--in <scope>]` |
@@ -20,7 +20,7 @@ clusters, or a review (manuscripts are always excluded).
 | `/propose model` | `[--in <scope>]` |
 | `/propose clusters` | `[--in <scope>] [--name <existing analysis>] [--relabel]` |
 | `/propose rq-clusters` | `[--in <scope>] [--name <existing analysis>] [--relabel]` |
-| `/propose summary` | `--focus "<text>" [--in <scope>]` |
+| `/propose summary` | `--focus "<text>" [--in <scope>] [--force]` |
 | `/propose inclusion`, `/propose cells` | `--review <name>` |
 | `/verify` | `<claim>...`, `<source>`, or `--in <scope>`; omit for all unverified items |
 | `/verify --blind` | `<review>` (second-reader grid) or `<source>`/`<claim>`/`--in <scope>` (blind fact audit, `[--search\|--full]`) |
@@ -42,12 +42,12 @@ so changes immediately hit the live SQLite connection, embedding cache, and SSE 
 | `ingest <path> [--kind paper\|transcript\|manuscript] [--title T] [--study S]` | Extract media into `sources/` and index blocks/units into SQLite |
 | `delete <ref>... [--dry-run] [--delete-ai-items\|--delete-all-items]` | Delete source(s) and media (human-owned items preserved by default) |
 | `export <kind> [entity_id] [-o OUT] [--collection C] [--review R] [--include-text]` | Export any artifact, `bundle`, or `workspace` to GFM Markdown / `.zip` / directory |
-| `search "<query>" [-k 10] [--lexical]` | Hybrid FTS5 + SQLite vector search (`--lexical` for BM25 only) |
+| `search "<query>" [-k N] [--lexical] [--[no-]context]` | Hybrid FTS5 + SQLite vector search (`--lexical` for BM25 only) |
 | `grep "<regex>"` | Subprocess-isolated regex search over workspace units (ReDoS-guarded) |
 | `index` | Compute & store missing L2-normalized `float32` embeddings in SQLite `embeddings` |
 | `undo <session_id> [...]` | Atomically revert agent session(s) in SQLite `revisions` (refuses conflicts with later human edits) |
 | `k list [--kind K]` | List knowledge items as JSON |
-| `k check <item_id> accept\|reject [--note N]` | Record human verdict (`accept` promotes `owner = "human"` + cascades to backing quotes) |
+| `k check <item_id> accept\|reject [--note N] [--settle-objections]` | Record human verdict (`accept` promotes `owner = "human"` + cascades to backing quotes) |
 | `code list\|create\|show\|style\|add-node\|assign\|check` | Manage hierarchical codebooks (up to 3 tiers, leaf-only) and approve/reject AI codings |
 
 ## Portable GFM Markdown export (`litkit/export/`)
@@ -81,12 +81,15 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
 ## Settings: models, embeddings & search
 
 - **Small / utility LLM (`small_model`)**: configured in Settings alongside the primary chat model; routes lightweight
-  jobs (`small-reader`, `/read` except `--for`/`critique`, `/inbox`, auto-naming) to a fast model.
+  jobs (`small-reader`, `/read` except `--for`/`critique`, `/inbox`, `/lint`, auto-naming, collection suggest/scan, review
+  screening) to a fast model.
+- **Verification models**: `verifier_model` (`verifier`, `point-checker`) and `second_reader_model` (`second-reader`,
+  `blind-auditor`) override the primary model for those agents; `extract_mode` (`search | full`) sets how `/read` reads.
 - **Extract on add** (`extract_on_add`, off): runs `/read` with the default fields (Extract > Make this my default) on every
   added paper or transcript, one at a time; the waiting list is lost on a restart.
 - **Check after `/read`** (`verify_after_read`, on): a `/read` started in litkit is followed by `/verify` on the claims it
   wrote. Undo of the read removes the warnings too. Not for `/read` typed in the OpenCode terminal.
-- **Embeddings & index**: Settings includes a live Ollama model picker (via `GET /api/tags`), custom model &
+- **Embeddings & index**: Settings includes a live Ollama model picker (via Ollama's `GET /api/tags`), custom model &
   query/document prefix fields, live index status, and **Rebuild Index**.
 - **Hybrid search tuning**: Settings exposes `Lexical | Balanced | Semantic` presets, lexical/semantic weight slider,
   default limit, surrounding-paragraph context toggle (`search_context_paragraphs`, default on — returns `prev_text`/`next_text`

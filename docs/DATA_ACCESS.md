@@ -51,7 +51,7 @@ flowchart LR
 
     Agents -->|"read-only (/workspace/sources:ro)"| Sources
     Agents -->|"stdio JSON-RPC"| Proxy
-    Proxy -->|"X-Agent-Token + X-OpenCode-Session (localhost:8766)"| Gate
+    Proxy -->|"X-Agent-Token + X-OpenCode-Session (host.docker.internal:8766)"| Gate
     Gate -->|"agent-mcp :8766"| App
 
     HostFiles -.-x|"refused by launcher"| App
@@ -100,4 +100,4 @@ sandbox deletion completely; only OpenCode's live conversation state and generat
 | **`litkit-docker`** | Exclusive read/write (WAL `0600`) | Read/Write | Read/Write | State volume; never sees `LITELLM_*`, `OPENCODE_SERVER_PASSWORD`, or `LITKIT_AGENT_TOKEN` | `--internal` bridge to `litkit-gate` only |
 | **`litkit-gate`** | None | None | None | Holds `OPENCODE_SERVER_PASSWORD` & `LITKIT_AGENT_TOKEN` | Bridge <-> UI (`:8765`), `agent-mcp` (`:8766`), OpenCode (`:4096`), Ollama (`POST /api/embed`, `GET /api/tags`) |
 | **Agents (`sbx`)** | Via `agent_app.py` DTOs | `:ro` (`/workspace/sources:ro`; manuscripts `verify` only) | Not mounted (`litkit_inbox_*`) | Sandbox env (`0600` tokens); auth in OpenCode / kit | No shell/web; `localhost:11434`, `localhost:8766`, allowed hosts |
-| **`mcp_proxy.py`** | None (stateless HTTP forwarder) | None | None | Reads `LITKIT_AGENT_TOKEN` + `LITKIT_MCP_URL` | `127.0.0.1:8766` -> `litkit-gate` -> `agent_app.py` |
+| **`mcp_proxy.py`** | None (stateless HTTP forwarder) | None | None | Reads `LITKIT_AGENT_TOKEN` + `LITKIT_MCP_URL` | `host.docker.internal:8766` -> `litkit-gate` -> `agent_app.py` |

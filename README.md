@@ -1,9 +1,9 @@
 # litkit — agent-assisted literature work
 
 AI agents (OpenCode v2) read, structure, and synthesise papers; `litkit` verifies every quote deterministically, and
-`/verify` has a second agent check claims (numbers, direction, scope) against them. Everything lives
-in a local SQLite workspace (`$LITKIT_WORKSPACE/.litkit/litkit.db`) with immutable `sources/` media, an Angular 21
-browser UI (`litdesk`), and complete portable GFM Markdown export. You make all decisions; agents propose.
+`/verify` has a second agent check claims (numbers, direction, scope) against them. Everything lives in a local SQLite
+workspace (`$LITKIT_WORKSPACE/.litkit/litkit.db`) with immutable `sources/` media, a browser UI (`litdesk`), and
+complete portable Markdown export. You make all decisions; agents propose.
 
 License: [MIT](LICENSE). PyMuPDF, which litkit needs, is AGPL-3.0 (or commercial), and so is a build that bundles it.
 
@@ -13,28 +13,28 @@ See [VISION](docs/VISION.md) · [FEATURES](docs/FEATURES.md) · [REFERENCE](docs
 ## Setup
 
 Clone outside cloud-synced folders. Requires Docker Desktop or Rancher Desktop, [Docker Sandboxes](https://docs.docker.com/sandboxes/get-started/)
-(`sbx`, `sbx login`; litkit needs a default-deny `sbx` policy that still allows `registry.npmjs.org` during setup), and host Ollama (for local embeddings and optional local chat). Troubleshooting: [SETUP](docs/SETUP.md).
-`.env` sets the workspace path; providers, keys, and models live in OpenCode / `sbx` (never `.env`).
+(`sbx`, `sbx login`; default-deny policy that still allows `registry.npmjs.org` during setup), and host Ollama (for local embeddings and optional local chat). Setup details and
+troubleshooting: [SETUP](docs/SETUP.md). `.env` sets the workspace path; providers, keys, and models live in OpenCode
+and `sbx` (never `.env`).
 
 ### 1. Workspace and sandbox (once)
 ```bash
 cp .env.example .env               # set LITKIT_WORKSPACE (full path or ~/...): dedicated folder outside checkout
-ollama pull embeddinggemma-2:740m  # host: embeddings stored in SQLite for hybrid search (not a chat model)
-bin/litkit-sbx setup               # sandbox litkit: OpenCode 2.5.1, sources/ :ro, code :ro, port 127.0.0.1:4096;
-                                   # stdlib mcp_proxy on system python3 (no venv); egress locked to Ollama + MCP
+ollama pull embeddinggemma-2:740m  # host: embeddings for hybrid search (not a chat model)
+bin/litkit-sbx setup               # sandbox litkit: OpenCode 2.5.1, read-only sources/, locked-down egress
 ```
 Workspaces inside the checkout or mixed with unrelated files are refused. Before `sbx rm`: [recovery](docs/DATA_ACCESS.md#sandbox-recovery).
 
 ### 2. Models & providers (pick at least one chat model)
-`litkit` does not manage model providers or API keys — pick either a local Ollama chat model or a remote provider
-(or a custom `sbx` kit via `--kit <name>` / `LITKIT_SBX_KIT`), then select discovered models live in **Settings**:
-- **(a) Local (Ollama)**: pull a chat model (set `OLLAMA_CONTEXT_LENGTH=32768`; `setup` already allows `POST /v1/**`
-  and `GET /api/tags` on host Ollama, respecting `LITKIT_OLLAMA_URL`):
+`litkit` does not manage model providers or API keys. Pick a local Ollama chat model or a remote provider (or a custom
+`sbx` kit via `--kit <name>` / `LITKIT_SBX_KIT`), then select discovered models live in **Settings**:
+- **(a) Local (Ollama)**: pull a chat model (set `OLLAMA_CONTEXT_LENGTH=32768`; Ollama on your host is already allowed
+  for the sandbox):
   ```bash
   ollama pull qwen3:8b             # example local chat model (discovered automatically)
   ```
 - **(b) Remote provider / gateway**: add your provider key (or run `opencode auth login` inside `bin/litkit-sbx shell`)
-  and allow its HTTPS host (repeatable; `setup` also auto-allows HTTPS hosts in OpenCode's config on first create):
+  and allow its HTTPS host (repeatable):
   ```bash
   bin/litkit-sbx env                                    # add e.g. ANTHROPIC_API_KEY=... or gateway env vars
   bin/litkit-sbx setup --allow-host api.anthropic.com   # allow provider host (e.g. api.openai.com, gateway host)
@@ -42,80 +42,50 @@ Workspaces inside the checkout or mixed with unrelated files are refused. Before
 
 ### 3. Every session
 ```bash
-bin/litkit-sbx serve                    # terminal 1: OpenCode server (also: tui [attaches], check, shell)
-bin/litkit-docker                       # terminal 2: opens http://127.0.0.1:8765/?token=… (auto-reads sbx secrets)
-bin/litkit-docker litkit search "spacing"     # any CLI command inside (proxied via UDS to live server)
+bin/litkit-sbx serve                    # terminal 1: OpenCode server (also: tui, check, shell)
+bin/litkit-docker                       # terminal 2: opens http://127.0.0.1:8765/?token=…
+bin/litkit-docker litkit search "spacing"     # run any CLI command inside the container
 bin/litkit-docker stop                  # also: open, url, logs, shell, build [--docling|--no-docling] [--fresh]
 ```
-**Sandbox password & token**: `bin/litkit-sbx setup` generates `OPENCODE_SERVER_PASSWORD` and `LITKIT_AGENT_TOKEN` in
-the sandbox's `~/.config/litkit/env` (`0600`). When `sbx` is on `PATH`, `bin/litkit-docker` fetches both automatically
-via `bin/litkit-sbx password` and `bin/litkit-sbx token` (or pass them explicitly in the environment; never put them in
-`.env`) and forwards them only to `litkit-gate`. To rotate the password manually (≥ 16 non-whitespace chars, no
-placeholder), run `bin/litkit-sbx env`, edit `OPENCODE_SERVER_PASSWORD`, and restart `bin/litkit-sbx serve` and
-`bin/litkit-docker`.
+**Security boundary (`litkit-gate`)**: `litkit-gate` sits between the `litkit-docker` app container and the `sbx`
+sandbox (and host Ollama), and relays the sandbox's agent tool calls back to the backend after checking the token. `litkit-gate`
+holds the OpenCode server password and the agent token — the app container never sees them — and
+forwards only allowlisted traffic. `bin/litkit-sbx setup` generates those credentials automatically, and
+`bin/litkit-docker` reads them from `sbx` on start. To rotate the sandbox password, run `bin/litkit-sbx env`, edit
+`OPENCODE_SERVER_PASSWORD`, and restart `bin/litkit-sbx serve` and `bin/litkit-docker`.
 
-Only Docker + `sbx` is supported (`bin/litkit`, `bin/opencode-litkit` are internal entry points); never run bare
-`opencode` (it skips `opencode/`). Guards: [SAFETY](docs/SAFETY.md), [DATA_ACCESS](docs/DATA_ACCESS.md), [AGENT_ACCESS](docs/AGENT_ACCESS.md).
+Only Docker + `sbx` is supported; never run bare `opencode` (it skips `opencode/`). Guards: [SAFETY](docs/SAFETY.md),
+[DATA_ACCESS](docs/DATA_ACCESS.md), [AGENT_ACCESS](docs/AGENT_ACCESS.md).
 
-## Chat modes & OpenCode flow
+## Agents, skills & commands
 
-Interactive chat uses OpenCode `/prompt` (never `/command` jobs) with live server-side `Propose` / `Search library`
-gating in `agent_app.py`. Full 19-agent / 47-tool matrix: [AGENT_ACCESS](docs/AGENT_ACCESS.md).
+Interactive chats in `litdesk` are read-only by default. Toggle **Search library** to widen reading scope, and toggle
+**Allow proposals** (Research) or **Allow annotations** (Grading) per chat when you want the agent to propose
+changes or annotations. Full permission matrix: [AGENT_ACCESS](docs/AGENT_ACCESS.md).
 
-```mermaid
-flowchart LR
-  U["User / UI"] -->|"/discuss../devil, /viz, /compact"| BE["litkit backend"]
-  BE -->|"Reader"| R["litdesk-chat"]
-  BE -->|"Grading"| G["manuscript-chat"]
-  BE -->|"Synth"| S["analyst-propose"]
-  BE -. "Full brief (R/G)" .-> H["helper (0 tools)"]
-  R -->|"subagent (/viz)"| V["visualizer"]
-  S -->|"subagent (/viz)"| V
-  R -->|"lit-*"| SK["Skills (skill tool)"]
-  G -->|"lit-verify"| SK
-  S -->|"lit-ask, lit-propose"| SK
-  V -->|"lit-viz"| SK
-  R -->|"28 MCP (no raw read)"| MCP["litkit_* MCP"]
-  G -->|"12 MCP (no raw read)"| MCP
-  S -->|"21 MCP + read"| MCP
-  V -->|"3 viz_* MCP"| MCP
-```
+- **Skills (6)**: `lit-ask`, `lit-code`, `lit-propose`, `lit-read`, `lit-verify`, `lit-viz`.
+- **Chat-only commands (2)**: `/viz` (creates or updates figures via `visualizer` in Research chats) and `/compact`
+  (condenses long chat history).
+- **Slash commands (12)**:
+  - `/read`, `/inbox`, `/lint` — run as subagents directly in `sbx tui` (and via `build` from backend hooks)
+  - `/code` — qualitative coding (`coder`)
+  - `/verify` — quote, claim, note, blind, and manuscript verification (`verify`)
+  - `/propose` — grounded synthesis, review, and note proposals (`build`)
+  - `/query` and sparring (`/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`) — read-only cross-paper
+    Q&A and critique (`analyst`)
 
-| Mode | Agent | Slash actions | Skills | Tools (built-in + `litkit_*` MCP) | Subagents / helpers |
-|---|---|---|---|---|---|
-| **Reader** | `litdesk-chat` | `/discuss`..`/devil`, `/viz`, `/compact` | `lit-*` (`lit-read`, `lit-ask`) | No raw `read`; 11R + 17W MCP (paper-pinned, gated) | `visualizer`; backend `helper` (`small-reader`) |
-| **Grading** (`manuscript`) | `manuscript-chat` | `/discuss`..`/devil`, `/compact` | `lit-verify` | No raw `read`; 11R (`eval_read`, `manuscript_grep`, `READ_TOOLS`) + `annotate` | None; backend `helper` (`small-reader`) |
-| **Synth** | `analyst-propose` | `/discuss`..`/devil`, `/viz`, `/compact` | `lit-ask`, `lit-propose` | `read` (`sources/papers/*`); 12R + 9W MCP (gated) | `visualizer` (3 `viz_*` MCP, `lit-viz`, `todowrite`) |
-
-OpenCode `/command` jobs (`/read`, `/code`, `/propose`, `/verify`, `/inbox`, `/lint`, `/query`) run outside chat via
-UI/Desk, backend hooks, or `sbx tui` on `build`, `coder`, `verify`, `analyst` -> subagents `extractor`, `inbox`, `lint`,
-`verifier`, `point-checker`, `second-reader`, `blind-auditor`.
-
-## Settings
-- Dependencies: regenerate `requirements.txt` with `uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.12 -o requirements.txt`; `requirements-docling.txt` as its header says;
-  audit with `pip-audit -r requirements.txt`, scan images with `trivy`/`grype`, and pull fresh OS security updates with `bin/litkit-docker build --fresh` (`--no-cache`).
-- Settings come from environment or `$LITKIT_ENV` (default `<checkout>/.env`, template [.env.example](.env.example)); sandbox runtime tokens live in `bin/litkit-sbx env`:
-
-| Variable | Default | Use |
-|---|---|---|
-| `LITKIT_WORKSPACE` (`LITKIT_VAULT`) | none (required) | workspace directory (`--workspace DIR`): `.litkit/litkit.db`, `sources/`, `inbox/`, `exports/` |
-| `LITKIT_EMBED_MODEL` | `embeddinggemma-2:740m` | host Ollama embedding model (re-run `litkit index` on change) |
-| `LITKIT_OLLAMA_URL` | `http://localhost:11434` (container/sbx: `host.docker.internal:<port>`) | host Ollama for both `litkit-docker` (embeddings) and `litkit-sbx` (chat discovery/inference) |
-| `LITKIT_QUERY_PREFIX`, `LITKIT_DOC_PREFIX` | none | query/document embedding prefixes (Qwen3 auto) |
-| `LITKIT_EXTRACTOR` | `auto` | `auto` (Docling in default image, else PyMuPDF), `pymupdf`, `docling` |
-| `LITKIT_PORT`, `LITKIT_MCP_PORT`, `LITKIT_OPENCODE_PORT` | `8765`, `8766`, `4096` | host loopback ports for human UI, `agent-mcp`, and `sbx` OpenCode host publication |
-| `LITKIT_AGENT_TOKEN`, `LITKIT_MCP_URL` | generated (`0600` in `sbx`); `http://host.docker.internal:8766` | `X-Agent-Token` authenticating `sbx` `mcp_proxy.py` to `litkit-gate` (`bin/litkit-sbx token`) |
-| `LITKIT_STATE_DIR` | Docker volume `litkit-state-<id>` | optional host folder for container state/caches (immune to Docker volume prune) |
-| `LITDESK_AGENT_URL`, `LITDESK_SANDBOX` | `LITDESK_SANDBOX` port (`4096`); `litkit` | OpenCode URL (routed via `litkit-gate`) and `sbx` name; LLMs are selected live from OpenCode in Settings |
-| `OPENCODE_SERVER_USERNAME`, `OPENCODE_SERVER_PASSWORD` | `opencode`, generated (`0600` in `sbx`, ≥ 16 chars) | OpenCode Basic Auth (`bin/litkit-sbx env`, `password`); `litkit-gate` injects it (`litkit-docker` never sees it) |
-
-### Docling
-Docling runs strictly offline (built-in PDF text, Tesseract CLI on scans in English/German/French/Spanish, TableFormer
-tables, figure captions; no EasyOCR/RapidOCR/remote services/local VLMs). Included by default in Docker
-(`requirements-docling.txt`; `--no-docling` builds PyMuPDF-only).
+| Agents | Role |
+|---|---|
+| `litdesk-chat`, `analyst-propose`, `manuscript-chat` | Interactive UI chats: **Reader** (single paper), **Synth** (cross-paper), and **Grading** (manuscript dossier) |
+| `analyst`, `coder`, `verify`, `extractor`, `inbox`, `lint` | Core workflows: Q&A/sparring, qualitative coding, verification coordinator, paper extraction, inbox filing, workspace repair |
+| `verifier`, `point-checker`, `second-reader`, `blind-auditor` | Independent checks: claim verification, note point-checks, blind review-grid extraction, blind fact audit |
+| `visualizer`, `helper` | Research-chat figures (`/viz`) and small zero-tool helper tasks (briefs, auto-naming) |
+| `build`, `general`, `plan`, `explore` | OpenCode built-ins without shell, web, or file edits: `build`/`general` may use `litkit` write tools (e.g. `/propose`), `plan` is read-only, `explore` has no `litkit` tools |
 
 ## Everyday use
-Start OpenCode with `bin/litkit-sbx serve` (attach a terminal UI anytime with `bin/litkit-sbx tui`). Core slash commands (`opencode/AGENTS.md`):
+
+Start OpenCode with `bin/litkit-sbx serve` (attach a terminal UI anytime with `bin/litkit-sbx tui`, and inspect loaded
+agents and confirm sandbox authentication is enforced with `bin/litkit-sbx check`). Core slash commands (`opencode/AGENTS.md`):
 ```
 /read <slug> [--only paper_rqs,findings,limitations,definitions,methods,cited,profile,models,critique] [--full] [--for <rq-id>]
 /code <codebook> [--mode deductive|style-guided|hybrid] [--in <scope>]
@@ -128,25 +98,41 @@ Start OpenCode with `bin/litkit-sbx serve` (attach a terminal UI anytime with `b
 /verify --blind <review> | --blind <slug-or-id>|--in <scope> [--search|--full]
 /lint [<slug> ...]
 ```
-All arguments: [REFERENCE](docs/REFERENCE.md#slash-command-arguments). CLI commands run in `litkit-docker` (proxying
-through `/tmp/litdesk-cli/sock` to the live server when running):
+All arguments: [REFERENCE](docs/REFERENCE.md#slash-command-arguments). Run CLI commands through `bin/litkit-docker`:
 ```bash
 bin/litkit-docker litkit ingest inbox/paper.pdf --kind paper  # paper, transcript, or manuscript (relative to workspace)
-bin/litkit-docker litkit index                              # compute & store float32 embeddings in SQLite
-bin/litkit-docker litkit search "spacing" -k 10             # hybrid FTS5 + SQLite vector search (--lexical for BM25)
-bin/litkit-docker litkit grep "p < 0\\.05"                  # subprocess-isolated regex search
+bin/litkit-docker litkit index                              # build embeddings for hybrid search
+bin/litkit-docker litkit search "spacing" -k 10             # hybrid keyword + semantic search (--lexical for BM25)
+bin/litkit-docker litkit grep "p < 0\\.05"                  # regex search across sources
 bin/litkit-docker litkit k list --kind finding              # list knowledge items
 bin/litkit-docker litkit k check <item_id> accept           # approve (✓ -> promotes owner="human") or reject (✗)
 bin/litkit-docker litkit code list                          # manage 3-tier qualitative codebooks & AI codings
 bin/litkit-docker litkit delete <ref> --dry-run             # preview/delete source(s) (human items preserved by default)
-bin/litkit-docker litkit export paper <slug> -o paper.md    # GFM Markdown into exports/ (26 artifact kinds)
-bin/litkit-docker litkit export workspace -o backup.zip     # full workspace export into exports/ with INDEX.md & links
-bin/litkit-docker litkit undo <session_id>                  # atomic SQLite revision undo (refuses human conflicts)
-bin/litkit-docker litkit openapi > ui/openapi.json          # export OpenAPI 3.1 schema offline for Angular codegen
+bin/litkit-docker litkit export paper <slug> -o paper.md    # Markdown export into exports/ (26 artifact kinds)
+bin/litkit-docker litkit export workspace -o backup.zip     # full workspace backup into exports/
+bin/litkit-docker litkit undo <session_id>                  # atomic undo (refuses human conflicts)
 ```
-- **Models & providers**: `bin/opencode-litkit` forwards only safe model/provider config from OpenCode / your `sbx` kit
-  (stripping untrusted permissions, policies, MCP, and plugins). Inspect via `bin/litkit-sbx check`.
-- **Browser UI (`litdesk`)**: Angular 21+ SPA with **Research | Grading** mode toggle (**Desk · Sources · Collections · Coding · Synth & Notes · Reviews · Knowledge** and **Dossiers · Rubrics**).
+
+- **Browser UI (`litdesk`)**: **Research | Grading** mode toggle — **Desk · Sources · Collections · Coding · Synth & Notes · Reviews · Knowledge** and **Dossiers · Rubrics**.
+- **PDF extraction (Docling)**: runs strictly offline for PDF text, OCR on scans (English, German, French, Spanish),
+  tables, and figure captions. Included by default; pass `--no-docling` to `bin/litkit-docker build` for a smaller
+  PyMuPDF-only image.
+
+## Configuration
+
+Common settings for `.env` (template: [.env.example](.env.example)). See [SETUP](docs/SETUP.md#environment-variables)
+for the full list.
+
+| Variable | Default | Use |
+|---|---|---|
+| `LITKIT_WORKSPACE` | none (required) | Dedicated workspace directory (`.litkit/litkit.db`, `sources/`, `inbox/`, `exports/`) |
+| `LITKIT_EMBED_MODEL` | `embeddinggemma-2:740m` | Host Ollama embedding model (re-run `litkit index` after changing) |
+| `LITKIT_OLLAMA_URL` | `http://localhost:11434` | Host Ollama address for embeddings and local chat |
+| `LITKIT_EXTRACTOR` | `auto` | `auto` (Docling if installed, else PyMuPDF), `pymupdf`, or `docling` |
+| `LITKIT_PORT` | `8765` | Local port for the `litdesk` browser UI |
+| `LITKIT_OPENCODE_PORT` | `4096` | Local port publishing OpenCode from `sbx` |
+| `LITDESK_SANDBOX` | `litkit` (`bin/litkit-sbx`) | Sandbox name (`bin/litkit-docker` falls back to `LITKIT_OPENCODE_PORT`/`4096` if unset) |
+| `LITKIT_STATE_DIR` | Docker volume | Optional host folder for container caches/state |
 
 ## Safety
 - **Isolation, persistence & operator contracts**: [DATA_ACCESS](docs/DATA_ACCESS.md#operator-contracts).

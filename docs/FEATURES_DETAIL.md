@@ -53,7 +53,7 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 - SQLite highlights (`annotations`) and Markdown notes (`notes` + `note_versions` diffs, CodeMirror 6 Live Preview +
   auto-save, `[[` entity pop-ups, offline Temml MathML + symbol picker, offline Mermaid), opt-in AI highlights/notes
   (`owner = "agent"`), `point-checker` marks, and sparring ([NOTES](NOTES.md)).
-- Synth Projects, per-chat thinking-effort selector, `@`/entity context linking, and opt-in live-scoped **Search library** toggle for Reader & Grading chats.
+- Synth Projects, per-chat thinking-effort selector, `+ Link` entity context linking, and opt-in live-scoped **Search library** toggle for Reader & Grading chats.
 
 ## Reviews & Grading
 - Multi-RQ reviews with title+abstract screening (verbatim notes + abstract previews), human-gated inclusion, columns, critique, blind diffs, CSV.
@@ -61,7 +61,7 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
   with selective sampling, custom rubrics + presets, `Follows` draft comparison, isolated `manuscript-chat`, and reports.
 
 ## Portable Export
-- `litkit/export/` covers all 23 artifact kinds, scoped bundles, and full-workspace `.zip`/directory export with `INDEX.md`, relative links, ZIP-slip checks, `sanitize_gfm()`, and formula-safe CSV.
+- `litkit/export/` covers all 26 artifact kinds, scoped bundles, and full-workspace `.zip`/directory export with `INDEX.md`, relative links, ZIP-slip checks, `sanitize_gfm()`, and formula-safe CSV.
 
 ## Browser UI
 - Angular 21+ SPA (`ui/`: zoneless, Signals, `openapi-typescript` + `openapi-fetch`, `ngCspNonce`, no `[innerHTML]`,

@@ -20,9 +20,10 @@ BUDGETS = {
     "docs/UNDO.md": 5000,
     "docs/FEATURES.md": 6000,
     "docs/FEATURES_DETAIL.md": 6500,
-    "docs/REFERENCE.md": 10000,
+    "docs/REFERENCE.md": 11000,
     "docs/SETUP.md": 7000,
     "docs/NOTES.md": 5000,
+    "docs/GROUNDING.md": 3000,
 }
 
 RETIRED = ("OpenAlex", "review fetch", "obsidian://open", "lit-clean", "lit-graph", "lit-recommend")

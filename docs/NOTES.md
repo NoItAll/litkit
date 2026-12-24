@@ -34,8 +34,8 @@ Your highlights hold working thoughts; notes default to working thoughts and can
 
 ## Point-check
 - `/verify --note <slug> [--lines 3,5-7] [--in <scope>]`: `point-checker` marks factual statements via
-  `litkit_note_marks` (`supported` · `implied` · `partly` · `not found` · `contradicted`), citing verified quotes and
-  study designs (`notes.marks_json`, `forbid_user_keys`). Marks go `stale` if the sentence or a cited record changes.
+  `litkit_note_marks` (`supported` · `implied` · `partly` · `not_found` · `contradicted`), citing verified quotes and
+  study designs (`notes.marks_json`, `forbid_user_keys`). Marks go `stale` if the sentence changes or a cited record is deleted, retracted or rejected.
 - Per mark: *Extract claim…* (human) or `/propose claims --note <slug>` (agent proposes `○` items).
 
 ## Discussion & Sparring (`/discuss`)

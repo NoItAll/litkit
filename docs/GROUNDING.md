@@ -12,7 +12,7 @@ derived values. Numbers in claims are checked by `/verify` ([Verification](FEATU
 ## What a claim rests on
 - Agents need, for `finding` and `cited`, a quote from its source; for `synthesized`, a quote or ≥ 2 claims in
   `supports`/`contests`; for `model`, a quote or ≥ 1. Questions and retracted or rejected claims do not count. Your own
-  items are not restricted.
+  items have no claim-count floor, but your `finding`/`cited` items also need a verified quote from their source.
 - When evidence in `supports`/`contests` is edited, rejected or retracted, each claim resting directly on it gets a
   `basis` objection: ⚠ with the reason, until you approve the claim again. Your earlier ✓ stays stored.
 
