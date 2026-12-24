@@ -150,6 +150,7 @@ class TestBrowserE2E(unittest.TestCase):
         _wait_health(self.base_url)
 
     def tearDown(self) -> None:
+        self.app.state.runner.hub.close()
         self._server.should_exit = True
         self._thread.join(timeout=10)
         self.oc.__exit__(None, None, None)
@@ -195,6 +196,13 @@ class TestBrowserE2E(unittest.TestCase):
         expect(page).to_have_url(f"{self.base_url}/desk", timeout=15000)
         expect(page.locator(".rail-status")).to_contain_text("Agent online", timeout=15000)
         return context, page, page_errors, console_errors, external_requests
+
+    def _assert_only_status(self, console_errors, status) -> None:
+        """Assert the expected failed-request console errors occurred (and only those), then clear them."""
+        self.assertTrue(console_errors, f"expected a console error for HTTP {status}")
+        for m in console_errors:
+            self.assertIn(f"status of {status}", m)
+        console_errors.clear()
 
     def _assert_clean_browser(self, page, page_errors, console_errors, external_requests) -> None:
         csp_violations = page.evaluate("() => window.__cspViolations || []")
@@ -816,8 +824,8 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator("button", has_text="Project").click()
         expect(page.locator("lk-paper-map-canvas svg")).to_be_visible(timeout=10000)
 
-        # 6. Visualizations Studio: both overviews, then an evidence map with zero errors
-        page.locator("nav.subnav button.subnav-tab", has_text="Visualizations").click()
+        # 6. Evidence Map tab: both overviews, then an evidence map with zero errors
+        page.locator("nav.subnav button.subnav-tab", has_text="Evidence Map").click()
         for preset in ("Timeline", "Matrix"):
             page.locator("div.preset-grid button", has_text=preset).click()
             shape = "table" if preset == "Matrix" else "svg"
@@ -925,7 +933,7 @@ class TestBrowserE2E(unittest.TestCase):
 
         page.goto(f"{self.base_url}/knowledge/viz?viz=flow", wait_until="domcontentloaded")
         expect(page).to_have_url(f"{self.base_url}/synth?viz=flow", timeout=10000)
-        page.get_by_role("button", name="Rename").click(timeout=10000)
+        page.get_by_role("button", name="Rename", exact=True).click(timeout=10000)
         page.get_by_label("New figure title").fill("Renamed graph")
         page.get_by_role("button", name="Save", exact=True).click()
         expect(page.get_by_role("heading", name="Renamed graph")).to_be_visible(timeout=10000)
@@ -943,11 +951,10 @@ class TestBrowserE2E(unittest.TestCase):
 
         _, page, page_errors, console_errors, external_requests = self._open_authenticated_page()
 
-        # 1. Interactive Question form via Desk job form
+        # 1. Interactive Question form (job started via the runner; Desk has no launcher)
         self.oc.ask = "question"
         self.oc.answer = "Scoped verification finished."
-        page.locator('select[aria-label="Agent command"]').select_option("lint")
-        page.locator('button[type="submit"]', has_text="Start Job").click()
+        self.app.state.runner.start_job(cmd="lint")
 
         expect(page.locator("div.waiting-strip")).to_contain_text("Agent waiting for input", timeout=15000)
         expect(page.locator('section.input-card')).to_contain_text("Which <b>scope</b>?", timeout=10000)
@@ -958,33 +965,30 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator("section.input-card button.primary", has_text="Send answer").click()
         expect(page.locator("div.waiting-strip")).to_have_count(0, timeout=15000)
 
-        # 2. Interactive Permission prompt via Desk Launch Job
+        # 2. Interactive Permission prompt
         self.oc.ask = True
         self.oc.answer = "Permission-approved job finished."
-        page.locator('button[type="submit"]', has_text="Start Job").click()
+        self.app.state.runner.start_job(cmd="lint")
         expect(page.locator("div.waiting-strip")).to_contain_text("Agent waiting for input", timeout=15000)
         expect(page.locator("section.input-card")).to_contain_text("Permission", timeout=10000)
         page.locator("section.input-card button.primary", has_text="Allow once").click()
         expect(page.locator("div.waiting-strip")).to_have_count(0, timeout=15000)
 
-        # 3. Settings & Jobs drawer: view recent jobs and update workspace settings
-        page.locator("aside.rail button.rail-btn", has_text="Settings & Jobs").click()
-        drawer = page.locator('aside.drawer[aria-label="Settings and Jobs"]')
+        # 3. Settings drawer: update workspace settings (no Jobs tab, no Extract mode)
+        page.locator("aside.rail button.rail-btn", has_text="Settings").click()
+        drawer = page.locator('aside.drawer[aria-label="Settings"]')
         expect(drawer).to_be_visible(timeout=10000)
-        expect(drawer.locator("div.job-card")).to_have_count(2, timeout=10000)
-
-        drawer.locator("div.drawer-tabs button", has_text="Settings").click()
+        expect(drawer.locator("div.drawer-tabs")).to_have_count(0)
+        expect(drawer.locator("div.job-card")).to_have_count(0)
+        expect(drawer.locator("label.field-row", has_text="Extract mode")).to_have_count(0)
         primary_sel = drawer.locator("label.field-row", has_text="Primary LLM").first.locator("select")
         primary_sel.select_option("litellm/mock-strong")
         page.wait_for_timeout(300)
         self.assertEqual(self.app.state.runner.get_settings()["default_model"], "litellm/mock-strong")
-        drawer.locator("label.field-row", has_text="Extract mode").locator("select").select_option("full")
-        page.wait_for_timeout(300)
-        self.assertEqual(self.app.state.runner.get_settings()["extract_mode"], "full")
         drawer.locator('button[aria-label="Close drawer"]').click()
 
-        # Reopen Settings & Jobs -> Primary LLM must remain selected (not reset to default)
-        page.locator("aside.rail button.rail-btn", has_text="Settings & Jobs").click()
+        # Reopen Settings -> Primary LLM must remain selected (not reset to default)
+        page.locator("aside.rail button.rail-btn", has_text="Settings").click()
         expect(drawer).to_be_visible(timeout=10000)
         expect(drawer.locator("label.field-row", has_text="Primary LLM").first.locator("select")).to_have_value(
             "litellm/mock-strong", timeout=10000
@@ -1768,10 +1772,9 @@ class TestBrowserE2E(unittest.TestCase):
         expect(page.locator("table tbody")).not_to_contain_text("Beta reached 84% accuracy.")
 
         # 4. Settings drawer: search balance presets & Reset defaults persist cleanly
-        page.locator("aside.rail button.rail-btn", has_text="Settings & Jobs").click()
-        drawer = page.locator('aside.drawer[aria-label="Settings and Jobs"]')
+        page.locator("aside.rail button.rail-btn", has_text="Settings").click()
+        drawer = page.locator('aside.drawer[aria-label="Settings"]')
         expect(drawer).to_be_visible(timeout=10000)
-        drawer.locator("div.drawer-tabs button", has_text="Settings").click()
         drawer.locator('div[aria-label="Search balance presets"] button', has_text="Lexical").click()
         page.wait_for_timeout(300)
         self.assertAlmostEqual(float(self.app.state.runner.get_settings()["search_semantic_weight"]), 0.0, places=2)
@@ -2545,12 +2548,14 @@ class TestBrowserE2E(unittest.TestCase):
                 knowledge.get_item(self.ws, f_clean["id"])
 
             # 2. Conflict Undo on job-conflict-2 shows alert and preserves human-approved f_locked
+            self.assertEqual(errors[1], [])  # no console errors expected before the conflict
             conflict_row = page.locator(".job-row", has_text="conflict-run")
             expect(conflict_row).to_be_visible(timeout=5000)
             conflict_row.get_by_role("button", name="Undo").click()
             conflict_row.get_by_role("button", name="Confirm undo").click()
             expect(page.locator(".jobs-preview [role='alert']")).to_be_visible(timeout=10000)
             self.assertEqual(knowledge.get_item(self.ws, f_locked["id"])["owner"], "human")
+            self._assert_only_status(errors[1], 409)
 
             # 3. Chat queueing while a slow reply is streaming in Synth
             self.oc.delay = 1.0
@@ -2576,18 +2581,21 @@ class TestBrowserE2E(unittest.TestCase):
             expect(page.locator("lk-chat-panel")).to_contain_text("Second queued turn", timeout=15000)
             self.oc.delay = 0
 
+            self.assertEqual(errors[1], [])  # chat queue phase is error-free
+
             # 4. Invalid token returns 401 HTML; clearing session cookies triggers signed-out recovery UI
             bad_req = urllib.request.Request(f"{self.base_url}/?token=wrong-token-value")
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 urllib.request.urlopen(bad_req, timeout=5)
             self.assertEqual(cm.exception.code, 401)
+            cm.exception.close()
 
             ctx.clear_cookies()
             page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
             expect(page.get_by_role("heading", name="This tab is signed out")).to_be_visible(timeout=10000)
 
-            non_expected = [m for m in errors[1] if "409" not in m and "401" not in m]
-            self._assert_clean_browser(page, errors[0], non_expected, errors[2])
+            self._assert_only_status(errors[1], 401)
+            self._assert_clean_browser(page, errors[0], errors[1], errors[2])
         finally:
             self.oc.delay = 0
             ctx.close()

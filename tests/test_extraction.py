@@ -334,9 +334,9 @@ class TestExtractDefaults(unittest.TestCase):
         self.assertEqual(self.ws.get_settings()["extract_defaults"], LEAN)
         self._save(extract_defaults=["findings", "appraisal", "approaches"], version=2)
         self.assertEqual(self.ws.get_settings()["extract_defaults"], ["findings", "critique", "methods"])
-        self._save(extract_defaults=old, auto_card=True, extract_mode="full")
+        self._save(extract_defaults=old, auto_card=True, extract_mode="full")  # retired key is ignored
         got = self.ws.get_settings()
-        self.assertEqual((got["extract_defaults"], got["extract_on_add"], got["extract_mode"]), (LEAN, False, "full"))
+        self.assertEqual((got["extract_defaults"], got["extract_on_add"], "extract_mode" in got), (LEAN, False, False))
         self._save(extract_defaults=["profile"])
         self.assertEqual(self.ws.update_settings({"verify_after_read": False})["extract_defaults"], ["profile"])
         self.ws.update_settings({"extract_defaults": old})

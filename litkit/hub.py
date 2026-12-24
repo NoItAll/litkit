@@ -22,6 +22,7 @@ class Hub:
         self.stopped, self.tools, self.asked, self.model_policy, self.child_target, self.warned_race = set(), {}, {}, {}, {}, set()
         self._last_thinking, self._recently_stopped, self._sending, self.compacting = {}, {}, set(), set()
         self.lock, self.wake, self.thread, self.connected, self.settled = threading.Lock(), threading.Event(), None, False, deque(maxlen=500)
+        self.closed = False
     def reconnect(self):
         if self.oc and hasattr(self.oc, "close_stream"): self.oc.close_stream()
         self.wake.set()
@@ -36,6 +37,8 @@ class Hub:
         with self.lock:
             if clean_model or clean_agents: self.model_policy[sid] = {"model": clean_model, "agents": clean_agents}
             else: self.model_policy.pop(sid, None)
+    def close(self):   # end the event thread (tests, shutdown)
+        self.closed = True; self.reconnect()
     def start(self):
         self.wake.set()
         with self.lock:
@@ -245,7 +248,7 @@ class Hub:
         with contextlib.suppress(Exception): self.on_connect()   # noqa: BLE001 - a hook failure must not stop the stream
     def _run(self):
         delay, was_up, last_log, down_since = 1, False, 0.0, None
-        while True:
+        while not self.closed:
             try:
                 for ev in self.oc.events():
                     if not self.connected:
@@ -255,7 +258,7 @@ class Hub:
                     self._dispatch(ev)
             except Exception as exc:  # noqa: BLE001 - reconnect on any stream failure
                 now = time.monotonic()
-                if now - last_log >= 30.0:
+                if now - last_log >= 30.0 and not self.closed:
                     last_log = now
                     print(f"litkit-hub: OpenCode event stream error ({type(exc).__name__}): retrying in {delay}s", file=sys.stderr, flush=True)
             prev_connected = self.connected

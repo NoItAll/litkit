@@ -109,11 +109,9 @@ export class WorkspaceStateService {
   readonly settingsLoaded = computed(() => this.settings() !== null);
   readonly stances = signal<Record<string, StanceMeta>>({});
   readonly settingsOpen = signal(false);
-  readonly settingsTab = signal<'jobs' | 'settings'>('jobs');
   readonly refreshingAgent = signal(false);
   readonly refreshingEmbeddings = signal(false);
   readonly jobs = signal<Record<string, unknown>[]>([]);
-  readonly unseenFailedCount = signal(0);
   readonly activeChatStreams = signal<Record<string, ChatLiveStream>>({});
   readonly lastCompletedChat = signal<{ chatId: string; seq: number } | null>(null);
   readonly chatQueues = signal<Record<string, QueuedChatMessage[]>>({});
@@ -761,7 +759,6 @@ export class WorkspaceStateService {
       }
       return;
     }
-    const viewingJobs = this.settingsOpen() && this.settingsTab() === 'jobs';
     for (const j of list) {
       const id = String(j['id'] ?? '');
       if (!id) continue;
@@ -773,7 +770,6 @@ export class WorkspaceStateService {
         const reason = firstLine(j['output_md'] || j['error']);
         const label = formatJobLabel(j);
         this.toast.show(reason ? `${label} failed: ${reason}` : `${label} failed`, 'error');
-        if (!viewingJobs) this.unseenFailedCount.update((n) => n + 1);
       } else if (nextStatus === 'done' && prevStatus === 'running') {
         const label = formatJobLabel(j);
         this.toast.show(`${label} finished`, 'success');
@@ -821,7 +817,7 @@ export class WorkspaceStateService {
     }
   }
 
-  openSettings(tab?: 'jobs' | 'settings'): void {
+  openSettings(): void {
     if (
       typeof document !== 'undefined' &&
       typeof HTMLElement !== 'undefined' &&
@@ -829,14 +825,9 @@ export class WorkspaceStateService {
     ) {
       this.lastSettingsTrigger = document.activeElement;
     }
-    if (tab) this.settingsTab.set(tab);
-    if (this.settingsTab() === 'jobs') {
-      this.unseenFailedCount.set(0);
-    }
     this.settingsOpen.set(true);
     void this.refresh();
     void this.refreshAgent();
-    void this.refreshJobs();
     void this.refreshEmbeddings();
   }
 

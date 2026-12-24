@@ -84,7 +84,7 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
   jobs (`small-reader`, `/read` except `--for`/`critique`, `/inbox`, `/lint`, auto-naming, collection suggest/scan, review
   screening) to a fast model.
 - **Verification models**: `verifier_model` (`verifier`, `point-checker`) and `second_reader_model` (`second-reader`,
-  `blind-auditor`) override the primary model for those agents; `extract_mode` (`search | full`) sets how `/read` reads.
+  `blind-auditor`) override the primary model for those agents.
 - **Extract on add** (`extract_on_add`, off): runs `/read` with the default fields (Extract > Make this my default) on every
   added paper or transcript, one at a time; the waiting list is lost on a restart.
 - **Check after `/read`** (`verify_after_read`, on): a `/read` started in litkit is followed by `/verify` on the claims it

@@ -14,12 +14,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CheckComponent } from '../features/check/check.component';
 import { ChatPanelComponent, parsePageSelectionInput } from '../shared/chat-panel.component';
 import { computeExportMenuPosition } from '../shared/export-menu.component';
-import {
-  CHATS_PAGE_SIZE,
-  JOBS_PAGE_SIZE,
-  SettingsDrawerComponent,
-  toUndoableChatSessions,
-} from '../shared/settings-drawer.component';
 import { ApiService } from './api.service';
 import { CiteModalService } from './cite-modal.service';
 import { EventsService } from './events.service';
@@ -144,7 +138,7 @@ describe('WorkspaceStateService — jobs, agent polling, model availability, cha
     return { api, events, toast, ws };
   }
 
-  it('tracks running jobs, emits toasts on failure/completion, and clears unseen failed count on openSettings(jobs)', async () => {
+  it('tracks running jobs, emits toasts on failure and completion', async () => {
     let jobsPayload: Record<string, unknown>[] = [
       { id: 'job-1', cmd: 'read', args_text: 'alpha-2024', status: 'running', output_md: '' },
     ];
@@ -162,7 +156,6 @@ describe('WorkspaceStateService — jobs, agent polling, model availability, cha
     const { ws, toast } = createWorkspace(fetchMock);
     await ws.refreshJobs();
     expect(ws.runningJobCount()).toBe(1);
-    expect(ws.unseenFailedCount()).toBe(0);
 
     // Transition running job to error
     jobsPayload = [
@@ -171,12 +164,7 @@ describe('WorkspaceStateService — jobs, agent polling, model availability, cha
     ];
     await ws.refreshJobs();
     expect(ws.runningJobCount()).toBe(1);
-    expect(ws.unseenFailedCount()).toBe(1);
     expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('Rate limit reached'))).toBe(true);
-
-    // Opening Jobs clears unseenFailedCount
-    ws.openSettings('jobs');
-    expect(ws.unseenFailedCount()).toBe(0);
 
     // Transition job-2 to done -> emits success toast
     jobsPayload = [
@@ -873,198 +861,5 @@ describe('ExportMenuComponent floating position', () => {
       { width: 1024, height: 768 },
     );
     expect(pos.top).toBe(8);
-  });
-});
-
-describe('SettingsDrawerComponent — Jobs & Chats pagination', () => {
-  const origFetch = globalThis.fetch;
-  const origDoc = globalThis.document;
-  const origES = globalThis.EventSource;
-  let destroyRef: FakeDestroyRef;
-
-  beforeEach(() => {
-    installRelativeRequest();
-    destroyRef = new FakeDestroyRef();
-    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
-    (globalThis as Record<string, unknown>)['document'] = {
-      hidden: false,
-      activeElement: null,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      querySelector: vi.fn(() => null),
-    };
-  });
-
-  afterEach(() => {
-    destroyRef.destroy();
-    restoreRequest();
-    globalThis.fetch = origFetch;
-    (globalThis as Record<string, unknown>)['document'] = origDoc;
-    (globalThis as Record<string, unknown>)['EventSource'] = origES;
-    vi.restoreAllMocks();
-  });
-
-  it('caps visible recent jobs and chat sessions to page size and paginates on demand without exact-boundary false positives', async () => {
-    const allJobs = Array.from({ length: 20 }, (_, idx) => ({
-      id: `job-${idx}`,
-      cmd: 'lint',
-      args_text: `arg-${idx}`,
-      status: 'done',
-      session_id: `ses-job-${idx}`,
-      started_at: `2026-01-01T00:${String(idx).padStart(2, '0')}:00Z`,
-    }));
-    const allChats = Array.from({ length: 12 }, (_, idx) => ({
-      id: `chat-${idx}`,
-      title: `Chat ${idx}`,
-      kind: 'synth',
-      session_id: `ses-chat-${idx}`,
-      messages: [],
-      updated_at: `2026-01-01T00:${String(idx).padStart(2, '0')}:00Z`,
-    }));
-    const seenUrls: string[] = [];
-
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
-      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      seenUrls.push(rawUrl);
-      const u = new URL(rawUrl, 'http://127.0.0.1:8765');
-      if (u.pathname === '/api/jobs') {
-        const limit = Number(u.searchParams.get('limit') ?? 100);
-        const offset = Number(u.searchParams.get('offset') ?? 0);
-        return jsonResponse(allJobs.slice(offset, offset + limit));
-      }
-      if (u.pathname === '/api/chats') {
-        const limit = Number(u.searchParams.get('limit') ?? allChats.length);
-        const offset = Number(u.searchParams.get('offset') ?? 0);
-        return jsonResponse(allChats.slice(offset, offset + limit));
-      }
-      return jsonResponse({});
-    }) as typeof fetch;
-
-    const injector = Injector.create({
-      providers: [
-        ...baseAngularProviders(destroyRef),
-        ApiService,
-        EventsService,
-        ToastService,
-        WorkspaceStateService,
-      ],
-    });
-    const drawer = runInInjectionContext(injector, () => new SettingsDrawerComponent());
-
-    await drawer.loadJobs();
-    await drawer.loadUndoableChats();
-
-    // Only the initial page size is visible for both jobs and chats
-    expect(drawer.visibleRecentJobs()).toHaveLength(JOBS_PAGE_SIZE);
-    expect(drawer.hasMoreRecentJobs()).toBe(true);
-    expect(drawer.jobsCountLabel()).toBe(`Showing ${JOBS_PAGE_SIZE}+`);
-    expect(drawer.visibleChats()).toHaveLength(CHATS_PAGE_SIZE);
-    expect(drawer.hasMoreChats()).toBe(true);
-    expect(drawer.chatsCountLabel()).toBe(`Showing ${CHATS_PAGE_SIZE}+`);
-
-    // Initial requests are strictly bounded
-    const firstJobCall = seenUrls.find((u) => u.includes('/api/jobs')) ?? '';
-    expect(firstJobCall).toContain(`limit=${JOBS_PAGE_SIZE + 1}`);
-    expect(firstJobCall).toContain('offset=0');
-    const firstChatCall = seenUrls.find((u) => u.includes('/api/chats')) ?? '';
-    expect(firstChatCall).toContain('has_session=true');
-    expect(firstChatCall).toContain(`limit=${CHATS_PAGE_SIZE + 1}`);
-    expect(firstChatCall).toContain('offset=0');
-
-    // Expand chats via server pagination and collapse back
-    await drawer.showMoreChats();
-    expect(drawer.visibleChats()).toHaveLength(CHATS_PAGE_SIZE * 2);
-    expect(drawer.canCollapseChats()).toBe(true);
-    expect(seenUrls.some((u) => u.includes('/api/chats') && u.includes(`offset=${CHATS_PAGE_SIZE}`))).toBe(true);
-    drawer.showLessChats();
-    expect(drawer.visibleChats()).toHaveLength(CHATS_PAGE_SIZE);
-    expect(drawer.chatsCountLabel()).toBe(`Showing ${CHATS_PAGE_SIZE} of ${CHATS_PAGE_SIZE * 2}+`);
-
-    // Expand jobs to exact 20 boundary: no false "Show more jobs" after reaching 20
-    await drawer.showMoreJobs();
-    await drawer.showMoreJobs();
-    await drawer.showMoreJobs();
-    expect(drawer.visibleRecentJobs()).toHaveLength(20);
-    expect(drawer.hasMoreRecentJobs()).toBe(false);
-    expect(drawer.jobsCountLabel()).toBe('20');
-    drawer.showLessJobs();
-    expect(drawer.visibleRecentJobs()).toHaveLength(JOBS_PAGE_SIZE);
-    expect(drawer.jobsCountLabel()).toBe(`Showing ${JOBS_PAGE_SIZE} of 20`);
-
-    // Session extraction skips job session IDs and empty chats
-    const filtered = toUndoableChatSessions(
-      [
-        { id: 'c1', title: 'A', kind: 'synth', session_id: 'ses-job-0', messages: [] },
-        { id: 'c2', title: 'B', kind: 'reader', session_id: '', messages: [{ session_id: 'ses-msg' }] },
-      ],
-      new Set(['ses-job-0']),
-    );
-    expect(filtered).toEqual([
-      { id: 'c2', title: 'B', kind: 'reader', sessionIds: ['ses-msg'], updatedAt: '' },
-    ]);
-  });
-
-  it('clears loadingMoreChats when SSE reload supersedes showMoreChats and does not bump count on error', async () => {
-    const allChats = Array.from({ length: 12 }, (_, idx) => ({
-      id: `chat-${idx}`,
-      title: `Chat ${idx}`,
-      kind: 'synth',
-      session_id: `ses-chat-${idx}`,
-      messages: [],
-      updated_at: `2026-01-01T00:${String(idx).padStart(2, '0')}:00Z`,
-    }));
-    let releaseSlowPage!: (res: Response) => void;
-    let failNextChatFetch = false;
-
-    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
-      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const u = new URL(rawUrl, 'http://127.0.0.1:8765');
-      if (u.pathname === '/api/chats') {
-        const limit = Number(u.searchParams.get('limit') ?? allChats.length);
-        const offset = Number(u.searchParams.get('offset') ?? 0);
-        if (failNextChatFetch) {
-          failNextChatFetch = false;
-          return Promise.resolve(jsonResponse({ error: 'boom' }, 500));
-        }
-        if (offset > 0) {
-          return new Promise<Response>((resolve) => {
-            releaseSlowPage = resolve;
-          });
-        }
-        return Promise.resolve(jsonResponse(allChats.slice(offset, offset + limit)));
-      }
-      return Promise.resolve(jsonResponse({}));
-    }) as typeof fetch;
-
-    const injector = Injector.create({
-      providers: [
-        ...baseAngularProviders(destroyRef),
-        ApiService,
-        EventsService,
-        ToastService,
-        WorkspaceStateService,
-      ],
-    });
-    const drawer = runInInjectionContext(injector, () => new SettingsDrawerComponent());
-    const toast = injector.get(ToastService);
-
-    await drawer.loadUndoableChats();
-    expect(drawer.visibleChats()).toHaveLength(CHATS_PAGE_SIZE);
-
-    // Start slow showMoreChats, then supersede with SSE loadUndoableChats
-    const slowPromise = drawer.showMoreChats();
-    expect(drawer.loadingMoreChats()).toBe(true);
-    await drawer.loadUndoableChats();
-    expect(drawer.loadingMoreChats()).toBe(false);
-    releaseSlowPage(jsonResponse(allChats.slice(CHATS_PAGE_SIZE, CHATS_PAGE_SIZE * 2 + 1)));
-    await slowPromise;
-    expect(drawer.loadingMoreChats()).toBe(false);
-    expect(drawer.chatsVisibleCount()).toBe(CHATS_PAGE_SIZE);
-
-    // Failed showMoreChats keeps visible count unchanged and emits an error toast
-    failNextChatFetch = true;
-    await drawer.showMoreChats();
-    expect(drawer.chatsVisibleCount()).toBe(CHATS_PAGE_SIZE);
-    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('Could not load more chats'))).toBe(true);
   });
 });
