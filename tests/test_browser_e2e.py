@@ -197,6 +197,13 @@ class TestBrowserE2E(unittest.TestCase):
         expect(page.locator(".rail-status")).to_contain_text("Agent online", timeout=15000)
         return context, page, page_errors, console_errors, external_requests
 
+    def _assert_only_status(self, console_errors, status) -> None:
+        """Assert the expected failed-request console errors occurred (and only those), then clear them."""
+        self.assertTrue(console_errors, f"expected a console error for HTTP {status}")
+        for m in console_errors:
+            self.assertIn(f"status of {status}", m)
+        console_errors.clear()
+
     def _assert_clean_browser(self, page, page_errors, console_errors, external_requests) -> None:
         csp_violations = page.evaluate("() => window.__cspViolations || []")
         xss_flag = page.evaluate("() => Boolean(window.__xss)")
@@ -2541,12 +2548,14 @@ class TestBrowserE2E(unittest.TestCase):
                 knowledge.get_item(self.ws, f_clean["id"])
 
             # 2. Conflict Undo on job-conflict-2 shows alert and preserves human-approved f_locked
+            self.assertEqual(errors[1], [])  # no console errors expected before the conflict
             conflict_row = page.locator(".job-row", has_text="conflict-run")
             expect(conflict_row).to_be_visible(timeout=5000)
             conflict_row.get_by_role("button", name="Undo").click()
             conflict_row.get_by_role("button", name="Confirm undo").click()
             expect(page.locator(".jobs-preview [role='alert']")).to_be_visible(timeout=10000)
             self.assertEqual(knowledge.get_item(self.ws, f_locked["id"])["owner"], "human")
+            self._assert_only_status(errors[1], 409)
 
             # 3. Chat queueing while a slow reply is streaming in Synth
             self.oc.delay = 1.0
@@ -2572,18 +2581,21 @@ class TestBrowserE2E(unittest.TestCase):
             expect(page.locator("lk-chat-panel")).to_contain_text("Second queued turn", timeout=15000)
             self.oc.delay = 0
 
+            self.assertEqual(errors[1], [])  # chat queue phase is error-free
+
             # 4. Invalid token returns 401 HTML; clearing session cookies triggers signed-out recovery UI
             bad_req = urllib.request.Request(f"{self.base_url}/?token=wrong-token-value")
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 urllib.request.urlopen(bad_req, timeout=5)
             self.assertEqual(cm.exception.code, 401)
+            cm.exception.close()
 
             ctx.clear_cookies()
             page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
             expect(page.get_by_role("heading", name="This tab is signed out")).to_be_visible(timeout=10000)
 
-            non_expected = [m for m in errors[1] if "409" not in m and "401" not in m]
-            self._assert_clean_browser(page, errors[0], non_expected, errors[2])
+            self._assert_only_status(errors[1], 401)
+            self._assert_clean_browser(page, errors[0], errors[1], errors[2])
         finally:
             self.oc.delay = 0
             ctx.close()
