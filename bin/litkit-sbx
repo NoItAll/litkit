@@ -1,0 +1,1747 @@
+#!/bin/sh
+# Manage litkit's Docker sbx sandbox (POSIX sh; symlink-safe; run on the host):
+#   bin/litkit-sbx setup [--kit KIT] [--allow-host HOST]...
+#                                             configure/create sandbox (sources/:ro), install OpenCode, publish port,
+#                                             lock its egress to host Ollama (default localhost:11434), agent-mcp (default localhost:8766),
+#                                             and discovered/allowed model provider hosts
+#   bin/litkit-sbx [serve]                    start OpenCode v2 server in sbx via opencode-litkit (default)
+#   bin/litkit-sbx tui                        start OpenCode TUI in sbx via opencode-litkit
+#   bin/litkit-sbx env                        edit ~/.config/litkit/env of sbx with the host's $EDITOR
+#   bin/litkit-sbx token                      print LITKIT_AGENT_TOKEN (for bin/litkit-docker)
+#   bin/litkit-sbx password                   print OpenCode's password (for bin/litkit-docker)
+#   bin/litkit-sbx check                      verify litkit agents load via opencode-litkit debug agents
+#   bin/litkit-sbx shell                      open a login shell inside sbx
+set -eu
+LC_ALL=C; export LC_ALL
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+BIN="$(cd -P "$(dirname "$self")" && pwd)"
+ROOT="$(cd -P "$BIN/.." && pwd)"
+ENVFILE="${LITKIT_ENV:-$ROOT/.env}"
+if [ -f "$ENVFILE" ]; then
+  _cr="$(printf '\r')"
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    _line="${_line%"$_cr"}"
+    _line="${_line#"${_line%%[! 	]*}"}"
+    case "$_line" in ''|\#*) continue ;; *=*) ;; *) continue ;; esac
+    _key="${_line%%=*}"; _val="${_line#*=}"
+    case "$_key" in export[[:blank:]]*) _key="${_key#export}"; _key="${_key#"${_key%%[! 	]*}"}" ;; esac
+    _key="${_key%"${_key##*[! 	]}"}"
+    case "$_key" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    _val="${_val#"${_val%%[! 	]*}"}"
+    case "$_val" in
+      \"*)
+        _q="${_val#\"}"
+        case "$_q" in
+          *\"*)
+            _after="${_q#*\"}"
+            _after="${_after#"${_after%%[! 	]*}"}"
+            case "$_after" in ''|\#*) _val="${_q%%\"*}" ;; esac ;;
+        esac
+        unset _q _after ;;
+      \'*)
+        _q="${_val#\'}"
+        case "$_q" in
+          *\'*)
+            _after="${_q#*\'}"
+            _after="${_after#"${_after%%[! 	]*}"}"
+            case "$_after" in ''|\#*) _val="${_q%%\'*}" ;; esac ;;
+        esac
+        unset _q _after ;;
+      *)
+        _val="${_val%% \#*}"
+        _val="${_val%"${_val##*[! 	]}"}" ;;
+    esac
+    eval "[ -n \"\${$_key+x}\" ]" || export "$_key=$_val"
+  done < "$ENVFILE"
+  unset _cr _line _key _val
+fi
+. "$BIN/_env.sh"
+
+die() { printf 'litkit-sbx: %s\n' "$*" >&2; exit 1; }
+# The host's Ollama, as sbx's policy names it: the sandbox reaches the host's localhost:PORT at host.docker.internal:PORT
+# once that resource is allowed for it (the sbx sandbox guide, "Accessing services on the host", 2026-12-19).
+# Restrict Ollama egress to OpenAI-compatible inference (POST /v1/**) and read-only model listing (GET /api/tags)
+# so other /api/* endpoints (/api/pull, /api/push, /api/create, /api/delete, /api/copy, /api/blobs, /api/blobs/**,
+# /api/generate, /api/chat, /api/embed, /api/embeddings, /api/show, /api/ps) remain blocked by sbx's network policy.
+local_http_port() {
+  _u="${1:-}" _def="$2" _lbl="$3"
+  [ -n "$_u" ] || { printf '%s\n' "$_def"; unset _u _def _lbl; return 0; }
+  case "$_u" in http://*) ;; *) die "$_lbl must be a local http:// URL (got $_u)" ;; esac
+  _hp="${_u#http://}"; _hp="${_hp%/}"
+  case "$_hp" in
+    localhost | 127.0.0.1 | "[::1]" | host.docker.internal) _p="$_def" ;;
+    *) case "${_hp%:*}" in
+         localhost | 127.0.0.1 | "[::1]" | host.docker.internal) _p="${_hp##*:}" ;;
+         *) die "$_lbl must use a local HTTP host without credentials, path or query" ;;
+       esac ;;
+  esac
+  case "$_p" in ''|*[!0-9]*) die "$_lbl must have a numeric port" ;; esac
+  _p="$(printf '%s' "$_p" | sed 's/^0*//')"
+  [ -n "$_p" ] && [ "$_p" -ge 1024 ] && [ "$_p" -le 65535 ] || die "$_lbl port must be 1024..65535 (got $_p)"
+  printf '%s\n' "$_p"
+  unset _u _def _lbl _hp _p
+}
+OLLAMA_PORT="$(local_http_port "${LITKIT_OLLAMA_URL:-}" 11434 LITKIT_OLLAMA_URL)"
+OLLAMA="localhost:$OLLAMA_PORT"
+OLLAMA_METHOD=POST
+OLLAMA_PATH='/v1/**'
+OLLAMA_TAGS_METHOD=GET
+OLLAMA_TAGS_PATH='/api/tags'
+OLLAMA_DENY_PATHS='/api/pull /api/pull/** /api/push /api/push/** /api/create /api/create/** /api/delete /api/delete/** /api/copy /api/copy/** /api/blobs /api/blobs/** /api/generate /api/generate/** /api/chat /api/chat/** /api/embed /api/embed/** /api/embeddings /api/embeddings/** /api/show /api/show/** /api/ps /api/ps/** /api/version /api/version/** /api/web_search /api/web_search/** /api/web_fetch /api/web_fetch/**'
+MCP_PORT="${LITKIT_MCP_PORT:-8766}"
+case "$MCP_PORT" in ""|*[!0-9]*) die "LITKIT_MCP_PORT must be numeric (got $MCP_PORT)" ;; esac
+MCP_PORT="$(printf '%s' "$MCP_PORT" | sed 's/^0*//')"
+[ -n "$MCP_PORT" ] && [ "$MCP_PORT" -ge 1024 ] && [ "$MCP_PORT" -le 65535 ] || die "LITKIT_MCP_PORT must be 1024..65535 (got $MCP_PORT)"
+MCP_HOST="localhost:$MCP_PORT"
+if [ -n "${LITKIT_OPENCODE_PORT:-}" ]; then
+  case "$LITKIT_OPENCODE_PORT" in ""|*[!0-9]*) die "LITKIT_OPENCODE_PORT must be numeric (got $LITKIT_OPENCODE_PORT)" ;; esac
+  OPENCODE_HOST_PORT="$(printf '%s' "$LITKIT_OPENCODE_PORT" | sed 's/^0*//')"
+  [ -n "$OPENCODE_HOST_PORT" ] && [ "$OPENCODE_HOST_PORT" -ge 1024 ] && [ "$OPENCODE_HOST_PORT" -le 65535 ] || die "LITKIT_OPENCODE_PORT must be 1024..65535 (got $LITKIT_OPENCODE_PORT)"
+elif [ -n "${LITDESK_AGENT_URL:-}" ]; then
+  OPENCODE_HOST_PORT="$(local_http_port "$LITDESK_AGENT_URL" 4096 LITDESK_AGENT_URL)"
+else
+  OPENCODE_HOST_PORT=4096
+fi
+[ "$OPENCODE_HOST_PORT" != 8765 ] || die "OpenCode host port cannot be 8765"
+[ "$OPENCODE_HOST_PORT" != "$MCP_PORT" ] || die "OpenCode host port ($OPENCODE_HOST_PORT) cannot equal LITKIT_MCP_PORT ($MCP_PORT)"
+[ "$OPENCODE_HOST_PORT" != "$OLLAMA_PORT" ] || die "OpenCode host port ($OPENCODE_HOST_PORT) cannot equal Ollama port ($OLLAMA_PORT)"
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+IS_DARWIN=0; if [ "$(uname)" = Darwin ]; then IS_DARWIN=1; fi
+norm_case() { if [ "$IS_DARWIN" = 1 ]; then lower "$1"; else printf '%s' "$1"; fi; }
+sh_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+home() {
+  case "$1" in
+    "~") [ -n "${HOME:-}" ] || return 1; printf '%s\n' "$HOME" ;;
+    "~/"*) [ -n "${HOME:-}" ] || return 1; printf '%s\n' "$HOME/${1#"~/"}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+resolve_path() {
+  case "$1" in ""|-*|*[[:cntrl:]]*) return 1 ;; esac
+  _p="$(home "$1")" || return 1
+  case "$_p" in /*) ;; *) _p="$(pwd)/$_p" ;; esac
+  _tail=""
+  while [ ! -d "$_p" ] && [ "$_p" != / ]; do
+    _base="$(basename -- "$_p")"
+    [ "$_base" != ".." ] || { unset _p _tail _base; return 1; }
+    [ "$_base" = "." ] || _tail="/$_base$_tail"
+    _p="$(dirname -- "$_p")"
+  done
+  _p="$(cd -P -- "$_p" 2> /dev/null && pwd)" || { unset _p _tail _base; return 1; }
+  [ "$_p" = / ] && printf '%s\n' "${_tail:-/}" || printf '%s%s\n' "$_p" "$_tail"
+  unset _p _tail _base
+}
+
+WORKSPACE_VAR_NAME="LITKIT_WORKSPACE"
+WORKSPACE_RAW=""
+RECORDED_WORKSPACE=""
+select_workspace_var() {
+  _ws="${LITKIT_WORKSPACE:-}" _vl="${LITKIT_VAULT:-}"
+  if [ -n "$_ws" ] && [ -n "$_vl" ]; then
+    _ws_r="$(resolve_path "$_ws" 2> /dev/null || printf '%s' "$_ws")"
+    _vl_r="$(resolve_path "$_vl" 2> /dev/null || printf '%s' "$_vl")"
+    if [ "$(norm_case "$_ws_r")" != "$(norm_case "$_vl_r")" ]; then
+      die "LITKIT_WORKSPACE ($_ws) and LITKIT_VAULT ($_vl) point to different folders; unset LITKIT_VAULT or set both to the same workspace"
+    fi
+    WORKSPACE_VAR_NAME="LITKIT_WORKSPACE"
+    WORKSPACE_RAW="$_ws"
+  elif [ -n "$_ws" ]; then
+    WORKSPACE_VAR_NAME="LITKIT_WORKSPACE"
+    WORKSPACE_RAW="$_ws"
+  elif [ -n "$_vl" ]; then
+    WORKSPACE_VAR_NAME="LITKIT_VAULT"
+    WORKSPACE_RAW="$_vl"
+  else
+    WORKSPACE_VAR_NAME="LITKIT_WORKSPACE"
+    WORKSPACE_RAW=""
+  fi
+  unset _ws _vl _ws_r _vl_r
+}
+require_abs_or_tilde() {
+  _var="$1" _val="$2"
+  case "$_val" in
+    /*|"~/"*) ;;
+    *) die "$_var must be a full path or start with ~/ (got $_val; \$HOME is not expanded)" ;;
+  esac
+  unset _var _val
+}
+warn_cloud_sync_workspace() {
+  _wc="$(lower "$1")"
+  case "$_wc" in
+    *"/library/cloudstorage/"*|*"/library/mobile documents/com~apple~clouddocs"|*"/library/mobile documents/com~apple~clouddocs/"*|\
+    *"/dropbox"|*"/dropbox/"*|*"/onedrive"|*"/onedrive/"*|*"/onedrive -"*|*"/google drive"|*"/google drive/"*|*"/icloud drive"|*"/icloud drive/"*)
+      printf 'litkit-sbx: warning: workspace (%s) is inside a cloud-synced folder; sync can damage the database — move the workspace, or pause sync while litkit runs\n' "$1" >&2 ;;
+  esac
+  unset _wc
+}
+sandbox_workspace_file() {
+  _state_base="${XDG_STATE_HOME:-${HOME:+$HOME/.local/state}}"
+  [ -n "$_state_base" ] || return 1
+  _sw="$(resolve_path "$_state_base/litkit/sbx-work-$SB" 2> /dev/null)" || return 1
+  printf '%s.workspace\n' "$_sw"
+  unset _state_base _sw
+}
+record_sandbox_workspace() {
+  _wf="$1" _wval="$2"
+  [ ! -L "$_wf" ] || die "sandbox workspace marker ($_wf) cannot be a symlink"
+  (
+    umask 077
+    mkdir -p "$(dirname -- "$_wf")" || exit 1
+    _wt="$(mktemp "$_wf.XXXXXX")" || exit 1
+    printf '%s\n' "$_wval" > "$_wt" && chmod 600 "$_wt" && mv -f "$_wt" "$_wf" || { rm -f "$_wt"; exit 1; }
+  ) || die "cannot write sandbox workspace marker $_wf"
+  unset _wf _wval
+}
+check_sandbox_workspace() {
+  RECORDED_WORKSPACE=""
+  select_workspace_var
+  _cfg_ws=""
+  if [ -n "$WORKSPACE_RAW" ]; then
+    require_abs_or_tilde "$WORKSPACE_VAR_NAME" "$WORKSPACE_RAW"
+    _cfg_ws="$(resolve_path "$WORKSPACE_RAW")" || die "cannot resolve workspace path $WORKSPACE_RAW ($WORKSPACE_VAR_NAME)"
+  fi
+  _wf="$(sandbox_workspace_file 2> /dev/null || true)"
+  if [ -n "$_wf" ] && { [ -e "$_wf" ] || [ -L "$_wf" ]; }; then
+    [ ! -L "$_wf" ] && [ -f "$_wf" ] || die "sandbox workspace marker ($_wf) must be a regular file"
+    _rec=""
+    IFS= read -r _rec < "$_wf" || [ -n "$_rec" ] || _rec=""
+    _cr="$(printf '\r')"; _rec="${_rec%"$_cr"}"; unset _cr
+    if [ -n "$_rec" ]; then
+      RECORDED_WORKSPACE="$_rec"
+      if [ -n "$_cfg_ws" ] && [ "$(norm_case "$_cfg_ws")" != "$(norm_case "$_rec")" ]; then
+        die "sandbox '$SB' reads $_rec, your settings say $_cfg_ws: recreate it with 'sbx rm $SB && bin/litkit-sbx setup' (what is lost: docs/DATA_ACCESS.md#sandbox-recovery)"
+      fi
+    fi
+    unset _rec
+  else
+    printf 'litkit-sbx: note: no recorded workspace path for existing sandbox %s (created by an older version); if you changed %s, recreate it: sbx rm %s && bin/litkit-sbx setup\n' "$SB" "$WORKSPACE_VAR_NAME" "$SB" >&2
+  fi
+  unset _cfg_ws _wf
+}
+
+safe_vault_dir() {
+  _dir="$1"
+  _lbl="the workspace (${WORKSPACE_VAR_NAME:-LITKIT_WORKSPACE})"
+  case "$_dir" in
+    ""|-*|*:*|*[[:cntrl:]]*) die "$_lbl ($_dir) has an unsafe path (must not contain ':', control chars, or start with '-')" ;;
+  esac
+  _dc="$(norm_case "$_dir")"
+  case "$_dc" in
+    /volumes|/volumes/*|/Volumes|/Volumes/*)
+      die "$_lbl ($_dir) is on an external volume (/Volumes), which is not supported (detachable disks can damage the database)" ;;
+  esac
+  case "$_dc" in
+    /|/etc|/etc/*|/private/etc|/private/etc/*|/run|/run/*|/var/run|/var/run/*|/private/var/run|/private/var/run/*|\
+    /var|/var/lib|/var/lib/*|/var/log|/var/log/*|/var/db|/var/db/*|/var/root|/var/root/*|\
+    /private/var|/private/var/lib|/private/var/lib/*|/private/var/log|/private/var/log/*|\
+    /private/var/db|/private/var/db/*|/private/var/root|/private/var/root/*|\
+    /usr|/usr/*|/opt|/opt/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/bin|/bin/*|/sbin|/sbin/*|/boot|/boot/*|/root|/root/*|\
+    /system|/system/*|/library|/library/*|\
+    /System|/System/*|/Library|/Library/*|/tmp|/private/tmp|/app|/app/*|/home|/home/litkit|/home/litkit/*)
+      die "$_lbl ($_dir) cannot be a system or runtime directory" ;;
+  esac
+  if [ -n "${HOME:-}" ]; then
+    _h="$(cd -P "$HOME" 2> /dev/null && pwd || printf '%s' "$HOME")"
+    _dh="$_dc" _hh="$(norm_case "$_h")"
+    case "$_hh/" in "$_dh"/*) die "$_lbl ($_dir) cannot be or contain your home folder ($_h)" ;; esac
+    if [ -e "$_dir" ] && [ "$_dir" -ef "$_h" ]; then die "$_lbl ($_dir) cannot be your home folder ($_h)"; fi
+    if [ "$IS_DARWIN" = 1 ]; then
+      case "$_dh" in
+        "$_hh"/library|"$_hh"/library/*)
+          case "$_dh" in
+            "$_hh"/library/cloudstorage/*/*|"$_hh"/library/"mobile documents"/com~apple~clouddocs/*) ;;
+            *) die "$_lbl ($_dir) cannot be inside ~/Library" ;;
+          esac ;;
+      esac
+    fi
+    case "$_dh" in "$_hh"/.*) die "$_lbl ($_dir) cannot be a hidden folder inside your home directory" ;; esac
+  fi
+  _dr="$_dc" _rr="$(norm_case "$ROOT")"
+  case "$_rr/" in "$_dr"/*) die "$_lbl ($_dir) cannot be or contain litkit's own folder ($ROOT)" ;; esac
+  case "$_dr" in "$_rr"/*) die "$_lbl ($_dir) cannot be inside litkit's folder $ROOT (git clean would delete it)" ;; esac
+  unset _dir _lbl _dc _h _dh _hh _dr _rr
+}
+
+check_git_dir() {
+  _gd="$1" _gv="$2"
+  for _ge in HEAD description litkit hooks config commondir config.worktree info info/attributes info/exclude objects objects/info objects/info/alternates refs refs/heads refs/tags branches; do
+    [ ! -L "$_gd/$_ge" ] || die "refusing symlinked vault Git $_ge"
+  done
+  [ ! -e "$_gd/objects/info/alternates" ] || die "refusing vault Git objects/info/alternates"
+  if [ -e "$_gd/commondir" ]; then
+    if [ ! -f "$_gd/commondir" ] || [ "$(tr -d ' \t\r\n' < "$_gd/commondir")" != "." ]; then
+      die "use a dedicated vault Git repository rather than a linked worktree"
+    fi
+  fi
+  if [ -e "$_gd/config.worktree" ] && { [ ! -f "$_gd/config.worktree" ] || [ -s "$_gd/config.worktree" ]; }; then
+    die "refusing non-empty vault Git config.worktree"
+  fi
+  if [ -e "$_gd/info/attributes" ] && { [ ! -f "$_gd/info/attributes" ] || [ -s "$_gd/info/attributes" ]; }; then
+    die "refusing non-empty vault Git info/attributes"
+  fi
+  if [ -d "$_gd/hooks" ]; then
+    for _hf in "$_gd/hooks"/* "$_gd/hooks"/.*; do
+      [ -e "$_hf" ] || [ -L "$_hf" ] || continue
+      _hb="$(basename "$_hf")"
+      case "$_hb" in .|..|*.sample) ;; *) die "refusing vault Git hook $_hb (remove hooks before launching)" ;; esac
+    done
+  fi
+  if [ -f "$_gd/config" ]; then
+    if _wt_lines="$(LC_ALL=C awk '
+      BEGIN {
+        n = split("core.repositoryformatversion extensions.objectformat core.filemode core.bare core.logallrefupdates core.ignorecase core.precomposeunicode core.symlinks core.worktree core.autocrlf core.safecrlf core.eol core.quotepath core.longpaths user.name user.email user.signingkey remote.url remote.pushurl remote.fetch remote.push remote.tagopt remote.prune remote.mirror branch.remote branch.merge branch.rebase branch.pushremote branch.description init.defaultbranch pull.rebase pull.ff push.default push.autosetupremote push.followtags fetch.prune", a, " ")
+        for (i = 1; i <= n; i++) ok[a[i]] = 1
+      }
+      NR == 1 { sub(/^\357\273\277/, "") }
+      {
+        sub(/\r$/, "")
+        if ($0 ~ /\r/) exit 1
+        line = $0; sub(/^[ \t]+/, "", line)
+        if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
+        if ($0 ~ /\\$/ || line ~ /\\[ \t]*$/) exit 1
+        orig = line; low = tolower(line)
+        while (substr(low, 1, 1) == "[") {
+          if (!match(low, /^\[("(\\.|[^"\\])*"|[^]"])*\][ \t]*/)) exit 1
+          sec = substr(low, 1, RLENGTH)
+          if (sec ~ /^\[[ \t]*extensions/ && sec !~ /^\[[ \t]*extensions[ \t]*\][ \t]*$/) exit 1
+          sub(/^\[[ \t]*/, "", sec); sub(/[^a-z0-9-].*$/, "", sec)
+          orig = substr(orig, RLENGTH + 1); sub(/^[ \t]+/, "", orig); low = tolower(orig)
+        }
+        if (low != "" && substr(low, 1, 1) != "#" && substr(low, 1, 1) != ";") {
+          if (low !~ /^[a-z][a-z0-9-]*([ \t]*=|[ \t]*($|[#;]))/) exit 1
+          key = low; sub(/[^a-z0-9-].*$/, "", key)
+          if (!((sec "." key) in ok)) exit 1
+          if (sec "." key == "extensions.objectformat") {
+            v = low; if (!sub(/^[^=]*=[ \t]*/, "", v)) exit 1; sub(/[ \t]*([#;].*)?$/, "", v)
+            if (v != "sha1" && v != "sha256") exit 1
+          }
+          if (key == "worktree") {
+            if (orig !~ /^[A-Za-z0-9-]+[ \t]*=/) exit 1
+            sub(/^[^=]*=[ \t]*/, "", orig); sub(/[ \t]+$/, "", orig); print "=" orig
+          }
+        }
+      }
+    ' "$_gd/config")"; then :; else
+      die "refusing unsafe vault Git config in $_gd/config"
+    fi
+    if [ -n "$_wt_lines" ]; then
+      printf '%s\n' "$_wt_lines" | while IFS= read -r _wt; do
+        _wt="${_wt#=}"
+        case "$_wt" in \"*\") _wt="${_wt#\"}"; _wt="${_wt%\"}" ;; esac
+        case "$_wt" in ""|*"\""*|*"\\"*|*"#"*|*";"*|*[[:cntrl:]]*) exit 1 ;; esac
+        case "$_wt" in /*) _wt_c="$_wt" ;; *) _wt_c="$_gd/$_wt" ;; esac
+        _wt_r="$(cd -P -- "$_wt_c" 2> /dev/null && pwd || true)"
+        [ "$(norm_case "$_wt_r")" = "$(norm_case "$_gv")" ] || exit 1
+      done || die "refusing unsafe vault Git config core.worktree pointing outside the vault"
+    fi
+    unset _wt_lines
+  fi
+  unset _gd _gv _ge _hf _hb
+}
+
+check_vault_tree() {
+  _vt="$1"
+  _vt_real="$(cd -P "$_vt" 2> /dev/null && pwd)" || die "cannot resolve vault $_vt"
+  for _marker in .litkit sources exports papers inbox .git sources/papers sources/manuscripts; do
+    [ ! -L "$_vt_real/$_marker" ] || die "the vault contains a linked $_marker; use a real vault directory"
+  done
+  if [ -f "$_vt_real/.git" ]; then
+    _gp=""
+    IFS= read -r _gp < "$_vt_real/.git" || [ -n "$_gp" ] || die "cannot read the vault's .git pointer"
+    _cr="$(printf '\r')"; _gp="${_gp%"$_cr"}"
+    case "$_gp" in 'gitdir: '?*) _gt="${_gp#gitdir: }" ;; *) die "invalid vault .git pointer file" ;; esac
+    case "$_gt" in /*|'~/'*) ;; *) _gt="$_vt_real/$_gt" ;; esac
+    _gt="$(resolve_path "$_gt")" || die "cannot resolve vault .git pointer target"
+    [ ! -L "$_gt" ] || die "the vault's .git pointer target cannot be a symlink"
+    _vtc="$(norm_case "$_vt_real")" _gtc="$(norm_case "$_gt")"
+    case "$_vtc/" in "$_gtc"/*) die "vault .git pointer ($_gt) cannot contain the vault" ;; esac
+    case "$_gtc" in
+      "$_vtc"/*) ;;
+      *)
+        [ -n "${LITKIT_GIT_DIR:-}" ] || die "vault .git pointer ($_gt) points outside the vault; set LITKIT_GIT_DIR explicitly"
+        _lg="$(resolve_path "$LITKIT_GIT_DIR")" || die "cannot resolve LITKIT_GIT_DIR"
+        safe_vault_dir "$_lg"
+        [ "$_gtc" = "$(norm_case "$_lg")" ] || die "vault .git pointer ($_gt) does not match LITKIT_GIT_DIR ($_lg)"
+        unset _lg ;;
+    esac
+    unset _vtc _gtc
+    [ ! -d "$_gt" ] || check_git_dir "$_gt" "$_vt_real"
+  elif [ -d "$_vt_real/.git" ]; then
+    check_git_dir "$_vt_real/.git" "$_vt_real"
+  fi
+  unset _vt _vt_real _marker _gp _cr _gt
+}
+
+# Only sources/ is mounted read-only at /workspace/sources (never the full workspace rw); sbx's required rw primary
+# workspace is an empty scratch dir (*/litkit/sbx-work-<SB>). Refuse legacy host-mirrored vault mounts so .litkit/,
+# inbox/, and exports/ stay absent from sbx.
+require_safe_vault() {
+  _sv="$(sbx exec "$SB" pwd 2> /dev/null || true)"
+  case "$_sv" in /*) ;; *) die "cannot determine the sandbox workspace path" ;; esac
+  case "$_sv" in *[[:cntrl:]]*) die "sandbox returned unsafe workspace path containing control characters" ;; esac
+  case "$_sv" in
+    /workspace|/workspace/sources|*/litkit/sbx-work-"$SB")
+      VAULT_Q="$(sh_quote "/workspace")" ;;
+    *)
+      die "sandbox '$SB' uses unsupported workspace mount '$_sv' (only empty sbx-work-$SB + /workspace/sources:ro are allowed); recreate it: sbx rm $SB && bin/litkit-sbx setup (docs/DATA_ACCESS.md#sandbox-recovery)" ;;
+  esac
+  unset _sv
+}
+
+validate_vault_for_create() {
+  require_abs_or_tilde "${WORKSPACE_VAR_NAME:-LITKIT_WORKSPACE}" "$1"
+  _v_raw="$(resolve_path "$1")" || die "cannot resolve workspace path $1 (${WORKSPACE_VAR_NAME:-LITKIT_WORKSPACE})"
+  [ ! -e "$_v_raw" ] || [ -d "$_v_raw" ] || die "the vault ($_v_raw) must be a directory"
+  safe_vault_dir "$_v_raw"
+  if [ -d "$_v_raw" ] && [ -n "$(ls -A "$_v_raw" 2> /dev/null)" ]; then
+    _ok_vault=""
+    if [ -d "$_v_raw/.litkit" ]; then
+      _ok_vault=1
+    else
+      for _mf in "$_v_raw"/papers/*/manifest.json; do
+        [ -f "$_mf" ] && { _ok_vault=1; break; }
+      done
+    fi
+    if [ -z "$_ok_vault" ]; then
+      _only_vault_dirs=1
+      for _e in "$_v_raw"/* "$_v_raw"/.*; do
+        [ -e "$_e" ] || [ -L "$_e" ] || continue
+        _bn="$(basename "$_e")"
+        case "$_bn" in .|..|inbox|sources|exports|papers|.litkit|.git|.obsidian|.DS_Store) ;; *) _only_vault_dirs=""; break ;; esac
+      done
+      [ -z "$_only_vault_dirs" ] || _ok_vault=1
+    fi
+    [ -n "$_ok_vault" ] || die "the vault ($_v_raw) is non-empty and does not look like a litkit vault; use a dedicated vault with .litkit/ or papers/*/manifest.json"
+    unset _ok_vault _mf _only_vault_dirs _e _bn
+  fi
+  for _marker in .litkit sources exports papers inbox .git sources/papers sources/manuscripts; do
+    [ ! -L "$_v_raw/$_marker" ] || die "the vault contains a linked $_marker; use a real vault directory"
+  done
+  unset _marker
+  mkdir -p "$_v_raw" || die "cannot create the vault folder $_v_raw"
+  _v_real="$(cd -P "$_v_raw" && pwd)" || die "cannot resolve the vault folder $_v_raw"
+  safe_vault_dir "$_v_real"
+  check_vault_tree "$_v_real"
+  printf '%s\n' "$_v_real"
+  unset _v_raw _v_real
+}
+
+validate_kit_name() {
+  _k="$1"
+  [ -n "$_k" ] && [ "${#_k}" -le 128 ] || die "bad --kit name: '$_k'"
+  case "$_k" in
+    -*|*..*|*[!A-Za-z0-9._:@/-]*|*[[:cntrl:]]*) die "bad --kit name: '$_k'" ;;
+  esac
+  unset _k
+}
+
+validate_allow_host() {
+  _h="$1"
+  [ -n "$_h" ] && [ "${#_h}" -le 253 ] || die "bad --allow-host: '$_h'"
+  case "$_h" in
+    *[!A-Za-z0-9.-]*|-*|*-|.*|*.|*..*)
+      die "bad --allow-host (use a bare hostname or IPv4, no wildcards/CIDR/URL/flags): '$_h'" ;;
+  esac
+  _hl="$(lower "$_h")"
+  case "$_hl" in
+    litellm.example.org|localhost|localhost.*|host.docker.internal|gateway.docker.internal|*.docker.internal|0.0.0.0|255.255.255.255)
+      die "refusing placeholder, loopback, Docker host, or broadcast --allow-host: '$_h'" ;;
+  esac
+  case "$_hl" in
+    *[!0-9.]*)
+      _rest="$_hl." _last=""
+      while [ -n "$_rest" ]; do
+        _lbl="${_rest%%.*}"; _rest="${_rest#*.}"
+        case "$_lbl" in ""|-*|*-) die "bad --allow-host label in '$_h'" ;; esac
+        [ "${#_lbl}" -le 63 ] || die "bad --allow-host label length in '$_h'"
+        _last="$_lbl"
+      done
+      # Reject numeric or 0x-hex final labels (blocks inet_aton shorthand/hex IPv4 bypasses).
+      case "$_last" in
+        *[!0-9]*)
+          case "$_last" in
+            0x*[!0-9a-f]*) ;;
+            0x?*) die "bad --allow-host (hex IPv4 notation not allowed): '$_h'" ;;
+          esac ;;
+        *) die "bad --allow-host (numeric TLD/shorthand IPv4 not allowed): '$_h'" ;;
+      esac
+      if command -v python3 > /dev/null 2>&1; then
+        python3 -I - "$_hl" <<'PY' || die "refusing --allow-host '$_h': resolves to loopback, link-local, unspecified, or multicast address"
+import ipaddress, signal, socket, sys
+if hasattr(signal, "SIGALRM"):
+    signal.alarm(2)
+try:
+    infos = socket.getaddrinfo(sys.argv[1], None, type=socket.SOCK_STREAM)
+except OSError:
+    sys.exit(0)
+for info in infos:
+    ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        sys.exit(1)
+PY
+      fi
+      unset _rest _lbl _last ;;
+    *)
+      _ifs="$IFS"; IFS=.
+      # shellcheck disable=SC2086
+      set -- $_hl
+      IFS="$_ifs"; unset _ifs
+      [ $# -eq 4 ] || die "bad IPv4 --allow-host: '$_h'"
+      for _o in "$@"; do
+        case "$_o" in ""|*[!0-9]*|0?*) die "bad IPv4 octet in --allow-host: '$_h'" ;; esac
+        [ "$_o" -le 255 ] || die "bad IPv4 octet in --allow-host: '$_h'"
+      done
+      _o1="$1" _o2="$2"
+      if [ "$_o1" -eq 0 ] || [ "$_o1" -eq 127 ] || [ "$_o1" -ge 224 ] || { [ "$_o1" -eq 169 ] && [ "$_o2" -eq 254 ]; }; then
+        die "refusing loopback, link-local, unspecified, or multicast --allow-host: '$_h'"
+      fi
+      unset _o _o1 _o2 ;;
+  esac
+  unset _h _hl
+}
+
+cmd="${1:-serve}"
+[ $# -eq 0 ] || shift
+case "$cmd" in -h|--help|help) sed -n '2,13s/^# \{0,1\}//p' "$self"; exit 0 ;; esac
+
+if [ -n "${SANDBOX_NAME:-}${IS_SANDBOX:-}${SANDBOX_ID:-}" ]; then
+  die "run this on your host machine, not inside sbx (type 'exit' first)"
+fi
+command -v sbx > /dev/null 2>&1 ||
+  die "sbx not found on PATH: install Docker Sandboxes (the sbx CLI; README, Setup), or if you are inside the sandbox, type 'exit' first"
+
+SB="${LITDESK_SANDBOX:-litkit}"
+case "$SB" in
+  [A-Za-z0-9]*) case "$SB" in *[!A-Za-z0-9._-]*) die "bad LITDESK_SANDBOX name: $SB" ;; esac ;;
+  *) die "bad LITDESK_SANDBOX name: $SB" ;;
+esac
+# litdesk's container is host "litdesk": the sandbox's host name must differ, or both would use one private git index
+[ "$(printf %s "$SB" | tr 'A-Z' 'a-z')" != litdesk ] || die "LITDESK_SANDBOX cannot be named litdesk (litdesk's own host name)"
+case "$ROOT" in *:*|*[[:cntrl:]]*) die "repo path ($ROOT) cannot contain ':' or control characters" ;; esac
+
+SBX_LAST_ERR=""
+exists() {
+  SBX_LAST_ERR=""
+  if _ex_err="$(sbx exec "$SB" true 2>&1 > /dev/null)"; then
+    unset _ex_err
+    return 0
+  fi
+  SBX_LAST_ERR="$(printf '%s' "$_ex_err" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  unset _ex_err
+  return 1
+}
+require_sandbox() {
+  exists && return 0
+  if [ -n "$SBX_LAST_ERR" ]; then
+    die "cannot reach sandbox '$SB': $SBX_LAST_ERR. If it was never created, run 'bin/litkit-sbx setup'"
+  fi
+  die "cannot reach sandbox '$SB'; if it was never created, run 'bin/litkit-sbx setup'"
+}
+
+ports_status() {
+  # Exit 0: loopback bind for sandbox port 4096 present, and no non-loopback or unrecognized 4096 bind
+  # Exit 1: no bind for sandbox port 4096 (and no bad binds)
+  # Exit 2: non-loopback/unspecified bind (any port) or unrecognized mapping mentioning 4096
+  _po="$(sbx port ls "$SB" 2>/dev/null || true)"
+  printf '%s\n' "$_po" | LC_ALL=C awk '
+    function is_lo(ip) { return (ip == "127.0.0.1" || ip == "localhost" || ip == "::1" || ip == "[::1]") }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*$/) next
+      if (tolower(line) ~ /^[[:space:]]*(host|local|port|address|ip|proto)/ && line !~ /[0-9]/) next
+      gsub(/,/, " ", line)
+      rem = line; matched_any = 0
+      while (match(rem, /(^|[[:space:]])(\[[^]]+\]|[^[:space:]:]+):[0-9]+(\/[A-Za-z0-9]+)?[[:space:]]*(->|:)[[:space:]]*[0-9]+(\/[A-Za-z0-9]+)?([[:space:]]|$)/)) {
+        s = substr(rem, RSTART, RLENGTH)
+        rem = substr(rem, 1, RSTART - 1) " " substr(rem, RSTART + RLENGTH)
+        matched_any = 1
+        sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s)
+        ip = s; sub(/:[0-9]+(\/[A-Za-z0-9]+)?[[:space:]]*(->|:).*$/, "", ip)
+        gp = s; sub(/^.*(->|:)[[:space:]]*/, "", gp); sub(/\/.*$/, "", gp)
+        if (!is_lo(ip)) bad = 1
+        else if (gp == "4096") good = 1
+      }
+      if (matched_any) {
+        if (match(rem, /(^|[[:space:]])[0-9]+(\/[A-Za-z0-9]+)?[[:space:]]*(->|:)[[:space:]]*[0-9]+(\/[A-Za-z0-9]+)?([[:space:]]|$)/) ||
+            rem ~ /(^|[^0-9])4096([^0-9]|$)/ || rem ~ /0\.0\.0\.0|\[::\]|\*:|->/) {
+          bad = 1
+        }
+        next
+      }
+      if (match(line, /(^|[[:space:]])[0-9]+(\/[A-Za-z0-9]+)?[[:space:]]*(->|:)[[:space:]]*[0-9]+(\/[A-Za-z0-9]+)?([[:space:]]|$)/)) {
+        bad = 1; next
+      }
+      if ($2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+(\/[A-Za-z0-9]+)?$/) {
+        gp = $3; sub(/\/.*$/, "", gp)
+        if (!is_lo($1)) { bad = 1; next }
+        if (gp == "4096") good = 1
+        next
+      }
+      if (line ~ /(^|[^0-9])4096([^0-9]|$)/ || line ~ /0\.0\.0\.0|\[::\]|\*:|->/) {
+        bad = 1
+      }
+    }
+    END {
+      if (bad) exit 2
+      if (good) exit 0
+      exit 1
+    }
+  '
+}
+
+loopback_host_targets() {
+  _po="$(sbx port ls "$SB" 2>/dev/null || true)"
+  printf '%s\n' "$_po" | LC_ALL=C awk '
+    function emit(ip, hp) {
+      if (ip == "127.0.0.1") print "127.0.0.1 " hp
+      else if (ip == "::1" || ip == "[::1]") print "::1 " hp
+      else if (ip == "localhost") { print "127.0.0.1 " hp; print "::1 " hp }
+    }
+    {
+      line = $0; sub(/\r$/, "", line); gsub(/,/, " ", line)
+      rem = line; matched_any = 0
+      while (match(rem, /(^|[[:space:]])(\[[^]]+\]|[^[:space:]:]+):([0-9]+)(\/[A-Za-z0-9]+)?[[:space:]]*(->|:)[[:space:]]*4096(\/[A-Za-z0-9]+)?([[:space:]]|$)/)) {
+        s = substr(rem, RSTART, RLENGTH)
+        rem = substr(rem, 1, RSTART - 1) " " substr(rem, RSTART + RLENGTH)
+        matched_any = 1
+        sub(/^[[:space:]]+/, "", s)
+        ip = s; sub(/:[0-9]+(\/[A-Za-z0-9]+)?[[:space:]]*(->|:).*$/, "", ip)
+        hp = s; sub(/^(\[[^]]+\]|[^[:space:]:]+):/, "", hp); sub(/[^0-9].*$/, "", hp)
+        if (hp ~ /^[0-9]+$/) emit(ip, hp)
+      }
+      if (matched_any) next
+      if ($2 ~ /^[0-9]+$/ && $3 ~ /^4096(\/[A-Za-z0-9]+)?$/) emit($1, $2)
+    }
+  '
+}
+
+require_loopback_port() {
+  _rc=0; ports_status || _rc=$?
+  case "$_rc" in
+    0) return 0 ;;
+    2) die "sandbox '$SB' has a non-loopback or unrecognized port publication; inspect 'sbx port ls $SB', unpublish unsafe binds, and run 'sbx port publish $SB 127.0.0.1:4096:4096'" ;;
+    *) die "sandbox '$SB' does not publish port 4096 on loopback; run 'bin/litkit-sbx setup'" ;;
+  esac
+}
+
+# sbx answers per sandbox (`sbx policy check network --sandbox`, JSON "allowed"): true, false or "" (no answer)
+policy_allows() {
+  sbx policy check network --sandbox "$SB" "$1" --json 2>/dev/null |
+    LC_ALL=C sed -En 's/.*"allowed"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' | head -n 1
+}
+
+# sbx HTTP check per sandbox (`sbx policy check http --sandbox --method <M> <URL>`, JSON "allowed"): true, false or ""
+policy_http_allows() {
+  sbx policy check http --sandbox "$SB" --method "$1" "$2" --json 2>/dev/null |
+    LC_ALL=C sed -En 's/.*"allowed"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' | head -n 1
+}
+
+# Default-deny for this sandbox: sbx refuses hosts litkit never needs once set up (a test domain, and the code host and
+# registries a wider allow-list would hold) and refuses Ollama management HTTP endpoints (/api/*); with $1, that host is
+# allowed. A sample, not proof: `sbx policy ls` lists every rule. On failure $PROBE names what sbx did not answer as expected.
+policy_is_deny() {
+  for PROBE in example.com github.com registry.npmjs.org pypi.org; do
+    [ "$(policy_allows "$PROBE")" = false ] || return 1
+  done
+  for _pair in "POST:/api/pull" "POST:/api/push" "POST:/api/create" "DELETE:/api/delete" "POST:/api/copy" "POST:/api/blobs/sha256:0000" "POST:/api/generate" "POST:/api/web_search" "POST:/api/web_fetch"; do
+    _m="${_pair%%:*}" _p="${_pair#*:}"
+    PROBE="$_m http://$OLLAMA$_p"
+    [ "$(policy_http_allows "$_m" "http://$OLLAMA$_p")" = false ] || { unset _pair _m _p; return 1; }
+  done
+  unset _pair _m _p
+  PROBE="${1:-}"
+  [ -z "$PROBE" ] || [ "$(policy_allows "$PROBE")" = true ]
+}
+
+validate_tui_args() {
+  for _a in "$@"; do
+    case "$_a" in
+      *[[:cntrl:]]*) die "tui argument contains control characters" ;;
+      serve|web|acp|service|pair|machine|upgrade|update|uninstall|reload)
+        die "tui refuses server/service subcommand '$_a' (use 'bin/litkit-sbx serve' for server mode)" ;;
+      --hostname|--hostname=*|--host|--host=*|-H|-H*|--port|--port=*|-p|-p*|--cors|--cors=*|--server|--server=*|--mdns|--mdns=*|--mdns-domain|--mdns-domain=*)
+        die "tui refuses network/server flag '$_a'" ;;
+    esac
+  done
+  unset _a
+}
+
+check_live_auth() {
+  command -v python3 > /dev/null 2>&1 || { echo "litkit-sbx: note: no python3 on the host, live auth not probed" >&2; return 0; }
+  _targets="$(loopback_host_targets || true)"
+  [ -n "$_targets" ] || _targets="127.0.0.1 4096"
+  python3 -I - "$_targets" <<'PY' || die "OpenCode answered without requiring authentication; stop it and check OPENCODE_SERVER_PASSWORD"
+import sys, urllib.error, urllib.request
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+seen, live = set(), 0
+for raw in sys.argv[1].splitlines():
+    parts = raw.split()
+    if len(parts) != 2:
+        continue
+    host, port = parts[0], int(parts[1])
+    key = (host, port)
+    if key in seen:
+        continue
+    seen.add(key)
+    hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    url = f"http://{hp}/api/info"
+    try:
+        with opener.open(urllib.request.Request(url, method="GET"), timeout=2) as resp:
+            code = resp.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+    except Exception:
+        continue
+    live += 1
+    if code not in (401, 403):
+        sys.stderr.write(f"litkit-sbx: unexpected unauthenticated HTTP {code} from {url}\n")
+        sys.exit(1)
+    print(f"litkit-sbx: live auth OK ({hp} rejected unauthenticated GET /api/info with HTTP {code})")
+if not live:
+    print("litkit-sbx: note: OpenCode is not currently listening on published loopback port(s) (start 'bin/litkit-sbx serve' to verify live auth)")
+PY
+  unset _targets
+}
+
+# Why the sandbox is not locked ($PROBE: policy_is_deny's host). litkit does not fix it by changing the global policy.
+not_locked() {
+  printf '%s' "sbx egress policy is not default-deny for sandbox $SB (unexpected answer for $PROBE): serve, tui and check refuse until sbx refuses every host but Ollama ($OLLAMA), MCP ($MCP_HOST), and allowed provider hosts for it. litkit never changes sbx's global policy (it is every sandbox's); see docs/SETUP.md"
+}
+
+# What sbx allows this sandbox and what must go, from `sbx policy ls SANDBOX --wide` (sbx v0.55.0, 2026-12-19; its
+# table: tests/test_sbx.py): the global rules reach every sandbox, a kit and approvals add this sandbox's own, and a
+# deny beats an allow from any source (docs.docker.com/reference/cli/sbx/policy/allow). So every allowed resource
+# needs a deny of this sandbox, but allowed provider hosts: $1, and each plain host name you allowed for this sandbox
+# (`local`, `added`, `sandbox:NAME`: setup --allow-host), and Ollama: exactly $OLLAMA allowed for this sandbox (setup).
+# Lines: KEEP host | DENY resource-without-port resource | DENY_PATH path resource (a global/kit/org allow on Ollama
+# needing a sandbox-scoped /api/* deny) | COVER kept resource (an allowed pattern that takes a kept host too, or
+# another port of Ollama's host) | RMALLOW rule-id resource (a sandbox-owned overly broad allow on Ollama that setup
+# replaces with POST /v1/**). A host-wide deny counts only while sbx applies it broadly (METHOD -/*/ANY, PATH -/*//**,
+# STATUS `active…`, APPLIES TO `all` or `sandbox:NAME`); any other leaves its allow open. A wildcard of an allowed
+# provider host's siblings (*.<its parent>, e.g. *.ai.example.org) is kept with it: no deny could split them (the user's
+# choice, 2026-12-19); anything broader (**, *.org) stays a COVER. UNDENY rule-id: a deny of this sandbox's own that
+# refuses $1 (an earlier lock's, which lists up to 40 hosts in one rule: sbx removes it only by its id); setup removes
+# it and denies the rest again.
+# Status 3: not that table (never guess what a sandbox may reach).
+lock_plan() {
+  sbx policy ls "$SB" --wide 2> /dev/null | LC_ALL=C awk \
+    -v sb="sandbox:$SB" -v keep="$1" -v ollama="$OLLAMA" \
+    -v ometh="${OLLAMA_METHOD:-POST}" -v opath="${OLLAMA_PATH:-/v1/**}" \
+    -v otags_m="${OLLAMA_TAGS_METHOD:-GET}" -v otags_p="${OLLAMA_TAGS_PATH:-/api/tags}" \
+    -v odpaths="${OLLAMA_DENY_PATHS:-/api/pull /api/pull/** /api/push /api/push/** /api/create /api/create/** /api/delete /api/delete/** /api/copy /api/copy/** /api/blobs /api/blobs/** /api/generate /api/generate/** /api/chat /api/chat/** /api/embed /api/embed/** /api/embeddings /api/embeddings/** /api/show /api/show/** /api/ps /api/ps/** /api/version /api/version/** /api/web_search /api/web_search/** /api/web_fetch /api/web_fetch/**}" \
+    -v mcp="$MCP_HOST" '
+    BEGIN {
+      n_od = split(odpaths, OD, /[ \t]+/)
+      keep = tolower(keep); ollama_l = tolower(ollama); mcp_l = tolower(mcp)
+    }
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+    function field(i) { return trim(i < 14 ? substr($0, at[i], at[i + 1] - at[i]) : substr($0, at[i])) }
+    function host(r) { if (r ~ /^\[.*\]:[0-9]+$/ || r ~ /^[^:]*:[0-9]+$/) sub(/:[0-9]+$/, "", r); return tolower(r) }
+    function path_eq(p, want) { return (p == want || "/" p == want) }
+    function covers(pat, h,   re) {   # ** any depth, * within one label
+      pat = tolower(pat); h = tolower(h)
+      if (pat ~ /[^a-z0-9.*-]/) return 0
+      re = pat; gsub(/[.]/, "[.]", re); gsub(/[*][*]/, "\001", re); gsub(/[*]/, "[^.]*", re); gsub(/\001/, ".*", re)
+      return h ~ ("^" re "$")
+    }
+    !seen {
+      if ($0 !~ /RULE_ID/ || $0 !~ /RESOURCES/) next
+      n = split("SOURCE|CREATED VIA|APPLIES TO|POLICY|POLICY_ID|RULE|RULE_ID|TYPE|METHOD|PATH|DECISION|PROTOCOLS|STATUS|RESOURCES", name, "|")
+      pos = 1; rest = $0
+      for (i = 1; i <= n; i++) {
+        j = index(substr($0, pos), name[i]); if (!j) { bad = 1; exit 3 }
+        at[i] = pos + j - 1; pos = at[i] + length(name[i])
+        sub(name[i], "", rest)
+      }
+      if (trim(rest) != "") { bad = 1; exit 3 }
+      seen = 1; next
+    }
+    /^[ \t\r]*$/ { next }
+    {
+      if ((src = field(1)) != "") {
+        via = field(2); scope = field(3); dec = field(11); rid = field(7); own = src == "local" && scope == sb
+        meth = toupper(field(9)); rpath = tolower(field(10))
+        if (src !~ /^(local|kit|org)$/ || dec !~ /^(allow|deny)$/) { bad = 1; exit 3 }
+        net = field(8) !~ /^filesystem/; fallback = field(7) == "default-deny-all"
+        applies = field(13) ~ /^active/ && (scope == "all" || scope == sb)
+      }
+      if (!net || fallback || (r = field(14)) == "") next
+      rl = tolower(r)
+      broad_m = (meth == "" || meth == "-" || meth == "*" || meth == "ANY")
+      broad_p = (rpath == "" || rpath == "-" || rpath == "*" || rpath == "/**")
+      if (dec == "deny") {
+        if (applies && broad_m && broad_p) D[rl] = 1
+        if (applies && rl == ollama_l && broad_m) {
+          if (own && path_eq(rpath, "/api/**") && rid ~ /^[A-Za-z0-9:._-]+$/) RMD[rid] = 1
+          for (j = 1; j <= n_od; j++) if (path_eq(rpath, tolower(OD[j]))) D_OD[OD[j]] = 1
+        }
+        if (keep != "" && own && (host(r) == keep || covers(host(r), keep))) U[rid] = 1
+        next
+      }
+      A[++na] = r; AL[na] = rl; AM[na] = meth; AP[na] = rpath; AR[na] = rid; AO[na] = own; AV[na] = via
+      if (rl == ollama_l && !own) {
+        O_EXT = 1
+        if ((broad_m || meth == toupper(ometh)) && (broad_p || path_eq(rpath, tolower(opath)))) O_EXT_V1 = 1
+        if ((broad_m || meth == toupper(otags_m)) && (broad_p || path_eq(rpath, tolower(otags_p)) || path_eq(rpath, "/api/**") || path_eq(rpath, "/api/*"))) O_EXT_TAGS = 1
+        if (!((meth == toupper(ometh) && path_eq(rpath, tolower(opath))) || (meth == toupper(otags_m) && path_eq(rpath, tolower(otags_p))))) O_EXT_BROAD = 1
+      }
+      if (src != "local" || via != "added" || scope != sb) next
+      if (rl == ollama_l) {
+        if (meth == toupper(ometh) && path_eq(rpath, tolower(opath))) O = 1
+        else if (meth == toupper(otags_m) && path_eq(rpath, tolower(otags_p))) O_TAGS = 1
+      }
+      else if (rl == mcp_l) M = 1
+      else if (host(r) != host(ollama_l) && host(r) ~ /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/) P[host(r)] = 1
+    }
+    END {
+      if (bad || !seen) exit 3
+      if (keep != "") P[keep] = 1
+      all_od = 1
+      for (j = 1; j <= n_od; j++) if (!(OD[j] in D_OD)) all_od = 0
+      od_ok = (!O_EXT_BROAD || all_od)
+      if (O_EXT_BROAD) {
+        print "litkit-sbx: warning: relying on a broad external allow for " ollama " mitigated by a static /api/* denylist; narrow or remove the global/kit rule so only sandbox-scoped POST /v1/** and GET /api/tags apply" > "/dev/stderr"
+      }
+      for (u in U) if (u ~ /^[A-Za-z0-9:._-]+$/) print "UNDENY " u
+      for (rd in RMD) print "RMDENY " rd " " ollama
+      for (h in P) print "KEEP " h
+      if (O || (O_EXT_V1 && od_ok)) print "KEEP " ollama
+      if (O_TAGS || (O_EXT_TAGS && od_ok)) print "KEEP " ollama otags_p
+      if (M) print "KEEP " mcp
+      for (i = 1; i <= na; i++) {
+        h = host(A[i]); rl = AL[i]; c = ""
+        if (rl == ollama_l) {
+          if ((AM[i] == toupper(ometh) && path_eq(AP[i], tolower(opath))) ||
+              (AM[i] == toupper(otags_m) && path_eq(AP[i], tolower(otags_p)))) continue
+          if ((h in D) || (rl in D)) continue
+          if (AO[i] && AR[i] ~ /^[A-Za-z0-9:._-]+$/) {
+            if (!(AR[i] in R)) { R[AR[i]] = 1; print "RMALLOW " AR[i] " " A[i] }
+            continue
+          }
+          if (all_od) continue
+          if (!emitted_api_deny) {
+            emitted_api_deny = 1
+            for (j = 1; j <= n_od; j++) if (!(OD[j] in D_OD)) print "DENY_PATH " OD[j] " " A[i]
+          }
+          continue
+        }
+        if ((M && rl == mcp_l) || (h in D) || (rl in D)) continue
+        if (AO[i] && AV[i] == "added" && h == host(ollama_l) && rl ~ /^localhost:[0-9]+$/ && rl != ollama_l && rl != mcp_l && AR[i] ~ /^[A-Za-z0-9:._-]+$/) {
+          if (!(AR[i] in R)) { R[AR[i]] = 1; print "RMALLOW " AR[i] " " A[i] }
+          continue
+        }
+        if ((O || O_TAGS || O_EXT || M) && h == host(ollama_l)) { print "COVER " ollama " " A[i]; continue }
+        if (h in P) continue
+        for (k in P) if (covers(h, k)) c = k
+        if ((O || O_TAGS || O_EXT || M) && covers(h, host(ollama_l))) c = ((O || O_TAGS || O_EXT) ? ollama : mcp)
+        # *.<parent of an allowed host> (its siblings; the parent at least two labels): kept with it, as you chose
+        if (c != "" && c != ollama && (d = index(c, ".")) && substr(c, d + 1) ~ /[.]/ && h == "*." substr(c, d + 1)) {
+          print "KEEP " A[i]; continue
+        }
+        print (c == "" ? "DENY " h : "COVER " c) " " A[i]
+      }
+    }'
+}
+# $PLAN = lock_plan, or die.
+plan_egress() {
+  PLAN="$(lock_plan "$1")" ||
+    die "cannot read what sbx allows sandbox $SB ('sbx policy ls $SB --wide' is not the table of sbx v0.55.0 that litkit reads), so nothing starts"
+}
+kept() { printf '%s\n' "$PLAN" | sed -n 's/^KEEP //p' | sort | tr '\n' ' ' | sed 's/ $//'; }
+# Locked: Ollama or an allowed provider host is allowed, every other resource sbx lists as allowed for this sandbox is
+# denied for it, and sbx's own answer agrees for hosts litkit never needs.
+require_deny_policy() {
+  plan_egress ""
+  [ -n "$(kept)" ] ||
+    die "sbx egress policy is not default-deny for sandbox $SB with Ollama ($OLLAMA) or an allowed provider host: run 'bin/litkit-sbx setup'"
+  _cov_open="$(printf '%s\n' "$PLAN" | awk '$1 == "COVER" { print $3 " (which takes " $2 " too)"; exit }')"
+  [ -z "$_cov_open" ] ||
+    die "your sbx default policy allows sandbox $SB $_cov_open; litkit cannot narrow that for one sandbox and will not change sbx's global policy, because it applies to all your sandboxes; whether to change it is your decision (docs/SETUP.md; sbx policy ls $SB --wide)"
+  _open="$(printf '%s\n' "$PLAN" | awk '$1 != "KEEP" && NF { print $3 }' | head -n 3 | tr '\n' ' ')"
+  [ -z "$_open" ] ||
+    die "sbx egress policy is not default-deny for sandbox $SB: sbx also allows it $_open(all: sbx policy ls $SB --wide). Refuse them for this sandbox only: bin/litkit-sbx setup"
+  unset _cov_open _open
+  policy_is_deny || die "$(not_locked)"
+}
+warn_if_no_chat_model() {
+  _has_remote="$(printf '%s\n' "${PLAN:-}" | awk -v o="$OLLAMA" -v ot="$OLLAMA$OLLAMA_TAGS_PATH" -v m="$MCP_HOST" '
+    $1 == "KEEP" && $2 != o && $2 != ot && $2 != m { print $2; exit }')"
+  [ -z "$_has_remote" ] || { unset _has_remote; return 0; }
+  unset _has_remote
+  command -v python3 > /dev/null 2>&1 || return 0
+  if ! python3 -I - "http://$OLLAMA/api/tags" <<'PY' 2> /dev/null
+import json, re, sys, urllib.request
+REMOTE = (":cloud", "-cloud", "cloud/", "hf.co/", "huggingface.co/", "ollama.com/", "registry.ollama.ai/", "://")
+NON_CHAT = re.compile(r"(?:^|[-_/:.])(?:embed|embedding|bge|rerank|whisper|dall-e|moderation|transcrib|(?:e5|tts)(?=$|[-_/:.]))", re.I)
+try:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(urllib.request.Request(sys.argv[1], method="GET"), timeout=1) as r:
+        data = json.loads(r.read(2 * 1024 * 1024).decode("utf-8", "replace"))
+except Exception:
+    sys.exit(1)
+models = data.get("models") if isinstance(data, dict) else None
+if not isinstance(models, list):
+    sys.exit(1)
+for item in models:
+    if not isinstance(item, dict):
+        continue
+    mid = str(item.get("name") or item.get("model") or "").strip()
+    low = mid.lower()
+    if not mid or any(t in low for t in REMOTE) or low.endswith("-cloud") or low.startswith("cloud/") or NON_CHAT.search(mid):
+        continue
+    sys.exit(0)
+sys.exit(1)
+PY
+  then
+    printf 'litkit-sbx: note: no chat model found (Ollama at http://%s has no chat model and no remote provider host is allowed): pull one with '\''ollama pull qwen3:8b'\'', or configure a remote provider and run '\''bin/litkit-sbx setup --allow-host <host>'\''\n' "$OLLAMA" >&2
+  fi
+}
+# Add the denies of $PLAN (this sandbox only), then ask sbx about each: a deny without port must beat its allow.
+lock_egress() {
+  _cov="$(printf '%s\n' "$PLAN" | awk '$1 == "COVER" { print $3 " (which takes " $2 " too)"; exit }')"
+  [ -z "$_cov" ] ||
+    die "sbx allows sandbox $SB $_cov: a deny of it would refuse that as well, so litkit cannot lock this sandbox while that rule is there (sbx policy ls $SB --wide)"
+  _was="$(printf '%s\n' "$PLAN" | awk '$1 == "DENY"')"
+  [ -n "$_was" ] || return 0
+  printf 'litkit-sbx: refusing %s hosts for sandbox %s only (what sbx allows every sandbox or its kit; your other sandboxes keep them; to allow an extra model host: bin/litkit-sbx setup --allow-host <host>)\n' \
+    "$(printf '%s\n' "$_was" | awk '!s[$2]++' | wc -l | tr -d ' ')" "$SB" >&2
+  printf '%s\n' "$_was" | awk '!s[$2]++ { printf "%s%s", (n ? (n % 40 ? "," : "\n") : ""), $2; n++ } END { print "" }' |
+    while IFS= read -r _chunk; do
+      sbx policy deny network --sandbox "$SB" "$_chunk" < /dev/null > /dev/null || exit 1
+    done || die "sbx did not take the deny rules for sandbox $SB (sbx policy deny network --sandbox $SB <hosts>)"
+  printf '%s\n' "$_was" | while read -r _d _h _res; do
+    case "$_res" in */*|*\[*) continue ;; esac
+    _res="$(printf '%s' "$_res" | sed 's/\*\*/x/g; s/\*/x/g')"
+    [ "$(policy_allows "$_res" < /dev/null)" = false ] || { printf '%s\n' "$_res" >&2; exit 1; }
+  done || die "sbx still lets sandbox $SB reach the host above after the deny of it: not locked"
+  unset _cov _was _chunk _d _h _res
+}
+
+# The value of $1 in the sandbox's env file on stdout (parsed identically to _env.sh); fails when it is missing.
+sandbox_env() {
+  sbx exec -i "$SB" bash -s -- "$1" 2> /dev/null <<'REMOTE'
+
+f="$HOME/.config/litkit/env"
+[ -f "$f" ] && [ ! -L "$f" ] || exit 1
+_cr="$(printf '\r')"
+_v="" _found=""
+while IFS= read -r _line || [ -n "$_line" ]; do
+  _line="${_line%"$_cr"}"
+  _line="${_line#"${_line%%[![:blank:]]*}"}"
+  case "$_line" in ''|\#*) continue ;; *=*) ;; *) continue ;; esac
+  _key="${_line%%=*}"; _val="${_line#*=}"
+  case "$_key" in export[[:blank:]]*) _key="${_key#export}"; _key="${_key#"${_key%%[![:blank:]]*}"}" ;; esac
+  _key="${_key%"${_key##*[![:blank:]]}"}"; _val="${_val#"${_val%%[![:blank:]]*}"}"
+  [ "$_key" = "$1" ] || continue
+  case "$_val" in
+    \"*)
+      _q="${_val#\"}"
+      case "$_q" in
+        *\"*)
+          _after="${_q#*\"}"
+          _after="${_after#"${_after%%[![:blank:]]*}"}"
+          case "$_after" in ''|\#*) _val="${_q%%\"*}" ;; esac ;;
+      esac
+      unset _q _after ;;
+    \'*)
+      _q="${_val#\'}"
+      case "$_q" in
+        *\'*)
+          _after="${_q#*\'}"
+          _after="${_after#"${_after%%[![:blank:]]*}"}"
+          case "$_after" in ''|\#*) _val="${_q%%\'*}" ;; esac ;;
+      esac
+      unset _q _after ;;
+    *) _val="${_val%% \#*}"; _val="${_val%"${_val##*[![:blank:]]}"}" ;;
+  esac
+  _v="$_val"; _found=1; break
+done < "$f"
+[ -n "$_found" ] || exit 1
+printf '%s\n' "$_v"
+REMOTE
+}
+# OPENCODE_SERVER_PASSWORD on stdout; fails when it is missing, short or a placeholder. serve exposes the agents on
+# 4096 and refuses such a password; `password` hands it to bin/litkit-docker.
+sandbox_password() {
+  _pw="$(sandbox_env OPENCODE_SERVER_PASSWORD)" || return 1
+  case "$_pw" in ''|*[[:space:]]*|*[[:cntrl:]]*|*[Rr][Ee][Pp][Ll][Aa][Cc][Ee]*) return 1 ;; esac
+  [ "${#_pw}" -ge 16 ] || return 1
+  printf '%s\n' "$_pw"
+}
+require_password() {
+  sandbox_password > /dev/null ||
+    die "OPENCODE_SERVER_PASSWORD in the sandbox env is missing, placeholder or under 16 characters; set it with 'bin/litkit-sbx env'"
+}
+
+check_code_mount() {
+  sbx exec "$SB" test -x /opt/litkit/bin/opencode-litkit > /dev/null 2>&1 ||
+    die "sandbox $SB has no litkit code at /opt/litkit (setup mounts it read-only on create); recreate it: sbx rm $SB && bin/litkit-sbx setup"
+  require_ro_code
+}
+# /opt/litkit is the host's own bin/, litkit/ and opencode/: writable, the sandbox could rewrite what the host runs.
+# Only the answer `ro` passes: an sbx exec that fails or says anything else proves nothing.
+require_ro_code() {
+  _ro="$(sbx exec "$SB" sh -c 'if test -w /opt/litkit/bin || test -w /opt/litkit/litkit || test -w /opt/litkit/opencode; then echo rw-code; elif ! test -d /workspace/sources; then echo no-sources; elif test -w /workspace/sources; then echo rw-sources; elif test -e /workspace/.litkit || test -L /workspace/.litkit; then echo db-exposed; elif test -e /workspace/inbox || test -L /workspace/inbox; then echo inbox-exposed; elif test -e /workspace/exports || test -L /workspace/exports; then echo exports-exposed; elif [ "$PWD" != "/workspace" ] && [ "$PWD" != "/workspace/sources" ] && { test -e .litkit || test -e sources || test -e inbox || test -e exports; }; then echo vault-exposed; else echo ro; fi' 2> /dev/null | tr -d '\r')"
+  case "$_ro" in
+    ro) ;;
+    rw-code) die "/opt/litkit (the host's code) is writable inside sandbox $SB; recreate it with :ro mounts (docs/DATA_ACCESS.md#sandbox-recovery)" ;;
+    no-sources) die "/workspace/sources is missing inside sandbox $SB; recreate it: sbx rm $SB && bin/litkit-sbx setup" ;;
+    rw-sources) die "/workspace/sources is writable inside sandbox $SB; recreate it so sources/ is mounted :ro" ;;
+    db-exposed) die "/workspace/.litkit is visible inside sandbox $SB; recreate it mounting only sources/:ro" ;;
+    inbox-exposed) die "/workspace/inbox is visible inside sandbox $SB; recreate it mounting only sources/:ro" ;;
+    exports-exposed) die "/workspace/exports is visible inside sandbox $SB; recreate it mounting only sources/:ro" ;;
+    vault-exposed) die "sandbox $SB primary workspace exposes vault data; recreate it: sbx rm $SB && bin/litkit-sbx setup" ;;
+    *) die "sandbox $SB did not verify read-only mounts (sbx exec failed), so nothing starts; try again" ;;
+  esac
+  unset _ro
+}
+
+run_remote_setup() {
+  sbx exec -i "$SB" bash -s -- "$MCP_PORT" "$OLLAMA_PORT" <<'REMOTE'
+set -euo pipefail
+MCP_PORT="${1:-8766}"
+OLLAMA_PORT="${2:-11434}"
+export LITKIT_SBX_OLLAMA_PORT="$OLLAMA_PORT"
+
+case "$PWD" in *[[:cntrl:]]*)
+  echo "litkit-sbx: sandbox working directory contains control characters" >&2
+  exit 1 ;;
+esac
+
+# System python3 runs stdlib-only litkit/mcp_proxy.py inside sbx (no venv or PyPI needed).
+command -v python3 >/dev/null 2>&1 || { echo "litkit-sbx: system python3 required" >&2; exit 1; }
+
+PATH="$HOME/.local/bin:$PATH"
+is_oc_251() {
+  case "$(opencode --version 2>/dev/null | head -n 1)" in
+    'opencode v2.5.1'|'opencode 2.5.1'|'2.5.1'|'v2.5.1'|\
+    'opencode v2.5.1 '*|'opencode 2.5.1 '*|'2.5.1 '*|'v2.5.1 '*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+if ! is_oc_251; then
+  os="$(uname -s)"; arch="$(uname -m)"
+  plat=""
+  case "$os:$arch" in
+    Linux:aarch64|Linux:arm64)
+      plat="linux-arm64"
+      if ldd --version 2>&1 | grep -qi musl; then plat="${plat}-musl"; fi ;;
+    Linux:x86_64|Linux:amd64)
+      plat="linux-x64"
+      if [ -r /proc/cpuinfo ] && ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then plat="${plat}-baseline"; fi
+      if ldd --version 2>&1 | grep -qi musl; then plat="${plat}-musl"; fi ;;
+    Darwin:arm64) plat="darwin-arm64" ;;
+    Darwin:x86_64) plat="darwin-x64" ;;
+    *) echo "litkit-sbx: unsupported platform $os/$arch for @opencode/cli@2.5.1" >&2; exit 1 ;;
+  esac
+  # Pinned SHA-512 dist.integrity hashes (npm registry):
+  cli_sha='sha512-vUWsKoDm+5NhctiJazpIweiMuGL0qRq/i5L7Q+/JZfYK0GOv1TFG63FlkSfbd2/gnM8F9CennMkUQ/aDo8XaMw=='
+  case "$plat" in
+    darwin-arm64) plat_sha='sha512-MrYv7MmRl4WB5o2Vo/B4JrfRMR1pvb7ModuSb0uWBngZ8nS0ZxNKMsrTgKv/mcZEtIwAOXzNq6amQILneAsxVQ==' ;;
+    darwin-x64) plat_sha='sha512-bZXX3uIV/1FHUwdE4nyiqDvD8d5o7CqGIKylB3TU5SxFA4C0dC1BnqBEP+N3t37Fv9T9ttv/oFI+gEQI1rrLGg==' ;;
+    darwin-x64-baseline) plat_sha='sha512-lgAkKIW4Mxo9zoLNflwA443XHI7E9/lGQ6DQa4fbPg0NwG+fwtK//3Ydl5V0bgCB/zf593Fq9r54jZDKbsn30A==' ;;
+    linux-arm64) plat_sha='sha512-2CZ0V0Fd5be4B1K+eh9B8UISg+LxifXlwsiOMGCCgZswYeqVrPLu7XbXA0+WYk/sAAC6sydUer8YJxoEJJwMpA==' ;;
+    linux-arm64-musl) plat_sha='sha512-q80TCwZ7dhlTYmCz47F0RozkH4QrhYkhdgZ3cQS7WuzGjCXFGCyYTGKRh+RediW+xUtrhOS7Qa7E6quCl8jTKw==' ;;
+    linux-x64) plat_sha='sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg==' ;;
+    linux-x64-baseline) plat_sha='sha512-JxxfupVb7E9XwWRkvL8XMy918o0NuBDyoZnEgaBbpjrNiOG6rx4+QNyyNb+iQbFRwuNIGNLCDVzrT6sVQ68Cvg==' ;;
+    linux-x64-baseline-musl) plat_sha='sha512-Rt15y32wqcnSlMe5o+HJpIzGjv5wcVsu2neZR+ASFuj3wlbIUBgTLgzUDmIkC/muWLyjFzBcedNB/pgKjtCBnA==' ;;
+    linux-x64-musl) plat_sha='sha512-ym2LEWxKoFodXdJgIjmRZWnPz8FqvtUklOC0/2+N8fhs7at9Fl7NAy3AkieOSZN8mU1807lnj3hqYhLxFtQPlw==' ;;
+    *) echo "litkit-sbx: no pinned SHA-512 for @opencode/cli-$plat@2.5.1" >&2; exit 1 ;;
+  esac
+  (
+    tmpd="$(mktemp -d)"
+    trap 'rm -rf "$tmpd"' EXIT
+    cd "$tmpd"
+    npm pack --pack-destination "$tmpd" "@opencode/cli@2.5.1" "@opencode/cli-${plat}@2.5.1" >&2 || {
+      echo "litkit-sbx: failed to download @opencode/cli@2.5.1 from registry.npmjs.org" >&2
+      exit 42
+    }
+    cli_tgz="$tmpd/opencode-cli-2.5.1.tgz"
+    plat_tgz="$tmpd/opencode-cli-${plat}-2.5.1.tgz"
+    [ -f "$cli_tgz" ] && [ -f "$plat_tgz" ] || { echo "litkit-sbx: expected packed tarballs missing" >&2; exit 1; }
+    python3 -I -c '
+import base64, hashlib, sys
+for path, want in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
+    got = "sha512-" + base64.b64encode(hashlib.sha512(open(path, "rb").read()).digest()).decode()
+    if got != want:
+        sys.stderr.write(f"litkit-sbx: SHA-512 mismatch for {path}: got {got}, want {want}\n")
+        sys.exit(1)
+' "$cli_tgz" "$cli_sha" "$plat_tgz" "$plat_sha"
+    npm i -g --offline --no-audit --no-fund --omit=optional --prefix "$HOME/.local" "$plat_tgz" "$cli_tgz" >&2
+  )
+  is_oc_251 || { echo "litkit-sbx: opencode 2.5.1 did not verify after install" >&2; exit 1; }
+fi
+
+envd="$HOME/.config/litkit"
+envf="$envd/env"
+[ ! -L "$envd" ] && [ ! -L "$envf" ] || { echo "litkit-sbx: $envf cannot be a symlink" >&2; exit 1; }
+(
+  umask 077
+  mkdir -p "$envd"
+  chmod 700 "$envd"
+  if [ ! -f "$envf" ]; then
+    pw="$(od -An -tx1 -N24 /dev/urandom 2>/dev/null | tr -d ' \n\t' || true)"
+    case "$pw" in
+      ????????????????????????????????????????????????) ;;
+      *) pw="" ;;
+    esac
+    atok="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null || true)"
+    cat > "$envf" <<ENVEOF
+# litkit sandbox runtime credentials (providers and models come from OpenCode's own config / sbx kit).
+OPENCODE_SERVER_PASSWORD=$pw
+LITKIT_AGENT_TOKEN=$atok
+LITKIT_MCP_URL=http://host.docker.internal:$MCP_PORT
+LITKIT_OLLAMA_URL=http://host.docker.internal:$OLLAMA_PORT
+ENVEOF
+  else
+    python3 -I - "$envf" "$MCP_PORT" <<'ENVPY'
+import os, secrets, sys, tempfile
+from pathlib import Path
+
+envf = Path(sys.argv[1])
+want_url = f"http://host.docker.internal:{sys.argv[2]}"
+ollama_port = os.environ.get("LITKIT_SBX_OLLAMA_PORT", "").strip()
+want_ollama = f"http://host.docker.internal:{ollama_port}" if ollama_port else ""
+raw = envf.read_text(encoding="utf-8", errors="surrogateescape")
+lines = raw.splitlines(keepends=True)
+out = []
+has_token = False
+has_url = False
+has_ollama = False
+changed = False
+
+def _parse_kv(line):
+    s = line.rstrip("\r\n").lstrip()
+    if not s or s.startswith("#") or "=" not in s:
+        return None, None, ""
+    key, val = s.split("=", 1)
+    prefix = ""
+    if key.startswith(("export ", "export\t")):
+        prefix = "export "
+        key = key[6:].lstrip()
+    key = key.strip()
+    v = val.strip()
+    if v.startswith(('"', "'")):
+        q = v[0]
+        end = v.find(q, 1)
+        if end != -1 and (v[end + 1:].strip() == "" or v[end + 1:].lstrip().startswith("#")):
+            v = v[1:end]
+    else:
+        v = v.split(" #", 1)[0].strip()
+    return key, v, prefix
+
+for ln in lines:
+    k, v, pref = _parse_kv(ln)
+    if k == "LITKIT_AGENT_TOKEN":
+        if not has_token:
+            has_token = True
+            if not v:
+                out.append(f"{pref}LITKIT_AGENT_TOKEN={secrets.token_hex(32)}\n")
+                changed = True
+                continue
+    elif k == "LITKIT_MCP_URL":
+        if not has_url:
+            has_url = True
+            if v != want_url:
+                out.append(f"{pref}LITKIT_MCP_URL={want_url}\n")
+                changed = True
+                continue
+    elif k == "LITKIT_OLLAMA_URL" and want_ollama:
+        if not has_ollama:
+            has_ollama = True
+            if v != want_ollama:
+                out.append(f"{pref}LITKIT_OLLAMA_URL={want_ollama}\n")
+                changed = True
+                continue
+    out.append(ln)
+
+if out and not out[-1].endswith("\n") and (not has_token or not has_url or (want_ollama and not has_ollama)):
+    out[-1] = out[-1] + "\n"
+if not has_token:
+    out.append(f"LITKIT_AGENT_TOKEN={secrets.token_hex(32)}\n")
+    changed = True
+if not has_url:
+    out.append(f"LITKIT_MCP_URL={want_url}\n")
+    changed = True
+if want_ollama and not has_ollama:
+    out.append(f"LITKIT_OLLAMA_URL={want_ollama}\n")
+    changed = True
+if changed:
+    fd, tmp_path = tempfile.mkstemp(prefix=".env.", dir=str(envf.parent))
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.writelines(out)
+        os.replace(tmp_path, envf)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+ENVPY
+  fi
+  chmod 600 "$envf"
+)
+
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+pfile=/etc/sandbox-persistent.sh
+touch "$pfile" 2>/dev/null || true
+if [ -w "$pfile" ] && [ ! -L "$pfile" ]; then
+  (
+    tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' EXIT
+    grep -Ev '^(export )?(LITKIT_(ENV|PYTHON|VAULT)=|PATH="/opt/litkit/bin:|export$)' "$pfile" > "$tmp" || true
+    cat "$tmp" > "$pfile"
+  )
+  sbx_workdir="/workspace"
+  printf '%s\n' \
+    'export LITKIT_ENV="$HOME/.config/litkit/env"' \
+    'export LITKIT_PYTHON="/usr/bin/python3"' \
+    "export LITKIT_VAULT=$(sq "$sbx_workdir")" \
+    'export PATH="/opt/litkit/bin:$HOME/.local/bin:$PATH"' \
+    >> "$pfile"
+fi
+
+sbx_workdir="/workspace"
+printf 'SBX_VAULT=%s\n' "$sbx_workdir"
+if grep -qE '^[^#]*(sk-REPLACE-ME|replace-with-random-24-char-secret)|^OPENCODE_SERVER_PASSWORD=[[:space:]]*$' "$envf" 2>/dev/null; then
+  printf 'SBX_NEEDS_ENV=1\n'
+fi
+# Discover HTTPS provider hosts configured by OpenCode / your sbx kit (hostnames only; no secrets).
+(
+  set +eu
+  for _pf in /etc/profile /etc/sandbox-persistent.sh; do
+    [ -f "$_pf" ] && [ ! -L "$_pf" ] && [ -r "$_pf" ] && . "$_pf" >/dev/null 2>&1 || true
+  done
+  python3 -I - <<'PY' 2>/dev/null || true
+import json, os, re, subprocess, urllib.parse
+from pathlib import Path
+
+TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,\s*(?=[}\]])')
+ENV_REF_RE = re.compile(r'\{env:([A-Za-z_][A-Za-z0-9_]*)\}')
+HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$')
+SKIP_HOSTS = {
+    "localhost", "litellm.example.org", "example.com", "github.com",
+    "registry.npmjs.org", "pypi.org", "host.docker.internal", "gateway.docker.internal",
+}
+URL_KEYS = ("baseURL", "base_url", "api", "url", "endpoint")
+CLOUD_KEY_VARS = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "OPENROUTER_API_KEY",
+)
+
+
+def load_env_map():
+    env_map = dict(os.environ)
+    env_path = Path(os.environ.get("HOME") or "") / ".config" / "litkit" / "env"
+    try:
+        if env_path.is_file() and not env_path.is_symlink():
+            for ln in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = ln.rstrip("\r").strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                ek, ev = s.split("=", 1)
+                ek = ek[7:].strip() if ek.startswith("export ") else ek.strip()
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ek):
+                    continue
+                ev = ev.strip()
+                if ev.startswith(('"', "'")):
+                    q = ev[0]
+                    end = ev.find(q, 1)
+                    if end != -1 and (ev[end + 1:].strip() == "" or ev[end + 1:].lstrip().startswith("#")):
+                        ev = ev[1:end]
+                else:
+                    ev = ev.split(" #", 1)[0].strip()
+                if ek not in env_map:
+                    env_map[ek] = ev
+    except Exception:
+        pass
+    return env_map
+
+
+ENV_MAP = load_env_map()
+
+
+def load_jsonc(raw):
+    cleaned = TOKEN_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", raw)
+    cleaned = COMMA_RE.sub(lambda m: m.group(1) if m.group(1) is not None else "", cleaned)
+    obj = json.loads(cleaned)
+    return obj if isinstance(obj, (dict, list)) else None
+
+
+def add_url(hosts, raw):
+    if not isinstance(raw, str):
+        return
+    val = ENV_REF_RE.sub(lambda m: ENV_MAP.get(m.group(1), ""), raw).strip()
+    if not val.lower().startswith("https://"):
+        return
+    try:
+        p = urllib.parse.urlsplit(val)
+    except ValueError:
+        return
+    if p.username is not None or p.password is not None or not p.hostname:
+        return
+    h = p.hostname.strip().lower().rstrip(".")
+    if (
+        h
+        and len(h) <= 253
+        and HOST_RE.fullmatch(h)
+        and h not in SKIP_HOSTS
+        and not h.endswith(".localhost")
+        and not h.endswith(".docker.internal")
+    ):
+        hosts.add(h)
+
+
+def scan_cfg(hosts, obj):
+    if isinstance(obj, list):
+        for doc in obj:
+            if isinstance(doc, dict) and isinstance(doc.get("info"), dict):
+                scan_cfg(hosts, doc["info"])
+        return
+    if not isinstance(obj, dict):
+        return
+    for pkey in ("providers", "provider"):
+        provs = obj.get(pkey)
+        if not isinstance(provs, dict):
+            continue
+        for cfg in provs.values():
+            if not isinstance(cfg, dict):
+                continue
+            for container in (cfg, cfg.get("settings"), cfg.get("options")):
+                if isinstance(container, dict):
+                    for uk in URL_KEYS:
+                        add_url(hosts, container.get(uk))
+
+
+hosts = set()
+paths = []
+xdg_dirs = [d for d in (ENV_MAP.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+for base in (*xdg_dirs, "/etc"):
+    for fn in ("config.json", "opencode.json", "opencode.jsonc"):
+        paths.append(Path(base) / "opencode" / fn)
+cfg_home = ENV_MAP.get("XDG_CONFIG_HOME") or (str(Path(ENV_MAP["HOME"]) / ".config") if ENV_MAP.get("HOME") else "")
+if cfg_home:
+    for fn in ("config.json", "opencode.json", "opencode.jsonc"):
+        paths.append(Path(cfg_home) / "opencode" / fn)
+if ENV_MAP.get("HOME"):
+    for fn in ("config.json", "opencode.json", "opencode.jsonc"):
+        paths.append(Path(ENV_MAP["HOME"]) / ".opencode" / fn)
+pre_dir = (ENV_MAP.get("OPENCODE_CONFIG_DIR") or "").strip()
+if pre_dir and pre_dir != "/opt/litkit/opencode":
+    for fn in ("config.json", "opencode.json", "opencode.jsonc"):
+        paths.append(Path(pre_dir) / fn)
+if oc_cfg := (ENV_MAP.get("OPENCODE_CONFIG") or "").strip():
+    paths.append(Path(oc_cfg))
+for p in paths:
+    try:
+        if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
+            scan_cfg(hosts, load_jsonc(p.read_text(encoding="utf-8")))
+    except Exception:
+        continue
+if pre := (ENV_MAP.get("OPENCODE_CONFIG_CONTENT") or "").strip():
+    try:
+        scan_cfg(hosts, load_jsonc(pre))
+    except Exception:
+        pass
+try:
+    _native_keys = frozenset({"PATH", "HOME", "USER", "LOGNAME", "TERM", "LANG", "TMPDIR", "OPENCODE_CONFIG"})
+    env_clean = {k: v for k, v in os.environ.items() if k in _native_keys or k.startswith(("LC_", "XDG_"))}
+    if pre_dir and pre_dir != "/opt/litkit/opencode":
+        env_clean["OPENCODE_CONFIG_DIR"] = pre_dir
+    env_clean["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+    env_clean["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+    r = subprocess.run(["opencode", "--standalone", "debug", "config"], capture_output=True, text=True, timeout=5, env=env_clean)
+    if r.returncode == 0 and r.stdout.strip():
+        scan_cfg(hosts, load_jsonc(r.stdout))
+except Exception:
+    pass
+for k, v in ENV_MAP.items():
+    if k.endswith(("_BASE_URL", "_API_BASE")) or k == "AZURE_OPENAI_ENDPOINT":
+        add_url(hosts, v)
+for h in sorted(hosts):
+    print(f"SBX_DISCOVERED_HOST={h}")
+cloud_keys = {k for k in CLOUD_KEY_VARS if (ENV_MAP.get(k) or "").strip()}
+for ck in sorted(cloud_keys):
+    print(f"SBX_CLOUD_KEY={ck}")
+PY
+)
+REMOTE
+}
+
+do_setup() {
+  allow_hosts="" has_allow_host="" kit="${LITKIT_SBX_KIT:-opencode}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --allow-host)
+        [ $# -ge 2 ] || die "--allow-host requires a hostname or IPv4 argument"
+        validate_allow_host "$2"
+        _ah_l="$(lower "$2")"
+        case "
+$allow_hosts
+" in
+          *"
+$_ah_l
+"*) ;;
+          *) allow_hosts="${allow_hosts}${allow_hosts:+
+}$_ah_l" ;;
+        esac
+        has_allow_host=1; unset _ah_l; shift 2 ;;
+      --allow-host=*)
+        _ah="${1#*=}"
+        validate_allow_host "$_ah"
+        _ah_l="$(lower "$_ah")"
+        case "
+$allow_hosts
+" in
+          *"
+$_ah_l
+"*) ;;
+          *) allow_hosts="${allow_hosts}${allow_hosts:+
+}$_ah_l" ;;
+        esac
+        has_allow_host=1; unset _ah _ah_l; shift ;;
+      --kit)
+        [ $# -ge 2 ] || die "--kit requires a kit name argument"
+        kit="$2"; shift 2 ;;
+      --kit=*)
+        kit="${1#*=}"; shift ;;
+      *) die "unknown setup option: $1 (usage: bin/litkit-sbx setup [--kit KIT] [--allow-host HOST]...)" ;;
+    esac
+  done
+  validate_kit_name "$kit"
+
+  select_workspace_var
+  raw_vault="$WORKSPACE_RAW"
+  existed=1
+  if ! exists; then
+    case "$SBX_LAST_ERR" in
+      *[Nn]ot\ logged\ in*|*sbx\ login*|*[Dd]aemon*|*[Cc]annot\ connect*|*[Pp]ermission\ denied*)
+        die "cannot reach sbx: $SBX_LAST_ERR" ;;
+    esac
+    existed=0
+    [ -n "$raw_vault" ] || die "set LITKIT_WORKSPACE (or LITKIT_VAULT) to your workspace folder (outside $ROOT), e.g. in $ENVFILE (see .env.example)"
+    vault="$(validate_vault_for_create "$raw_vault")"
+    warn_cloud_sync_workspace "$vault"
+    mkdir -p "$vault/.litkit" "$vault/sources/papers" "$vault/sources/manuscripts" || die "cannot initialize workspace folders in $vault"
+    # sbx requires the primary workspace to be read/write; use a dedicated empty scratch dir outside the workspace so
+    # sources/ and litkit code are mounted strictly :ro.
+    _state_base="${XDG_STATE_HOME:-${HOME:+$HOME/.local/state}}"
+    [ -n "$_state_base" ] || die "cannot determine host state folder (HOME or XDG_STATE_HOME must be set)"
+    sbx_work="$(resolve_path "$_state_base/litkit/sbx-work-$SB")" || die "cannot resolve sandbox workdir"
+    case "$sbx_work" in *:*|*[[:cntrl:]]*) die "sandbox workdir ($sbx_work) cannot contain ':' or control characters" ;; esac
+    _sw_c="$(norm_case "$sbx_work")" _vc="$(norm_case "$vault")" _rc="$(norm_case "$ROOT")"
+    case "$_sw_c/" in "$_vc"/*|"$_rc"/*) die "sandbox workdir ($sbx_work) cannot be inside the workspace or litkit repo" ;; esac
+    case "$_vc/" in "$_sw_c"/*) die "sandbox workdir ($sbx_work) cannot contain the workspace" ;; esac
+    case "$_rc/" in "$_sw_c"/*) die "sandbox workdir ($sbx_work) cannot contain litkit's repo" ;; esac
+    [ ! -L "$sbx_work" ] || die "sandbox workdir ($sbx_work) cannot be a symlink"
+    (umask 077 && mkdir -p "$sbx_work") || die "cannot create sandbox workdir $sbx_work"
+    sbx_work="$(cd -P "$sbx_work" && pwd)" || die "cannot resolve sandbox workdir $sbx_work"
+    unset _state_base _sw_c _vc _rc
+    sbx create --name "$SB" "$kit" "$sbx_work" \
+      "$vault/sources:/workspace/sources:ro" \
+      "$ROOT/bin:/opt/litkit/bin:ro" \
+      "$ROOT/litkit:/opt/litkit/litkit:ro" \
+      "$ROOT/opencode:/opt/litkit/opencode:ro" ||
+      die "failed to create sandbox $SB"
+    record_sandbox_workspace "${sbx_work}.workspace" "$vault"
+  else
+    require_safe_vault
+    check_sandbox_workspace
+    vault=""
+    if [ -n "$RECORDED_WORKSPACE" ]; then
+      vault="$RECORDED_WORKSPACE"
+    elif [ -n "$raw_vault" ]; then
+      vault="$(resolve_path "$raw_vault" 2>/dev/null || home "$raw_vault")"
+    fi
+    [ -z "$vault" ] || warn_cloud_sync_workspace "$vault"
+  fi
+
+  check_code_mount
+  _rs_rc=0
+  out="$(run_remote_setup)" || _rs_rc=$?
+  if [ "$_rs_rc" -ne 0 ]; then
+    if [ "$_rs_rc" -eq 42 ] && [ "$existed" -eq 1 ]; then
+      die "this sandbox ($SB) is locked, so OpenCode cannot be updated in it: back up (docs/DATA_ACCESS.md#sandbox-recovery), then run: sbx rm $SB && bin/litkit-sbx setup"
+    elif [ "$_rs_rc" -eq 42 ]; then
+      die "could not download @opencode/cli@2.5.1 from registry.npmjs.org: ensure sbx allows registry.npmjs.org during initial setup (litkit denies it once setup locks the sandbox)"
+    fi
+    die "sandbox setup failed"
+  fi
+  unset _rs_rc
+
+  sbx_vault="$(printf '%s\n' "$out" | sed -n 's/^SBX_VAULT=//p' | tail -n 1)"
+  needs_env="$(printf '%s\n' "$out" | sed -n 's/^SBX_NEEDS_ENV=//p' | tail -n 1)"
+  _disc_hosts="$(printf '%s\n' "$out" | sed -n 's/^SBX_DISCOVERED_HOST=//p' | sort -u)"
+  if [ -n "$_disc_hosts" ]; then
+    if [ "$existed" -eq 0 ]; then
+      _added_disc=""
+      while IFS= read -r _dh <&3; do
+        [ -n "$_dh" ] || continue
+        _dh="$(lower "$_dh")"
+        case "$_dh" in example.com|github.com|registry.npmjs.org|pypi.org) continue ;; esac
+        if (validate_allow_host "$_dh") 2>/dev/null; then
+          case "
+$allow_hosts
+" in
+            *"
+$_dh
+"*) ;;
+            *) allow_hosts="${allow_hosts}${allow_hosts:+
+}$_dh"
+               _added_disc="${_added_disc}${_added_disc:+ }$_dh" ;;
+          esac
+        fi
+      done 3<<EOF
+$_disc_hosts
+EOF
+      [ -z "$_added_disc" ] || printf 'litkit-sbx: discovered model provider host(s) from OpenCode config: %s\n' "$_added_disc" >&2
+      unset _dh _added_disc
+    else
+      _cur_plan="$(lock_plan "" 2>/dev/null || true)"
+      _unallowed_disc=""
+      while IFS= read -r _dh <&3; do
+        [ -n "$_dh" ] || continue
+        _dh="$(lower "$_dh")"
+        case "$_dh" in example.com|github.com|registry.npmjs.org|pypi.org) continue ;; esac
+        if (validate_allow_host "$_dh") 2>/dev/null; then
+          case "
+$allow_hosts
+" in
+            *"
+$_dh
+"*) continue ;;
+          esac
+          if printf '%s\n' "$_cur_plan" | grep -Fxq "KEEP $_dh"; then
+            continue
+          fi
+          _unallowed_disc="${_unallowed_disc}${_unallowed_disc:+ }$_dh"
+        fi
+      done 3<<EOF
+$_disc_hosts
+EOF
+      if [ -n "$_unallowed_disc" ]; then
+        printf 'litkit-sbx: note: discovered unallowed provider host(s) in existing sandbox %s (not auto-allowed): %s — pass --allow-host <host> explicitly if intended\n' "$SB" "$_unallowed_disc" >&2
+      fi
+      unset _dh _cur_plan _unallowed_disc
+    fi
+  fi
+  unset _disc_hosts
+  _cloud_keys="$(printf '%s\n' "$out" | sed -n 's/^SBX_CLOUD_KEY=//p' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  if [ -n "$_cloud_keys" ] && [ -z "$allow_hosts" ]; then
+    printf 'litkit-sbx: warning: cloud provider key(s) detected in sandbox (%s) but no remote provider host was discovered or allowed; pass --allow-host <api-host> (e.g. api.anthropic.com, api.openai.com, generativelanguage.googleapis.com, openrouter.ai)\n' "$_cloud_keys" >&2
+  fi
+  unset _cloud_keys
+  case "$sbx_vault" in
+    *[[:cntrl:]]*) die "sandbox returned unsafe vault path containing control characters" ;;
+    /*) ;;
+    *) sbx_vault="" ;;
+  esac
+  _prc=0; ports_status || _prc=$?
+  case "$_prc" in
+    0) ;;
+    2) die "sandbox '$SB' has a non-loopback or unrecognized port publication; inspect 'sbx port ls $SB', unpublish unsafe binds, and run 'sbx port publish $SB 127.0.0.1:${OPENCODE_HOST_PORT}:4096'" ;;
+    *)
+      sbx port publish "$SB" "127.0.0.1:${OPENCODE_HOST_PORT}:4096" > /dev/null ||
+        die "failed to publish 127.0.0.1:${OPENCODE_HOST_PORT}:4096 on sandbox $SB (port ${OPENCODE_HOST_PORT} may be in use): pick a free host port with LITKIT_OPENCODE_PORT=4097 (or run 'sbx port publish $SB 127.0.0.1:4097:4096') and set LITDESK_AGENT_URL=http://127.0.0.1:4097 in .env"
+      require_loopback_port ;;
+  esac
+
+  # Only rules scoped to this sandbox (--sandbox): sbx's global policy is every sandbox's, litkit never sets or resets it.
+  # Ollama on the host is allowed for POST /v1/** (inference) and GET /api/tags (read-only discovery), blocking mutating /api/* endpoints.
+  if [ -n "$allow_hosts" ]; then   # sbx takes no allow next to a deny of the same host in one scope
+    while IFS= read -r _ah <&3; do
+      [ -n "$_ah" ] || continue
+      plan_egress "$_ah"
+      printf '%s\n' "$PLAN" | awk '$1 == "UNDENY" { print $2 }' | while IFS= read -r _id; do
+        sbx policy rm network --sandbox "$SB" --id "$_id" --force < /dev/null > /dev/null || exit 1
+      done || die "sbx did not remove sandbox $SB's deny of $_ah (sbx policy ls $SB --wide: its RULE_ID; sbx policy rm network --sandbox $SB --id <id>)"
+    done 3<<EOF
+$allow_hosts
+EOF
+    unset _ah
+  fi
+  plan_egress ""
+  printf '%s\n' "$PLAN" | awk '$1 == "RMDENY" { print $2 }' | while IFS= read -r _id; do
+    sbx policy rm network --sandbox "$SB" --id "$_id" --force < /dev/null > /dev/null || exit 1
+  done || die "sbx did not remove stale /api/** deny rule on sandbox $SB (sbx policy ls $SB --wide)"
+  plan_egress ""
+  printf '%s\n' "$PLAN" | awk '$1 == "RMALLOW" { print $2 }' | while IFS= read -r _id; do
+    sbx policy rm network --sandbox "$SB" --id "$_id" --force < /dev/null > /dev/null || exit 1
+  done || die "sbx did not remove overly broad allow rule on sandbox $SB (sbx policy ls $SB --wide)"
+  plan_egress ""
+  if printf '%s\n' "$PLAN" | grep -q '^DENY_PATH '; then
+    printf '%s\n' "$PLAN" | awk '$1 == "DENY_PATH" { print $2 }' | while IFS= read -r _dp; do
+      sbx policy deny network --sandbox "$SB" --method ANY --path "$_dp" "$OLLAMA" < /dev/null > /dev/null || exit 1
+    done || die "sbx did not deny Ollama management paths on sandbox $SB"
+    plan_egress ""
+  fi
+  printf '%s\n' "$PLAN" | grep -Fxq "KEEP $OLLAMA" ||
+    sbx policy allow network --sandbox "$SB" --method "$OLLAMA_METHOD" --path "$OLLAMA_PATH" "$OLLAMA" > /dev/null ||
+    die "sbx did not allow $OLLAMA ($OLLAMA_METHOD $OLLAMA_PATH, the host's Ollama) for sandbox $SB (refused for it by an earlier rule? sbx policy ls $SB --wide)"
+  printf '%s\n' "$PLAN" | grep -Fxq "KEEP $OLLAMA$OLLAMA_TAGS_PATH" ||
+    sbx policy allow network --sandbox "$SB" --method "$OLLAMA_TAGS_METHOD" --path "$OLLAMA_TAGS_PATH" "$OLLAMA" > /dev/null ||
+    die "sbx did not allow $OLLAMA ($OLLAMA_TAGS_METHOD $OLLAMA_TAGS_PATH, Ollama model discovery) for sandbox $SB"
+  printf '%s\n' "$PLAN" | grep -Fxq "KEEP $MCP_HOST" || sbx policy allow network --sandbox "$SB" "$MCP_HOST" > /dev/null ||
+    die "sbx did not allow $MCP_HOST (litkit-gate agent-mcp) for sandbox $SB"
+  if [ -n "$allow_hosts" ]; then
+    while IFS= read -r _ah <&3; do
+      [ -n "$_ah" ] || continue
+      printf '%s\n' "$PLAN" | grep -Fxq "KEEP $_ah" ||
+        sbx policy allow network --sandbox "$SB" "$_ah" > /dev/null ||
+        die "sbx did not allow $_ah for sandbox $SB (a deny of it for all sandboxes? sbx policy ls $SB --wide)"
+    done 3<<EOF
+$allow_hosts
+EOF
+    unset _ah
+  fi
+  plan_egress ""
+  # An allowed pattern that takes Ollama too (an open global policy: **) leaves the sandbox unlocked (a note); with
+  # --allow-host, setup was asked to lock and fails.
+  _cov="$(printf '%s\n' "$PLAN" | awk -v o="$OLLAMA" '$1 == "COVER" && $2 == o { print $3; exit }')"
+  if [ -n "$(kept)" ] && { [ -n "$has_allow_host" ] || [ -z "$_cov" ]; }; then
+    lock_egress
+    require_deny_policy
+    if [ -n "$allow_hosts" ]; then
+      while IFS= read -r _ah <&3; do
+        [ -n "$_ah" ] || continue
+        policy_is_deny "$_ah" || die "$(not_locked)"
+      done 3<<EOF
+$allow_hosts
+EOF
+      unset _ah
+    fi
+    printf 'litkit-sbx: egress of sandbox %s locked to %s\n' "$SB" "$(kept)"
+    warn_if_no_chat_model
+  else
+    if [ -n "$_cov" ]; then
+      printf 'litkit-sbx: note: your sbx default policy allows %s (which takes Ollama too); litkit cannot narrow that for one sandbox and will not change sbx'\''s global policy, because it applies to all your sandboxes. serve, tui and check refuse while that rule applies; whether to change sbx'\''s global policy is your decision (docs/SETUP.md)\n' "$_cov" >&2
+    else
+      echo "litkit-sbx: note: egress of sandbox $SB is not locked yet; serve, tui and check refuse until sbx's policy is default-deny (docs/SETUP.md), then: bin/litkit-sbx setup" >&2
+    fi
+  fi
+
+  if [ -n "$RECORDED_WORKSPACE" ]; then
+    eff_vault="$RECORDED_WORKSPACE"
+  elif [ "$sbx_vault" = "/workspace" ] && [ -n "$vault" ]; then
+    eff_vault="$vault"
+  else
+    eff_vault="${sbx_vault:-$vault}"
+  fi
+  _pub_target="$(loopback_host_targets | head -n 1 || true)"
+  if [ -n "$_pub_target" ]; then
+    _pub_host="${_pub_target%% *}" _pub_port="${_pub_target##* }"
+    case "$_pub_host" in *:*) _pub_hp="[$_pub_host]:$_pub_port" ;; *) _pub_hp="$_pub_host:$_pub_port" ;; esac
+  else
+    _pub_hp="127.0.0.1:${OPENCODE_HOST_PORT}" _pub_port="$OPENCODE_HOST_PORT"
+  fi
+  printf 'litkit-sbx: sandbox %s ready (workspace: %s; port: %s)\n' "$(sh_quote "$SB")" "$eff_vault" "$_pub_hp"
+  if [ -n "$needs_env" ]; then
+    echo "litkit-sbx: review the generated password: bin/litkit-sbx env"
+  fi
+  echo "litkit-sbx: providers & models come from OpenCode / your sbx kit (allow extra hosts with: bin/litkit-sbx setup --allow-host <host>)"
+  echo "litkit-sbx: start OpenCode: bin/litkit-sbx serve"
+  _url_hint=""
+  [ "$_pub_port" = 4096 ] || _url_hint="LITDESK_AGENT_URL=http://127.0.0.1:$_pub_port "
+  if [ -n "$eff_vault" ]; then
+    printf 'litkit-sbx: start UI with: %sLITKIT_WORKSPACE=%s bin/litkit-docker\n' "$_url_hint" "$(sh_quote "$eff_vault")"
+  else
+    printf 'litkit-sbx: start UI with: %sLITKIT_WORKSPACE=<workspace> bin/litkit-docker\n' "$_url_hint"
+  fi
+  unset _pub_target _pub_host _pub_port _pub_hp _url_hint
+}
+
+tty=-i
+[ -t 0 ] && [ -t 1 ] && tty=-it
+OC=/opt/litkit/bin/opencode-litkit
+
+case "$cmd" in
+  setup) do_setup "$@" ;;
+  serve)
+    [ $# -eq 0 ] || die "serve takes no extra arguments (always binds 0.0.0.0:4096 inside sbx)"
+    require_sandbox
+    require_loopback_port
+    require_deny_policy
+    require_safe_vault
+    check_sandbox_workspace
+    require_ro_code
+    require_password
+    warn_if_no_chat_model
+    exec sbx exec "$tty" "$SB" bash -lc "LITKIT_VAULT=$VAULT_Q LITKIT_OLLAMA_URL=$(sh_quote "http://host.docker.internal:$OLLAMA_PORT") exec $OC serve --hostname 0.0.0.0 --port 4096" ;;
+  tui)
+    validate_tui_args "$@"
+    require_sandbox
+    require_deny_policy
+    require_safe_vault
+    check_sandbox_workspace
+    require_ro_code
+    require_password
+    exec sbx exec "$tty" "$SB" bash -lc "LITKIT_VAULT=$VAULT_Q LITKIT_OLLAMA_URL=$(sh_quote "http://host.docker.internal:$OLLAMA_PORT") exec $OC --server http://127.0.0.1:4096 \"\$@\"" -- "$@" ;;
+  check)
+    [ $# -eq 0 ] || die "check takes no extra arguments"
+    require_sandbox
+    require_deny_policy
+    require_loopback_port
+    require_safe_vault
+    check_sandbox_workspace
+    require_ro_code
+    sbx exec "$tty" "$SB" bash -lc "LITKIT_VAULT=$VAULT_Q LITKIT_OLLAMA_URL=$(sh_quote "http://host.docker.internal:$OLLAMA_PORT") exec $OC debug agents"
+    check_live_auth ;;
+  env)
+    # Edited on the host with your $VISUAL/$EDITOR (else nano, vi): the sandbox has no editor and no package source.
+    require_sandbox
+    ed="${VISUAL:-${EDITOR:-}}"
+    [ -n "$ed" ] || for e in nano vi; do command -v "$e" > /dev/null 2>&1 && { ed="$e"; break; }; done
+    [ -n "$ed" ] || die "no editor on the host: set EDITOR"
+    (
+      tmp="$(umask 077; mktemp "${TMPDIR:-/tmp}/litkit-env.XXXXXX")" || exit 1
+      trap 'rm -f "$tmp"' EXIT
+      trap 'exit 130' INT TERM
+      sbx exec "$SB" sh -c '
+        d="$HOME/.config/litkit"; f="$d/env"
+        [ ! -L "$d" ] && [ ! -L "$f" ] || { echo "litkit-sbx: $f cannot be a symlink" >&2; exit 1; }
+        [ ! -e "$f" ] || cat "$f"' > "$tmp" || exit 1
+      sh -c "$ed"' "$1"' litkit-sbx-env "$tmp" || die "editor '$ed' failed; the sandbox's env file is unchanged"
+      sbx exec -i "$SB" sh -c '
+        set -eu
+        d="$HOME/.config/litkit"; f="$d/env"
+        [ ! -L "$d" ] && [ ! -L "$f" ] || { echo "litkit-sbx: $f cannot be a symlink" >&2; exit 1; }
+        umask 077
+        mkdir -p "$d"
+        chmod 700 "$d"
+        t="$(mktemp "$f.XXXXXX")"
+        trap "rm -f \"\$t\"" EXIT
+        cat > "$t"
+        mv -f "$t" "$f"
+        chmod 600 "$f"' < "$tmp"
+    ) || exit 1 ;;
+  token)
+    [ $# -eq 0 ] || die "token takes no extra arguments"
+    require_sandbox
+    sandbox_env LITKIT_AGENT_TOKEN ||
+      die "LITKIT_AGENT_TOKEN in the sandbox env is missing; re-run 'bin/litkit-sbx setup'" ;;
+  password)
+    [ $# -eq 0 ] || die "password takes no extra arguments"
+    require_sandbox
+    sandbox_password ||
+      die "OPENCODE_SERVER_PASSWORD in the sandbox env is missing, placeholder or under 16 characters; set it with 'bin/litkit-sbx env'" ;;
+  shell)
+    require_sandbox
+    exec sbx exec "$tty" "$SB" bash -l ;;
+  *) die "unknown command $cmd (setup, serve, tui, env, token, password, check, shell; -h)" ;;
+esac

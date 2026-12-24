@@ -1,0 +1,49 @@
+# --- your data: never part of the tool ---
+# papers, PDFs and notes: the vault lives outside this checkout (LITKIT_VAULT, docs/SETUP.md); this catches strays
+/vault/
+.litkit/
+# settings and keys
+.env
+.env.*
+!.env.example
+
+# --- Python ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Node (Angular UI build/deps, OpenCode plugins) ---
+node_modules/
+ui/.angular/
+ui/dist/
+# what OpenCode may write into its config folder (opencode/)
+opencode/package.json
+opencode/bun.lock
+opencode/.gitignore
+
+# --- editors, OS, sync clients ---
+.claude/
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+*.log
+# Nextcloud / ownCloud sync leftovers and conflict copies
+.sync_*.db*
+.owncloudsync.log
+*conflicted copy*
+*.~*

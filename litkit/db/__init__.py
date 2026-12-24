@@ -1,0 +1,62 @@
+"""SQLite database engine, unified authority guards, revision Undo, and FTS5/embedding search."""
+from .connection import Database, PRAGMAS, Tx
+from .guards import (
+    AuthorityError,
+    CHECKED_TABLES,
+    ManuscriptError,
+    OWNED_TABLES,
+    UndoConflictError,
+    promote_record_to_human,
+    require_non_manuscript,
+    require_quote_writable,
+    require_write_permission,
+)
+from .revisions import entity_history, items_written, record_session_parent, undo_session
+from .schema import DDL, SCHEMA_VERSION
+from .search_store import (
+    EmbeddingStore,
+    delete_search_unit,
+    delete_search_units_for_source,
+    embed_key,
+    fts_query,
+    fts_search,
+    index_figure,
+    index_note,
+    index_source,
+    is_indexable_block,
+    text_hash,
+    upsert_search_unit,
+)
+
+__all__ = [
+    "AuthorityError",
+    "CHECKED_TABLES",
+    "DDL",
+    "Database",
+    "EmbeddingStore",
+    "ManuscriptError",
+    "OWNED_TABLES",
+    "PRAGMAS",
+    "SCHEMA_VERSION",
+    "Tx",
+    "UndoConflictError",
+    "delete_search_unit",
+    "delete_search_units_for_source",
+    "embed_key",
+    "entity_history",
+    "fts_query",
+    "fts_search",
+    "index_figure",
+    "index_note",
+    "index_source",
+    "is_indexable_block",
+    "promote_record_to_human",
+    "items_written",
+    "record_session_parent",
+    "require_non_manuscript",
+    "require_quote_writable",
+    "require_write_permission",
+    "text_hash",
+    "undo_session",
+    "upsert_search_unit",
+]

@@ -1,0 +1,306 @@
+import '@angular/compiler';
+import { describe, expect, it } from 'vitest';
+import {
+  buildRubricCriteriaFromRows,
+  countRubricUsage,
+  criterionRowStatus,
+  extractFindingJumpLocator,
+  extractFindingQuoteJumpLocator,
+  filterVerifiableCitationIds,
+  findRubricCollision,
+  isCitationVerifiable,
+  isOffScaleMark,
+  nextUniqueRubricSlug,
+  parseAnnotationLine,
+  parseBulkCriteriaText,
+  readGradingSession,
+  titleFromFilename,
+  writeGradingSession,
+} from '../features/grading/grading.component';
+import { findQuoteMatchInRows } from '../shared/source-viewer.component';
+
+describe('Grading helpers', () => {
+  it('computes per-row rubric save badges including note-only saved rows (U7-2 / U7-4)', () => {
+    expect(criterionRowStatus({ saving: true, dirty: true, savedMark: '', savedComment: '' })).toBe('saving');
+    expect(criterionRowStatus({ saving: false, dirty: true, savedMark: '1.3', savedComment: '' })).toBe('unsaved');
+    expect(criterionRowStatus({ saving: false, dirty: false, savedMark: '1.3', savedComment: '' })).toBe('saved');
+    // Note saved without a mark is still shown as Saved (U7-4)
+    expect(criterionRowStatus({ saving: false, dirty: false, savedMark: '', savedComment: 'Needs revision' })).toBe('saved');
+    // Cleared row with neither mark nor note shows no badge
+    expect(criterionRowStatus({ saving: false, dirty: false, savedMark: '', savedComment: '' })).toBe('');
+  });
+
+  it('detects off-scale saved marks and counts dossiers using a rubric (U7-3)', () => {
+    const scale = ['Strong', 'Acceptable', 'Weak'];
+    expect(isOffScaleMark('1.3', scale)).toBe(true);
+    expect(isOffScaleMark('Strong', scale)).toBe(false);
+    expect(isOffScaleMark('', scale)).toBe(false);
+    expect(isOffScaleMark('1.3', [])).toBe(false);
+
+    const dossiers = [
+      { source_id: 's1', rubric_id: 'rb-1' },
+      { source_id: 's2', rubric_id: 'rb-2' },
+      { source_id: 's3', rubric_id: 'rb-1' },
+      { source_id: 's4', rubric_id: null },
+    ];
+    expect(countRubricUsage('rb-1', dossiers)).toBe(2);
+    expect(countRubricUsage('rb-2', dossiers)).toBe(1);
+    expect(countRubricUsage('rb-9', dossiers)).toBe(0);
+  });
+
+  it('detects rubric title/slug collisions and generates unique copy slugs (U7-20)', () => {
+    const existing = [
+      { id: 'rb-1', slug: 'seminar-2026', title: 'Seminar 2026' },
+      { id: 'rb-2', slug: 'seminar-2026-2', title: 'Seminar 2026 (2)' },
+    ];
+    expect(findRubricCollision('Seminar 2026', existing)?.['id']).toBe('rb-1');
+    expect(findRubricCollision('seminar 2026', existing)?.['id']).toBe('rb-1');
+    expect(findRubricCollision('Fresh Rubric', existing)).toBeNull();
+
+    expect(nextUniqueRubricSlug('seminar-2026', existing.map((r) => r.slug))).toBe('seminar-2026-3');
+    expect(nextUniqueRubricSlug('fresh-rubric', existing.map((r) => r.slug))).toBe('fresh-rubric');
+  });
+
+  it('builds structured criterion rows without mangling labels and ensures unique keys (U7-21)', () => {
+    const structured = buildRubricCriteriaFromRows([
+      { key: '', label: 'Writing: style', description: 'Clarity and tone' },
+      { key: '', label: 'Writing: structure', description: 'Coherent sections' },
+      { key: 'methods_rigor', label: 'Methods: design and analysis', description: '' },
+      { key: '', label: '   ', description: 'ignored blank row' },
+    ]);
+    expect(structured).toEqual([
+      { key: 'writing-style', label: 'Writing: style', description: 'Clarity and tone' },
+      { key: 'writing-structure', label: 'Writing: structure', description: 'Coherent sections' },
+      { key: 'methods_rigor', label: 'Methods: design and analysis', description: '' },
+    ]);
+
+    // Duplicate labels still receive unique keys
+    const dupes = buildRubricCriteriaFromRows([
+      { label: 'Clarity' },
+      { label: 'Clarity' },
+    ]);
+    expect(dupes.map((c) => c.key)).toEqual(['clarity', 'clarity-2']);
+
+    // Bulk paste keeps lowercase `key: Label` syntax while leaving title-cased colons intact
+    const bulk = parseBulkCriteriaText(
+      'rigor: Methodological rigor | Solid design\n' +
+      'Writing: style\n' +
+      'Writing: structure\n' +
+      'Methods: design and analysis\n',
+    );
+    expect(bulk).toEqual([
+      { key: 'rigor', label: 'Methodological rigor', description: 'Solid design' },
+      { key: 'writing-style', label: 'Writing: style', description: '' },
+      { key: 'writing-structure', label: 'Writing: structure', description: '' },
+      { key: 'methods-design-and-analysis', label: 'Methods: design and analysis', description: '' },
+    ]);
+  });
+
+  it('extracts exact page, line, quote, and attachment source locators for jumps (U7-17 / U7-19)', () => {
+    const attFinding = {
+      payload: {
+        attachment_source_id: 'src-att-1',
+        line: 42,
+        quote: 'We interviewed twelve clinicians.',
+      },
+    };
+    expect(extractFindingJumpLocator(attFinding, 'src-ms-1')).toEqual({
+      sourceId: 'src-att-1',
+      page: null,
+      line: 42,
+      quote: 'We interviewed twelve clinicians.',
+    });
+
+    const msFinding = {
+      payload: {
+        page: 12,
+        claim_quote: 'Prior trials reported large latency gains.',
+      },
+    };
+    expect(extractFindingJumpLocator(msFinding, 'src-ms-1')).toEqual({
+      sourceId: 'src-ms-1',
+      page: 12,
+      line: null,
+      quote: 'Prior trials reported large latency gains.',
+    });
+
+    expect(parseAnnotationLine({ section: 'l.18-22' })).toBe(18);
+    expect(parseAnnotationLine({ line: 7 })).toBe(7);
+    expect(parseAnnotationLine({ section: 'Introduction' })).toBeNull();
+  });
+
+  it('derives clean dossier titles from uploaded filenames (U8-20)', () => {
+    expect(titleFromFilename('thesis_final_draft.pdf')).toBe('thesis final draft');
+    expect(titleFromFilename('Clara-Zyxwv.md')).toBe('Clara-Zyxwv');
+    expect(titleFromFilename('')).toBe('');
+  });
+
+  it('persists and restores last active dossier slug, tab, and viewer page in sessionStorage (U7-26)', () => {
+    const mem = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        mem.set(k, v);
+      },
+    };
+
+    expect(readGradingSession(fakeStorage)).toEqual({ lastSlug: '', tabBySlug: {}, pageBySlug: {} });
+
+    writeGradingSession(
+      {
+        lastSlug: 'anna-thesis',
+        tabBySlug: { 'anna-thesis': 'grade' },
+        pageBySlug: { 'anna-thesis': 9 },
+      },
+      fakeStorage,
+    );
+
+    expect(readGradingSession(fakeStorage)).toEqual({
+      lastSlug: 'anna-thesis',
+      tabBySlug: { 'anna-thesis': 'grade' },
+      pageBySlug: { 'anna-thesis': 9 },
+    });
+  });
+
+  it('treats only in-library citations as verifiable and filters out missing-paper selections', () => {
+    const occs = [
+      { id: 'mc-1', ref_key: 'smith-2020', matched_source_id: 'src-1' },
+      { id: 'mc-2', ref_key: 'doe-2021', matched_source_id: null },
+      { id: 'mc-3', ref_key: 'lee-2022', matched_source_id: '' },
+      { id: 'mc-4', ref_key: 'smith-2020', matched_source_id: 'src-1' },
+    ];
+    expect(isCitationVerifiable(occs[0])).toBe(true);
+    expect(isCitationVerifiable(occs[1])).toBe(false);
+    expect(isCitationVerifiable(occs[2])).toBe(false);
+    expect(isCitationVerifiable(null)).toBe(false);
+
+    expect(filterVerifiableCitationIds(['mc-2', 'mc-3'], occs)).toEqual([]);
+    expect(filterVerifiableCitationIds(['mc-1', 'mc-2', 'mc-4', 'mc-1'], occs)).toEqual(['mc-1', 'mc-4']);
+  });
+
+  it('routes clickable finding passages to the right document and quote locator', () => {
+    const qualityFinding = {
+      payload: {
+        page: 7,
+        quote: 'Therefore the intervention proves causality across all populations.',
+      },
+    };
+    expect(
+      extractFindingQuoteJumpLocator(
+        qualityFinding,
+        { key: 'quote', label: 'Passage', text: 'Therefore the intervention proves causality across all populations.' },
+        'src-ms-1',
+      ),
+    ).toEqual({
+      sourceId: 'src-ms-1',
+      page: 7,
+      line: null,
+      quote: 'Therefore the intervention proves causality across all populations.',
+    });
+
+    // Own-results quote clears claim page hint so the viewer locates it on the results page
+    const resultsFinding = {
+      payload: {
+        page: 2,
+        claim_quote: 'Accuracy rose by 40%.',
+        result_quote: 'Table 3 shows a 12% accuracy gain.',
+      },
+    };
+    expect(
+      extractFindingQuoteJumpLocator(
+        resultsFinding,
+        { key: 'result_quote', label: 'Own results', text: 'Table 3 shows a 12% accuracy gain.' },
+        'src-ms-1',
+      ),
+    ).toEqual({
+      sourceId: 'src-ms-1',
+      page: null,
+      line: null,
+      quote: 'Table 3 shows a 12% accuracy gain.',
+    });
+
+    // Attached material quote jumps to attachment source without misleading manuscript page numbers
+    const matFinding = {
+      payload: {
+        page: 5,
+        attachment_source_id: 'src-att-9',
+        quote: 'Participant 4 declined follow-up.',
+        material_quote: 'P4: I cannot join next week.',
+      },
+    };
+    expect(
+      extractFindingQuoteJumpLocator(
+        matFinding,
+        { key: 'material_quote', label: 'Attached material', text: 'P4: I cannot join next week.' },
+        'src-ms-1',
+      ),
+    ).toEqual({
+      sourceId: 'src-att-9',
+      page: null,
+      line: null,
+      quote: 'P4: I cannot join next week.',
+    });
+
+    // On a `materials` finding with both quotes, the manuscript `quote` still routes to the manuscript
+    expect(
+      extractFindingQuoteJumpLocator(
+        matFinding,
+        { key: 'quote', label: 'Passage', text: 'Participant 4 declined follow-up.' },
+        'src-ms-1',
+      ),
+    ).toEqual({
+      sourceId: 'src-ms-1',
+      page: 5,
+      line: null,
+      quote: 'Participant 4 declined follow-up.',
+    });
+
+    // Primary finding locator also routes dual-quote materials findings to the manuscript (matching page 5)
+    expect(extractFindingJumpLocator(matFinding, 'src-ms-1')).toEqual({
+      sourceId: 'src-ms-1',
+      page: 5,
+      line: null,
+      quote: 'Participant 4 declined follow-up.',
+    });
+
+    // Cited quotes belong to library sources, never the manuscript/attachment
+    expect(
+      extractFindingQuoteJumpLocator(
+        matFinding,
+        { key: 'cited_quote', label: 'Cited paper', text: 'Some cited claim.', citedSource: 'src-lib-1' },
+        'src-ms-1',
+      ),
+    ).toBeNull();
+  });
+
+  it('locates single-line, multi-line, cross-page, and Unicode quotes in viewer rows', () => {
+    const rows = [
+      { lineNo: 1, text: 'Introduction to spaced repetition memory studies.', pageNo: 1 },
+      { lineNo: 2, text: 'Our cohort showed significant reten-', pageNo: 2 },
+      { lineNo: 3, text: 'tion gains over six weeks of practice.', pageNo: 2 },
+      { lineNo: 4, text: 'Limitations include small sample size and attrition.', pageNo: 4 },
+      { lineNo: 5, text: 'Die Prüfung ergab größere Überlegenheit bei Schlafmangel.', pageNo: 5 },
+    ];
+
+    // Resolves hyphenated line-wrapped quote and discovers pageNo 2 when no page hint is given
+    expect(findQuoteMatchInRows(rows, 'significant retention gains over six weeks', null)).toEqual({
+      lineNo: 2,
+      pageNo: 2,
+    });
+
+    // Falls back to full document when pageHint doesn't contain the quote
+    expect(findQuoteMatchInRows(rows, 'small sample size and attrition', 1)).toEqual({
+      lineNo: 4,
+      pageNo: 4,
+    });
+
+    // Handles accented Unicode text (German umlauts / eszett)
+    expect(findQuoteMatchInRows(rows, 'Prüfung ergab größere Überlegenheit', null)).toEqual({
+      lineNo: 5,
+      pageNo: 5,
+    });
+
+    // Returns null when quote is absent
+    expect(findQuoteMatchInRows(rows, 'completely unrelated sentence here', null)).toBeNull();
+  });
+});

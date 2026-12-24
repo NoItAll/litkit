@@ -1,0 +1,118 @@
+/**
+ * Shared pure UI utility helpers.
+ */
+
+export function extractError(err: unknown, fallback = 'Request failed'): string {
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  if (err && typeof err === 'object') {
+    const obj = err as Record<string, unknown>;
+    if (obj['error']) return String(obj['error']);
+    if (Array.isArray(obj['detail']) && obj['detail'].length > 0) {
+      const first = obj['detail'][0] as Record<string, unknown> | undefined;
+      if (first?.['msg']) return String(first['msg']);
+    } else if (typeof obj['detail'] === 'string' && obj['detail']) {
+      return obj['detail'];
+    }
+    if (err instanceof Error && err.message) return err.message;
+  }
+  return fallback;
+}
+
+export function slugify(input: string, maxLen = 64): string {
+  return (input || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, Math.max(0, maxLen))
+    .replace(/-+$/, '');
+}
+
+export function expandCollectionDescendants(
+  collections: Record<string, unknown>[],
+): Map<string, Set<string>> {
+  const byId = new Map<string, Record<string, unknown>>();
+  const children = new Map<string, string[]>();
+
+  for (const c of collections) {
+    const id = String(c['id'] ?? '');
+    if (!id) continue;
+    byId.set(id, c);
+    const pid = c['parent_id'] ? String(c['parent_id']) : '';
+    if (pid) {
+      let list = children.get(pid);
+      if (!list) {
+        list = [];
+        children.set(pid, list);
+      }
+      list.push(id);
+    }
+  }
+
+  const out = new Map<string, Set<string>>();
+  for (const c of collections) {
+    const id = String(c['id'] ?? '');
+    const name = String(c['name'] ?? '');
+    if (!name) continue;
+    let names = out.get(name);
+    if (!names) {
+      names = new Set<string>();
+      out.set(name, names);
+    }
+    names.add(name);
+    if (!id) continue;
+    const visited = new Set<string>();
+    const stack = [id];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const row = byId.get(cur);
+      const rName = row ? String(row['name'] ?? '') : '';
+      if (rName) names.add(rName);
+      for (const ch of children.get(cur) ?? []) {
+        if (!visited.has(ch)) stack.push(ch);
+      }
+    }
+  }
+  return out;
+}
+
+/** What a claim is called on screen. The stored kind `model` is an explanation or a process. */
+/** Record ids a text cites, each once, in order of appearance. */
+export function citedItems(text: string): string[] {
+  return [...new Set(text.match(/\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/g) ?? [])];
+}
+
+export function kindLabel(item: Record<string, unknown>): string {
+  const kind = String(item['kind'] ?? '');
+  if (kind === 'model') return { explanation: 'explanation', process: 'process' }[String(item['model_type'])] ?? 'explanation or process';
+  return { cited: 'cited claim', synthesized: 'synthesis' }[kind] ?? kind;
+}
+
+export const READER_SPLIT_MIN_PCT = 25;
+export const READER_SPLIT_MAX_PCT = 85;
+
+export function clampSplitPct(pct: number, fallback = 60): number {
+  if (!Number.isFinite(pct)) return fallback;
+  return Math.round(Math.max(READER_SPLIT_MIN_PCT, Math.min(READER_SPLIT_MAX_PCT, pct)) * 10) / 10;
+}
+
+export function readSplitPct(storageKey: string, fallback: number): number {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const raw = localStorage.getItem(storageKey);
+    if (raw === null || raw === '') return fallback;
+    return clampSplitPct(Number(raw), fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeSplitPct(storageKey: string, pct: number): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(storageKey, String(clampSplitPct(pct)));
+  } catch {
+    // Ignore storage quota / privacy-mode errors
+  }
+}

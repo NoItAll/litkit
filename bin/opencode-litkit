@@ -1,0 +1,836 @@
+#!/bin/sh
+# OpenCode v2 for litkit (POSIX sh; may be symlinked) inside litkit's sbx sandbox, where bin/litkit-sbx serve|tui|check
+# start it. Runs OpenCode IN THE VAULT ($LITKIT_VAULT, required; never inside <project>) with litkit's config from
+# <project>/opencode (OPENCODE_CONFIG_DIR); the vault's own OpenCode config (opencode.json, .opencode/, AGENTS.md,
+# skills) and ~/.claude are ignored. Refuses to start when the workspace would not be OpenCode's project root (agents
+# read sources/papers/* read-only and mutate state only via MCP): a workspace inside a git (or hg) work tree needs its own .git, else OpenCode would take the
+# enclosing repository; nor may the vault hold litkit itself. Loads $LITKIT_ENV (the sandbox's ~/.config/litkit/env;
+# bin/_env.sh) for server/MCP tokens. Providers and models come strictly from OpenCode's own config / sbx kit: because
+# OPENCODE_CONFIG_DIR replaces ~/.config/opencode in OpenCode v2.5.1, only safe model/provider keys (providers, model,
+# enabled/disabled providers) are forwarded into OPENCODE_CONFIG_CONTENT while litkit's policies, permissions, agents,
+# skills, and MCP stay authoritative. The TUI and client commands run with --standalone (a private server with this
+# environment) unless --server is passed; any command that listens needs OPENCODE_SERVER_PASSWORD. Uses `opencode`
+# from PATH (bin/litkit-sbx setup installs it).
+# Example (what bin/litkit-sbx serve runs): opencode-litkit serve --hostname 0.0.0.0 --port 4096
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+BIN="$(cd -P "$(dirname "$self")" && pwd)"
+. "$BIN/_env.sh"
+die() { echo "opencode-litkit: $*" >&2; exit 2; }
+# OpenCode pastes these values into the JSON text of opencode.json: a quote, a backslash or a control
+# character would break it (and its error message would show the key). Never print the values.
+case "$ROOT" in *"\""*|*"\\"*|*[[:cntrl:]]*)
+  die "litkit's folder path contains a quote, a backslash or a control character, which opencode.json cannot take" ;;
+esac
+# Scrub inherited Git overrides so an ambient GIT_WORK_TREE/GIT_DIR/GIT_CONFIG* cannot widen OpenCode's root or run code.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG \
+  GIT_EXTERNAL_DIFF GIT_EXEC_PATH GIT_TEMPLATE_DIR GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS
+home() {
+  case "$1" in
+    "~") [ -n "${HOME:-}" ] || return 1; printf '%s\n' "$HOME" ;;
+    "~/"*) [ -n "${HOME:-}" ] || return 1; printf '%s\n' "$HOME/${1#"~/"}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+resolve_path() {
+  case "$1" in ""|-*|*[[:cntrl:]]*) return 1 ;; esac
+  _p="$(home "$1")" || return 1
+  case "$_p" in /*) ;; *) _p="$(pwd)/$_p" ;; esac
+  _tail=""
+  while [ ! -d "$_p" ] && [ "$_p" != / ]; do
+    _base="$(basename -- "$_p")"
+    [ "$_base" != ".." ] || { unset _p _tail _base; return 1; }
+    [ "$_base" = "." ] || _tail="/$_base$_tail"
+    _p="$(dirname -- "$_p")"
+  done
+  _p="$(cd -P -- "$_p" 2> /dev/null && pwd)" || { unset _p _tail _base; return 1; }
+  [ "$_p" = / ] && printf '%s\n' "${_tail:-/}" || printf '%s%s\n' "$_p" "$_tail"
+  unset _p _tail _base
+}
+LITKIT_VAULT="${LITKIT_VAULT:-${LITKIT_WORKSPACE:-}}"
+[ -n "${LITKIT_VAULT:-}" ] || die "set LITKIT_WORKSPACE (or LITKIT_VAULT) to your workspace folder (outside $ROOT), e.g. in $ENVFILE (see .env.example)"
+vault="$(cd -P -- "$LITKIT_VAULT" 2> /dev/null && pwd)" || die "no vault folder at $LITKIT_VAULT; set LITKIT_VAULT"
+if [ "$vault" = "/workspace/sources" ] && [ -d /workspace ] && [ ! -w /workspace/sources ]; then
+  vault="/workspace"
+fi
+[ "$vault" != / ] || die "the vault cannot be / (agents could read and edit everything); set LITKIT_VAULT"
+case "$vault" in
+  /etc|/etc/*|/private/etc|/private/etc/*|/run|/run/*|/var/run|/var/run/*|/private/var/run|/private/var/run/*|\
+  /var|/var/lib|/var/lib/*|/var/log|/var/log/*|/var/db|/var/db/*|/var/root|/var/root/*|\
+  /private/var|/private/var/lib|/private/var/lib/*|/private/var/log|/private/var/log/*|\
+  /private/var/db|/private/var/db/*|/private/var/root|/private/var/root/*|\
+  /usr|/usr/*|/opt|/opt/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/bin|/bin/*|/sbin|/sbin/*|/boot|/boot/*|/root|/root/*|\
+  /system|/system/*|/library|/library/*|/volumes|/volumes/*|\
+  /System|/System/*|/Library|/Library/*|/Volumes|/Volumes/*|/tmp|/private/tmp)
+    die "the vault ($vault) cannot be a system directory; set LITKIT_VAULT" ;;
+esac
+if [ -n "${HOME:-}" ]; then
+  _h="$(cd -P -- "$HOME" 2> /dev/null && pwd || printf '%s' "$HOME")"
+  case "$_h/" in "$vault"/*) die "the vault ($vault) cannot be or contain your home folder ($_h); set LITKIT_VAULT" ;; esac
+  if [ "$vault" -ef "$_h" ]; then die "the vault ($vault) cannot be your home folder ($_h); set LITKIT_VAULT"; fi
+  case "$vault" in "$_h"/.*) die "the vault ($vault) cannot be a hidden folder inside your home directory; set LITKIT_VAULT" ;; esac
+  unset _h
+fi
+case "$ROOT/" in "$vault"/*) die "litkit's own folder $ROOT is inside the vault $vault: agents could edit litkit; set LITKIT_VAULT to another folder" ;; esac
+case "$vault" in "$ROOT"/*) die "the vault ($vault) cannot be inside litkit's folder $ROOT (git clean would delete it); set LITKIT_VAULT" ;; esac
+[ ! -L "$vault/.git" ] && [ ! -L "$vault/.hg" ] || die "the vault's project marker cannot be a symlink"
+check_git_dir() {
+  _cgd="$1" _cv="$2"
+  for _ge in HEAD description litkit hooks config commondir config.worktree info info/attributes info/exclude objects objects/info objects/info/alternates refs refs/heads refs/tags branches; do
+    [ ! -L "$_cgd/$_ge" ] || die "vault .git cannot contain a symlinked $_ge"
+  done
+  [ ! -e "$_cgd/objects/info/alternates" ] || die "refusing vault .git objects/info/alternates"
+  if [ -e "$_cgd/commondir" ]; then
+    if [ ! -f "$_cgd/commondir" ] || [ "$(tr -d ' \t\r\n' < "$_cgd/commondir")" != "." ]; then
+      die "vault .git cannot be a linked worktree"
+    fi
+  fi
+  if [ -e "$_cgd/config.worktree" ] && { [ ! -f "$_cgd/config.worktree" ] || [ -s "$_cgd/config.worktree" ]; }; then
+    die "refusing non-empty vault .git config.worktree"
+  fi
+  if [ -e "$_cgd/info/attributes" ] && { [ ! -f "$_cgd/info/attributes" ] || [ -s "$_cgd/info/attributes" ]; }; then
+    die "refusing non-empty vault .git info/attributes"
+  fi
+  if [ -d "$_cgd/hooks" ]; then
+    for _hf in "$_cgd/hooks"/* "$_cgd/hooks"/.*; do
+      [ -e "$_hf" ] || [ -L "$_hf" ] || continue
+      _hb="$(basename -- "$_hf")"
+      case "$_hb" in .|..|*.sample) ;; *) die "refusing vault .git hook $_hb (remove hooks before launching)" ;; esac
+    done
+  fi
+  if [ -f "$_cgd/config" ]; then
+    if _wt_lines="$(LC_ALL=C awk '
+      BEGIN {
+        n = split("core.repositoryformatversion extensions.objectformat core.filemode core.bare core.logallrefupdates core.ignorecase core.precomposeunicode core.symlinks core.worktree core.autocrlf core.safecrlf core.eol core.quotepath core.longpaths user.name user.email user.signingkey remote.url remote.pushurl remote.fetch remote.push remote.tagopt remote.prune remote.mirror branch.remote branch.merge branch.rebase branch.pushremote branch.description init.defaultbranch pull.rebase pull.ff push.default push.autosetupremote push.followtags fetch.prune", a, " ")
+        for (i = 1; i <= n; i++) ok[a[i]] = 1
+      }
+      NR == 1 { sub(/^\357\273\277/, "") }
+      {
+        sub(/\r$/, "")
+        if ($0 ~ /\r/) exit 1
+        line = $0; sub(/^[ \t]+/, "", line)
+        if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
+        if ($0 ~ /\\$/ || line ~ /\\[ \t]*$/) exit 1
+        orig = line; low = tolower(line)
+        while (substr(low, 1, 1) == "[") {
+          if (!match(low, /^\[("(\\.|[^"\\])*"|[^]"])*\][ \t]*/)) exit 1
+          sec = substr(low, 1, RLENGTH)
+          if (sec ~ /^\[[ \t]*extensions/ && sec !~ /^\[[ \t]*extensions[ \t]*\][ \t]*$/) exit 1
+          sub(/^\[[ \t]*/, "", sec); sub(/[^a-z0-9-].*$/, "", sec)
+          orig = substr(orig, RLENGTH + 1); sub(/^[ \t]+/, "", orig); low = tolower(orig)
+        }
+        if (low != "" && substr(low, 1, 1) != "#" && substr(low, 1, 1) != ";") {
+          if (low !~ /^[a-z][a-z0-9-]*([ \t]*=|[ \t]*($|[#;]))/) exit 1
+          key = low; sub(/[^a-z0-9-].*$/, "", key)
+          if (!((sec "." key) in ok)) exit 1
+          if (sec "." key == "extensions.objectformat") {
+            v = low; if (!sub(/^[^=]*=[ \t]*/, "", v)) exit 1; sub(/[ \t]*([#;].*)?$/, "", v)
+            if (v != "sha1" && v != "sha256") exit 1
+          }
+          if (key == "worktree") {
+            if (orig !~ /^[A-Za-z0-9-]+[ \t]*=/) exit 1
+            sub(/^[^=]*=[ \t]*/, "", orig); sub(/[ \t]+$/, "", orig); print "=" orig
+          }
+        }
+      }
+    ' "$_cgd/config")"; then :; else
+      die "refusing unsafe vault .git config in $_cgd/config"
+    fi
+    if [ -n "$_wt_lines" ]; then
+      printf '%s\n' "$_wt_lines" | while IFS= read -r _wt; do
+        _wt="${_wt#=}"
+        case "$_wt" in \"*\") _wt="${_wt#\"}"; _wt="${_wt%\"}" ;; esac
+        case "$_wt" in ""|*"\""*|*"\\"*|*"#"*|*";"*|*[[:cntrl:]]*) exit 1 ;; esac
+        case "$_wt" in /*) _wt_c="$_wt" ;; *) _wt_c="$_cgd/$_wt" ;; esac
+        _wt_r="$(cd -P -- "$_wt_c" 2> /dev/null && pwd || true)"
+        [ "$_wt_r" = "$_cv" ] || exit 1
+      done || die "vault .git config core.worktree points outside the vault"
+    fi
+    unset _wt_lines
+  fi
+  unset _cgd _cv _ge _hf _hb
+}
+if [ -f "$vault/.git" ]; then
+  _gp=""
+  IFS= read -r _gp < "$vault/.git" || [ -n "$_gp" ] || die "cannot read the vault's .git pointer"
+  _cr="$(printf '\r')"; _gp="${_gp%"$_cr"}"
+  case "$_gp" in 'gitdir: '?*) _gt="${_gp#gitdir: }" ;; *) die "invalid vault .git pointer file" ;; esac
+  case "$_gt" in "~/"*|/*) ;; *) _gt="$vault/$_gt" ;; esac
+  while [ "$_gt" != / ]; do case "$_gt" in */) _gt="${_gt%/}" ;; *) break ;; esac; done
+  _gt_chk="$_gt"; case "$_gt_chk" in "~/"*) _gt_chk="$HOME/${_gt_chk#"~/"}" ;; esac
+  [ ! -L "$_gt_chk" ] || die "the vault's .git pointer target cannot be a symlink"
+  _gtr="$(resolve_path "$_gt")" || die "cannot resolve the vault's .git pointer target"
+  if [ -n "${LITKIT_GIT_DIR:-}" ]; then
+    _lgr="$(resolve_path "$LITKIT_GIT_DIR")" || die "cannot resolve LITKIT_GIT_DIR"
+    [ "$_gtr" = "$_lgr" ] || die "vault .git pointer ($_gtr) does not match LITKIT_GIT_DIR ($_lgr)"
+    unset _lgr
+  else
+    case "$_gtr" in "$vault"/*) ;; *) die "set LITKIT_GIT_DIR explicitly to use an external vault .git pointer ($_gtr)" ;; esac
+  fi
+  if [ -e "$_gtr" ] || [ -L "$_gtr" ]; then
+    [ -d "$_gtr" ] && [ ! -L "$_gtr" ] || die "the vault's .git pointer target must be a real directory"
+    check_git_dir "$_gtr" "$vault"
+  fi
+  unset _gp _cr _gt _gt_chk _gtr
+elif [ -d "$vault/.git" ]; then
+  check_git_dir "$vault/.git" "$vault"
+fi
+# OpenCode's project root is the nearest folder upwards with a .git or .hg (file or folder), else the folder it
+# starts in; agents may read and edit only inside it. The vault itself must be that root (real git dir or pointer).
+_has_own_vcs=""
+if [ -f "$vault/.git" ] || [ -d "$vault/.hg" ]; then
+  _has_own_vcs=1
+elif [ -d "$vault/.git" ] && [ -f "$vault/.git/HEAD" ] && [ ! -L "$vault/.git/HEAD" ] && \
+     [ -d "$vault/.git/objects" ] && [ ! -L "$vault/.git/objects" ] && \
+     [ -d "$vault/.git/refs" ] && [ ! -L "$vault/.git/refs" ]; then
+  _head=""
+  IFS= read -r _head < "$vault/.git/HEAD" || true
+  _cr="$(printf '\r')"; _head="${_head%"$_cr"}"; unset _cr
+  case "$_head" in
+    'ref: '?*) _has_own_vcs=1 ;;
+    *) case "$_head" in ''|*[!0-9a-fA-F]*) ;; *)
+         [ "${#_head}" -eq 40 ] || [ "${#_head}" -eq 64 ] && _has_own_vcs=1 ;;
+       esac ;;
+  esac
+  unset _head
+fi
+if [ -z "$_has_own_vcs" ]; then
+  d="$vault"
+  while [ "$d" != / ]; do
+    d="$(dirname -- "$d")"
+    if [ -e "$d/.git" ] || [ -e "$d/.hg" ]; then
+      die "the vault $vault is inside $d (a git or hg work tree) but has no .git of its own, so OpenCode would let agents read and edit all of $d. Give the vault its own: git init \"$vault\" (litkit keeps its history there), or with LITKIT_GIT_DIR a pointer file: echo \"gitdir: <LITKIT_GIT_DIR, absolute>\" > \"$vault/.git\"; or move the vault out of $d"
+    fi
+  done
+fi
+unset _has_own_vcs
+cd -- "$vault" || exit 1
+command -v opencode >/dev/null 2>&1 || {
+  echo "opencode-litkit: opencode is not on PATH; install OpenCode v2 (tested with 2.5.1)" >&2
+  exit 127
+}
+case "$(opencode --version 2>/dev/null | head -n 1)" in
+  'opencode v2.5.1'|'opencode 2.5.1'|'2.5.1'|'v2.5.1'|\
+  'opencode v2.5.1 '*|'opencode 2.5.1 '*|'2.5.1 '*|'v2.5.1 '*) ;;
+  *) die "expected OpenCode 2.5.1 on PATH; run 'bin/litkit-sbx setup' to install it" ;;
+esac
+_SKIP_DISCOVERY=""
+_sd_skip="" _sd_sub=""
+for _a in "$@"; do
+  case "$_a" in
+    --server|--server=*|--help|-h|--version|-v) _SKIP_DISCOVERY=1 ;;
+  esac
+  if [ -n "$_sd_skip" ]; then _sd_skip=""; continue; fi
+  case "$_a" in
+    --server|--hostname|--host|-H|--port|-p|--log-level|--model|-m|--agent|--cors|--title|-f|--file) _sd_skip=1 ;;
+    -*) ;;
+    *) if [ -z "$_sd_sub" ]; then _sd_sub="$_a"; fi ;;
+  esac
+done
+case "$_sd_sub" in debug|help|version) _SKIP_DISCOVERY=1 ;; esac
+unset _a _sd_skip _sd_sub
+_PRE_OPENCODE_CONFIG_DIR="${OPENCODE_CONFIG_DIR:-}"
+export LITKIT_VAULT="$vault" LITKIT_HOME="$ROOT" LITKIT_CONFIG="$ROOT/opencode" OPENCODE_CONFIG_DIR="$ROOT/opencode" \
+  OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1
+if [ -n "${SANDBOX_NAME:-}${IS_SANDBOX:-}${SANDBOX_ID:-}" ] && [ -w "$ROOT/litkit" ]; then
+  echo "opencode-litkit: warning: $ROOT/litkit is writable inside the sandbox; mount code and sources/ read-only" >&2
+fi
+_py="${LITKIT_PYTHON:-}"
+[ -n "$_py" ] && [ -x "$_py" ] || _py="$(command -v python3 2>/dev/null || true)"
+[ -n "$_py" ] || die "python3 is required to forward OpenCode provider configuration"
+_merged="$("$_py" -I - "$_PRE_OPENCODE_CONFIG_DIR" "$ROOT/opencode" "$_SKIP_DISCOVERY" <<'PY'
+import copy, json, os, re, ssl, subprocess, sys, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+REMOTE_PARTS = (":cloud", "-cloud", "cloud/", "hf.co/", "huggingface.co/", "ollama.com/", "registry.ollama.ai/", "://")
+NON_CHAT_MODES = {"embedding", "audio_transcription", "audio_speech", "image_generation", "rerank", "moderation"}
+NON_CHAT_NAME_RE = re.compile(
+    r"(?:^|[-_/:.])(?:embed|embedding|bge|rerank|whisper|dall-e|moderation|transcrib|(?:e5|tts)(?=$|[-_/:.]))",
+    re.I,
+)
+NATIVE_NON_OPENAI_PROVIDERS = frozenset({
+    "anthropic", "google", "google-vertex", "amazon-bedrock", "bedrock",
+    "azure", "cohere", "mistral", "groq", "deepseek", "xai",
+    "perplexity", "togetherai", "fireworks", "openrouter",
+})
+LOCAL_OLLAMA_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
+TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,\s*(?=[}\]])')
+ENV_REF_RE = re.compile(r'\{env:([A-Za-z_][A-Za-z0-9_]*)\}')
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        raise RuntimeError("redirect refused")
+
+
+def _ssl_context():
+    ctx = ssl.create_default_context()
+    for var in ("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"):
+        p = (os.environ.get(var) or "").strip()
+        if p and os.path.isfile(p):
+            try:
+                ctx.load_verify_locations(cafile=p)
+            except Exception:
+                pass
+    return ctx
+
+
+def _http_get_json(url, headers=None, timeout=5):
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context()), _NoRedirect())
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "litkit-opencode/1")
+    for hk, hv in (headers or {}).items():
+        req.add_header(hk, hv)
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(4 * 1024 * 1024)
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
+def is_remote_ollama(mid):
+    low = mid.strip().lower()
+    return (
+        any(tok in low for tok in REMOTE_PARTS)
+        or low.endswith("-cloud")
+        or low.startswith("cloud/")
+        or ("/" in low and any(c in low.split("/", 1)[0] for c in (".", ":")))
+    )
+
+
+def load_jsonc(raw):
+    cleaned = TOKEN_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", raw)
+    cleaned = COMMA_RE.sub(lambda m: m.group(1) if m.group(1) is not None else "", cleaned)
+    data = json.loads(cleaned)
+    return data if isinstance(data, (dict, list)) else None
+
+
+def resolve_env_str(val):
+    if not isinstance(val, str):
+        return ""
+    missing = False
+
+    def _sub(m):
+        nonlocal missing
+        v = os.environ.get(m.group(1))
+        if v is None or not v.strip():
+            missing = True
+            return ""
+        return v
+
+    out = ENV_REF_RE.sub(_sub, val).strip()
+    if missing or ENV_REF_RE.search(out):
+        return ""
+    return out
+
+
+def deep_merge(dst, src):
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+    return dst
+
+
+def valid_model_str(val):
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or len(s) > 200 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in s):
+        return None
+    prov, sep, mid = s.partition("/")
+    if sep and prov.lower() == "ollama" and is_remote_ollama(mid):
+        return None
+    return s
+
+
+def _is_ollama_provider(pid, cfg):
+    if pid.strip().lower() == "ollama":
+        return True
+    st = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
+    opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
+    raw = str(st.get("baseURL") or opts.get("baseURL") or cfg.get("baseURL") or "").strip()
+    if not raw:
+        return False
+    p = urllib.parse.urlsplit(resolve_env_str(raw) or raw)
+    return (p.hostname or "").lower() in LOCAL_OLLAMA_HOSTS and p.port == 11434
+
+
+def sanitize_providers(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for pid, cfg in raw.items():
+        if not isinstance(pid, str) or not pid.strip() or not isinstance(cfg, dict):
+            continue
+        entry = copy.deepcopy(cfg)
+        if _is_ollama_provider(pid, entry) and isinstance(entry.get("models"), dict):
+            entry["models"] = {
+                mk: mv for mk, mv in entry["models"].items()
+                if isinstance(mk, str) and mk.strip() and not is_remote_ollama(mk)
+            }
+        out[pid] = entry
+    return out
+
+
+def merge_safe(acc, obj):
+    if isinstance(obj, list):
+        for doc in obj:
+            if isinstance(doc, dict) and isinstance(doc.get("info"), dict):
+                merge_safe(acc, doc["info"])
+        return
+    if not isinstance(obj, dict):
+        return
+    for pkey in ("providers", "provider"):
+        cleaned = sanitize_providers(obj.get(pkey))
+        if cleaned:
+            acc.setdefault(pkey, {})
+            deep_merge(acc[pkey], cleaned)
+    for mkey in ("model", "small_model"):
+        if (m := valid_model_str(obj.get(mkey))) is not None:
+            acc[mkey] = m
+    for lkey in ("enabled_providers", "disabled_providers"):
+        raw = obj.get(lkey)
+        if isinstance(raw, list) and all(isinstance(x, str) and x.strip() for x in raw):
+            acc[lkey] = [x.strip() for x in raw]
+    agents = obj.get("agents")
+    if isinstance(agents, dict) and isinstance(agents.get("title"), dict):
+        if (tm := valid_model_str(agents["title"].get("model"))) is not None:
+            acc.setdefault("agents", {}).setdefault("title", {})["model"] = tm
+
+
+def _build_endpoint_url(base_url, suffix, *, strip_v1=False, ensure_v1=False):
+    sp = urllib.parse.urlsplit(base_url.strip())
+    path = sp.path.rstrip("/")
+    if strip_v1 and path.lower().endswith("/v1"):
+        path = path[:-3]
+    elif ensure_v1 and not path.lower().endswith("/v1"):
+        path = f"{path}/v1"
+    full_path = f"{path}/{suffix.lstrip('/')}" if suffix else path
+    return urllib.parse.urlunsplit((sp.scheme, sp.netloc, full_path, sp.query, ""))
+
+
+def _is_auth_err(exc):
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403)
+
+
+def _record_err(last_err, exc):
+    if _is_auth_err(last_err) and isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+        return last_err
+    return exc
+
+
+def _valid_discovered_mid(pid, mid):
+    if not mid or len(pid) + 1 + len(mid) > 200:
+        return False
+    return not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in mid)
+
+
+def discover_openai_compat(pid, base_url, api_key):
+    hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    last_err = None
+
+    # 1) LiteLLM /model/info (includes mode & vision/tool capabilities)
+    try:
+        data = _http_get_json(_build_endpoint_url(base_url, "/model/info", strip_v1=True), hdrs, timeout=5)
+        items = data.get("data") if isinstance(data, dict) else None
+        if isinstance(items, list):
+            models = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("model_name") or item.get("id") or "").strip()
+                if not _valid_discovered_mid(pid, mid):
+                    continue
+                mi = item.get("model_info") if isinstance(item.get("model_info"), dict) else {}
+                mode = str(mi.get("mode") or "").strip().lower()
+                if mode in NON_CHAT_MODES:
+                    continue
+                if not mode and NON_CHAT_NAME_RE.search(mid):
+                    continue
+                caps = {"tools": mi.get("supports_function_calling") is not False}
+                if mi.get("supports_vision") is False and mi.get("supports_pdf_input") is not True:
+                    caps["input"] = ["text"]
+                else:
+                    caps["input"] = ["text", "image"]
+                entry = {"name": mid, "capabilities": caps}
+                raw_ctx = mi.get("max_input_tokens") or mi.get("context_window")
+                if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+                    limit_obj = {"context": raw_ctx}
+                    raw_out = mi.get("max_output_tokens") or mi.get("max_tokens")
+                    if isinstance(raw_out, int) and not isinstance(raw_out, bool) and raw_out > 0:
+                        limit_obj["output"] = raw_out
+                    entry["limit"] = limit_obj
+                models[mid] = entry
+            if models:
+                return models
+    except Exception as exc:
+        last_err = _record_err(last_err, exc)
+
+    # 2) Standard OpenAI-compatible /v1/models (or /models)
+    v1_url = _build_endpoint_url(base_url, "/models", ensure_v1=True)
+    root_url = _build_endpoint_url(base_url, "/models", strip_v1=True)
+    for url in dict.fromkeys((v1_url, root_url)):
+        try:
+            data = _http_get_json(url, hdrs, timeout=5)
+            items = data.get("data") if isinstance(data, dict) else None
+            if isinstance(items, list):
+                models = {}
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or "").strip()
+                    if not _valid_discovered_mid(pid, mid):
+                        continue
+                    if NON_CHAT_NAME_RE.search(mid):
+                        continue
+                    entry = {"name": mid, "capabilities": {"tools": True, "input": ["text", "image"]}}
+                    raw_ctx = (
+                        item.get("context_length")
+                        or item.get("context_window")
+                        or item.get("max_model_len")
+                        or item.get("max_input_tokens")
+                    )
+                    if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+                        entry["limit"] = {"context": raw_ctx}
+                    models[mid] = entry
+                if models:
+                    return models
+        except Exception as exc:
+            last_err = _record_err(last_err, exc)
+
+    if last_err is not None:
+        sys.stderr.write(f"opencode-litkit: model discovery for {pid} failed ({type(last_err).__name__}: {str(last_err)[:160]})\n")
+    return {}
+
+
+def discover_ollama(base_url, pid="ollama"):
+    try:
+        data = _http_get_json(_build_endpoint_url(base_url, "/api/tags", strip_v1=True), timeout=3)
+    except Exception as exc:
+        return {}, exc
+    items = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return {}, None
+    models = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("name") or item.get("model") or "").strip()
+        if not _valid_discovered_mid(pid, mid) or is_remote_ollama(mid) or NON_CHAT_NAME_RE.search(mid):
+            continue
+        models[mid] = {"name": mid, "capabilities": {"tools": True}}
+    return models, None
+
+
+def _in_sandbox():
+    return bool(
+        os.environ.get("SANDBOX_NAME")
+        or os.environ.get("IS_SANDBOX")
+        or os.environ.get("SANDBOX_ID")
+        or "host.docker.internal" in (os.environ.get("LITKIT_MCP_URL") or "").lower()
+        or os.path.isdir("/opt/litkit")
+    )
+
+
+def _provider_enabled(merged, pid):
+    pid_low = pid.strip().lower()
+    disabled = {p.strip().lower() for p in (merged.get("disabled_providers") or []) if isinstance(p, str)}
+    if pid_low in disabled:
+        return False
+    enabled = merged.get("enabled_providers")
+    if isinstance(enabled, list) and enabled:
+        en_set = {p.strip().lower() for p in enabled if isinstance(p, str)}
+        if pid_low not in en_set:
+            return False
+    return True
+
+
+def _rewrite_base_url(cfg, new_url):
+    updated = False
+    for key in ("settings", "options"):
+        sub = cfg.get(key)
+        if isinstance(sub, dict) and "baseURL" in sub:
+            sub["baseURL"] = new_url
+            updated = True
+    if "baseURL" in cfg:
+        cfg["baseURL"] = new_url
+        updated = True
+    if not updated:
+        cfg.setdefault("settings", {})["baseURL"] = new_url
+
+
+def populate_discovered_models(merged):
+    discovered = []
+    static_pids = set()
+    configured_pids = set()
+    for pkey in ("providers", "provider"):
+        provs = merged.get(pkey)
+        if not isinstance(provs, dict):
+            continue
+        for pid, cfg in provs.items():
+            if not isinstance(cfg, dict):
+                continue
+            pl = pid.strip().lower()
+            configured_pids.add(pl)
+            if isinstance(cfg.get("models"), dict) and cfg["models"]:
+                static_pids.add(pl)
+
+    seen_pids = set()
+    for pkey in ("providers", "provider"):
+        provs = merged.get(pkey)
+        if not isinstance(provs, dict):
+            continue
+        for pid, cfg in list(provs.items()):
+            if not isinstance(cfg, dict):
+                continue
+            pid_low = pid.strip().lower()
+            if pid_low in static_pids or pid_low in seen_pids or pid_low == "lmstudio":
+                continue
+            if not _provider_enabled(merged, pid_low):
+                continue
+            pkg = str(cfg.get("package") or "").strip().lower()
+            if pid_low in NATIVE_NON_OPENAI_PROVIDERS and "openai-compatible" not in pkg:
+                continue
+            st = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
+            opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
+            raw_base = str(st.get("baseURL") or opts.get("baseURL") or cfg.get("baseURL") or "").strip()
+            base_url = resolve_env_str(raw_base)
+            if not base_url:
+                continue
+            seen_pids.add(pid_low)
+            parsed = urllib.parse.urlsplit(base_url)
+            host_low = (parsed.hostname or "").lower()
+            if pid_low == "ollama" and parsed.scheme in ("http", "https") and host_low in LOCAL_OLLAMA_HOSTS:
+                found, err = discover_ollama(base_url, pid=pid)
+                if not found and err is not None and host_low in ("localhost", "127.0.0.1", "::1") and _in_sandbox():
+                    fb_found, fb_err = discover_ollama("http://host.docker.internal:11434", pid=pid)
+                    if fb_found:
+                        found, err = fb_found, None
+                        _rewrite_base_url(cfg, "http://host.docker.internal:11434/v1")
+                    elif fb_err is not None:
+                        err = fb_err
+                if found:
+                    cfg.setdefault("package", "aisdk:@ai-sdk/openai-compatible")
+                    cfg["models"] = found
+                    discovered.append((pid, next(iter(found))))
+                elif err is not None:
+                    sys.stderr.write(f"opencode-litkit: model discovery for {pid} failed ({type(err).__name__}: {str(err)[:160]})\n")
+                continue
+            allow_http = host_low in ("localhost", "127.0.0.1", "::1")
+            if parsed.scheme != "https" and not (allow_http and parsed.scheme == "http"):
+                continue
+            raw_key = str(st.get("apiKey") or opts.get("apiKey") or "").strip()
+            api_key = resolve_env_str(raw_key)
+            if not api_key and pid_low in ("litellm", "openai"):
+                env_vars = ("OPENCODE_LITELLM_API_KEY", "LITELLM_API_KEY") if pid_low == "litellm" else ("OPENAI_API_KEY",)
+                for env_var in env_vars:
+                    val = (os.environ.get(env_var) or "").strip()
+                    if val:
+                        api_key = val
+                        if not raw_key:
+                            cfg.setdefault("settings", {})["apiKey"] = f"{{env:{env_var}}}"
+                        break
+            found = discover_openai_compat(pid, base_url, api_key)
+            if found:
+                cfg.setdefault("package", "aisdk:@ai-sdk/openai-compatible")
+                cfg["models"] = found
+                discovered.append((pid, next(iter(found))))
+
+    if "ollama" not in configured_pids and _provider_enabled(merged, "ollama"):
+        ol_env = (os.environ.get("LITKIT_OLLAMA_URL") or "").strip()
+        if ol_env:
+            p = urllib.parse.urlsplit(ol_env)
+            cands = [ol_env] if p.scheme in ("http", "https") and (p.hostname or "").lower() in LOCAL_OLLAMA_HOSTS else []
+        elif _in_sandbox():
+            cands = ["http://host.docker.internal:11434", "http://127.0.0.1:11434"]
+        else:
+            cands = ["http://127.0.0.1:11434"]
+        for cand in cands:
+            found, _ = discover_ollama(cand)
+            if found:
+                merged.setdefault("providers", {})["ollama"] = {
+                    "package": "aisdk:@ai-sdk/openai-compatible",
+                    "settings": {"baseURL": _build_endpoint_url(cand, "", ensure_v1=True)},
+                    "models": found,
+                }
+                discovered.append(("ollama", next(iter(found))))
+                break
+
+    if not merged.get("model") and discovered:
+        pref = next(((p, m) for p, m in discovered if p.strip().lower() == "litellm"), discovered[0])
+        merged["model"] = f"{pref[0]}/{pref[1]}"
+
+
+pre_cfg_dir = (sys.argv[1] if len(sys.argv) > 1 else "").strip()
+litkit_cfg_dir = (sys.argv[2] if len(sys.argv) > 2 else "").strip()
+skip_discovery = bool((sys.argv[3] if len(sys.argv) > 3 else "").strip()) or os.environ.get("OPENCODE_DISABLE_MODELS_FETCH") == "1"
+try:
+    litkit_cfg_real = str(Path(litkit_cfg_dir).resolve()) if litkit_cfg_dir else ""
+except OSError:
+    litkit_cfg_real = litkit_cfg_dir
+
+def _inside_dir(p, root_real):
+    if not root_real:
+        return False
+    try:
+        rp = str(p.resolve())
+    except (OSError, ValueError):
+        return False
+    return rp == root_real or rp.startswith(root_real.rstrip("/") + "/")
+
+
+def _merge_debug_config(merged, obj, litkit_cfg_real):
+    if isinstance(obj, list):
+        for doc in obj:
+            if not isinstance(doc, dict):
+                continue
+            dp = doc.get("path")
+            loaded_raw = False
+            if isinstance(dp, str) and dp.strip():
+                p = Path(dp)
+                if _inside_dir(p, litkit_cfg_real):
+                    continue
+                try:
+                    if p.is_file() and p.stat().st_size <= 2 * 1024 * 1024:
+                        raw_obj = load_jsonc(p.read_text(encoding="utf-8"))
+                        if raw_obj:
+                            merge_safe(merged, raw_obj)
+                            loaded_raw = True
+                except Exception:
+                    pass
+            if not loaded_raw and isinstance(doc.get("info"), dict):
+                merge_safe(merged, doc["info"])
+    elif isinstance(obj, dict):
+        merge_safe(merged, obj)
+
+
+merged = {}
+if not skip_discovery:
+    try:
+        _native_keys = frozenset({"PATH", "HOME", "USER", "LOGNAME", "TERM", "LANG", "TMPDIR", "OPENCODE_CONFIG"})
+        env_native = {
+            k: v for k, v in os.environ.items()
+            if k in _native_keys or k.startswith(("LC_", "XDG_"))
+        }
+        if pre_cfg_dir:
+            try:
+                if str(Path(pre_cfg_dir).resolve()) != litkit_cfg_real:
+                    env_native["OPENCODE_CONFIG_DIR"] = pre_cfg_dir
+            except OSError:
+                pass
+        env_native["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        env_native["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+        r = subprocess.run(
+            ["opencode", "--standalone", "debug", "config"],
+            capture_output=True, text=True, timeout=5, env=env_native,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            obj = load_jsonc(r.stdout)
+            if obj:
+                _merge_debug_config(merged, obj, litkit_cfg_real)
+    except Exception:
+        pass
+
+paths = []
+xdg_dirs = [d for d in (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+for base in (*xdg_dirs, "/etc"):
+    for fn in ("config.json", "opencode.json", "opencode.jsonc"):
+        paths.append(Path(base) / "opencode" / fn)
+cfg_home = os.environ.get("XDG_CONFIG_HOME") or (str(Path(os.environ["HOME"]) / ".config") if os.environ.get("HOME") else "")
+if cfg_home:
+    for fn in ("config.json", "opencode.json", "opencode.jsonc"):
+        paths.append(Path(cfg_home) / "opencode" / fn)
+if os.environ.get("HOME"):
+    for fn in ("config.json", "opencode.json", "opencode.jsonc"):
+        paths.append(Path(os.environ["HOME"]) / ".opencode" / fn)
+if pre_cfg_dir:
+    try:
+        if str(Path(pre_cfg_dir).resolve()) != litkit_cfg_real:
+            for fn in ("config.json", "opencode.json", "opencode.jsonc"):
+                paths.append(Path(pre_cfg_dir) / fn)
+    except OSError:
+        pass
+if oc_cfg := (os.environ.get("OPENCODE_CONFIG") or "").strip():
+    paths.append(Path(oc_cfg))
+
+seen = set()
+for p in paths:
+    try:
+        rp = str(p.resolve())
+        if rp in seen or not p.is_file() or p.stat().st_size > 2 * 1024 * 1024:
+            continue
+        seen.add(rp)
+        obj = load_jsonc(p.read_text(encoding="utf-8"))
+        if obj:
+            merge_safe(merged, obj)
+    except Exception:
+        continue
+
+if pre := (os.environ.get("OPENCODE_CONFIG_CONTENT") or "").strip():
+    try:
+        obj = load_jsonc(pre)
+        if obj:
+            merge_safe(merged, obj)
+    except Exception:
+        pass
+
+if not skip_discovery:
+    populate_discovered_models(merged)
+
+if merged:
+    sys.stdout.write(json.dumps(merged, ensure_ascii=True, separators=(",", ":")))
+PY
+)" || die "failed to forward OpenCode provider configuration"
+unset _PRE_OPENCODE_CONFIG_DIR _SKIP_DISCOVERY _py OPENCODE_CONFIG
+if [ -n "$_merged" ]; then
+  OPENCODE_CONFIG_CONTENT="$_merged"
+  export OPENCODE_CONFIG_CONTENT
+else
+  unset OPENCODE_CONFIG_CONTENT
+fi
+unset _merged
+# Find subcommands (even after leading flags) and enforce serve password & standalone rules.
+standalone=1 _sub="" _sub2="" _skip="" _has_serve=""
+for a in "$@"; do
+  if [ -n "$_skip" ]; then _skip=""; continue; fi
+  case "$a" in
+    --server|--hostname|--host|-H|--port|-p|--log-level|--model|-m|--agent|--cors|--title|-f|--file) _skip=1 ;;
+    -*) ;;
+    *)
+      [ "$a" != serve ] || _has_serve=1
+      if [ -z "$_sub" ]; then _sub="$a"; elif [ -z "$_sub2" ]; then _sub2="$a"; fi ;;
+  esac
+done
+case "$_sub" in
+  serve|attach|acp|service|upgrade|update|uninstall|pair|reload|machine) standalone= ;;
+  debug) case "$_sub2" in config|agents) ;; *) standalone= ;; esac ;;
+esac
+[ -z "$_has_serve" ] || standalone=
+# Any command that can listen (serve, web, ...) is checked by its flags, not by name, and needs the password.
+_listen="$_has_serve"
+for a in "$@"; do
+  case "$a" in --hostname|--hostname=*|--host|--host=*|-H|-H?*|--mdns|--mdns=*) _listen=1 ;; esac
+done
+if [ -n "$_listen" ]; then
+  _pw="${OPENCODE_SERVER_PASSWORD:-}"
+  [ "${#_pw}" -ge 16 ] || die "serving requires OPENCODE_SERVER_PASSWORD (>= 16 chars)"
+  case "$_pw" in
+    *[[:space:]]*|*[[:cntrl:]]*)
+      die "OPENCODE_SERVER_PASSWORD cannot contain whitespace or control characters" ;;
+    replace-with-random-24-char-secret|*REPLACE-ME*|*replace-with-*)
+      die "OPENCODE_SERVER_PASSWORD is still a placeholder; set a real secret (>= 16 chars)" ;;
+  esac
+  unset _pw
+fi
+unset _sub _sub2 _skip _has_serve _listen
+for a in "$@"; do
+  case "$a" in --server|--server=*|--standalone) standalone= ;; esac
+done
+[ -n "$standalone" ] && exec opencode --standalone "$@"
+exec opencode "$@"

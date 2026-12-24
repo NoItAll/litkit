@@ -1,0 +1,293 @@
+import { Component, DestroyRef, ElementRef, HostListener, afterRenderEffect, computed, inject, input, linkedSignal, output, signal, viewChild } from '@angular/core';
+import { CiteModalService } from '../core/cite-modal.service';
+import { ThemeService } from '../core/theme.service';
+import { FLOW_H, FLOW_W, type MatrixCell, type VizDetail, type VizPanel, citationTarget, clip, isRecordId } from '../core/viz-model';
+import { ChartCanvasComponent, adaptDarkColor, isDarkTheme } from './chart-canvas.component';
+import { GraphCanvasComponent } from './graph-canvas.component';
+
+/** Finds a previously selected item/node/point/cell inside refreshed panels so SSE updates preserve selection (U5-18). */
+export function findDetailInPanels(panels: readonly VizPanel[], id: string): VizDetail | null {
+  for (const p of panels) {
+    if (p.graph) {
+      const n = p.graph.nodes.find((x) => x.id === id);
+      if (n) return n.detail ?? { id: n.id, label: n.label || n.id, group: n.group, citations: [] };
+      const e = p.graph.edges.find((x) => (x.detail?.id ?? `${x.source} → ${x.target}`) === id);
+      if (e) return e.detail ?? { id: `${e.source} → ${e.target}`, label: e.label ?? 'link', citations: [] };
+    }
+    if (p.chart) {
+      for (const s of p.chart.series) {
+        const pt = s.points.find((x) => x.id === id);
+        if (pt) return pt.detail ?? { id: pt.id, label: pt.label, value: String(pt.y), citations: [] };
+      }
+    }
+    if (p.flow) {
+      const n = p.flow.nodes.find((x) => x.id === id);
+      if (n) return n.detail;
+      const b = p.flow.bands.find((x) => x.detail.id === id);
+      if (b) return b.detail;
+    }
+    if (p.matrix) {
+      const r = p.matrix.rows.find((x) => x.id === id);
+      if (r) return r;
+      const c = p.matrix.cols.find((x) => x.id === id);
+      if (c) return c;
+      for (const row of p.matrix.cells) {
+        for (const cell of row) {
+          if (cell && cell.detail.id === id) return cell.detail;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const UNFILLED_MATRIX_LABELS = new Set(['not read for this', 'not addressed', '—', '']);
+
+/** Draws every panel of a visualization, shares one selection between them, and shows its evidence below. */
+@Component({
+  selector: 'lk-viz-view',
+  standalone: true,
+  imports: [GraphCanvasComponent, ChartCanvasComponent],
+  template: `
+    <div class="panels" [class.multi]="panels().length > 1">
+      @for (p of panels(); track $index) {
+        <section class="panel" [class.wide]="p.wide">
+          @if (panels().length > 1 && p.title) {
+            <h3 class="mb-0">{{ p.title }}</h3>
+          }
+          @if (p.subtitle) {
+            <p class="muted mb-0">{{ p.subtitle }}</p>
+          }
+          @if (p.graph; as g) {
+            <lk-graph-canvas
+              [graph]="g"
+              [selectedId]="selected()?.id ?? null"
+              (nodeSelect)="selectDetail($event)"
+              (clearSelect)="selected.set(null)"
+            />
+          }
+          @if (p.chart; as c) {
+            <lk-chart-canvas [chart]="c" [selectedId]="selected()?.id ?? null" (pointSelect)="selectDetail($event)" />
+          }
+          @if (p.flow; as f) {
+            <svg class="flow" [attr.viewBox]="'-135 -8 ' + (FLOW_W + 270) + ' ' + (FLOW_H + 16)" role="group" aria-label="Flow diagram">
+              @for (b of f.bands; track $index) {
+                <path
+                  class="band"
+                  role="button"
+                  tabindex="0"
+                  [attr.aria-label]="b.label"
+                  [class.selected]="selected()?.id === b.detail.id"
+                  [attr.d]="b.path"
+                  [attr.fill]="themeColor(b.color)"
+                  (click)="selectDetail(b.detail)"
+                  (keydown.enter)="selectDetail(b.detail)"
+                ><title>{{ b.label }}</title></path>
+              }
+              @for (n of f.nodes; track n.id) {
+                <g class="stage" role="button" tabindex="0" [attr.aria-label]="n.label" [class.selected]="selected()?.id === n.id"
+                  (click)="selectDetail(n.detail)" (keydown.enter)="selectDetail(n.detail)">
+                  <title>{{ n.label }}: {{ n.detail.value }}</title>
+                  <rect [attr.x]="n.x - 7" [attr.y]="n.y0" width="14" [attr.height]="max(n.y1 - n.y0, 4)" rx="3" [attr.fill]="themeColor(n.color)" />
+                  <text [attr.x]="n.x > FLOW_W / 2 ? n.x + 11 : n.x - 11" [attr.y]="(n.y0 + n.y1) / 2 + 4"
+                    [attr.text-anchor]="n.x > FLOW_W / 2 ? 'start' : 'end'">{{ clip(n.label, 22) }}</text>
+                </g>
+              }
+            </svg>
+          }
+          @if (p.matrix; as m) {
+            <div class="table-wrap matrix">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{{ m.valueLabel }}</th>
+                    @for (c of m.cols; track c.id) {
+                      <th [class.selected]="selected()?.id === c.id" [title]="c.summary || c.label">
+                        <button type="button" class="link-btn" (click)="selectDetail(c)">{{ c.label }}</button>
+                      </th>
+                    }
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (r of m.rows; track r.id; let ri = $index) {
+                    <tr>
+                      <th [class.selected]="selected()?.id === r.id" [title]="r.summary || r.label">
+                        <button type="button" class="link-btn" (click)="selectDetail(r)">{{ r.label }}</button>
+                      </th>
+                      @for (cell of m.cells[ri]; track $index) {
+                        @if (cell) {
+                          <td class="cell" [class.unfilled]="isUnfilledCell(cell)" [class.selected]="isCellSelected(cell)">
+                            @if (!isUnfilledCell(cell)) {
+                              <span class="shade" [style.background]="themeColor(cell.color)" [style.opacity]="cell.opacity"></span>
+                            }
+                            <button type="button" class="cell-btn mono" [class.muted]="isUnfilledCell(cell)" [attr.aria-label]="cell.detail.label + ': ' + cell.text" (click)="selectDetail(cell.detail)">
+                              {{ cell.text }}
+                            </button>
+                          </td>
+                        } @else {
+                          <td class="cell muted" title="Not read for this">—</td>
+                        }
+                      }
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          }
+          @if (p.description) {
+            <p class="prose-sm mb-0">{{ p.description }}</p>
+          }
+        </section>
+      }
+    </div>
+
+    @if (selected(); as d) {
+      <div #detailEl class="node-detail" aria-live="polite" tabindex="-1">
+        <div class="row between mb-xs">
+          <div class="row">
+            <strong>{{ d.label }}</strong>
+            @if (d.id !== d.label) {
+              <span class="mono muted">{{ d.id }}</span>
+            }
+            @if (d.group) {
+              <span class="chip">{{ d.group }}</span>
+            }
+            @if (d.value) {
+              <span class="mono">{{ d.value }}</span>
+            }
+          </div>
+          <div class="row">
+            @for (a of actions()(d.id); track a.label) {
+              <button type="button" class="sm" (click)="a.run()">{{ a.label }}</button>
+            }
+            @if (canOpen(d.id)) {
+              <button type="button" class="sm primary" (click)="openRecord.emit(d.id)">Open →</button>
+            }
+            <button type="button" class="ghost sm" (click)="selected.set(null)">Close</button>
+          </div>
+        </div>
+        @if (d.summary && d.summary !== d.label) {
+          <p class="prose-sm mb-xs">{{ d.summary }}</p>
+        }
+        @if (d.citations.length > 0) {
+          <div class="row">
+            <span class="muted">Evidence:</span>
+            @for (c of d.citations; track $index) {
+              <button type="button" class="link-btn mono" (click)="cite.openTarget(citationTarget(c))">{{ c }}</button>
+            }
+          </div>
+        }
+      </div>
+    }
+  `,
+  styles: [`
+    .panels { display: grid; gap: 0.9rem; }
+    .panels.multi { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
+    .panel { display: grid; gap: 0.45rem; align-content: start; min-width: 0; }
+    .panel.wide { grid-column: 1 / -1; }
+    .flow { width: 100%; max-height: 480px; display: block; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+    .band { fill-opacity: 0.32; cursor: pointer; }
+    .band:hover, .band:focus-visible, .band.selected { fill-opacity: 0.6; outline: none; }
+    .stage { cursor: pointer; }
+    .stage:focus { outline: none; }
+    .stage text { font-size: 12px; fill: var(--fg); }
+    .stage.selected rect, .stage:hover rect, .stage:focus-visible rect { stroke: var(--human); stroke-width: 2.5; }
+    .matrix { max-height: 520px; overflow: auto; }
+    .cell { position: relative; text-align: center; padding: 0; }
+    .cell.unfilled { background: transparent; }
+    .shade { position: absolute; inset: 1px; border-radius: 2px; pointer-events: none; }
+    .cell-btn { position: relative; width: 100%; border: 0; background: none; color: var(--fg); padding: 0.35rem 0.5rem; cursor: pointer; }
+    .cell-btn.muted { color: var(--muted); }
+    .selected.cell, th.selected { box-shadow: inset 0 0 0 2px var(--human); }
+    .node-detail { margin-top: 0.75rem; padding: 0.65rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+    .mb-xs { margin-bottom: 0.3rem; }
+    .mb-0 { margin-bottom: 0; }
+  `],
+})
+export class VizViewComponent {
+  protected readonly cite = inject(CiteModalService);
+  private readonly theme = inject(ThemeService);
+  private readonly destroyRef = inject(DestroyRef);
+
+  readonly panels = input.required<VizPanel[]>();
+  /** Source slugs and ids that can be opened, next to knowledge items and quotes. */
+  readonly sourceRefs = input<ReadonlySet<string>>(new Set());
+  /** Extra buttons for the selected element. */
+  readonly actions = input<(id: string) => { label: string; run: () => void }[]>(() => []);
+  readonly openRecord = output<string>();
+
+  private readonly detailEl = viewChild<ElementRef<HTMLElement>>('detailEl');
+  private readonly scrollDetailTick = signal(0);
+  private readonly systemDark = signal(
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false,
+  );
+  private readonly dark = computed(() => isDarkTheme(this.theme.mode(), this.systemDark()));
+
+  protected readonly selected = linkedSignal<VizPanel[], VizDetail | null>({
+    source: this.panels,
+    computation: (panels, previous) => {
+      const prev = previous?.value;
+      if (!prev) return null;
+      return findDetailInPanels(panels, prev.id);
+    },
+  });
+
+  protected readonly FLOW_W = FLOW_W;
+  protected readonly FLOW_H = FLOW_H;
+  protected readonly max = Math.max;
+  protected readonly clip = clip;
+  protected readonly citationTarget = citationTarget;
+
+  constructor() {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const mql = window.matchMedia('(prefers-color-scheme: dark)');
+      const onChange = (e: MediaQueryListEvent) => this.systemDark.set(e.matches);
+      mql.addEventListener?.('change', onChange);
+      this.destroyRef.onDestroy(() => mql.removeEventListener?.('change', onChange));
+    }
+
+    let lastTick = 0;
+    afterRenderEffect(() => {
+      const tick = this.scrollDetailTick();
+      const el = this.detailEl()?.nativeElement;
+      if (!el || tick === lastTick) return;
+      lastTick = tick;
+      const reduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      el.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+    });
+  }
+
+  @HostListener('document:keydown.escape')
+  protected onEscape(): void {
+    if (!this.selected()) return;
+    if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"]')) return;
+    this.selected.set(null);
+  }
+
+  protected selectDetail(detail: VizDetail): void {
+    this.selected.set(detail);
+    this.scrollDetailTick.update((n) => n + 1);
+  }
+
+  protected themeColor(hex: string): string {
+    return adaptDarkColor(hex, this.dark());
+  }
+
+  protected isUnfilledCell(cell: MatrixCell): boolean {
+    return cell.opacity <= 0 || UNFILLED_MATRIX_LABELS.has(cell.text.trim().toLowerCase());
+  }
+
+  protected canOpen(id: string): boolean {
+    return isRecordId(id) || this.sourceRefs().has(id);
+  }
+
+  protected isCellSelected(cell: MatrixCell): boolean {
+    const id = this.selected()?.id;
+    return id === cell.detail.id || id === cell.row || id === cell.col;
+  }
+}

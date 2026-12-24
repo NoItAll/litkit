@@ -1,0 +1,399 @@
+"""Unit tests for Phase 3: portable GFM Markdown exports for every artifact type, sanitization, ZIP-slip, and CSV safety."""
+from __future__ import annotations
+
+import io
+import posixpath
+import re
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import pymupdf
+
+from litkit import grounding
+from litkit.export import (
+    ExportBundle,
+    csv_cell,
+    export_artifact,
+    export_scoped_bundle,
+    export_workspace_bundle,
+    safe_download_filename,
+    supported_kinds,
+    validate_rel_path,
+)
+from litkit.services import Workspace, ingest, knowledge, notes_chats, reviews, sources, synthesis
+
+
+def _make_pdf(path: Path, text: str) -> Path:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), text)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+class TestPhase3Exports(unittest.TestCase):
+    def test_all_artifact_kinds_export_clean_portable_gfm_and_human_approved_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                pdf = _make_pdf(Path(tmp) / "p1.pdf", "Randomized trial showed 40% gain. ![bad](https://evil.example/a.png)")
+                paper = ingest.ingest_pdf(ws, pdf, title="Trial Paper", authors=["Alice Smith"], year=2025, collections=["core"], actor="human")
+                txt = Path(tmp) / "t1.txt"
+                txt.write_text("Speaker A: We tested the protocol in two clinics.", encoding="utf-8")
+                st = sources.set_study_profile(ws, "Clinic Study", {"setting": "Two hospitals"})
+                tr = ingest.ingest_transcript(ws, txt, title="Clinic Interview", study_id=st["id"], actor="human")
+                ms = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "ms.pdf", "Draft manuscript."), title="My Draft", kind="manuscript", actor="human")
+
+                sources.set_card(ws, paper["id"], {"summary": "Strong positive RCT."}, actor="human")
+                q = knowledge.add_quote(ws, paper["id"], "Randomized trial showed 40% gain", page=1, actor="agent", model="anthropic/claude")
+                sources.set_profile_field(ws, paper["id"], "design", "RCT", quote_id=q["id"], actor="human")
+                sources.set_source_type(ws, paper["id"], "empirical/rct", quote_id=q["id"], actor="human")
+                sources.add_paper_rq(ws, paper["id"], "Does it scale?", quote_id=q["id"], actor="human")
+                sources.set_summary(ws, paper["id"], "methods", "Randomised two-arm design.", actor="human")
+                sources.add_annotation(ws, paper["id"], page=1, rects=[[0.1, 0.1, 0.5, 0.2]], text="40% gain", note="key stat")
+                work = sources.add_work(ws, reference_text="Doe (2020) Prior work.", title="Prior work", authors=["Jane Doe"], year=2020)
+
+                rq = knowledge.create_item(ws, kind="question", statement="What is the gain?", actor="human")
+                sources.set_rq_coverage(ws, paper["id"], rq["id"], "addressed", note="direct", actor="human")
+                fn = knowledge.create_item(ws, kind="finding", statement="40% gain in RCT.", source_id=paper["id"], quote_ids=[q["id"]], stance="supports", answers=[rq["id"]], actor="agent", model="anthropic/claude")
+                # Human approves AI finding -> MUST render as Human in export!
+                knowledge.check_item(ws, fn["id"], "accept", note="verified", actor="human")
+
+                cl = synthesis.build_cluster(ws, "cl-main", title="Main Cluster")
+                rq_cl = synthesis.build_cluster(ws, "rq-main", title="RQ Cluster", kind="rqs")
+                pm = synthesis.save_paper_map(ws, "pm-main", title="Map", x_neg="theory", x_pos="empirical", y_neg="small", y_pos="large")
+                vz = synthesis.save_viz(ws, "viz-main", title="Claim Graph", spec={"kind": "graph", "nodes": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}], "edges": [{"source": "a", "target": "b"}]})
+
+                rev = reviews.create_review(ws, "rev-main", title="Main Review", questions=[rq["id"]])
+                reviews.set_inclusion(ws, rev["id"], paper["id"], "include", reason="=CMD() test", actor="human")
+                rub = reviews.upsert_rubric(ws, "rub-main", title="Std Rubric", scale=["good", "poor"], criteria=[{"key": "rigor", "title": "Rigor"}])
+                ev = reviews.create_review(ws, "eval-main", title="Eval", kind="evaluation", manuscript_source_id=ms["id"], rubric_id=rub["id"])
+                ef = reviews.record_eval_finding(ws, ev["id"], category="own_results", verdict_kind="overstated", payload={"page": 1}, ai_comment="Verify CI")
+                reviews.check_eval_finding(ws, ef["id"], "confirm", comment="Confirmed comment")
+                reviews.set_rubric_mark(ws, ev["id"], "rigor", "good", comment="Solid")
+
+                note = notes_chats.upsert_note(ws, "n1", title="Reading Note", body_md="Key takeaway.")
+                notes_chats.set_note_marks(ws, note["id"], [{"text": "Key takeaway.", "mark": "supported", "why": "fn"}])
+                chat = notes_chats.create_chat(ws, kind="synth", title="Synth 1")
+                notes_chats.append_chat_message(ws, chat["id"], role="user", content="Summarize gains.")
+
+                # Verify every single artifact kind exports cleanly
+                cases = [
+                    ("paper", paper["id"], {"include_text": True}),
+                    ("transcript", tr["id"], {}),
+                    ("manuscript", ms["id"], {}),
+                    ("study", st["id"], {}),
+                    ("work", work["id"], {}),
+                    ("collection", "core", {}),
+                    ("annotations", paper["id"], {}),
+                    ("quote", q["id"], {}),
+                    ("quotes", paper["id"], {}),
+                    ("item", fn["id"], {}),
+                    ("cluster", cl["id"], {}),
+                    ("rq-cluster", rq_cl["id"], {}),
+                    ("paper-map", pm["id"], {}),
+                    ("rq-tracking", None, {}),
+                    ("questions", None, {}),
+                    ("viz", vz["id"], {}),
+                    ("review", rev["id"], {}),
+                    ("evaluation", ev["id"], {}),
+                    ("rubric", rub["id"], {}),
+                    ("note", note["id"], {}),
+                    ("chat", chat["id"], {}),
+                ]
+                for kind, eid, kw in cases:
+                    self.assertIn(kind, supported_kinds())
+                    bundle = export_artifact(ws, kind, eid, **kw)
+                    self.assertTrue(bundle.files, f"empty export for {kind}")
+                    for rel, raw in bundle.files.items():
+                        if rel.endswith(".md"):
+                            md = raw.decode("utf-8")
+                            self.assertNotIn("[[", md, f"wikilink leaked in {kind}/{rel}")
+                            self.assertNotIn("> [!", md, f"Obsidian callout leaked in {kind}/{rel}")
+                            self.assertNotIn("\u2060", md, f"word joiner leaked in {kind}/{rel}")
+                            self.assertEqual(grounding.remote_embeds(md), [], f"remote embed leaked in {kind}/{rel}")
+
+                # Approved AI finding renders Owner = Human + audit provenance footnote
+                item_md = next(iter(export_artifact(ws, "item", fn["id"]).files.values())).decode("utf-8")
+                self.assertIn("| Owner | Human |", item_md)
+                self.assertIn("Originally extracted by `anthropic/claude`", item_md)
+
+                # Review CSV is formula-safe
+                rev_bundle = export_artifact(ws, "review", rev["id"])
+                self.assertIn("rev-main.csv", rev_bundle.files)
+
+                # Scoped bundle & full workspace ZIP
+                scoped = export_scoped_bundle(ws, {"collections": ["core"]})
+                self.assertIn("INDEX.md", scoped.files)
+                full = export_workspace_bundle(ws, include_text=True)
+                self.assertIn("INDEX.md", full.files)
+                self.assertTrue(any(k.startswith("manuscripts/") for k in full.files))
+                self.assertTrue(any(k.startswith("sources/") for k in full.files))
+                zbytes = full.to_zip_bytes()
+                with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                    names = zf.namelist()
+                    self.assertIn("INDEX.md", names)
+                    self.assertTrue(all(not n.startswith("/") and ".." not in n for n in names))
+            finally:
+                ws.close()
+
+    def test_cross_field_split_payload_sanitized_in_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                pdf = _make_pdf(Path(tmp) / "p.pdf", "Plain quote text for testing split payloads.")
+                src = ingest.ingest_pdf(ws, pdf, title="Split", actor="human")
+                q = knowledge.add_quote(ws, src["id"], "Plain quote text for testing split payloads", page=1, actor="human")
+                it = knowledge.create_item(ws, kind="finding", statement="Result <td", source_id=src["id"], quote_ids=[q["id"]], actor="human")
+                knowledge.add_objection(ws, it["id"], "tester", "background=https://evil.example/leak>")
+                md = next(iter(export_artifact(ws, "item", it["id"]).files.values())).decode("utf-8")
+                self.assertEqual(grounding.remote_embeds(md), [])
+            finally:
+                ws.close()
+
+    def test_zip_slip_case_collision_and_csv_formula_guards(self) -> None:
+        for bad in ("../evil.md", "/etc/passwd", "a/../../b.md", "a\\b.md", "C:evil.md", ".hidden/a.md", "a\x00b.md"):
+            with self.assertRaises(ValueError):
+                validate_rel_path(bad)
+        b = ExportBundle()
+        b.add_text("Sources/A.md", "one")
+        with self.assertRaises(ValueError):
+            b.add_text("sources/a.md", "two")  # case collision
+        self.assertEqual(csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)")
+        self.assertEqual(csv_cell("  +1+1"), "'  +1+1")
+        self.assertEqual(csv_cell("-2+3"), "'-2+3")
+        self.assertEqual(csv_cell("@cmd"), "'@cmd")
+        self.assertEqual(csv_cell("normal text"), "normal text")
+        self.assertEqual(safe_download_filename('foo"\r\nbar.md'), "foo-bar.md")
+
+    def test_scoped_bundle_includes_synthesized_model_and_question_items_and_safe_raw_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = ingest.ingest_pdf(
+                    ws,
+                    _make_pdf(Path(tmp) / "p1.pdf", "Spaced retrieval boosted accuracy by 30 percent."),
+                    title="In-Scope Paper",
+                    collections=["core"],
+                    actor="human",
+                )
+                p2 = ingest.ingest_pdf(
+                    ws,
+                    _make_pdf(Path(tmp) / "p2.pdf", "Unrelated geology survey in basalt formations."),
+                    title="Out-of-Scope Paper",
+                    actor="human",
+                )
+                q1 = knowledge.add_quote(ws, p1["id"], "Spaced retrieval boosted accuracy by 30 percent.", page=1, actor="human")
+                q2 = knowledge.add_quote(ws, p2["id"], "Unrelated geology survey in basalt formations.", page=1, actor="human")
+
+                rev = reviews.create_review(ws, "core-rev", title="Core Review", actor="human")
+                reviews.set_inclusion(ws, rev["id"], p1["id"], "include", actor="human")
+
+                sf_rev = knowledge.create_item(
+                    ws,
+                    kind="synthesized",
+                    statement="Spaced retrieval consistently boosts accuracy.",
+                    review_id=rev["id"],
+                    actor="human",
+                )
+                rq_rev = knowledge.create_item(
+                    ws,
+                    kind="question",
+                    statement="What spacing interval maximizes retention?",
+                    review_id=rev["id"],
+                    actor="human",
+                )
+                mo_in = knowledge.create_item(
+                    ws,
+                    kind="model",
+                    statement="Dual-trace memory consolidation model.",
+                    quote_ids=[q1["id"]],
+                    actor="human",
+                )
+                mo_out = knowledge.create_item(
+                    ws,
+                    kind="model",
+                    statement="Basalt cooling stress model.",
+                    quote_ids=[q2["id"]],
+                    actor="human",
+                )
+
+                # Collection-scoped bundle includes quote-backed model for p1, excludes p2's model
+                col_bundle = export_scoped_bundle(ws, {"collections": ["core"]})
+                self.assertIn(f"knowledge/{mo_in['id']}.md", col_bundle.files)
+                self.assertNotIn(f"knowledge/{mo_out['id']}.md", col_bundle.files)
+
+                # Review-scoped bundle (by slug) includes review-linked synthesis/RQ + quote-backed model, excludes out-of-scope model
+                rev_bundle = export_scoped_bundle(ws, {"review": rev["slug"]})
+                self.assertIn(f"knowledge/{sf_rev['id']}.md", rev_bundle.files)
+                self.assertIn(f"knowledge/{rq_rev['id']}.md", rev_bundle.files)
+                self.assertIn(f"knowledge/{mo_in['id']}.md", rev_bundle.files)
+                self.assertNotIn(f"knowledge/{mo_out['id']}.md", rev_bundle.files)
+
+                # export_source(include_text=True) tolerates invalid UTF-8 bytes and refuses symlinked raw.md
+                raw_path = ws.source_dir(p1["id"], "paper") / "raw.md"
+                raw_path.write_bytes(b"Valid prefix \xff\xfe suffix")
+                exp_txt = export_artifact(ws, "paper", p1["id"], include_text=True)
+                md = next(iter(exp_txt.files.values())).decode("utf-8")
+                self.assertIn("Valid prefix", md)
+
+                secret = Path(tmp) / "secret.txt"
+                secret.write_text("outside secret", encoding="utf-8")
+                raw_path.unlink()
+                raw_path.symlink_to(secret)
+                with self.assertRaises(ValueError):
+                    export_artifact(ws, "paper", p1["id"], include_text=True)
+            finally:
+                ws.close()
+
+    def test_export_projects_note_versions_frontmatter_and_multiline_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                pdf = _make_pdf(Path(tmp) / "ml.pdf", "First quote line.\nSecond quote line.")
+                paper = ingest.ingest_pdf(ws, pdf, title="Multiline Paper", actor="human")
+                q = knowledge.add_quote(ws, paper["id"], "First quote line. Second quote line.", page=1, actor="human", verify_verbatim=False)
+                with ws.db.transaction(actor="human") as tx:
+                    tx.update_row("quotes", {"id": q["id"]}, {"text": "First quote line.\nSecond quote line."})
+
+                proj = notes_chats.create_synth_project(ws, title="Synthesis Project", description="Main project scope.", scope={"sources": [paper["slug"]]})
+                note = notes_chats.upsert_note(ws, "proj-note", title="Project Note", body_md="Draft v1 body.", project_id=proj["id"])
+                notes_chats.create_note_version(ws, note["id"], name="Initial Draft", description="First cut")
+                notes_chats.upsert_note(ws, "proj-note", title="Project Note", body_md="Draft v2 body.", project_id=proj["id"])
+                notes_chats.create_note_version(ws, note["id"], name="Revised Draft")
+
+                it = knowledge.create_item(ws, kind="finding", statement="Multiline backed claim.", source_id=paper["id"], quote_ids=[q["id"]], project_id=proj["id"], actor="human")
+                chat = notes_chats.create_chat(ws, kind="synth", title="Project Chat", project_id=proj["id"])
+
+                ms = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "ms_ml.pdf", "Manuscript line 1.\nManuscript line 2."), title="ML Draft", kind="manuscript", actor="human")
+                ev = reviews.create_review(ws, "eval-ml", title="Eval ML", kind="evaluation", manuscript_source_id=ms["id"])
+                ef = reviews.record_eval_finding(
+                    ws,
+                    ev["id"],
+                    category="cited_claims",
+                    verdict_kind="misquoted",
+                    payload={"page": 1, "claim_quote": "Line A\nLine B", "cited_quote": "Src 1\nSrc 2"},
+                    ai_comment="Check wording",
+                    actor="human",
+                )
+                reviews.check_eval_finding(ws, ef["id"], "confirm", comment="Confirmed mismatch")
+
+                # 1. project_id in YAML frontmatter for note, item, and chat
+                note_bundle = export_artifact(ws, "note", note["id"])
+                note_md = note_bundle.files["proj-note.md"].decode("utf-8")
+                self.assertIn(f'project_id: "{proj["id"]}"', note_md)
+                self.assertIn("versions/proj-note/v1.md", note_bundle.files)
+                self.assertIn("versions/proj-note/v2.md", note_bundle.files)
+                self.assertIn("Draft v1 body.", note_bundle.files["versions/proj-note/v1.md"].decode("utf-8"))
+
+                item_md = export_artifact(ws, "item", it["id"]).files[f"{it['id']}.md"].decode("utf-8")
+                self.assertIn(f'project_id: "{proj["id"]}"', item_md)
+
+                chat_md = export_artifact(ws, "chat", chat["id"]).files[f"{chat['id']}.md"].decode("utf-8")
+                self.assertIn(f'project_id: "{proj["id"]}"', chat_md)
+
+                # 2. Multi-line quotes keep `> ` prefix on EVERY line in _quote_block and export_evaluation
+                q_md = export_artifact(ws, "quote", q["id"]).files[f"{q['id']}.md"].decode("utf-8")
+                self.assertIn("> First quote line.\n> Second quote line.", q_md)
+
+                ev_md = export_artifact(ws, "evaluation", ev["id"]).files["eval-ml-report.md"].decode("utf-8")
+                self.assertIn('  > Manuscript: "Line A\n  > Line B"', ev_md)
+                self.assertIn('  > Source: "Src 1\n  > Src 2"', ev_md)
+
+                # 3. Single project export + full workspace bundle exports synth_projects & note_versions
+                self.assertIn("project", supported_kinds())
+                proj_md = export_artifact(ws, "project", proj["id"]).files[f"{proj['slug']}.md"].decode("utf-8")
+                self.assertIn("# Project: Synthesis Project", proj_md)
+                self.assertIn("proj-note.md", proj_md)
+
+                full = export_workspace_bundle(ws)
+                self.assertIn(f"projects/{proj['slug']}.md", full.files)
+                self.assertIn("notes/versions/proj-note/v1.md", full.files)
+                self.assertIn("notes/versions/proj-note/v2.md", full.files)
+                self.assertIn("## Projects", full.files["INDEX.md"].decode("utf-8"))
+            finally:
+                ws.close()
+
+    def test_scoped_bundle_includes_linked_rqs_and_items_with_zero_broken_links_and_segregated_ms_annotations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = ingest.ingest_pdf(
+                    ws,
+                    _make_pdf(Path(tmp) / "p1.pdf", "Spaced practice raised delayed recall by 28 percent."),
+                    title="Recall Study",
+                    collections=["core"],
+                    actor="human",
+                )
+                p2 = ingest.ingest_pdf(
+                    ws,
+                    _make_pdf(Path(tmp) / "p2.pdf", "Unrelated study of ocean salinity."),
+                    title="Ocean Study",
+                    actor="human",
+                )
+                q1 = knowledge.add_quote(ws, p1["id"], "Spaced practice raised delayed recall by 28 percent.", page=1, actor="human")
+                q2 = knowledge.add_quote(ws, p2["id"], "Unrelated study of ocean salinity.", page=1, actor="human")
+
+                rq1 = knowledge.create_item(ws, kind="question", statement="Does spacing improve delayed recall?", actor="human")
+                fn1 = knowledge.create_item(ws, kind="finding", statement="Recall rose 28%.", source_id=p1["id"], quote_ids=[q1["id"]], actor="human")
+                sf1 = knowledge.create_item(ws, kind="synthesized", statement="Spacing reliably aids recall.", supports=[fn1["id"]], answers=[rq1["id"]], actor="human")
+                mo1 = knowledge.create_item(ws, kind="model", statement="Consolidation trace model.", supports=[sf1["id"]], actor="human")
+                fn_out = knowledge.create_item(ws, kind="finding", statement="Ocean salinity varies.", source_id=p2["id"], quote_ids=[q2["id"]], actor="human")
+
+                rev = reviews.create_review(ws, "recall-rev", title="Recall Review", questions=[rq1["id"]], actor="human")
+                reviews.set_inclusion(ws, rev["id"], p1["id"], "include", actor="human")
+
+                md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+                for label, scope in (("collection", {"collections": ["core"]}), ("review", {"review": rev["slug"]})):
+                    with self.subTest(scope=label):
+                        bundle = export_scoped_bundle(ws, scope)
+                        for iid in (fn1["id"], sf1["id"], mo1["id"], rq1["id"]):
+                            self.assertIn(f"knowledge/{iid}.md", bundle.files)
+                        self.assertNotIn(f"knowledge/{fn_out['id']}.md", bundle.files)
+                        for rel, raw in bundle.files.items():
+                            if not rel.endswith(".md"):
+                                continue
+                            md = raw.decode("utf-8")
+                            base_dir = posixpath.dirname(rel)
+                            for target in md_link_re.findall(md):
+                                if target.startswith(("http://", "https://", "#")):
+                                    continue
+                                clean_target = target.split("#", 1)[0]
+                                resolved = posixpath.normpath(posixpath.join(base_dir, clean_target))
+                                self.assertIn(resolved, bundle.files, f"broken relative link {target!r} in {rel} ({label})")
+
+                # Segregated annotations for both manuscript body and manuscript attachment under manuscripts/annotations/
+                dos = ingest.create_manuscript_dossier(ws, "Thesis Draft", doc_type="thesis", actor="human")
+                ms_id = dos["source"]["id"]
+                ms_slug = dos["source"]["slug"]
+                ms_pdf = _make_pdf(Path(tmp) / "thesis.pdf", "Draft thesis paragraph on memory.")
+                ingest.attach_manuscript_body(ws, ms_id, ms_pdf, actor="human")
+                att_txt = Path(tmp) / "interview_att.txt"
+                att_txt.write_text("P1: Attachment interview excerpt.", encoding="utf-8")
+                att = ingest.ingest_manuscript_attachment(ws, ms_id, att_txt, title="Interview Attachment", resource_kind="transcript", actor="human")
+
+                sources.add_annotation(ws, ms_id, page=1, rects=[], text="Draft thesis paragraph", note="Tighten claim", actor="human")
+                sources.add_annotation(ws, att["id"], page=1, rects=[], text="Attachment interview excerpt", note="Good quote", actor="human")
+
+                full = export_workspace_bundle(ws)
+                ms_ann_path = f"manuscripts/annotations/{ms_slug}-annotations.md"
+                att_ann_path = f"manuscripts/annotations/{att['slug']}-annotations.md"
+                self.assertIn(ms_ann_path, full.files)
+                self.assertIn(att_ann_path, full.files)
+                self.assertIn("Draft thesis paragraph", full.files[ms_ann_path].decode("utf-8"))
+                self.assertIn("Attachment interview excerpt", full.files[att_ann_path].decode("utf-8"))
+                self.assertNotIn(f"annotations/{ms_slug}-annotations.md", full.files)
+                self.assertNotIn(f"annotations/{att['slug']}-annotations.md", full.files)
+                index_md = full.files["INDEX.md"].decode("utf-8")
+                self.assertIn("## Manuscript Annotations (Segregated)", index_md)
+                self.assertIn(ms_ann_path, index_md)
+                self.assertIn(att_ann_path, index_md)
+            finally:
+                ws.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

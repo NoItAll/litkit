@@ -1,0 +1,137 @@
+"""Model names as litkit writes them ('provider/model') and as OpenCode v2 sends them (Model.Ref, Model.Info)."""
+import re
+
+MODEL_RE = re.compile(r"[^/\s]+/\S+")
+VARIANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+REMOTE_OLLAMA_PARTS = (
+    ":cloud",
+    "-cloud",
+    "cloud/",
+    "hf.co/",
+    "huggingface.co/",
+    "ollama.com/",
+    "registry.ollama.ai/",
+    "://",
+)
+
+
+def _is_remote_ollama_model(model_id: str) -> bool:
+    low = model_id.strip().lower()
+    return (
+        any(tok in low for tok in REMOTE_OLLAMA_PARTS)
+        or low.endswith("-cloud")
+        or low.startswith("cloud/")
+        or ("/" in low and any(c in low.split("/", 1)[0] for c in (".", ":")))
+    )
+
+
+def parse_model_spec(raw):
+    """Validate and normalize 'provider/model' (None when empty; ValueError when malformed)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("model must be a 'provider/model' string")
+    if not (m := raw.strip()):
+        return None
+    if len(m) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in m) or not MODEL_RE.fullmatch(m):
+        raise ValueError(f"bad model {m!r}: expected 'provider/model'")
+    provider, _, mid = m.partition("/")
+    if provider.lower() == "ollama" and _is_remote_ollama_model(mid):
+        raise ValueError(f"cloud or remote-registry Ollama model not allowed: {m!r}")
+    return m
+
+
+def parse_thinking_variant(raw) -> str:
+    """Validate and normalize a model thinking/reasoning variant token (empty string = auto/default)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("thinking variant must be a string")
+    tok = raw.strip()
+    if not tok:
+        return ""
+    if ".." in tok or not VARIANT_RE.fullmatch(tok):
+        raise ValueError(f"invalid thinking variant: {raw!r}")
+    return tok
+
+
+def _extract_variants(info: dict) -> list[str]:
+    """Extract ordered reasoning/thinking variant names from OpenCode v2 Model.Info."""
+    raw = info.get("variants")
+    if raw is None and isinstance(info.get("capabilities"), dict):
+        raw = info["capabilities"].get("variants")
+    if raw is None and isinstance(info.get("reasoning"), dict):
+        raw = info["reasoning"].get("variants") or info["reasoning"].get("efforts")
+    out: list[str] = []
+    seen: set[str] = set()
+    items = list(raw.keys()) if isinstance(raw, dict) else (list(raw) if isinstance(raw, (list, tuple)) else [])
+    for entry in items:
+        key = entry.get("id") or entry.get("name") if isinstance(entry, dict) else entry
+        if not isinstance(key, str):
+            continue
+        clean = key.strip()
+        if clean and ".." not in clean and VARIANT_RE.fullmatch(clean) and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _pos_int(raw):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int) and raw > 0:
+        return raw
+    if isinstance(raw, float) and raw.is_integer() and raw > 0:
+        return int(raw)
+    if isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+        return val if val > 0 else None
+    return None
+
+
+def _extract_context_limit(info: dict) -> int | None:
+    """Extract positive integer context window size from OpenCode v2 Model.Info when advertised."""
+    for container_key in ("limit", "limits", "capabilities"):
+        sub = info.get(container_key)
+        if isinstance(sub, dict):
+            for k in ("context", "contextWindow", "context_window", "maxInputTokens", "max_input_tokens", "max_model_len", "maxModelLen"):
+                if (val := _pos_int(sub.get(k))) is not None:
+                    return val
+    for k in ("context_limit", "contextLimit", "contextWindow", "context_window", "maxInputTokens", "max_input_tokens", "context_length", "contextLength", "max_model_len", "maxModelLen"):
+        if (val := _pos_int(info.get(k))) is not None:
+            return val
+    return None
+
+
+def model_ref(spec):
+    """Convert 'provider/model' into OpenCode v2's Model.Ref {'providerID', 'id'}, or None."""
+    if not (m := parse_model_spec(spec)):
+        return None
+    p, _, mid = m.partition("/")
+    return {"providerID": p, "id": mid}
+
+
+def normalize_model(info):
+    """Normalize an OpenCode Model.Info object (or 'provider/model' string) -> {id, provider, model, name, variants, context_limit}."""
+    variants: list[str] = []
+    context_limit: int | None = None
+    if isinstance(info, str):
+        p, _, mid = info.strip().partition("/")
+        name = mid
+    elif isinstance(info, dict):
+        p = str(info.get("providerID") or info.get("provider") or "").strip()
+        mid = str(info.get("id") or info.get("modelID") or info.get("model") or "").strip()
+        if not p and "/" in mid:
+            p, _, mid = mid.partition("/")
+        name = str(info.get("name") or mid).strip()
+        variants = _extract_variants(info)
+        context_limit = _extract_context_limit(info)
+    else:
+        return None
+    if not p or not mid or "/" in p:
+        return None
+    try:
+        spec = parse_model_spec(f"{p}/{mid}")
+    except ValueError:
+        return None
+    return spec and {"id": spec, "provider": p, "model": mid, "name": name, "variants": variants, "context_limit": context_limit}

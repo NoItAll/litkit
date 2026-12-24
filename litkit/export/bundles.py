@@ -1,0 +1,292 @@
+"""Scoped bundle and full-workspace portable GFM Markdown exporters with relative links."""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from ..services import knowledge, search, sources
+from ..services.workspace import Workspace
+from .registry import ExportBundle
+from .renderers import (
+    export_annotations,
+    export_chat,
+    export_cluster,
+    export_codebook,
+    export_collection,
+    export_comparison,
+    export_evaluation,
+    export_item,
+    export_note,
+    export_open_questions,
+    export_paper_map,
+    export_methods,
+    export_quotes,
+    export_review,
+    export_rq_tracking,
+    export_rubric,
+    export_source,
+    export_study,
+    export_synth_project,
+    export_viz,
+    export_work,
+)
+
+
+def _merge(dst: ExportBundle, prefix: str, sub: ExportBundle) -> list[str]:
+    added = []
+    for rel, data in sub.files.items():
+        path = f"{prefix}/{rel}" if prefix else rel
+        dst.add_bytes(path, data)
+        added.append(path)
+    return added
+
+
+def export_scoped_bundle(ws: Workspace, scope: dict[str, Any], *, include_text: bool = False) -> ExportBundle:
+    """Export all artifacts belonging to a scope (collection, source, cluster, or review) as a linked bundle."""
+    bundle = ExportBundle()
+    resolved = search.resolve_scope(ws, scope)
+    sids: set[str] | None = None if resolved is None else set(resolved)
+    source_map = {r["id"]: (r["slug"], r["title"]) for r in ws.db.conn.execute("SELECT id, slug, title FROM sources").fetchall()}
+    scoped_review_id: str | None = None
+    review_rq_ids: set[str] = set()
+    if rev_ref := scope.get("review"):
+        rrow = ws.db.conn.execute("SELECT id, questions_json FROM reviews WHERE id = ? OR slug = ?", (rev_ref, rev_ref)).fetchone()
+        scoped_review_id = str(rrow["id"]) if rrow is not None else str(rev_ref)
+        if rrow is not None:
+            try:
+                q_list = json.loads(rrow["questions_json"] or "[]")
+            except (TypeError, ValueError):
+                q_list = []
+            if isinstance(q_list, list):
+                review_rq_ids = {str(q) for q in q_list if isinstance(q, str) and q.strip()}
+    index = ["# Scoped Knowledge Export", ""]
+
+    src_links = []
+    for src in sources.list_sources(ws, include_manuscripts=False):
+        if sids is not None and src["id"] not in sids:
+            continue
+        try:
+            _merge(bundle, "sources", export_source(ws, src["id"], include_text=include_text, rel_prefix="../"))
+        except LookupError:
+            continue
+        src_links.append(f"- [{src['title']}](sources/{src['slug']}.md)")
+    if src_links:
+        index += ["## Sources", "", *src_links, ""]
+
+    all_items = knowledge.list_items(ws)
+    if sids is None:
+        selected_items = all_items
+    else:
+        by_id = {it["id"]: it for it in all_items}
+        in_scope_ids: set[str] = set()
+        for it in all_items:
+            if it.get("source_id") and it["source_id"] in sids:
+                in_scope_ids.add(it["id"])
+            elif it.get("kind") in ("synthesized", "model", "question"):
+                if scoped_review_id and it.get("review_id") == scoped_review_id:
+                    in_scope_ids.add(it["id"])
+                elif sids and it["id"] in review_rq_ids:
+                    in_scope_ids.add(it["id"])
+                elif any(q.get("source_id") in sids for q in (it.get("quotes") or []) if isinstance(q, dict)):
+                    in_scope_ids.add(it["id"])
+        closure_kinds = ("question", "synthesized", "model")
+        rel_rows = ws.db.conn.execute(
+            "SELECT src_item_id, rel, dst_item_id FROM item_relations WHERE rel IN ('supports', 'contests', 'answers')"
+        ).fetchall()
+        changed = True
+        while changed:
+            changed = False
+            for r in rel_rows:
+                src_id, rel, dst_id = r["src_item_id"], r["rel"], r["dst_item_id"]
+                if src_id in in_scope_ids and dst_id not in in_scope_ids:
+                    dst = by_id.get(dst_id)
+                    if dst is not None and dst.get("kind") in closure_kinds and (not dst.get("source_id") or dst["source_id"] in sids):
+                        in_scope_ids.add(dst_id)
+                        changed = True
+                if rel in ("supports", "contests") and dst_id in in_scope_ids and src_id not in in_scope_ids:
+                    src = by_id.get(src_id)
+                    if src is not None and src.get("kind") in closure_kinds and (not src.get("source_id") or src["source_id"] in sids):
+                        in_scope_ids.add(src_id)
+                        changed = True
+        selected_items = [it for it in all_items if it["id"] in in_scope_ids]
+
+    item_links = []
+    for it in selected_items:
+        try:
+            _merge(bundle, "knowledge", export_item(ws, it["id"], rel_prefix="../", item=it, source_map=source_map))
+        except LookupError:
+            continue
+        item_links.append(f"- [`{it['id']}`](knowledge/{it['id']}.md) ({it['kind']}) — {it['statement'][:100]}")
+    if item_links:
+        index += ["## Knowledge Items", "", *item_links, ""]
+
+    if rev_ref := scope.get("review"):
+        try:
+            rev_bundle = export_review(ws, rev_ref)
+            added = _merge(bundle, "reviews", rev_bundle)
+            md_link = next((p for p in added if p.endswith(".md")), f"reviews/{rev_ref}.md")
+            index += ["## Review", "", f"- [Review Report]({md_link})", ""]
+        except LookupError:
+            pass
+
+    bundle.add_text("INDEX.md", "\n".join(index))
+    return bundle
+
+
+def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> ExportBundle:
+    """Export the entire workspace (every artifact kind, keeping manuscripts segregated) with INDEX.md."""
+    bundle = ExportBundle(max_files=None)
+    source_map = {r["id"]: (r["slug"], r["title"]) for r in ws.db.conn.execute("SELECT id, slug, title FROM sources").fetchall()}
+    index = ["# Litkit Knowledge Base Export", ""]
+
+    # Non-manuscript sources + annotations
+    src_links = []
+    ann_links = []
+    for src in sources.list_sources(ws, include_manuscripts=False):
+        try:
+            _merge(bundle, "sources", export_source(ws, src["id"], include_text=include_text, rel_prefix="../"))
+        except LookupError:
+            continue
+        src_links.append(f"- [{src['title']}](sources/{src['slug']}.md) (`{src['kind']}`)")
+        if ws.db.conn.execute("SELECT 1 FROM annotations WHERE source_id = ? LIMIT 1", (src["id"],)).fetchone():
+            try:
+                added = _merge(bundle, "annotations", export_annotations(ws, src["id"]))
+                md_path = next((p for p in added if p.endswith(".md")), f"annotations/{src['slug']}-annotations.md")
+                ann_links.append(f"- [{src['title']}]({md_path})")
+            except LookupError:
+                pass
+    if src_links:
+        index += ["## Sources", "", *src_links, ""]
+
+    # Knowledge items (render directly from loaded rows so concurrent deletions cannot abort export)
+    item_links = []
+    for it in knowledge.list_items(ws):
+        try:
+            _merge(bundle, "knowledge", export_item(ws, it["id"], rel_prefix="../", item=it, source_map=source_map))
+        except LookupError:
+            continue
+        item_links.append(f"- [`{it['id']}`](knowledge/{it['id']}.md) ({it['kind']}, {'Human' if it['owner'] == 'human' else 'AI'})")
+    if item_links:
+        index += ["## Knowledge Items", "", *item_links, ""]
+
+    _merge(bundle, "quotes", export_quotes(ws))
+    _merge(bundle, "", export_rq_tracking(ws))
+    _merge(bundle, "", export_open_questions(ws))
+    _merge(bundle, "", export_methods(ws))
+    index += ["## Overview Reports", "", "- [All Quotes](quotes/quotes.md)", "- [RQ Tracking](rq-tracking.md)", "- [Open Questions](open-questions.md)", "- [Methods](methods.md)", ""]
+
+    comp_links: list[str] = []
+    for r in ws.db.conn.execute("SELECT rq_id FROM compare_rows UNION SELECT rq_id FROM compare_columns ORDER BY rq_id").fetchall():
+        try:
+            added = _merge(bundle, "comparisons", export_comparison(ws, r["rq_id"]))
+            md_path = next((p for p in added if p.endswith(".md")), f"comparisons/comparison-{r['rq_id']}.md")
+            qrow = ws.db.conn.execute("SELECT statement FROM items WHERE id = ?", (r["rq_id"],)).fetchone()
+            label = qrow["statement"] if (qrow and qrow["statement"]) else r["rq_id"]
+            comp_links.append(f"- [{label}]({md_path})")
+        except LookupError:
+            continue
+
+    section_links: dict[str, list[str]] = {}
+    section_specs = (
+        ("notes", "notes", "Notes", "title", "slug", export_note),
+        ("synth_projects", "projects", "Projects", "title", "slug", export_synth_project),
+        ("codebooks", "codebooks", "Codebooks", "title", "slug", export_codebook),
+        ("clusters", "clusters", "Clusters", "title", "slug", export_cluster),
+        ("paper_maps", "paper-maps", "Paper Maps", "title", "slug", export_paper_map),
+        ("visualizations", "visualizations", "Visualizations", "title", "slug", export_viz),
+        ("collections", "collections", "Collections", "name", "id", export_collection),
+        ("studies", "studies", "Studies", "name", "id", export_study),
+        ("works", "works", "Cited Works", "title", "slug", export_work),
+        ("rubrics", "rubrics", "Rubrics", "title", "slug", export_rubric),
+    )
+    for table, folder, heading, label_col, order_col, fn in section_specs:
+        rows = ws.db.conn.execute(f"SELECT id, {label_col} AS _lbl, {order_col} AS _ord FROM {table} ORDER BY {order_col}").fetchall()
+        links: list[str] = []
+        for r in rows:
+            try:
+                added = _merge(bundle, folder, fn(ws, r["id"]))
+            except LookupError:
+                continue
+            md_path = next((p for p in added if p.endswith(".md") and "/versions/" not in p), None)
+            if md_path:
+                lbl = str(r["_lbl"] or r["_ord"] or r["id"])
+                links.append(f"- [{lbl}]({md_path})")
+        if links:
+            section_links[heading] = links
+
+    review_links: list[str] = []
+    eval_links: list[str] = []
+    for r in ws.db.conn.execute("SELECT id, kind, title, slug FROM reviews ORDER BY slug").fetchall():
+        try:
+            if r["kind"] == "review":
+                added = _merge(bundle, "reviews", export_review(ws, r["id"]))
+                md_path = next((p for p in added if p.endswith(".md")), f"reviews/{r['slug']}.md")
+                review_links.append(f"- [{r['title'] or r['slug']}]({md_path})")
+            else:
+                added = _merge(bundle, "evaluations", export_evaluation(ws, r["id"]))
+                md_path = next((p for p in added if p.endswith(".md")), f"evaluations/{r['slug']}-report.md")
+                eval_links.append(f"- [{r['title'] or r['slug']}]({md_path})")
+        except LookupError:
+            continue
+
+    chat_links: list[str] = []
+    ms_chat_links: list[str] = []
+    for r in ws.db.conn.execute("SELECT id, kind, title FROM chats ORDER BY created_at").fetchall():
+        folder = "manuscripts/chats" if r["kind"] == "manuscript" else "chats"
+        try:
+            added = _merge(bundle, folder, export_chat(ws, r["id"]))
+            md_path = next((p for p in added if p.endswith(".md")), f"{folder}/{r['id']}.md")
+            entry = f"- [{r['title'] or r['id']}]({md_path}) (`{r['kind']}`)"
+            if r["kind"] == "manuscript":
+                ms_chat_links.append(entry)
+            else:
+                chat_links.append(entry)
+        except LookupError:
+            continue
+
+    for heading, links in (
+        ("Notes", section_links.get("Notes")),
+        ("Projects", section_links.get("Projects")),
+        ("Reviews", review_links),
+        ("Comparisons", comp_links),
+        ("Codebooks", section_links.get("Codebooks")),
+        ("Clusters", section_links.get("Clusters")),
+        ("Paper Maps", section_links.get("Paper Maps")),
+        ("Visualizations", section_links.get("Visualizations")),
+        ("Collections", section_links.get("Collections")),
+        ("Studies", section_links.get("Studies")),
+        ("Cited Works", section_links.get("Cited Works")),
+        ("Rubrics", section_links.get("Rubrics")),
+        ("Annotations", ann_links),
+        ("Chats", chat_links),
+    ):
+        if links:
+            index += [f"## {heading}", "", *links, ""]
+
+    # Manuscripts segregated strictly under manuscripts/ (never mixed into evidence index)
+    ms_links = []
+    ms_ann_links = []
+    for ms in sources.list_sources(ws, kind="manuscript"):
+        try:
+            _merge(bundle, "manuscripts", export_source(ws, ms["id"], include_text=include_text, rel_prefix="../"))
+        except LookupError:
+            continue
+        ms_links.append(f"- [{ms['title']}](manuscripts/{ms['slug']}.md)")
+        if ws.db.conn.execute("SELECT 1 FROM annotations WHERE source_id = ? LIMIT 1", (ms["id"],)).fetchone():
+            try:
+                added = _merge(bundle, "manuscripts/annotations", export_annotations(ws, ms["id"]))
+                md_path = next((p for p in added if p.endswith(".md")), f"manuscripts/annotations/{ms['slug']}-annotations.md")
+                ms_ann_links.append(f"- [{ms['title']}]({md_path})")
+            except LookupError:
+                pass
+    if ms_links:
+        index += ["## Manuscripts (Segregated)", "", *ms_links, ""]
+    if ms_ann_links:
+        index += ["## Manuscript Annotations (Segregated)", "", *ms_ann_links, ""]
+    if eval_links:
+        index += ["## Grading Evaluations (Segregated)", "", *eval_links, ""]
+    if ms_chat_links:
+        index += ["## Manuscript Chats (Segregated)", "", *ms_chat_links, ""]
+
+    bundle.add_text("INDEX.md", "\n".join(index))
+    return bundle

@@ -1,0 +1,22 @@
+# Dependencies for requirements.txt (README, Settings) and the Docker image; litkit is not pip-installed.
+[project]
+name = "litkit"
+version = "0.5.0"
+description = "Agent-assisted literature analysis: PDFs to grounded knowledge, reviews, and portable Markdown exports"
+license = "MIT"
+requires-python = ">=3.12,<3.15"
+dependencies = ["pymupdf==2.2", "pymupdf4llm==2.2", "numpy==2.5.5", "networkx==3.7", "fastapi==0.168.3", "pydantic==2.14.4", "uvicorn==0.58.0"]
+
+[project.optional-dependencies]
+# Optional offline PDF extractor (README, "Docling"; in the Docker image, hash-locked in requirements-docling.txt); no EasyOCR/RapidOCR (uses Tesseract or built-in PDF text).
+docling = ["torch==2.15.0", "torchvision==0.29.2", "docling-slim[convert-core,format-pdf-docling,models-local]==2.158.0", "opencv-python-headless==5.1.0.95", "pillow==13.0.0"]
+
+# requirements-docling.txt: torch and torchvision are PyTorch's CPU wheels (PyPI's Linux wheels bundle CUDA).
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

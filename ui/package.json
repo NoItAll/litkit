@@ -1,0 +1,36 @@
+{
+  "name": "litkit-ui",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "codegen": "openapi-typescript openapi.json -o src/app/api/schema.d.ts",
+    "build": "ng build --configuration=production --source-map=false",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@angular/common": "21.2.28",
+    "@angular/compiler": "21.2.28",
+    "@angular/core": "21.2.28",
+    "@angular/forms": "21.2.28",
+    "@angular/platform-browser": "21.2.28",
+    "@angular/router": "21.2.28",
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "@lezer/markdown": "^1.8.3",
+    "mermaid": "^13.0.0",
+    "openapi-fetch": "0.17.0",
+    "rxjs": "7.8.2",
+    "temml": "^0.14.1"
+  },
+  "devDependencies": {
+    "@angular/build": "21.2.34",
+    "@angular/cli": "21.2.34",
+    "@angular/compiler-cli": "21.2.28",
+    "openapi-typescript": "7.13.0",
+    "typescript": "~5.9.3",
+    "vitest": "4.1.12"
+  }
+}

@@ -1,0 +1,112 @@
+# Agent access
+
+What each OpenCode agent may read, call, and change. Container/sandbox boundaries: [DATA_ACCESS.md](DATA_ACCESS.md);
+enforcement details: [SAFETY.md](SAFETY.md).
+
+Access is enforced in **two independent layers**:
+1. **OpenCode client policy**: `opencode/opencode.json` (`permissions`, `policies`, `agents`) and `opencode/agents/*.md` (evaluated last-match-wins by OpenCode 2.5.1, with `policies` always applied last).
+2. **Server-side authorization in `litkit/api/agent_app.py` (`:8766`)**: every `POST /agent-mcp/call` must carry a
+   verified `X-OpenCode-Session` header looked up against OpenCode's `GET /api/session/<sid>`. `agent_app.py` checks
+   `AGENT_TOOL_ALLOWLIST[session.agent]` (never walking parent sessions for tool authorization) plus any narrower
+   per-session `allowed_tools`.
+
+## Rules for every agent
+
+- **No shell, web, code mode, plugins, or file edits**: `policies` deny them after all rules, and `sbx` mounts only `sources/` `:ro` at `/workspace/sources:ro`. Neither `.litkit/litkit.db`, `inbox/`, nor `exports/` is mounted in `sbx`.
+- **All state changes go through `litkit_*` MCP tools**: `litkit/mcp_proxy.py` (stdlib, system `python3`) forwards JSON-RPC `tools/list` and `tools/call` over `127.0.0.1:8766` (`litkit-gate`) with `X-Agent-Token` and `X-OpenCode-Session`.
+- **Authority-free inputs**: every mutating tool validates against a strict `Agent*Input` Pydantic v2 DTO
+  (`litkit/models/agent_inputs.py`, `extra="forbid"`, `allow_inf_nan=False`) that physically omits `owner`,
+  `origin_*`, `approved_at`, `check_*`, and `retracted*`. Free-form JSON dicts also run `forbid_user_keys()` and
+  `refuse_remote()`.
+- **Human-owned records are immutable**: approving (`✓`) or editing an AI fact promotes `owner = "human"` (including backing quotes). Agents cannot overwrite, unlink, or drop any `owner == "human"` record — even when `check_state == "expired"` (`↻`) — and must call `litkit_propose`.
+- **Search & grep**: OpenCode's built-in `grep`/`glob` are disabled. `litkit_grep` and `litkit_blind_grep` run in killable subprocesses (`GREP_TIMEOUT_SEC`, max 4 concurrent); `litkit_glob` lists non-hidden files under `sources/papers/` only (never manuscripts or symlinks).
+- **Inbox confinement**: `inbox/` stays inside `litkit-docker`. Only the `inbox` subagent can call `litkit_inbox_list` (capped, prompt-tag-escaped page-1 text) and `litkit_inbox_file` (server-side verbatim page-1 verification).
+- **Manuscript isolation**: `sources/manuscripts/` is denied in OpenCode's `policies` (zero raw file reads) and blocked by `agent_app.py` (`source_get`, `source_read`, `eval_*`, `manuscript_grep`) for every agent except `verify --manuscript` and `manuscript-chat`.
+
+## Agents
+
+| Agent | Runs for | Reads in `/workspace/sources:ro` | Starts subagents | Skills |
+|---|---|---|---|---|
+| `build` | Default agent & jobs (`/propose`; `/read`, `/inbox`, `/lint` via subagents) | `sources/papers/*` | `extractor`, `inbox`, `lint`, `verifier`, `second-reader`, `blind-auditor` | all `lit-*` |
+| `general` | OpenCode built-in general subagent | `sources/papers/*` | `extractor`, `inbox`, `lint`, `verifier`, `second-reader`, `blind-auditor` | all `lit-*` |
+| `plan` | OpenCode plan mode (read-only) | `sources/papers/*` | none | all `lit-*` |
+| `explore` | OpenCode built-in search subagent | `sources/papers/*` | none | none |
+| `extractor` | `/read`: aims, items, quotes, source profile, references, card | `sources/papers/*` | none | `lit-read` |
+| `coder` | `/code`: hierarchical qualitative coding (`deductive\|style-guided\|hybrid`) | `sources/papers/*` | none | `lit-code` |
+| `helper` | Minimal zero-tool JSON/brief helper (`small-reader`, page-1 `auto-name`, collection suggestions) | none | none | none |
+| `inbox` | `/inbox`: names & files waiting PDFs via server-side tools | none | none | none |
+| `lint` | `/lint`: repairs faulty AI items & proposes fixes on human items | `sources/papers/*` | none | none |
+| `verify` | `/verify`: dispatches checkers & runs manuscript evaluations | `sources/papers/*` (manuscripts via `litkit_source_read` on `--manuscript` only) | `verifier`, `point-checker`, `second-reader`, `blind-auditor` | `lit-verify` |
+| `verifier` | Judges agent-written claims against their verbatim quotes | `sources/papers/*` | none | `lit-verify` |
+| `manuscript-chat` | Grading Mode chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate` & library scope via `litkit_source_read`) | none (uses `litkit_source_read`) | none | `lit-verify` |
+| `point-checker` | `/verify --note`: marks note statements (`litkit_note_marks`) | `sources/papers/*` | none | `lit-verify` |
+| `second-reader` | `/verify --blind <review>`: blind extraction (`litkit_blind_write`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify` |
+| `blind-auditor` | `/verify --blind`: blind fact audit (`litkit_objection`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify` |
+| `litdesk-chat` | Single-paper Reader chat (read-only & local by default; live `Search library` & `Propose` gating; `/viz` via subagent) | `sources/papers/*` (chat uses `litkit_source_read`) | `visualizer` | `lit-*` |
+| `analyst` | Read-only cross-paper Q&A (`/query`) and discussion/sparring jobs (`/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`) | `sources/papers/*` | none | `lit-ask` |
+| `analyst-propose` | Interactive Synth chat (read-only by default; live `Propose` gating via `chats.propose_enabled`; `/viz` via subagent) | `sources/papers/*` | `visualizer` | `lit-ask`, `lit-propose` |
+| `visualizer` | Subagent for Research chat `/viz`: builds & patches figures (`litkit_viz_*`) from parent chat's grounded brief | none (reads via `litkit_viz_*`) | none | `lit-viz` |
+
+Blind readers (`second-reader`, `blind-auditor`) have only `blind_search`, `blind_grep`, and `quote` (plus `blind_write`
+or `objection`): they never see items, checks, descriptions, notes, or first-reader review cells.
+
+## Server-enforced tools per agent (`agent_app.py`)
+
+Canonical `AGENT_TOOL_ALLOWLIST` in `litkit/api/agent_app.py` (`litkit_` prefix omitted).
+`READ_TOOLS` (9) = `glob`, `grep`, `k_read`, `review_grid`, `search`, `source_get`, `source_read`, `viz_read`, `workspace_list`.
+`CODE_READ` (1) = `code_read`; `CODE_WRITE` (2) = `code_node_add`, `code_assign`.
+
+```text
+helper (0):
+    (none)
+inbox (2):
+    inbox_file inbox_list
+visualizer (3):
+    viz_export viz_read viz_save
+second-reader (5):
+    blind_grep blind_review_check blind_search blind_write quote
+blind-auditor (5):
+    blind_claims blind_grep blind_search objection quote
+verifier (10):
+    READ_TOOLS + objection
+plan (10):
+    READ_TOOLS + CODE_READ
+point-checker (11):
+    READ_TOOLS + note_marks note_read
+analyst (11):
+    READ_TOOLS + CODE_READ + note_read
+manuscript-chat (12):
+    READ_TOOLS + annotate eval_read manuscript_grep
+lint (13):
+    READ_TOOLS + k_drop k_set propose quote
+verify (14):
+    READ_TOOLS + eval_read eval_record manuscript_grep objection review_compare
+coder (14):
+    READ_TOOLS + CODE_READ + CODE_WRITE + quote propose
+analyst-propose (21):
+    analyst + annotate note_write compare_set compare_show k_add k_link k_set paper_rq_coverage paper_summary_set propose
+extractor (22):
+    READ_TOOLS + describe k_add k_link k_set method_add paper_card paper_profile paper_rq_add paper_rq_coverage
+    paper_summary_set propose quote work_add
+litdesk-chat (28):
+    extractor + CODE_READ + CODE_WRITE + annotate note_read note_write
+build, general (31):
+    (READ_TOOLS - viz_read) + CODE_READ + CODE_WRITE + annotate compare_set compare_show describe k_add k_drop k_link k_set
+    method_add note_read note_write paper_card paper_profile paper_rq_add paper_rq_coverage paper_summary_set
+    propose quote review_include work_add
+```
+
+## Per-session narrowing & live cross-read scoping
+
+Interactive chats use static per-view OpenCode permissions (`litdesk-chat`, `analyst-propose`, `manuscript-chat`) so
+toggling `Search library`, editing collections/sources, or toggling `Propose`/`Allow annotations` takes effect live in
+`agent_app.py` without resetting the OpenCode session or busting prompt cache. `agent_app.py` binds every chat session
+1-to-1 to its `chats` row (`agent <-> kind`), enforces turn-scoped `chats.propose_enabled` fail-closed across all
+`MUTATING_TOOLS` (reset on turn end, `stop_chat`, and startup), and enforces Reader single-paper write pinning. `/query`
+and sparring jobs stay strictly read-only on `analyst` (two-layer gated by `litkit-gate` + OpenCode); `litkit-gate`
+refuses any session creation that widens permissions beyond each agent's ceiling.
+
+## Changing an agent's access
+
+Update `opencode/agents/<name>.md` (or `opencode/opencode.json`), `AGENT_TOOL_ALLOWLIST` in `litkit/api/agent_app.py`,
+`docker/gate.py` if relevant, and this page together.
