@@ -15,15 +15,16 @@ import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../core/api.service';
+import { mergeChatMetadata } from '../../core/chat-scope';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
+import { buildReviewRqOptions, reconcileReviewRqSelection, saveSynthesizedFinding } from '../../core/synthesis';
 import { ToastService } from '../../core/toast.service';
-import { extractError, kindLabel, slugify } from '../../core/ui-utils';
+import { extractError, kindLabel, slugify, truncateText } from '../../core/ui-utils';
 import { type VizPanel, toPanels } from '../../core/viz-model';
 import { UnsavedNotesService } from '../../core/unsaved-notes.service';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
-import { buildReviewRqOptions } from '../reviews/review-helpers';
 import { ChatPanelComponent, ChatSendEvent } from '../../shared/chat-panel.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
 import { VizViewComponent } from '../../shared/viz-view.component';
@@ -1540,7 +1541,6 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
       padding: 0.32rem;
     }
     .delete-confirm { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-    .tiny-btn { min-height: 22px; padding: 0.08rem 0.36rem; font-size: 0.72rem; }
 
     .outputs-rail-list { display: flex; flex-direction: column; gap: 0.35rem; }
     .out-card {
@@ -2340,14 +2340,7 @@ export class SynthComponent implements OnDestroy {
     });
 
     effect(() => {
-      const opts = this.synthRqOptions();
-      if (!this.synthRqId.startsWith('review-q:')) return;
-      const idx = Number(this.synthRqId.slice('review-q:'.length));
-      if (!Number.isInteger(idx)) return;
-      const matched = opts.reviewOptions.find((o) => o.reviewIndex === idx);
-      if (matched?.existingId && matched.value !== this.synthRqId) {
-        this.synthRqId = matched.value;
-      }
+      this.synthRqId = reconcileReviewRqSelection(this.synthRqId, this.synthRqOptions().reviewOptions);
     });
 
     effect(() => {
@@ -3704,10 +3697,7 @@ export class SynthComponent implements OnDestroy {
             this.chats.update((list) =>
               list.map((c) => {
                 if (String(c['id']) !== chatId) return c;
-                if (this.sendingChatIds().has(chatId)) {
-                  return { ...c, ...updated, messages: c['messages'] };
-                }
-                return updated;
+                return this.sendingChatIds().has(chatId) ? mergeChatMetadata(c, updated) : updated;
               }),
             );
             if (this.activeChatId() === chatId) {
@@ -4072,75 +4062,31 @@ export class SynthComponent implements OnDestroy {
         return;
       }
 
-      let answerRqId = this.synthRqId.trim();
-      if (answerRqId.startsWith('review-q:')) {
-        const parsedIdx = Number(answerRqId.slice('review-q:'.length));
-        const opt = this.synthRqOptions().reviewOptions.find(
-          (o) => o.value === answerRqId || (Number.isInteger(parsedIdx) && o.reviewIndex === parsedIdx),
-        );
-        if (!opt) {
-          answerRqId = '';
-        } else if (opt.existingId) {
-          answerRqId = opt.existingId;
-          this.synthRqId = answerRqId;
-        } else {
-          const rqRes = await this.api.client.POST('/api/knowledge/items', {
-            body: {
-              kind: 'question',
-              statement: opt.statement,
-              ...(reviewId ? { review_id: reviewId } : {}),
-              quote_ids: [],
-              supports: [],
-              contests: [],
-              answers: [],
-            },
-          });
-          if (rqRes.data && typeof rqRes.data === 'object' && (rqRes.data as Record<string, unknown>)['id']) {
-            const createdRq = rqRes.data as Record<string, unknown>;
-            answerRqId = String(createdRq['id']);
-            this.synthRqId = answerRqId;
+      const result = await saveSynthesizedFinding(this.api, {
+        statement: stmt,
+        answerRqId: this.synthRqId,
+        reviewOptions: this.synthRqOptions().reviewOptions,
+        reviewId,
+        projectId: this.activeProjectId() || null,
+        gradeLevel: this.synthGrade,
+        gradeBasis: this.synthGradeBasis,
+        omitBlankBasis: true,
+        requireData: true,
+        saveErrorFallback: 'Could not save finding',
+        onRqResolved: (rqId, createdRq) => {
+          this.synthRqId = rqId;
+          if (createdRq) {
             this.researchQuestions.update((list) =>
-              list.some((it) => String(it['id']) === answerRqId) ? list : [...list, createdRq],
+              list.some((it) => String(it['id']) === rqId) ? list : [...list, createdRq],
             );
-          } else {
-            const errMsg = extractError(rqRes.error, 'Failed to create research question');
-            const dupMatch = errMsg.match(/\b(rq-[0-9a-f]{6,})\b/i);
-            if (dupMatch) {
-              answerRqId = dupMatch[1];
-              this.synthRqId = answerRqId;
-            } else {
-              this.toast.show(errMsg, 'error');
-              return;
-            }
           }
-        }
-      }
-
-      const grade = this.synthGrade
-        ? {
-            overall: this.synthGrade,
-            ...(this.synthGradeBasis.trim() ? { basis: this.synthGradeBasis.trim() } : {}),
-          }
-        : null;
-
-      const res = await this.api.client.POST('/api/knowledge/items', {
-        body: {
-          kind: 'synthesized',
-          statement: stmt,
-          quote_ids: [],
-          supports: [],
-          contests: [],
-          ...(this.activeProjectId() ? { project_id: this.activeProjectId() } : {}),
-          ...(reviewId ? { review_id: reviewId } : {}),
-          ...(grade ? { grade } : {}),
-          answers: answerRqId ? [answerRqId] : [],
         },
       });
-      if (res.error || !res.data) {
-        this.toast.show(extractError(res.error, 'Could not save finding'), 'error');
+      if (!result.ok) {
+        this.toast.show(result.error, 'error');
         return;
       }
-      const id = String((res.data as Record<string, unknown>)['id'] ?? '');
+      const id = String(result.data?.['id'] ?? '');
       this.toast.show(id ? `Saved synthesized finding ${id} ✓` : 'Saved synthesized finding ✓', 'success');
       if (this.activeProjectId()) void this.loadProjectDetail(this.activeProjectId());
       this.closeSaveSynthesis();
@@ -4152,8 +4098,7 @@ export class SynthComponent implements OnDestroy {
   }
 
   snippetText(text: string, max = 180): string {
-    const clean = text.replace(/\s+/g, ' ').trim();
-    return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+    return truncateText(text, max, { collapseWhitespace: true });
   }
 
   formatShortDate(iso: string): string {
