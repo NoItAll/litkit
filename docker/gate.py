@@ -332,7 +332,7 @@ def _session(data):
         if allowed:
             return False
     elif agent == "manuscript-chat":
-        if not prop_tools <= MANUSCRIPT_PROPOSE_TOOLS or not allowed_skills <= {"lit-verify"}:
+        if not prop_tools <= MANUSCRIPT_PROPOSE_TOOLS or not allowed_skills <= {"lit-verify-manuscript"}:
             return False
     elif agent == "analyst":
         if prop_tools or not allowed_skills <= {"lit-ask"}:

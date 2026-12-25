@@ -8,9 +8,9 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 - Server-side `inbox/` in `litkit-docker`: `/inbox` uses `litkit_inbox_list` (capped, tag-escaped page-1 text) and `litkit_inbox_file` (verbatim page-1 verification).
 
 ## Sources
-- PICOTS + design profiles, source cards, cited works, study profiles for interviews, offline venue canonicalization & filtering, and human-only metadata edits, renames, and single/bulk deletion.
-- Hierarchical `/collections` tree (sub-collections, `Unassigned Sources`, title+abstract scan/match to Desk with persisted relevance notes, new-collection suggestions).
-- Strict manuscript segregation (`sources/manuscripts/`, `require_non_manuscript()`): never enters evidence, search, knowledge, collections, reviews, or viz.
+- PICOTS + design profiles, source cards, cited works, study profiles, offline venue canonicalization, and human-only edits/renames/deletions.
+- Hierarchical `/collections` tree (`Unassigned Sources`, title+abstract scan/match to Desk with relevance notes, collection suggestions).
+- Strict manuscript segregation (`sources/manuscripts/`): never enters evidence, search, knowledge, collections, reviews, or viz.
 
 ## Reading
 - Isolated `extractor` (`/read`: aims, linked findings, limitations; `--only`, `--full`, `--for`); verbatim quotes with PDF `rects` and labels (`limitation`, `assumption`, `future-work`, `definition`, `critique`); shared `methods` (`mt-`, mergeable names).
@@ -22,9 +22,9 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 - Desk surfaces unchecked AI syntheses and claims your own work rests on; `/check` shows each by its passage.
 
 ## Checks & Undo
-- Single check state (`○ ⚠ ✓ ✗ ↻`) + user-only `retracted`, UTC ISO-8601 timestamps, single actor enum (`human | agent`).
-- Approving (`✓`) or editing an AI fact atomically promotes `owner = "human"` (cascading to backing quotes) while keeping immutable `origin_actor`/`origin_model`/`approved_at` for audit; agents never overwrite, unlink, or drop human-owned records (even when `expired` `↻`).
-- SQLite append-only `revisions` table logs exact row deltas per session for conflict-safe Undo & entity history ([UNDO](UNDO.md)).
+- Single check state (`○ ⚠ ✓ ✗ ↻`) + user-only `retracted`, UTC ISO-8601 timestamps, actor (`human | agent`).
+- Approving (`✓`) or editing an AI fact promotes `owner = "human"` (cascading to backing quotes) while keeping immutable `origin_actor`/`origin_model`/`approved_at`; agents never overwrite, unlink, or drop human-owned records (even when `expired` `↻`).
+- Append-only SQLite `revisions` logs exact row deltas per session for conflict-safe Undo & history ([UNDO](UNDO.md)).
 
 ## Verification
 - Deterministic quote checks ([GROUNDING.md](GROUNDING.md)).
@@ -55,9 +55,8 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 - Synth Projects, per-chat thinking-effort selector, `+ Link` entity context linking, and opt-in live-scoped **Search library** toggle for Reader & Grading chats.
 
 ## Reviews & Grading
-- Multi-RQ reviews with collection-scoped title+abstract screening (verbatim notes, abstract previews, source card), human-gated inclusion, deletable extraction grid cells, columns, critique, blind diffs, CSV.
-- **Grading Mode**: artifact-first dossiers (body optional), deterministic citation inventory (`author_year`/`numbered`)
-  with selective sampling, custom rubrics + presets, `Follows` draft comparison, isolated `manuscript-chat`, and reports.
+- Multi-RQ reviews with collection-scoped screening (notes, abstract previews, source card), human-gated inclusion, reject vs delete on grid cells, columns, critique, blind diffs, CSV.
+- **Grading Mode**: artifact-first dossiers, deterministic citation inventory (`author_year`/`numbered`) with selective sampling, rubrics, `Follows` draft comparison, isolated `manuscript-chat`, reports.
 
 ## Portable Export
 - `litkit/export/` covers all 26 artifact kinds, scoped bundles, and full-workspace `.zip`/directory export with `INDEX.md`, relative links, ZIP-slip checks, `sanitize_gfm()`, and formula-safe CSV.

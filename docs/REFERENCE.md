@@ -84,8 +84,11 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
   chat for full-source briefs); routes lightweight jobs (`small-reader`, `/read` except `--for`/`critique`, `/inbox`,
   `/lint`, auto-naming, collection suggest/scan, review screening) to a fast model. Automated verification and
   spot-checks (`/verify`, post-read checks, blind second-reader) use the primary model unless overridden below.
-- **Verification models**: `verifier_model` (`verifier`, `point-checker`) and `second_reader_model` (`second-reader`,
-  `blind-auditor`) override the primary model for those agents; `extract_mode` (`search | full`) sets how `/read` reads.
+- **Verification models**: `verifier_model` (`verifier`, `point-checker`, and `/verify --manuscript`) and
+  `second_reader_model` (`second-reader`, `blind-auditor`) override the primary model for those checks (unless an
+  explicit per-job model is chosen); `extract_mode` (`search | full`) sets how `/read` reads.
+- **Reject vs Delete**: rejecting (`✗`) records a verdict and `check_note` (preserving rejection memory for agents);
+  deleting (`Delete`) permanently removes the finding or workspace-wide study profile field across all reviews.
 - **Extract on add** (`extract_on_add`, off): runs `/read` with the default fields (Extract > Make this my default) on every
   added paper or transcript, one at a time; the waiting list is lost on a restart.
 - **Check after `/read`** (`verify_after_read`, on): a `/read` started in litkit is followed by `/verify` on the claims it

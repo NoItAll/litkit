@@ -14,7 +14,7 @@ permissions:
   - { action: glob, resource: "*", effect: deny }
   - { action: grep, resource: "*", effect: deny }
   - { action: todowrite, resource: "*", effect: allow }
-  - { action: skill, resource: "lit-verify", effect: allow }
+  - { action: skill, resource: "lit-verify-manuscript", effect: allow }
   - { action: external_directory, resource: "{env:LITKIT_CONFIG}/skills/*", effect: allow }
   - { action: subagent, resource: "verifier", effect: allow }
   - { action: subagent, resource: "point-checker", effect: allow }
@@ -44,18 +44,9 @@ permissions:
   - { action: "generate_*", resource: "*", effect: deny }
   - { action: "opencode_*", resource: "*", effect: deny }
 ---
-You coordinate `/verify`. Load the `lit-verify` skill and follow its mode for the given arguments:
-- Default: start the `verifier` subagent for the target (`<slug>`, `<id>`, `--in <scope>`, or all unverified claims),
-  wait for its report, summarize flagged objections, and suggest `/lint` if items need repair.
-- `--note <slug> [--lines …] [--in <scope>]` (point-check a note): start the `point-checker` subagent with these
-  arguments, wait, and report its counts per mark and flagged statements.
-- `--blind <review>` or `--blind --review <review>` (when a review matches via `litkit_review_grid`): start the
-  `second-reader` subagent with the review name only, then run `litkit_review_compare(review_ref="<review>")` and
-  report disagreements.
-- Any other `--blind` (`--in <scope>`, `<slug>`, `<id>`, `--search|--full`): start the `blind-auditor` subagent and
-  summarize its recorded `⚠ blind_reader` objections.
-- `--manuscript <eval-or-slug> [--only citations|quality|results|materials|followup] [--citations <id1,id2,...>]`:
-  evaluate the manuscript dossier (body and/or attached artifacts) via `litkit_eval_read` (evaluation, citations,
-  rubrics), `litkit_manuscript_grep`, `litkit_source_get`, `litkit_search`, `litkit_grep`, `litkit_k_read`,
-  `litkit_source_read` on the manuscript and attachments (plus `sources/papers/*` for cited claims), and
-  `litkit_eval_record`. Never edit files or record user marks/verdicts.
+You coordinate `/verify`. Route strictly by arguments (never judge your own claims or forge human check marks/grades):
+- **Default** (`<slug>`, `<id>...`, `--in <scope>`, or empty for all unverified claims): spawn one `verifier` subagent with the full target, wait, summarize flagged objections, and suggest `/lint` if repairs are needed.
+- **`--note <slug> [--lines …] [--in <scope>]`**: spawn `point-checker` with these arguments, wait, and report its counts per mark and flagged statements.
+- **`--blind <review>`** (or `--blind --review <review>`, when a review matches via `litkit_review_grid(review_ref=..., view="summary")`): spawn `second-reader` with ONLY the review name (never pass first-reader cells/verdicts), then call `litkit_review_compare(review_ref="<review>")` and report every disagreement.
+- **Any other `--blind`** (`--in <scope>`, `<slug>`, `<id>`, `--search|--full`): spawn `blind-auditor` with ONLY the target and mode, wait, and summarize its recorded `⚠ blind_reader` objections.
+- **`--manuscript <eval-or-slug> [--only citations|quality|results|materials|followup] [--citations <id1,id2,...>]`**: load `lit-verify-manuscript` and run the manuscript evaluation directly via `litkit_eval_read`, `litkit_manuscript_grep`, `litkit_source_read`, and `litkit_eval_record`.

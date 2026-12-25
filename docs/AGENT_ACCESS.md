@@ -31,17 +31,17 @@ Access is enforced in **two independent layers**:
 | `general` | OpenCode built-in general subagent | `sources/papers/*` | `extractor`, `inbox`, `lint`, `verifier`, `second-reader`, `blind-auditor` | all `lit-*` |
 | `plan` | OpenCode plan mode (read-only) | `sources/papers/*` | none | all `lit-*` |
 | `explore` | OpenCode built-in search subagent | `sources/papers/*` | none | none |
-| `extractor` | `/read`: aims, items, quotes, source profile, references, card | `sources/papers/*` | none | `lit-read` |
+| `extractor` | `/read`: aims, items, quotes, source profile, references, card | `sources/papers/*` | none | `lit-read`, `lit-critique` |
 | `coder` | `/code`: hierarchical qualitative coding (`deductive\|style-guided\|hybrid`) | `sources/papers/*` | none | `lit-code` |
 | `helper` | Minimal zero-tool JSON/brief helper (`small-reader`, page-1 `auto-name`, collection suggestions) | none | none | none |
 | `inbox` | `/inbox`: names & files waiting PDFs via server-side tools | none | none | none |
 | `lint` | `/lint`: repairs faulty AI items & proposes fixes on human items | `sources/papers/*` | none | none |
-| `verify` | `/verify`: dispatches checkers & runs manuscript evaluations | `sources/papers/*` (manuscripts via `litkit_source_read` on `--manuscript` only) | `verifier`, `point-checker`, `second-reader`, `blind-auditor` | `lit-verify` |
-| `verifier` | Judges agent-written claims against their verbatim quotes | `sources/papers/*` | none | `lit-verify` |
-| `manuscript-chat` | Grading Mode chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate` & library scope via `litkit_source_read`) | none (uses `litkit_source_read`) | none | `lit-verify` |
-| `point-checker` | `/verify --note`: marks note statements (`litkit_note_marks`) | `sources/papers/*` | none | `lit-verify` |
-| `second-reader` | `/verify --blind <review>`: blind extraction (`litkit_blind_write`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify` |
-| `blind-auditor` | `/verify --blind`: blind fact audit (`litkit_objection`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify` |
+| `verify` | `/verify`: dispatches checkers & runs manuscript evaluations | `sources/papers/*` (manuscripts via `litkit_source_read` on `--manuscript` only) | `verifier`, `point-checker`, `second-reader`, `blind-auditor` | `lit-verify-manuscript` |
+| `verifier` | Judges agent-written claims against their verbatim quotes | `sources/papers/*` | none | `lit-verify-claims` |
+| `manuscript-chat` | Grading Mode chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate` & library scope via `litkit_source_read`) | none (uses `litkit_source_read`) | none | `lit-verify-manuscript` |
+| `point-checker` | `/verify --note`: marks note statements (`litkit_note_marks`) | `sources/papers/*` | none | `lit-verify-note` |
+| `second-reader` | `/verify --blind <review>`: blind extraction (`litkit_blind_write`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify-blind-grid` |
+| `blind-auditor` | `/verify --blind`: blind fact audit (`litkit_objection`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify-blind-audit` |
 | `litdesk-chat` | Single-paper Reader chat (read-only & local by default; live `Search library` & `Propose` gating; `/viz` via subagent) | `sources/papers/*` (chat uses `litkit_source_read`) | `visualizer` | `lit-*` |
 | `analyst` | Read-only cross-paper Q&A (`/query`) and discussion/sparring jobs (`/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`) | `sources/papers/*` | none | `lit-ask` |
 | `analyst-propose` | Interactive Synth chat (read-only by default; live `Propose` gating via `chats.propose_enabled`; `/viz` via subagent) | `sources/papers/*` | `visualizer` | `lit-ask`, `lit-propose` |
@@ -100,10 +100,12 @@ build, general (31):
 
 Interactive chats use static per-view OpenCode permissions (`litdesk-chat`, `analyst-propose`, `manuscript-chat`) so
 toggling `Search library`, editing collections/sources, or toggling `Propose`/`Allow annotations` takes effect live in
-`agent_app.py` without resetting the OpenCode session or busting prompt cache. `agent_app.py` binds every chat session
-1-to-1 to its `chats` row (`agent <-> kind`), enforces turn-scoped `chats.propose_enabled` fail-closed across all
-`MUTATING_TOOLS` (reset on turn end, `stop_chat`, and startup), and enforces Reader single-paper write pinning. `/query`
-and sparring jobs stay strictly read-only on `analyst` (two-layer gated by `litkit-gate` + OpenCode); `litkit-gate`
+`agent_app.py` without resetting the OpenCode session or busting prompt cache. `agent_app.py` binds every chat session 1-to-1 to its `chats` row (`agent <-> kind`), enforces turn-scoped
+`chats.propose_enabled` fail-closed across all `MUTATING_TOOLS` (reset on turn end, `stop_chat`, and startup), pins
+Reader writes (and rejects out-of-scope `review_id`), auto-attaches Synth `project_id` in `k_add`, and applies default
+Synth source scoping (unioning `linked_refs` while keeping workspace tools and `rq-`/`sf-`/`mo-` items visible).
+Paginated list/grid tools (`review_grid`, `blind_claims`, `k_read`, `viz_read`, `workspace_list` incl. `collections`)
+prevent 40 KB mid-JSON truncation. `/query` and sparring jobs stay strictly read-only on `analyst`; `litkit-gate`
 refuses any session creation that widens permissions beyond each agent's ceiling.
 
 ## Changing an agent's access
