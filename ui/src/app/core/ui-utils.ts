@@ -95,6 +95,64 @@ export function shortModelName(id: string): string {
   return idx >= 0 ? s.slice(idx + 1) : s;
 }
 
+export const CHECK_STATE_GLYPHS: Readonly<Record<string, string>> = {
+  unchecked: '○',
+  objection: '⚠',
+  checked: '✓',
+  rejected: '✗',
+  expired: '↻',
+};
+
+export function checkStateGlyph(state: string | null | undefined, fallback = '○'): string {
+  return (state ? CHECK_STATE_GLYPHS[state] : undefined) ?? fallback;
+}
+
+export function asRecord(
+  v: unknown,
+  opts?: { allowArray?: boolean },
+): Record<string, unknown> | null {
+  if (!v || typeof v !== 'object') return null;
+  if (!opts?.allowArray && Array.isArray(v)) return null;
+  return v as Record<string, unknown>;
+}
+
+export function asStringList(v: unknown): string[] {
+  return Array.isArray(v) ? v.map(String) : [];
+}
+
+export function truncateText(
+  s: string,
+  max: number,
+  opts?: { trim?: boolean; collapseWhitespace?: boolean; trimEnd?: boolean },
+): string {
+  let t = s;
+  if (opts?.collapseWhitespace) t = t.replace(/\s+/g, ' ').trim();
+  else if (opts?.trim) t = t.trim();
+  if (t.length <= max) return t;
+  const head = t.slice(0, max - 1);
+  return `${opts?.trimEnd ? head.trimEnd() : head}…`;
+}
+
+export function parseAuthors(raw: unknown, opts?: { arrayOnly?: boolean }): string[] {
+  if (Array.isArray(raw)) return raw.map((a) => String(a ?? '').trim()).filter(Boolean);
+  if (!opts?.arrayOnly && typeof raw === 'string' && raw.trim()) {
+    return raw.split(/;\s*|\n+/).map((a) => a.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+export function formatAuthorsShort(
+  raw: unknown,
+  opts?: { maxBeforeEtAl?: number; pairSep?: string; arrayOnly?: boolean },
+): string {
+  const list = parseAuthors(raw, opts);
+  if (list.length === 0) return '';
+  const max = opts?.maxBeforeEtAl ?? 2;
+  if (list.length > max) return `${list[0]} et al.`;
+  if (list.length === 2 && opts?.pairSep !== undefined) return `${list[0]}${opts.pairSep}${list[1]}`;
+  return list.join(', ');
+}
+
 export const PROFILE_FIELD_OPTIONS: readonly { key: string; label: string }[] = [
   { key: 'population', label: 'Population' },
   { key: 'intervention', label: 'Intervention' },

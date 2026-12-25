@@ -1263,11 +1263,8 @@ export function buildCodingMatrixCsv(
     .wrap { flex-wrap: wrap; }
     .nowrap { white-space: nowrap; flex-wrap: nowrap; }
     .mb-sm { margin-bottom: 0.65rem; }
-    .mb-xs { margin-bottom: 0.35rem; }
     .mt-sm { margin-top: 0.65rem; }
     .mt-xs { margin-top: 0.4rem; }
-    .ml-xs { margin-left: 0.45rem; }
-    .danger-text { color: var(--danger-fg); }
     .sm-link { font-size: 0.76rem; margin-left: 0.35rem; }
   `],
 })

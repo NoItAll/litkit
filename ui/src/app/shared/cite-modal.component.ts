@@ -5,6 +5,7 @@ import { ApiService } from '../core/api.service';
 import { CiteModalService, CiteModalState } from '../core/cite-modal.service';
 import { FocusTrapDirective } from '../core/focus-trap';
 import { formatPageRef, hasReferencePageLabels } from '../core/page-labels';
+import { parseAuthors } from '../core/ui-utils';
 import { type VizPanel, toPanels } from '../core/viz-model';
 import { CheckBadgeComponent } from './check-badge.component';
 import { OwnerBadgeComponent } from './owner-badge.component';
@@ -679,8 +680,7 @@ export class CiteModalComponent {
   sourceSlug(): string { return String(this.source()?.['slug'] ?? ''); }
   sourceYear(): string { return this.source()?.['year'] ? String(this.source()!['year']) : ''; }
   sourceAuthors(): string {
-    const arr = this.source()?.['authors'];
-    return Array.isArray(arr) ? arr.map(String).join(', ') : '';
+    return parseAuthors(this.source()?.['authors'], { arrayOnly: true }).join(', ');
   }
   sourceSummary(): string {
     const card = this.source()?.['card'] as Record<string, unknown> | undefined;

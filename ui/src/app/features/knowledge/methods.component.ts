@@ -117,7 +117,6 @@ type Row = Record<string, unknown>;
     .passage { display: grid; gap: 0.15rem; padding-left: 0.65rem; border-left: 2px solid var(--border); font-size: 0.88rem; }
     .passage .link-btn { text-align: left; font-weight: 400; }
     .field { display: grid; gap: 0.25rem; }
-    .end { justify-content: flex-end; }
     .critique { margin: 0; padding-left: 0.65rem; border-left: 2px solid var(--warn-fg); font-size: 0.86rem; }
   `],
 })

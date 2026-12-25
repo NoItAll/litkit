@@ -9,7 +9,7 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
 import { ToastService } from '../../core/toast.service';
-import { expandCollectionDescendants, extractError, kindLabel, slugify } from '../../core/ui-utils';
+import { expandCollectionDescendants, extractError, kindLabel, slugify, truncateText } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { type VizPanel, relationLabel, toPanels } from '../../core/viz-model';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
@@ -1737,12 +1737,8 @@ const KNOWLEDGE_SSE_TABLES = new Set([
     .dep-warn { font-size: 0.84rem; color: var(--warn-fg); }
     .dep-list { margin: 0.3rem 0 0; padding-left: 1.15rem; font-size: 0.82rem; color: var(--text); }
     .mb { margin-bottom: 1rem; }
-    .mb-0 { margin-bottom: 0; }
-    .mb-xs { margin-bottom: 0.35rem; }
     .mb-sm { margin-bottom: 0.65rem; }
     .mt-xs { margin-top: 0.35rem; }
-    .mt-sm { margin-top: 0.75rem; }
-    .end { justify-content: flex-end; }
     .nowrap { flex-wrap: nowrap; }
     .stack-xs { display: flex; flex-direction: column; gap: 0.35rem; }
 
@@ -4042,7 +4038,5 @@ export class KnowledgeComponent {
     return t.replace(/_/g, ' ') || 'question';
   }
 
-  truncate(text: string, max: number): string {
-    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
-  }
+  readonly truncate = truncateText;
 }

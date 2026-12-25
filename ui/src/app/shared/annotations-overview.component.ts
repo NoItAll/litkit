@@ -481,7 +481,6 @@ export function filterAnnotationsOverview(
     .ann-note-ta { width: 100%; font-size: 0.84rem; line-height: 1.45; }
     .ann-edit-hint { font-size: 0.72rem; }
     .ann-actions { gap: 0.3rem; }
-    .danger-text { color: var(--danger-fg); }
   `],
 })
 export class AnnotationsOverviewComponent implements OnDestroy {

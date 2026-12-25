@@ -295,7 +295,6 @@ const VALID_COLORS: ReadonlyArray<'yellow' | 'green' | 'red' | 'blue'> = ['yello
     .recolor-dot[data-color='blue'] { background: #3b7dd8; }
     .recolor-dot.active { border-color: var(--text); box-shadow: 0 0 0 2px var(--surface); }
     .hl-page-link { font-size: 0.8rem; font-weight: 550; color: var(--accent); margin-left: 0.35rem; }
-    .danger-text { color: var(--danger-fg); }
     .danger-text:hover:not(:disabled) { background: var(--danger-bg); color: var(--danger-fg); }
   `],
 })

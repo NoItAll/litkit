@@ -52,6 +52,18 @@ function parts(d: Date, utc: boolean): { y: number; m: number; day: number; h: n
       };
 }
 
+/** Formats a date as compact "Mon D" (e.g. for chat-history rows). */
+export function formatShortMonthDay(
+  input: unknown,
+  options: DateFormatOptions = {},
+): string {
+  if (typeof input !== 'string' && typeof input !== 'number' && !(input instanceof Date)) return '';
+  const d = parseTimestamp(input);
+  if (!d) return '';
+  const p = parts(d, Boolean(options.utc));
+  return `${SHORT_MONTHS[p.m]} ${p.day}`;
+}
+
 /** Formats a date as "Mon D, YYYY" (always including the year). */
 export function formatDate(
   input: string | number | Date | null | undefined,

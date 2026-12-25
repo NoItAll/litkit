@@ -1,5 +1,5 @@
 /** Turns `GET /api/knowledge/map` into a drawable graph. Arrows run from evidence to what rests on it. */
-import { kindLabel } from './ui-utils';
+import { checkStateGlyph, kindLabel } from './ui-utils';
 import { type GraphEdge, type GraphNode, type VizPanel, relationLabel } from './viz-model';
 
 export interface MapNode {
@@ -51,7 +51,6 @@ export const MAP_KINDS: Record<string, { label: string; color: string }> = {
 export const LOSES = '#DC2626';
 export const KEEPS = '#059669';
 const FADED = '#94A3B8';
-const CHECKS: Record<string, string> = { unchecked: '○', objection: '⚠', checked: '✓', rejected: '✗', expired: '↻' };
 
 export function mapPanel(data: EvidenceMap, view: MapView): VizPanel {
   const loses = new Set(data.support.loses.map((c) => c.id));
@@ -62,7 +61,7 @@ export function mapPanel(data: EvidenceMap, view: MapView): VizPanel {
   const nodes = shown.map((n): GraphNode => {
     const known = MAP_KINDS[n.kind] ?? { label: n.kind, color: FADED };
     const kind = n.model_type ? { ...known, label: capital(kindLabel({ ...n })) } : known;
-    const mark = CHECKS[n.check_state ?? ''] ?? '';
+    const mark = checkStateGlyph(n.check_state, '');
     const state = n.retracted ? 'retracted' : n.weak?.length ? `${mark} support withdrawn` : `${mark} ${kind.label}`.trim();
     const lossColor = loses.has(n.id) ? LOSES : keeps.has(n.id) ? KEEPS : FADED;
     return {

@@ -288,7 +288,6 @@ const SHOWN_MATCHES = 12;
     .discard-bar { padding: 0.5rem 0.7rem; border: 1px solid var(--warn-fg); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); font-size: 0.85rem; }
     .save-hint { font-size: 0.82rem; text-align: right; }
     .field { display: grid; gap: 0.25rem; }
-    .end { justify-content: flex-end; }
     .evidence { display: grid; gap: 0.2rem; justify-items: start; padding-left: 0.65rem; border-left: 2px solid var(--border); font-size: 0.88rem; }
     .evidence .link-btn, .matches .link-btn { text-align: left; font-weight: 400; }
     .matches li { display: flex; flex-wrap: wrap; gap: 0 0.6rem; align-items: baseline; }

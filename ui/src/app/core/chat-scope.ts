@@ -1,6 +1,6 @@
 import { ApiService } from './api.service';
 import { ToastService } from './toast.service';
-import { extractError } from './ui-utils';
+import { asRecord, extractError } from './ui-utils';
 
 export type ChatRecord = Record<string, unknown>;
 
@@ -21,12 +21,6 @@ export interface ChatScopePatchRequest {
   errorMessage: string;
   /** Invoked on rollback only when this request is still the latest for the chat and the chat is active. */
   rollbackSignals?: () => void;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 export function applyScopePatch(
@@ -76,7 +70,7 @@ export class ChatScopePatcher {
     if (!chatId) return false;
     const startContextKey = this.opts.getContextKey ? this.opts.getContextKey() : '';
 
-    const prevScope = asRecord(ch['scope']);
+    const prevScope = asRecord(ch['scope']) ?? {};
     const patchedKeys = Object.keys(req.patch);
     const prevValues: Record<string, { existed: boolean; value: unknown }> = {};
     for (const key of patchedKeys) {
@@ -92,7 +86,7 @@ export class ChatScopePatcher {
 
     const applyOptimistic = (target: ChatRecord): ChatRecord => ({
       ...target,
-      scope: applyScopePatch(asRecord(target['scope']), req.patch),
+      scope: applyScopePatch(asRecord(target['scope']) ?? {}, req.patch),
     });
 
     this.opts.setChat(applyOptimistic(ch));
@@ -101,7 +95,7 @@ export class ChatScopePatcher {
     const rollback = (toastMessage: string): false => {
       if (this.seqByChat.get(chatId) !== seq) return false;
       const revertScope = (target: ChatRecord): ChatRecord => {
-        const curScope = { ...asRecord(target['scope']) };
+        const curScope = { ...(asRecord(target['scope']) ?? {}) };
         for (const key of patchedKeys) {
           const prev = prevValues[key];
           if (prev.existed) curScope[key] = prev.value;
@@ -138,7 +132,7 @@ export class ChatScopePatcher {
       }
       if (res.data) {
         const serverData = res.data as ChatRecord;
-        const serverScope = asRecord(serverData['scope']);
+        const serverScope = asRecord(serverData['scope']) ?? {};
         const mergeScope = (target: ChatRecord): ChatRecord => {
           const next: ChatRecord = { ...target, scope: serverScope };
           if (serverData['updated_at'] !== undefined) {

@@ -201,7 +201,6 @@ const UNFILLED_MATRIX_LABELS = new Set(['not read for this', 'not addressed', 'â
     .selected.cell, th.selected { box-shadow: inset 0 0 0 2px var(--human); }
     .node-detail { margin-top: 0.75rem; padding: 0.65rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
     .mb-xs { margin-bottom: 0.3rem; }
-    .mb-0 { margin-bottom: 0; }
   `],
 })
 export class VizViewComponent {
