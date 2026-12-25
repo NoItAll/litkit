@@ -15,11 +15,33 @@ from ._shared import HumanAppContext, ScopeSpec, dump_scope
 _SCOPE_IN_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$")
 
 
+class NoteFolderCreateBody(StrictModel):
+    name: str
+    parent_id: str | None = None
+
+
+class NoteFolderUpdateBody(StrictModel):
+    name: str | None = None
+    parent_id: str | None = None
+    clear_parent: bool = False
+
+
+class NoteMetaUpdateBody(StrictModel):
+    title: str | None = None
+    folder_id: str | None = None
+    clear_folder: bool = False
+    project_id: str | None = None
+    clear_project: bool = False
+    include_in_evidence: bool | None = None
+
+
 class NoteSaveBody(StrictModel):
     title: str = ""
     body_md: str = ""
     project_id: str | None = None
     clear_project: bool = False
+    folder_id: str | None = None
+    clear_folder: bool = False
     include_in_evidence: bool | None = None
     create_only: bool = False
     expected_hash: str | None = None
@@ -29,6 +51,7 @@ class NoteAppendBody(StrictModel):
     text: str
     create_title: str | None = None
     project_id: str | None = None
+    folder_id: str | None = None
 
 
 class NoteVersionCreateBody(StrictModel):
@@ -93,9 +116,36 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         ingest.ensure_workspace_pdf_page_labels(ws)
         return notes_chats.resolve_reference(ws, target)
 
+    @router.get("/api/note-folders")
+    def api_list_note_folders() -> list[dict[str, Any]]:
+        return notes_chats.list_note_folders(ws)
+
+    @router.post("/api/note-folders")
+    def api_create_note_folder(body: NoteFolderCreateBody) -> dict[str, Any]:
+        return notes_chats.create_note_folder(ws, body.name, parent_id=body.parent_id, actor="human")
+
+    @router.patch("/api/note-folders/{ref}")
+    def api_update_note_folder(ref: str, body: NoteFolderUpdateBody) -> dict[str, Any]:
+        return notes_chats.update_note_folder(
+            ws,
+            ref,
+            name=body.name,
+            parent_id=body.parent_id,
+            clear_parent=body.clear_parent,
+            actor="human",
+        )
+
+    @router.delete("/api/note-folders/{ref}")
+    def api_delete_note_folder(ref: str) -> dict[str, Any]:
+        return notes_chats.delete_note_folder(ws, ref, actor="human")
+
     @router.get("/api/notes")
-    def api_list_notes(project_id: str | None = None) -> list[dict[str, Any]]:
-        return notes_chats.list_notes(ws, project_id=project_id)
+    def api_list_notes(
+        project_id: str | None = None,
+        folder_id: str | None = None,
+        include_subfolders: bool = True,
+    ) -> list[dict[str, Any]]:
+        return notes_chats.list_notes(ws, project_id=project_id, folder_id=folder_id, include_subfolders=include_subfolders)
 
     @router.get("/api/notes/{ref}")
     def api_get_note(ref: str) -> dict[str, Any]:
@@ -110,9 +160,25 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             body_md=body.body_md,
             project_id=body.project_id,
             clear_project=body.clear_project,
+            folder_id=body.folder_id,
+            clear_folder=body.clear_folder,
             include_in_evidence=body.include_in_evidence,
             create_only=body.create_only,
             expected_hash=body.expected_hash,
+            actor="human",
+        )
+
+    @router.patch("/api/notes/{ref}")
+    def api_update_note_meta(ref: str, body: NoteMetaUpdateBody) -> dict[str, Any]:
+        return notes_chats.update_note_meta(
+            ws,
+            ref,
+            title=body.title,
+            folder_id=body.folder_id,
+            clear_folder=body.clear_folder,
+            project_id=body.project_id,
+            clear_project=body.clear_project,
+            include_in_evidence=body.include_in_evidence,
             actor="human",
         )
 
@@ -129,6 +195,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             body.text,
             create_title=body.create_title,
             project_id=body.project_id,
+            folder_id=body.folder_id,
             actor="human",
         )
 

@@ -19,6 +19,7 @@ import { mergeChatMetadata } from '../../core/chat-scope';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
+import { buildNoteTreeRows, folderDescendantIds, NoteFolderNode, NoteTreeRow } from '../../core/note-tree';
 import { buildReviewRqOptions, reconcileReviewRqSelection, saveSynthesizedFinding } from '../../core/synthesis';
 import { ToastService } from '../../core/toast.service';
 import { extractError, kindLabel, slugify, truncateText } from '../../core/ui-utils';
@@ -224,10 +225,58 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                     <span class="chev">{{ notesCollapsed() ? '▸' : '▾' }}</span>
                     <span class="sec-lbl">Notes ({{ filteredNotes().length }})</span>
                   </button>
-                  <button type="button" class="ghost sm tiny-btn" (click)="toggleSidebarCreateNote()">
-                    {{ creatingNoteOpen() ? '✕' : '+ Note' }}
-                  </button>
+                  <div class="row group-head-actions">
+                    <button
+                      type="button"
+                      class="ghost sm tiny-btn"
+                      title="New folder"
+                      (click)="toggleCreateFolder(null)"
+                    >
+                      {{ creatingFolderOpen() ? '✕' : '+ Folder' }}
+                    </button>
+                    <button type="button" class="ghost sm tiny-btn" (click)="toggleSidebarCreateNote(null)">
+                      {{ creatingNoteOpen() ? '✕' : '+ Note' }}
+                    </button>
+                  </div>
                 </div>
+
+                @if (creatingFolderOpen()) {
+                  <form
+                    class="inline-create"
+                    lkFocusTrap
+                    [trapEscape]="true"
+                    (escapeClose)="creatingFolderOpen.set(false)"
+                    (ngSubmit)="createNoteFolder()"
+                  >
+                    <input
+                      type="text"
+                      [(ngModel)]="newFolderName"
+                      name="newFolderName"
+                      placeholder="Folder name…"
+                      class="filter-input"
+                      data-autofocus
+                    />
+                    @if (noteFolders().length > 0) {
+                      <select
+                        [(ngModel)]="newFolderParentId"
+                        name="newFolderParent"
+                        class="filter-input"
+                        aria-label="Parent folder"
+                      >
+                        <option value="">Top-level folder</option>
+                        @for (f of noteFolders(); track f.id) {
+                          <option [value]="f.id">Inside: {{ f.path }}</option>
+                        }
+                      </select>
+                    }
+                    <div class="row between">
+                      <button type="button" class="ghost sm tiny-btn" (click)="creatingFolderOpen.set(false)">Cancel</button>
+                      <button type="submit" class="primary sm tiny-btn" [disabled]="!newFolderName.trim() || creatingFolderBusy()">
+                        {{ creatingFolderBusy() ? 'Creating…' : 'Create' }}
+                      </button>
+                    </div>
+                  </form>
+                }
 
                 @if (creatingNoteOpen()) {
                   <form
@@ -245,6 +294,19 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                       class="filter-input"
                       data-autofocus
                     />
+                    @if (noteFolders().length > 0) {
+                      <select
+                        [(ngModel)]="newSidebarNoteFolderId"
+                        name="newNoteFolder"
+                        class="filter-input"
+                        aria-label="Note folder"
+                      >
+                        <option value="">No folder (root)</option>
+                        @for (f of noteFolders(); track f.id) {
+                          <option [value]="f.id">{{ f.path }}</option>
+                        }
+                      </select>
+                    }
                     <div class="row between">
                       <button type="button" class="ghost sm tiny-btn" (click)="creatingNoteOpen.set(false)">Cancel</button>
                       <button type="submit" class="primary sm tiny-btn" [disabled]="!newSidebarNoteTitle.trim() || creatingNoteBusy()">
@@ -255,12 +317,24 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                 }
 
                 @if (!notesCollapsed()) {
-                  @if (notesLoadError() && filteredNotes().length === 0) {
+                  @if (draggingNoteRef() || draggingFolderId()) {
+                    <div
+                      class="root-drop-zone"
+                      [class.drag-over]="dragOverFolderId() === '__root__'"
+                      (dragover)="onFolderDragOver($event, '__root__')"
+                      (dragleave)="onFolderDragLeave($event, '__root__')"
+                      (drop)="onDropToFolder($event, null)"
+                    >
+                      Drop here to move to root (no folder)
+                    </div>
+                  }
+
+                  @if (notesLoadError() && noteTreeRows().length === 0) {
                     <div class="rail-empty rail-error" role="alert">
                       <div>Could not load notes</div>
                       <button type="button" class="sm tiny-btn" (click)="reloadNotesOnly()">Retry</button>
                     </div>
-                  } @else if (filteredNotes().length === 0) {
+                  } @else if (noteTreeRows().length === 0) {
                     <div class="rail-empty muted">
                       @if (railFilter().trim()) {
                         No matching notes.
@@ -268,78 +342,214 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                         <div>No notes in this project yet.</div>
                         <div class="rail-empty-actions">
                           <button type="button" class="ghost sm tiny-btn" (click)="selectProject('')">Show all notes</button>
-                          <button type="button" class="ghost sm tiny-btn" (click)="toggleSidebarCreateNote()">+ Note</button>
+                          <button type="button" class="ghost sm tiny-btn" (click)="toggleSidebarCreateNote(null)">+ Note</button>
                         </div>
                       } @else {
                         No notes yet.
                       }
                     </div>
                   } @else {
-                    <div class="group-list" role="list" aria-label="Notes">
-                      @for (n of filteredNotes(); track n['id']) {
-                        <div
-                          class="note-item"
-                          role="listitem"
-                          [class.active]="activeNoteSlug() === String(n['slug']) && stageView() !== 'chat'"
-                        >
-                          <button
-                            type="button"
-                            class="note-row"
-                            [attr.aria-current]="activeNoteSlug() === String(n['slug']) ? 'true' : null"
-                            [class.active]="activeNoteSlug() === String(n['slug']) && stageView() !== 'chat'"
-                            (click)="selectNoteFromSidebar(String(n['slug']))"
+                    <div class="group-list note-tree" role="tree" aria-label="Notes and folders">
+                      @for (row of noteTreeRows(); track row.key) {
+                        @if (row.kind === 'folder') {
+                          @let f = row.folder;
+                          <div
+                            class="folder-item"
+                            role="treeitem"
+                            [attr.aria-level]="row.depth + 1"
+                            [attr.aria-expanded]="!collapsedFolderIds().has(f.id)"
+                            [class.drag-over]="dragOverFolderId() === f.id"
+                            [style.padding-left.px]="4 + row.depth * 14"
+                            draggable="true"
+                            (dragstart)="onFolderDragStart($event, f.id)"
+                            (dragend)="clearNoteDrag()"
+                            (dragover)="onFolderDragOver($event, f.id)"
+                            (dragleave)="onFolderDragLeave($event, f.id)"
+                            (drop)="onDropToFolder($event, f.id)"
                           >
-                            <div class="note-row-title">{{ n['title'] || n['slug'] }}</div>
-                            <div class="note-row-meta">
-                              <span class="muted">{{ formatShortDate(String(n['updated_at'] || '')) }}</span>
-                              @if (n['owner'] === 'agent') {
-                                <span class="mark-pill" data-tone="ai" title="AI-drafted note (edit or approve to promote to yours)">AI</span>
-                              }
-                              @if (unsaved.has(String(n['slug']))) {
-                                <span class="mark-pill" data-tone="warn" title="Unsaved local changes pending retry">Unsaved</span>
-                              }
-                              @if (!activeProjectId() && n['project_title']) {
-                                <span class="project-pill" title="Synthesis project">{{ n['project_title'] }}</span>
-                              }
-                              @if (noteMarksList(n).length > 0) {
-                                <span class="mark-pill" [attr.data-tone]="noteMarkTone(n)">
-                                  {{ noteMarksList(n).length }} {{ noteMarksList(n).length === 1 ? 'mark' : 'marks' }}
-                                </span>
-                              }
-                            </div>
-                          </button>
+                            @if (renamingFolderId() === f.id) {
+                              <form
+                                class="folder-rename-form"
+                                lkFocusTrap
+                                [trapEscape]="true"
+                                (escapeClose)="cancelRenameFolder()"
+                                (ngSubmit)="submitRenameFolder(f.id)"
+                              >
+                                <input
+                                  type="text"
+                                  [(ngModel)]="renameFolderName"
+                                  name="renameFolderName"
+                                  class="filter-input"
+                                  placeholder="Folder name…"
+                                  aria-label="Rename folder"
+                                  data-autofocus
+                                />
+                                <select
+                                  [(ngModel)]="renameFolderParentId"
+                                  name="renameFolderParentId"
+                                  class="filter-input"
+                                  aria-label="Parent folder"
+                                >
+                                  <option value="">Top-level (root)</option>
+                                  @for (cand of eligibleFolderParents(f.id); track cand.id) {
+                                    <option [value]="cand.id">{{ cand.path }}</option>
+                                  }
+                                </select>
+                                <div class="row between">
+                                  <button type="button" class="ghost sm tiny-btn" (click)="cancelRenameFolder()">Cancel</button>
+                                  <button type="submit" class="primary sm tiny-btn" [disabled]="!renameFolderName.trim() || renamingFolderBusy()">Save</button>
+                                </div>
+                              </form>
+                            } @else {
+                              <button
+                                type="button"
+                                class="folder-row-btn"
+                                (click)="toggleFolderCollapse(f.id)"
+                                (dblclick)="startRenameFolder(f, $event)"
+                                [title]="f.path + ' (double-click to rename)'"
+                              >
+                                <span class="folder-caret">{{ collapsedFolderIds().has(f.id) ? '▸' : '▾' }}</span>
+                                <span class="folder-glyph" aria-hidden="true">📁</span>
+                                <span class="folder-name">{{ f.name }}</span>
+                                <span class="muted mono folder-cnt">{{ row.visibleNoteCount }}</span>
+                              </button>
 
-                          @if (confirmDeleteNoteSlug() === String(n['slug'])) {
-                            <div class="delete-confirm">
-                              <button
-                                type="button"
-                                class="danger sm tiny-btn"
-                                [disabled]="deletingNoteSlug() === String(n['slug'])"
-                                (click)="deleteNoteFromSidebar(String(n['slug']))"
-                              >
-                                {{ deletingNoteSlug() === String(n['slug']) ? '…' : 'Del' }}
-                              </button>
-                              <button
-                                type="button"
-                                class="ghost sm tiny-btn"
-                                [disabled]="deletingNoteSlug() === String(n['slug'])"
-                                (click)="confirmDeleteNoteSlug.set('')"
-                              >
-                                ✕
-                              </button>
-                            </div>
-                          } @else {
+                              @if (confirmDeleteFolderId() === f.id) {
+                                <div class="delete-confirm">
+                                  <button
+                                    type="button"
+                                    class="danger sm tiny-btn"
+                                    [disabled]="deletingFolderId() === f.id"
+                                    (click)="deleteNoteFolder(f.id)"
+                                    title="Delete folder (notes move up to parent)"
+                                  >
+                                    {{ deletingFolderId() === f.id ? '…' : 'Del' }}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="ghost sm tiny-btn"
+                                    [disabled]="deletingFolderId() === f.id"
+                                    (click)="confirmDeleteFolderId.set('')"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              } @else {
+                                <div class="folder-actions">
+                                  <button
+                                    type="button"
+                                    class="ghost sm folder-act-btn"
+                                    (click)="toggleSidebarCreateNote(f.id)"
+                                    title="New note in this folder"
+                                    aria-label="New note in folder"
+                                  >
+                                    +
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="ghost sm folder-act-btn"
+                                    (click)="toggleCreateFolder(f.id)"
+                                    title="New subfolder"
+                                    aria-label="New subfolder"
+                                  >
+                                    ⊞
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="ghost sm folder-act-btn"
+                                    (click)="startRenameFolder(f, $event)"
+                                    title="Rename folder"
+                                    aria-label="Rename folder"
+                                  >
+                                    ✎
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="ghost sm chat-del"
+                                    (click)="confirmDeleteFolderId.set(f.id)"
+                                    title="Delete folder (keeps notes)"
+                                    aria-label="Delete folder"
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              }
+                            }
+                          </div>
+                        } @else {
+                          @let n = row.note;
+                          <div
+                            class="note-item"
+                            role="treeitem"
+                            [attr.aria-level]="row.depth + 1"
+                            [style.padding-left.px]="4 + row.depth * 14"
+                            [class.active]="activeNoteSlug() === String(n['slug']) && stageView() !== 'chat'"
+                            draggable="true"
+                            (dragstart)="onNoteDragStart($event, String(n['slug']))"
+                            (dragend)="clearNoteDrag()"
+                          >
                             <button
                               type="button"
-                              class="ghost sm chat-del"
-                              (click)="confirmDeleteNoteSlug.set(String(n['slug']))"
-                              aria-label="Delete note"
-                              title="Delete note"
+                              class="note-row"
+                              [attr.aria-current]="activeNoteSlug() === String(n['slug']) ? 'true' : null"
+                              [class.active]="activeNoteSlug() === String(n['slug']) && stageView() !== 'chat'"
+                              (click)="selectNoteFromSidebar(String(n['slug']))"
                             >
-                              ×
+                              <div class="note-row-title">{{ n['title'] || n['slug'] }}</div>
+                              <div class="note-row-meta">
+                                <span class="muted">{{ formatShortDate(String(n['updated_at'] || '')) }}</span>
+                                @if (railFilter().trim() && n['folder_path']) {
+                                  <span class="folder-pill" [title]="String(n['folder_path'])">{{ n['folder_path'] }}</span>
+                                }
+                                @if (n['owner'] === 'agent') {
+                                  <span class="mark-pill" data-tone="ai" title="AI-drafted note (edit or approve to promote to yours)">AI</span>
+                                }
+                                @if (unsaved.has(String(n['slug']))) {
+                                  <span class="mark-pill" data-tone="warn" title="Unsaved local changes pending retry">Unsaved</span>
+                                }
+                                @if (!activeProjectId() && n['project_title']) {
+                                  <span class="project-pill" title="Synthesis project">{{ n['project_title'] }}</span>
+                                }
+                                @if (noteMarksList(n).length > 0) {
+                                  <span class="mark-pill" [attr.data-tone]="noteMarkTone(n)">
+                                    {{ noteMarksList(n).length }} {{ noteMarksList(n).length === 1 ? 'mark' : 'marks' }}
+                                  </span>
+                                }
+                              </div>
                             </button>
-                          }
-                        </div>
+
+                            @if (confirmDeleteNoteSlug() === String(n['slug'])) {
+                              <div class="delete-confirm">
+                                <button
+                                  type="button"
+                                  class="danger sm tiny-btn"
+                                  [disabled]="deletingNoteSlug() === String(n['slug'])"
+                                  (click)="deleteNoteFromSidebar(String(n['slug']))"
+                                >
+                                  {{ deletingNoteSlug() === String(n['slug']) ? '…' : 'Del' }}
+                                </button>
+                                <button
+                                  type="button"
+                                  class="ghost sm tiny-btn"
+                                  [disabled]="deletingNoteSlug() === String(n['slug'])"
+                                  (click)="confirmDeleteNoteSlug.set('')"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            } @else {
+                              <button
+                                type="button"
+                                class="ghost sm chat-del"
+                                (click)="confirmDeleteNoteSlug.set(String(n['slug']))"
+                                aria-label="Delete note"
+                                title="Delete note"
+                              >
+                                ×
+                              </button>
+                            }
+                          </div>
+                        }
                       }
                     </div>
                   }
@@ -1277,6 +1487,7 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                 <lk-note-pane
                   [noteSlug]="activeNoteSlug()"
                   [notes]="notes()"
+                  [folders]="noteFolders()"
                   [projects]="projects()"
                   [activeProjectId]="activeProjectId()"
                   [compact]="stageView() === 'split'"
@@ -1471,6 +1682,91 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    .folder-pill {
+      padding: 0.03rem 0.34rem;
+      border-radius: 4px;
+      font-size: 0.66rem;
+      background: var(--surface-2);
+      color: var(--muted);
+      max-width: 110px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .group-head-actions { gap: 0.15rem; }
+    .root-drop-zone {
+      margin-bottom: 0.3rem;
+      padding: 0.32rem 0.45rem;
+      border: 1px dashed var(--border);
+      border-radius: var(--radius-sm);
+      font-size: 0.72rem;
+      color: var(--muted);
+      text-align: center;
+    }
+    .root-drop-zone.drag-over {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .folder-item {
+      display: flex;
+      align-items: center;
+      gap: 0.15rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      min-height: 28px;
+      padding-right: 0.14rem;
+    }
+    .folder-item:hover { background: var(--hover); }
+    .folder-item.drag-over {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .folder-row-btn {
+      flex: 1 1 auto;
+      min-width: 0;
+      min-height: 26px;
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.18rem 0.2rem;
+      border: 0;
+      background: transparent;
+      text-align: left;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .folder-row-btn:hover { background: transparent; }
+    .folder-caret { width: 11px; flex: 0 0 11px; color: var(--muted); font-size: 0.72rem; }
+    .folder-glyph { font-size: 0.78rem; flex: 0 0 auto; }
+    .folder-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
+    .folder-cnt { font-size: 0.68rem; flex: 0 0 auto; }
+    .folder-actions {
+      display: none;
+      align-items: center;
+      gap: 1px;
+      flex: 0 0 auto;
+    }
+    .folder-item:hover .folder-actions,
+    .folder-item:focus-within .folder-actions { display: flex; }
+    .folder-item:hover .chat-del,
+    .folder-item:focus-within .chat-del { opacity: 1; }
+    .folder-act-btn {
+      min-width: 20px;
+      min-height: 20px;
+      padding: 0;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .folder-act-btn:hover { color: var(--accent); background: var(--accent-soft); }
+    .folder-rename-form {
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      padding: 0.25rem;
     }
     .mark-pill {
       padding: 0.03rem 0.38rem;
@@ -1885,6 +2181,21 @@ export class SynthComponent implements OnDestroy {
   readonly readerChats = signal<Record<string, unknown>[]>([]);
   readonly activeChatId = signal('');
   readonly notes = signal<Record<string, unknown>[]>([]);
+  readonly noteFolders = signal<NoteFolderNode[]>([]);
+  readonly collapsedFolderIds = signal<Set<string>>(new Set());
+  readonly creatingFolderOpen = signal(false);
+  readonly creatingFolderBusy = signal(false);
+  newFolderName = '';
+  newFolderParentId = '';
+  readonly renamingFolderId = signal('');
+  readonly renamingFolderBusy = signal(false);
+  renameFolderName = '';
+  readonly confirmDeleteFolderId = signal('');
+  readonly deletingFolderId = signal('');
+  readonly draggingNoteRef = signal('');
+  readonly draggingFolderId = signal('');
+  readonly dragOverFolderId = signal('');
+  newSidebarNoteFolderId = '';
   readonly activeNoteSlug = signal('');
   readonly annotations = signal<Record<string, unknown>[]>([]);
   readonly sources = signal<Record<string, unknown>[]>([]);
@@ -2067,15 +2378,25 @@ export class SynthComponent implements OnDestroy {
     return (det?.['items'] as Record<string, unknown>[] | undefined) ?? [];
   });
 
+  readonly projectScopedNotes = computed<Record<string, unknown>[]>(() => {
+    const pid = this.activeProjectId();
+    return pid ? this.notes().filter((n) => String(n['project_id'] ?? '') === pid) : this.notes();
+  });
+
   readonly filteredNotes = computed<Record<string, unknown>[]>(() => {
     const q = this.railFilter().trim().toLowerCase();
-    const pid = this.activeProjectId();
-    const list = pid
-      ? this.notes().filter((n) => String(n['project_id'] ?? '') === pid)
-      : this.notes();
+    const list = this.projectScopedNotes();
     if (!q) return list;
-    return list.filter((n) => `${n['title'] ?? ''} ${n['slug'] ?? ''} ${n['body_md'] ?? ''}`.toLowerCase().includes(q));
+    return list.filter((n) => `${n['title'] ?? ''} ${n['slug'] ?? ''} ${n['folder_path'] ?? ''} ${n['body_md'] ?? ''}`.toLowerCase().includes(q));
   });
+
+  readonly noteTreeRows = computed<NoteTreeRow[]>(() =>
+    buildNoteTreeRows(this.noteFolders(), this.projectScopedNotes(), {
+      collapsedIds: this.collapsedFolderIds(),
+      filter: this.railFilter(),
+      hideEmptyFolders: false,
+    }),
+  );
 
   readonly filteredChats = computed<Record<string, unknown>[]>(() => {
     const q = this.railFilter().trim().toLowerCase();
@@ -2307,8 +2628,8 @@ export class SynthComponent implements OnDestroy {
         return;
       }
       const tables = untracked(() => this.events.lastTables());
-      if (tables.length > 0 && tables.every((t) => t === 'notes' || t === 'note_versions')) {
-        if (Date.now() - this.lastSelfNoteSaveAt < 1500) return;
+      if (tables.length > 0 && tables.every((t) => t === 'notes' || t === 'note_versions' || t === 'note_folders')) {
+        if (tables.every((t) => t !== 'note_folders') && Date.now() - this.lastSelfNoteSaveAt < 1500) return;
         void this.reloadNotesOnly();
         return;
       }
@@ -2557,10 +2878,16 @@ export class SynthComponent implements OnDestroy {
   async reloadNotesOnly(): Promise<void> {
     const seq = ++this.notesLoadSeq;
     try {
-      const notesRes = await this.api.client.GET('/api/notes');
+      const [notesRes, foldersRes] = await Promise.all([
+        this.api.client.GET('/api/notes'),
+        this.api.client.GET('/api/note-folders'),
+      ]);
       if (seq !== this.notesLoadSeq || this.noteSavingActive) {
         if (this.noteSavingActive) this.pendingNotesReload = true;
         return;
+      }
+      if (foldersRes.data) {
+        this.noteFolders.set(foldersRes.data as unknown as NoteFolderNode[]);
       }
       if (notesRes.error) {
         this.notesLoadError.set(extractError(notesRes.error, 'Could not load notes'));
@@ -2611,6 +2938,7 @@ export class SynthComponent implements OnDestroy {
       this.api.client.GET('/api/reviews', { params: { query: { kind: 'review' } } }),
       this.api.client.GET('/api/knowledge/items', { params: { query: { kind: 'question', active_only: true } } }),
       this.api.client.GET('/api/synthesis/viz'),
+      this.api.client.GET('/api/note-folders'),
     ]);
 
     const val = <T>(r: PromiseSettledResult<T>): T | null => (r.status === 'fulfilled' ? r.value : null);
@@ -2626,8 +2954,10 @@ export class SynthComponent implements OnDestroy {
     const reviewsRes = val(settled[9]);
     const rqRes = val(settled[10]);
     const vizRes = val(settled[11]);
+    const foldersRes = val(settled[12]);
 
     if (projRes?.data) this.projects.set(projRes.data as Record<string, unknown>[]);
+    if (foldersRes?.data) this.noteFolders.set(foldersRes.data as unknown as NoteFolderNode[]);
     if (sourcesRes?.data) this.sources.set(sourcesRes.data as Record<string, unknown>[]);
     if (colsRes?.data) this.collections.set(colsRes.data as Record<string, unknown>[]);
     if (clustersRes?.data) this.clusters.set(clustersRes.data as Record<string, unknown>[]);
@@ -2752,10 +3082,233 @@ export class SynthComponent implements OnDestroy {
     this.selectedThinking.set(String(ch['thinking'] ?? '').trim());
   }
 
-  // --- Note Pane Events & Sidebar Note Actions ---
-  toggleSidebarCreateNote(): void {
-    this.creatingNoteOpen.update((v) => !v);
-    if (!this.creatingNoteOpen()) this.newSidebarNoteTitle = '';
+  // --- Note Folders & Sidebar Note Actions ---
+  toggleFolderCollapse(folderId: string): void {
+    this.collapsedFolderIds.update((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
+  }
+
+  toggleCreateFolder(parentId: string | null = null): void {
+    if (this.creatingFolderOpen() && (parentId ?? '') === this.newFolderParentId) {
+      this.creatingFolderOpen.set(false);
+      this.newFolderName = '';
+      this.newFolderParentId = '';
+      return;
+    }
+    this.creatingNoteOpen.set(false);
+    this.newFolderName = '';
+    this.newFolderParentId = parentId ?? '';
+    this.creatingFolderOpen.set(true);
+  }
+
+  async createNoteFolder(): Promise<void> {
+    const name = this.newFolderName.trim();
+    if (!name || this.creatingFolderBusy()) return;
+    this.creatingFolderBusy.set(true);
+    try {
+      const parentId = this.newFolderParentId.trim() || null;
+      const res = await this.api.client.POST('/api/note-folders', {
+        body: { name, ...(parentId ? { parent_id: parentId } : {}) },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Could not create folder'), 'error');
+        return;
+      }
+      if (parentId) {
+        this.collapsedFolderIds.update((prev) => {
+          const next = new Set(prev);
+          next.delete(parentId);
+          return next;
+        });
+      }
+      this.newFolderName = '';
+      this.newFolderParentId = '';
+      this.creatingFolderOpen.set(false);
+      await this.reloadNotesOnly();
+      this.toast.show(`Created folder "${name}"`, 'success');
+    } catch {
+      this.toast.show('Could not create folder', 'error');
+    } finally {
+      this.creatingFolderBusy.set(false);
+    }
+  }
+
+  renameFolderParentId = '';
+
+  eligibleFolderParents(folderId: string): NoteFolderNode[] {
+    const blocked = folderDescendantIds(this.noteFolders(), folderId);
+    return this.noteFolders().filter((f) => !blocked.has(f.id));
+  }
+
+  startRenameFolder(folder: NoteFolderNode, ev?: Event): void {
+    ev?.stopPropagation();
+    this.confirmDeleteFolderId.set('');
+    this.renamingFolderId.set(folder.id);
+    this.renameFolderName = folder.name;
+    this.renameFolderParentId = folder.parent_id ?? '';
+  }
+
+  cancelRenameFolder(): void {
+    this.renamingFolderId.set('');
+    this.renameFolderName = '';
+    this.renameFolderParentId = '';
+  }
+
+  async submitRenameFolder(folderId: string): Promise<void> {
+    const name = this.renameFolderName.trim();
+    if (!name || this.renamingFolderBusy()) return;
+    this.renamingFolderBusy.set(true);
+    try {
+      const parentId = this.renameFolderParentId.trim();
+      const body = parentId
+        ? { name, parent_id: parentId }
+        : { name, clear_parent: true };
+      const res = await this.api.client.PATCH('/api/note-folders/{ref}', {
+        params: { path: { ref: folderId } },
+        body,
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Could not update folder'), 'error');
+        return;
+      }
+      if (parentId) {
+        this.collapsedFolderIds.update((prev) => {
+          const next = new Set(prev);
+          next.delete(parentId);
+          return next;
+        });
+      }
+      this.cancelRenameFolder();
+      await this.reloadNotesOnly();
+    } catch {
+      this.toast.show('Could not update folder', 'error');
+    } finally {
+      this.renamingFolderBusy.set(false);
+    }
+  }
+
+  async deleteNoteFolder(folderId: string): Promise<void> {
+    if (this.deletingFolderId()) return;
+    this.deletingFolderId.set(folderId);
+    try {
+      const res = await this.api.client.DELETE('/api/note-folders/{ref}', {
+        params: { path: { ref: folderId } },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Could not delete folder'), 'error');
+        return;
+      }
+      this.confirmDeleteFolderId.set('');
+      if (this.newFolderParentId === folderId) this.newFolderParentId = '';
+      if (this.newSidebarNoteFolderId === folderId) this.newSidebarNoteFolderId = '';
+      if (this.renamingFolderId() === folderId) this.cancelRenameFolder();
+      await this.reloadNotesOnly();
+      this.toast.show('Folder removed (notes kept)', 'info');
+    } catch {
+      this.toast.show('Could not delete folder', 'error');
+    } finally {
+      this.deletingFolderId.set('');
+    }
+  }
+
+  onNoteDragStart(ev: DragEvent, slug: string): void {
+    this.draggingFolderId.set('');
+    this.draggingNoteRef.set(slug);
+    ev.dataTransfer?.setData('text/plain', `note:${slug}`);
+    if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move';
+  }
+
+  onFolderDragStart(ev: DragEvent, folderId: string): void {
+    this.draggingNoteRef.set('');
+    this.draggingFolderId.set(folderId);
+    ev.dataTransfer?.setData('text/plain', `folder:${folderId}`);
+    if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move';
+  }
+
+  onFolderDragOver(ev: DragEvent, targetKey: string): void {
+    if (!this.draggingNoteRef() && !this.draggingFolderId()) return;
+    const dragFid = this.draggingFolderId();
+    if (dragFid && targetKey !== '__root__') {
+      if (folderDescendantIds(this.noteFolders(), dragFid).has(targetKey)) return;
+    }
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+    this.dragOverFolderId.set(targetKey);
+  }
+
+  onFolderDragLeave(ev: DragEvent, targetKey: string): void {
+    const el = ev.currentTarget as HTMLElement | null;
+    const rel = ev.relatedTarget as Node | null;
+    if (el && rel && el.contains(rel)) return;
+    if (this.dragOverFolderId() === targetKey) this.dragOverFolderId.set('');
+  }
+
+  clearNoteDrag(): void {
+    this.draggingNoteRef.set('');
+    this.draggingFolderId.set('');
+    this.dragOverFolderId.set('');
+  }
+
+  async onDropToFolder(ev: DragEvent, targetFolderId: string | null): Promise<void> {
+    ev.preventDefault();
+    const noteSlug = this.draggingNoteRef();
+    const folderId = this.draggingFolderId();
+    this.clearNoteDrag();
+    if (noteSlug) {
+      const res = await this.api.client.PATCH('/api/notes/{ref}', {
+        params: { path: { ref: noteSlug } },
+        body: targetFolderId ? { folder_id: targetFolderId } : { clear_folder: true },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Could not move note'), 'error');
+        return;
+      }
+      if (targetFolderId) {
+        this.collapsedFolderIds.update((prev) => {
+          const next = new Set(prev);
+          next.delete(targetFolderId);
+          return next;
+        });
+      }
+      await this.reloadNotesOnly();
+      this.toast.show(targetFolderId ? 'Moved note to folder' : 'Moved note to root', 'success');
+    } else if (folderId) {
+      if (targetFolderId && folderDescendantIds(this.noteFolders(), folderId).has(targetFolderId)) return;
+      const res = await this.api.client.PATCH('/api/note-folders/{ref}', {
+        params: { path: { ref: folderId } },
+        body: targetFolderId ? { parent_id: targetFolderId } : { clear_parent: true },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Could not move folder'), 'error');
+        return;
+      }
+      if (targetFolderId) {
+        this.collapsedFolderIds.update((prev) => {
+          const next = new Set(prev);
+          next.delete(targetFolderId);
+          return next;
+        });
+      }
+      await this.reloadNotesOnly();
+      this.toast.show(targetFolderId ? 'Moved folder' : 'Moved folder to root', 'success');
+    }
+  }
+
+  toggleSidebarCreateNote(folderId: string | null = null): void {
+    if (this.creatingNoteOpen() && (folderId ?? '') === this.newSidebarNoteFolderId) {
+      this.creatingNoteOpen.set(false);
+      this.newSidebarNoteTitle = '';
+      this.newSidebarNoteFolderId = '';
+      return;
+    }
+    this.creatingFolderOpen.set(false);
+    this.newSidebarNoteTitle = '';
+    this.newSidebarNoteFolderId = folderId ?? '';
+    this.creatingNoteOpen.set(true);
   }
 
   async createSidebarNote(): Promise<void> {
@@ -2766,9 +3319,16 @@ export class SynthComponent implements OnDestroy {
     try {
       const slug = slugify(title, 48) || `note-${Date.now()}`;
       const pid = this.activeProjectId() || null;
+      const fid = this.newSidebarNoteFolderId.trim() || null;
       const res = await this.api.client.PUT('/api/notes/{slug}', {
         params: { path: { slug } },
-        body: { title, body_md: '', create_only: true, ...(pid ? { project_id: pid } : {}) },
+        body: {
+          title,
+          body_md: '',
+          create_only: true,
+          ...(pid ? { project_id: pid } : {}),
+          ...(fid ? { folder_id: fid } : {}),
+        },
       });
       if (res.error || !res.data) {
         this.toast.show(extractError(res.error, 'Could not create note'), 'error');
@@ -2781,7 +3341,15 @@ export class SynthComponent implements OnDestroy {
       this.notesLoadError.set('');
       this.missingNoteSlug.set('');
       this.upsertNote({ ...created, slug: finalSlug, title: created['title'] ?? title, body_md: created['body_md'] ?? '' });
+      if (fid) {
+        this.collapsedFolderIds.update((prev) => {
+          const next = new Set(prev);
+          next.delete(fid);
+          return next;
+        });
+      }
       this.newSidebarNoteTitle = '';
+      this.newSidebarNoteFolderId = '';
       this.creatingNoteOpen.set(false);
       this.activeNoteSlug.set(finalSlug);
       if (this.stageView() === 'chat') this.stageView.set('note');

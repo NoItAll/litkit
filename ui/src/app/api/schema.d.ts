@@ -2213,6 +2213,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/note-folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api List Note Folders */
+        get: operations["api_list_note_folders_api_note_folders_get"];
+        put?: never;
+        /** Api Create Note Folder */
+        post: operations["api_create_note_folder_api_note_folders_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/note-folders/{ref}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Api Delete Note Folder */
+        delete: operations["api_delete_note_folder_api_note_folders__ref__delete"];
+        options?: never;
+        head?: never;
+        /** Api Update Note Folder */
+        patch: operations["api_update_note_folder_api_note_folders__ref__patch"];
+        trace?: never;
+    };
     "/api/notes": {
         parameters: {
             query?: never;
@@ -2245,7 +2281,8 @@ export interface paths {
         delete: operations["api_delete_note_api_notes__ref__delete"];
         options?: never;
         head?: never;
-        patch?: never;
+        /** Api Update Note Meta */
+        patch: operations["api_update_note_meta_api_notes__ref__patch"];
         trace?: never;
     };
     "/api/notes/{slug}": {
@@ -3518,6 +3555,48 @@ export interface components {
             create_title?: string | null;
             /** Project Id */
             project_id?: string | null;
+            /** Folder Id */
+            folder_id?: string | null;
+        };
+        /** NoteFolderCreateBody */
+        NoteFolderCreateBody: {
+            /** Name */
+            name: string;
+            /** Parent Id */
+            parent_id?: string | null;
+        };
+        /** NoteFolderUpdateBody */
+        NoteFolderUpdateBody: {
+            /** Name */
+            name?: string | null;
+            /** Parent Id */
+            parent_id?: string | null;
+            /**
+             * Clear Parent
+             * @default false
+             */
+            clear_parent: boolean;
+        };
+        /** NoteMetaUpdateBody */
+        NoteMetaUpdateBody: {
+            /** Title */
+            title?: string | null;
+            /** Folder Id */
+            folder_id?: string | null;
+            /**
+             * Clear Folder
+             * @default false
+             */
+            clear_folder: boolean;
+            /** Project Id */
+            project_id?: string | null;
+            /**
+             * Clear Project
+             * @default false
+             */
+            clear_project: boolean;
+            /** Include In Evidence */
+            include_in_evidence?: boolean | null;
         };
         /** NotePointCheckBody */
         NotePointCheckBody: {
@@ -3545,6 +3624,13 @@ export interface components {
              * @default false
              */
             clear_project: boolean;
+            /** Folder Id */
+            folder_id?: string | null;
+            /**
+             * Clear Folder
+             * @default false
+             */
+            clear_folder: boolean;
             /** Include In Evidence */
             include_in_evidence?: boolean | null;
             /**
@@ -9376,10 +9462,139 @@ export interface operations {
             };
         };
     };
+    api_list_note_folders_api_note_folders_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
+    };
+    api_create_note_folder_api_note_folders_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoteFolderCreateBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_delete_note_folder_api_note_folders__ref__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ref: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_update_note_folder_api_note_folders__ref__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ref: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoteFolderUpdateBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     api_list_notes_api_notes_get: {
         parameters: {
             query?: {
                 project_id?: string | null;
+                folder_id?: string | null;
+                include_subfolders?: boolean;
             };
             header?: never;
             path?: never;
@@ -9452,6 +9667,43 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_update_note_meta_api_notes__ref__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ref: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoteMetaUpdateBody"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

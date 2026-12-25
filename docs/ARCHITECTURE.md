@@ -35,7 +35,7 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 | Models | `models/common.py` | `StrictModel` (`extra="forbid"`, `allow_inf_nan=False`), `Actor` (`human\|agent`), UTC ISO-8601 `now_iso()`, `CheckInfo` (`○ ⚠ ✓ ✗ ↻`), `Provenance`, `GradeAssessment`, `forbid_user_keys()` |
 | Models | `models/entities.py` | single-source read/response models for all entities (sources, blocks, quotes, items, reviews, proposals, notes, chats, visualizations) |
 | Models | `models/agent_inputs.py` | strictly authority-free `Agent*Input` DTOs physically omitting `owner`, `origin_*`, `approved_at`, `check_*`, `retracted*` |
-| DB | `db/schema.py` | versioned SQLite DDL (`SCHEMA_VERSION = 13`): 50 relational tables (`meta_schema` + 49 domain tables: `collections` tree, `synth_projects`, `codebooks`, `note_versions`) + `search_fts` FTS5 |
+| DB | `db/schema.py` | versioned SQLite DDL (`SCHEMA_VERSION = 14`): 51 relational tables (`meta_schema` + 50 domain tables: `collections` tree, `note_folders` tree, `synth_projects`, `codebooks`, `note_versions`) + `search_fts` FTS5 |
 | DB | `db/connection.py` | hardened WAL `Database` (`0600`, `foreign_keys=ON`, `trusted_schema=OFF`, no `enable_load_extension`), atomic `BEGIN IMMEDIATE` `Tx` logging row deltas to `revisions` + commit listeners |
 | DB | `db/guards.py` | `require_write_permission`, `require_quote_writable`, `require_non_manuscript`, atomic `promote_record_to_human` (cascading to backing quotes), `AuthorityError`/`ManuscriptError`/`UndoConflictError` |
 | DB | `db/revisions.py` | append-only `revisions` queries, chronological `entity_history()`, conflict-safe atomic `undo_session()` |

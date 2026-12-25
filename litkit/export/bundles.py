@@ -207,7 +207,10 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
                 added = _merge(bundle, folder, fn(ws, r["id"]))
             except LookupError:
                 continue
-            md_path = next((p for p in added if p.endswith(".md") and "/versions/" not in p), None)
+            md_path = next(
+                (p for p in added if p.endswith(".md") and not p.startswith("notes/versions/")),
+                None,
+            )
             if md_path:
                 lbl = str(r["_lbl"] or r["_ord"] or r["id"])
                 links.append(f"- [{lbl}]({md_path})")

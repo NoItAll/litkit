@@ -12,6 +12,7 @@ import {
   untracked,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { NoteFolderNode } from '../../core/note-tree';
 import { ApiService } from '../../core/api.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
@@ -143,11 +144,32 @@ export interface NoteDevilEvent {
           </div>
 
           <div class="topbar-actions">
+            @if (folders().length > 0 && activeNote(); as note) {
+              <select
+                class="note-project-select"
+                aria-label="Move note to folder"
+                title="Move note to a folder"
+                [value]="String(note['folder_id'] || '')"
+                (change)="assignNoteFolder($any($event.target).value)"
+              >
+                <option value="" [selected]="String(note['folder_id'] || '') === ''">📁 No folder</option>
+                @for (f of folders(); track f.id) {
+                  <option
+                    [value]="f.id"
+                    [selected]="String(note['folder_id'] || '') === f.id"
+                  >
+                    📁 {{ f.path }}
+                  </option>
+                }
+              </select>
+            }
+
             @if (projects().length > 0 && activeNote(); as note) {
               <select
                 class="note-project-select"
                 aria-label="Assign note to synthesis project"
                 title="Assign note to a synthesis project"
+                [value]="String(note['project_id'] || '')"
                 (change)="assignNoteProject($any($event.target).value)"
               >
                 <option value="" [selected]="String(note['project_id'] || '') === ''">Standalone note</option>
@@ -1074,6 +1096,7 @@ export class NotePaneComponent implements OnDestroy {
 
   readonly noteSlug = input<string>('');
   readonly notes = input<Record<string, unknown>[]>([]);
+  readonly folders = input<NoteFolderNode[]>([]);
   readonly projects = input<Record<string, unknown>[]>([]);
   readonly activeProjectId = input<string>('');
   readonly compact = input<boolean>(false);
@@ -1553,6 +1576,30 @@ export class NotePaneComponent implements OnDestroy {
       this.toast.show('Could not create note', 'error');
     } finally {
       this.creatingBusy.set(false);
+    }
+  }
+
+  async assignNoteFolder(folderId: string): Promise<void> {
+    const slug = this.noteSlug();
+    if (!slug) return;
+    await this.flushAutoSave();
+    this.noteSaving.emit(true);
+    try {
+      const res = await this.api.client.PATCH('/api/notes/{ref}', {
+        params: { path: { ref: slug } },
+        body: folderId ? { folder_id: folderId } : { clear_folder: true },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Could not move note to folder'), 'error');
+        return;
+      }
+      const saved = (res.data as Record<string, unknown> | undefined) ?? undefined;
+      this.noteSaved.emit(saved);
+      this.toast.show(folderId ? 'Moved note to folder' : 'Moved note to root', 'success');
+    } catch {
+      this.toast.show('Could not move note to folder', 'error');
+    } finally {
+      this.noteSaving.emit(false);
     }
   }
 

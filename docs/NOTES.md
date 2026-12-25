@@ -13,8 +13,10 @@ Your highlights hold working thoughts; notes default to working thoughts and can
   or **+ Review note** (Grading) to add a review note to the report.
 
 ## Notes
-- Stored in `notes` + `note_versions`, edited in **Synth & Notes** (`/synth`, `/notes`; *Note | Split | Chat*, projects,
-  *Highlights*; `PUT`/`DELETE /api/notes/{slug}`). Reader attaches notes to chat context and supports **→ Note**.
+- Stored in `notes` + `note_versions` + hierarchical `note_folders` (workspace-wide folder tree orthogonal to Synth
+  Projects; `/api/note-folders`, `PATCH /api/notes/{ref}`, drag-and-drop move, nested GFM export under `notes/`),
+  edited in **Synth & Notes** (`/synth`, `/notes`; *Note | Split | Chat*, projects, *Highlights*). Reader attaches
+  notes to chat context and supports **→ Note**.
 - **Live Preview & auto-save**: CodeMirror 6 (`EditorView.cspNonce`) renders Markdown live (headings, callouts, tasks,
   wikilinks, math, Mermaid) while revealing raw syntax on the active line; auto-save debounces ~450 ms (`Live`,
   `Split` = raw Markdown source + rendered preview, `Source`, `Preview`).

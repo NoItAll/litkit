@@ -1,7 +1,7 @@
 """Versioned SQLite DDL for litkit (.litkit/litkit.db)."""
 from __future__ import annotations
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 _ACTOR_CHK = "IN ('human', 'agent')"
 _STATE_CHK = "IN ('unchecked', 'objection', 'checked', 'rejected', 'expired')"
@@ -259,6 +259,14 @@ CREATE TABLE IF NOT EXISTS reviews (
   updated_at           TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS note_folders (
+  id         TEXT PRIMARY KEY,
+  parent_id  TEXT REFERENCES note_folders(id) ON DELETE SET NULL,
+  name       TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS notes (
   id                  TEXT PRIMARY KEY,
   slug                TEXT NOT NULL UNIQUE,
@@ -266,6 +274,7 @@ CREATE TABLE IF NOT EXISTS notes (
   body_md             TEXT NOT NULL DEFAULT '',
   marks_json          TEXT NOT NULL DEFAULT '[]',
   project_id          TEXT REFERENCES synth_projects(id) ON DELETE SET NULL,
+  folder_id           TEXT REFERENCES note_folders(id) ON DELETE SET NULL,
   include_in_evidence INTEGER NOT NULL DEFAULT 0 CHECK (include_in_evidence IN (0, 1)),
   owner               TEXT NOT NULL DEFAULT 'human' CHECK (owner {_ACTOR_CHK}),
   origin_actor        TEXT NOT NULL DEFAULT 'human' CHECK (origin_actor {_ACTOR_CHK}),
@@ -764,5 +773,6 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_pm ON embeddings(provider, model);
 CREATE INDEX IF NOT EXISTS idx_code_nodes_cb_parent ON code_nodes(codebook_id, parent_id, sort_order);
 CREATE INDEX IF NOT EXISTS idx_code_assign_quote ON code_assignments(quote_id);
 CREATE INDEX IF NOT EXISTS idx_code_assign_code_state ON code_assignments(code_id, check_state);
+CREATE INDEX IF NOT EXISTS idx_note_folders_parent ON note_folders(parent_id);
 CREATE INDEX IF NOT EXISTS idx_note_versions_note ON note_versions(note_id, version_no DESC);
 """

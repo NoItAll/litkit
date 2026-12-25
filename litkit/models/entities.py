@@ -385,6 +385,8 @@ class UserNote(StrictModel):
     body_md: str = ""
     marks: list[dict[str, Any]] = Field(default_factory=list)
     project_id: str | None = None
+    folder_id: str | None = None
+    folder_path: str = ""
     include_in_evidence: bool = False
     version_count: int = 0
     owner: Actor = "human"

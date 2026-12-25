@@ -344,6 +344,7 @@ class AgentNoteWriteInput(StrictModel):
         description="create = new AI-owned note; append/replace = update an existing AI-owned note only (never overwrites human notes)",
     )
     project_id: str | None = Field(default=None, description="Optional synthesis project id or slug to attach the note to")
+    folder_id: _NonBlankOptStr = Field(default=None, description="Optional existing note folder id to place the note into")
 
 
 class AgentSourceGetInput(StrictModel):
