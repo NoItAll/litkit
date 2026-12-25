@@ -1,5 +1,5 @@
 """SQLite database engine, unified authority guards, revision Undo, and FTS5/embedding search."""
-from .connection import Database, PRAGMAS, Tx
+from .connection import Database, JSON_EACH_SQL, PRAGMAS, Tx, json_id_array
 from .guards import (
     AuthorityError,
     CHECKED_TABLES,
@@ -26,6 +26,7 @@ from .search_store import (
     is_indexable_block,
     text_hash,
     upsert_search_unit,
+    weighted_rrf,
 )
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "DDL",
     "Database",
     "EmbeddingStore",
+    "JSON_EACH_SQL",
     "ManuscriptError",
     "OWNED_TABLES",
     "PRAGMAS",
@@ -50,6 +52,7 @@ __all__ = [
     "index_note",
     "index_source",
     "is_indexable_block",
+    "json_id_array",
     "promote_record_to_human",
     "items_written",
     "record_session_parent",
@@ -59,4 +62,5 @@ __all__ = [
     "text_hash",
     "undo_session",
     "upsert_search_unit",
+    "weighted_rrf",
 ]

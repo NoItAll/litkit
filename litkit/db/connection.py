@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,13 @@ PRAGMAS = (
 
 # Tables whose mutations should not recursively record revision rows.
 _UNLOGGED_TABLES = frozenset({"revisions", "meta_schema", "search_units", "search_fts", "embeddings", "jobs"})
+
+JSON_EACH_SQL = "SELECT value FROM json_each(?)"
+
+
+def json_id_array(values: Iterable[Any]) -> str:
+    """Serialize an iterable of IDs/refs as a JSON string array for `IN (SELECT value FROM json_each(?))`."""
+    return json.dumps([str(v) for v in values])
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

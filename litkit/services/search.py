@@ -9,14 +9,13 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .. import embeddings as emb_client
-from ..db import embed_key, is_indexable_block
+from ..db import JSON_EACH_SQL, embed_key, is_indexable_block, json_id_array, weighted_rrf
 from ..db.search_store import _CJK_RE, _filter_sql, _norm_search_text
 from .sources import descendant_collection_ids, get_source
 from .workspace import Workspace
@@ -60,6 +59,10 @@ sys.stdout.write(json.dumps(hits, ensure_ascii=False))
 """
 
 
+def _add_scope_ids(conn: Any, ids: set[str], sql: str, params: tuple[Any, ...]) -> None:
+    ids.update(r[0] for r in conn.execute(sql, params).fetchall())
+
+
 def resolve_scope(ws: Workspace, spec: dict[str, Any] | None) -> list[str] | None:
     """Resolve collections (incl. sub-collections) ∪ sources ∪ clusters ∪ codebooks ∪ studies ∪ reviews -> non-manuscript source_ids."""
     if not spec:
@@ -76,42 +79,35 @@ def resolve_scope(ws: Workspace, spec: dict[str, Any] | None) -> list[str] | Non
     if not any((cols, srcs, clusters, codebooks, studies, reviews_list)):
         return None
 
+    conn = ws.db.conn
     ids: set[str] = set()
-    if cols:
-        expanded_col_ids = descendant_collection_ids(ws, list(cols))
-        if expanded_col_ids:
-            rows = ws.db.conn.execute(
-                """SELECT DISTINCT s.id FROM source_collections sc
-                   JOIN sources s ON s.id = sc.source_id
-                   WHERE sc.collection_id IN (SELECT value FROM json_each(?)) AND s.kind != 'manuscript'""",
-                (json.dumps(expanded_col_ids),),
-            ).fetchall()
-            ids.update(r["id"] for r in rows)
+    if cols and (expanded_col_ids := descendant_collection_ids(ws, list(cols))):
+        _add_scope_ids(
+            conn, ids,
+            f"SELECT DISTINCT s.id FROM source_collections sc JOIN sources s ON s.id = sc.source_id "
+            f"WHERE sc.collection_id IN ({JSON_EACH_SQL}) AND s.kind != 'manuscript'",
+            (json_id_array(expanded_col_ids),),
+        )
     if srcs:
-        srcs_json = json.dumps(list(srcs))
-        rows = ws.db.conn.execute(
-            """SELECT id FROM sources
-               WHERE (id IN (SELECT value FROM json_each(?)) OR slug IN (SELECT value FROM json_each(?)))
-                 AND kind != 'manuscript'""",
-            (srcs_json, srcs_json),
-        ).fetchall()
-        ids.update(r["id"] for r in rows)
+        j = json_id_array(srcs)
+        _add_scope_ids(
+            conn, ids,
+            f"SELECT id FROM sources WHERE (id IN ({JSON_EACH_SQL}) OR slug IN ({JSON_EACH_SQL})) AND kind != 'manuscript'",
+            (j, j),
+        )
     if reviews_list:
-        rev_json = json.dumps(reviews_list)
-        rows = ws.db.conn.execute(
-            """SELECT DISTINCT ri.source_id FROM review_inclusions ri
-               JOIN reviews r ON r.id = ri.review_id
-               JOIN sources s ON s.id = ri.source_id
-               WHERE (r.id IN (SELECT value FROM json_each(?)) OR r.slug IN (SELECT value FROM json_each(?)))
-                 AND r.kind = 'review' AND ri.decision = 'include' AND ri.owner = 'human' AND s.kind != 'manuscript'""",
-            (rev_json, rev_json),
-        ).fetchall()
-        ids.update(r["source_id"] for r in rows)
+        j = json_id_array(reviews_list)
+        _add_scope_ids(
+            conn, ids,
+            f"SELECT DISTINCT ri.source_id FROM review_inclusions ri JOIN reviews r ON r.id = ri.review_id "
+            f"JOIN sources s ON s.id = ri.source_id WHERE (r.id IN ({JSON_EACH_SQL}) OR r.slug IN ({JSON_EACH_SQL})) "
+            f"AND r.kind = 'review' AND ri.decision = 'include' AND ri.owner = 'human' AND s.kind != 'manuscript'",
+            (j, j),
+        )
     if clusters:
-        cl_json = json.dumps(list(clusters))
-        crows = ws.db.conn.execute(
-            "SELECT kind, groups_json FROM clusters WHERE slug IN (SELECT value FROM json_each(?)) OR id IN (SELECT value FROM json_each(?))",
-            (cl_json, cl_json),
+        j = json_id_array(clusters)
+        crows = conn.execute(
+            f"SELECT kind, groups_json FROM clusters WHERE slug IN ({JSON_EACH_SQL}) OR id IN ({JSON_EACH_SQL})", (j, j)
         ).fetchall()
         item_ids: set[str] = set()
         quote_ids: set[str] = set()
@@ -121,51 +117,39 @@ def resolve_scope(ws: Workspace, spec: dict[str, Any] | None) -> list[str] | Non
                 for lbl in g.get("labels") or []:
                     for eid in lbl.get("items") or []:
                         sid_str = str(eid)
-                        if is_q or sid_str.startswith("q-"):
-                            quote_ids.add(sid_str)
-                        else:
-                            item_ids.add(sid_str)
+                        (quote_ids if (is_q or sid_str.startswith("q-")) else item_ids).add(sid_str)
         if item_ids:
-            srows = ws.db.conn.execute(
-                """SELECT DISTINCT i.source_id FROM items i
-                   JOIN sources s ON s.id = i.source_id
-                   WHERE i.id IN (SELECT value FROM json_each(?)) AND i.source_id IS NOT NULL AND s.kind != 'manuscript'""",
-                (json.dumps(sorted(item_ids)),),
-            ).fetchall()
-            ids.update(r["source_id"] for r in srows)
+            _add_scope_ids(
+                conn, ids,
+                f"SELECT DISTINCT i.source_id FROM items i JOIN sources s ON s.id = i.source_id "
+                f"WHERE i.id IN ({JSON_EACH_SQL}) AND i.source_id IS NOT NULL AND s.kind != 'manuscript'",
+                (json_id_array(sorted(item_ids)),),
+            )
         if quote_ids:
-            qrows = ws.db.conn.execute(
-                """SELECT DISTINCT q.source_id FROM quotes q
-                   JOIN sources s ON s.id = q.source_id
-                   WHERE q.id IN (SELECT value FROM json_each(?)) AND s.kind != 'manuscript'""",
-                (json.dumps(sorted(quote_ids)),),
-            ).fetchall()
-            ids.update(r["source_id"] for r in qrows)
+            _add_scope_ids(
+                conn, ids,
+                f"SELECT DISTINCT q.source_id FROM quotes q JOIN sources s ON s.id = q.source_id "
+                f"WHERE q.id IN ({JSON_EACH_SQL}) AND s.kind != 'manuscript'",
+                (json_id_array(sorted(quote_ids)),),
+            )
     if studies:
-        st_json = json.dumps(list(studies))
-        rows = ws.db.conn.execute(
-            """SELECT s.id FROM sources s
-               JOIN studies st ON st.id = s.study_id
-               WHERE (st.id IN (SELECT value FROM json_each(?)) OR st.name IN (SELECT value FROM json_each(?)))
-                 AND s.kind != 'manuscript'""",
-            (st_json, st_json),
-        ).fetchall()
-        ids.update(r["id"] for r in rows)
+        j = json_id_array(studies)
+        _add_scope_ids(
+            conn, ids,
+            f"SELECT s.id FROM sources s JOIN studies st ON st.id = s.study_id "
+            f"WHERE (st.id IN ({JSON_EACH_SQL}) OR st.name IN ({JSON_EACH_SQL})) AND s.kind != 'manuscript'",
+            (j, j),
+        )
     if codebooks:
-        cb_json = json.dumps(list(codebooks))
-        rows = ws.db.conn.execute(
-            """SELECT DISTINCT q.source_id
-               FROM codebooks cb
-               JOIN code_nodes cn ON cn.codebook_id = cb.id
-               JOIN code_assignments ca ON ca.code_id = cn.id
-               JOIN quotes q ON q.id = ca.quote_id
-               JOIN sources s ON s.id = q.source_id
-               WHERE (cb.id IN (SELECT value FROM json_each(?)) OR cb.slug IN (SELECT value FROM json_each(?)))
-                 AND ca.check_state != 'rejected'
-                 AND s.kind != 'manuscript'""",
-            (cb_json, cb_json),
-        ).fetchall()
-        ids.update(r["source_id"] for r in rows)
+        j = json_id_array(codebooks)
+        _add_scope_ids(
+            conn, ids,
+            f"SELECT DISTINCT q.source_id FROM codebooks cb JOIN code_nodes cn ON cn.codebook_id = cb.id "
+            f"JOIN code_assignments ca ON ca.code_id = cn.id JOIN quotes q ON q.id = ca.quote_id "
+            f"JOIN sources s ON s.id = q.source_id WHERE (cb.id IN ({JSON_EACH_SQL}) OR cb.slug IN ({JSON_EACH_SQL})) "
+            f"AND ca.check_state != 'rejected' AND s.kind != 'manuscript'",
+            (j, j),
+        )
     return sorted(ids)
 
 
@@ -212,6 +196,25 @@ def embedding_status(ws: Workspace) -> dict[str, Any]:
     }
 
 
+def _embed_batch_checked(
+    texts: list[str], embed_fn: Any, *, expected_dim: int | None = None,
+    label: str = "embedding batch", raise_on_invalid: bool = True,
+) -> np.ndarray | None:
+    """Embed `texts` via `embed_fn` and validate 2D finite float32 shape and dimension."""
+    vecs = np.asarray(embed_fn(texts), dtype=np.float32)
+    bad_shape = vecs.ndim != 2 or vecs.shape[0] != len(texts)
+    bad_dim = not bad_shape and (vecs.shape[1] == 0 or (expected_dim is not None and vecs.shape[1] != expected_dim))
+    if bad_shape or bad_dim or not np.all(np.isfinite(vecs)):
+        if not raise_on_invalid:
+            return None
+        if bad_shape:
+            raise ValueError(f"{label} shape mismatch: expected ({len(texts)}, D), got {vecs.shape}")
+        if bad_dim and expected_dim is not None:
+            raise ValueError(f"{label} dim mismatch: expected {expected_dim}, got {vecs.shape[1]}")
+        raise ValueError("embedding vector must be non-empty finite float32")
+    return vecs
+
+
 def index_embeddings(
     ws: Workspace,
     *,
@@ -247,9 +250,8 @@ def index_embeddings(
         dim_reset = mixed_dims
         if not queue and wanted and existing and verify_dim and len(stored_dims) == 1:
             sample_key = next(iter(wanted))
-            probe_vecs = np.asarray(fn([wanted[sample_key][:MAX_EMBED_CHARS]]), dtype=np.float32)
-            if probe_vecs.ndim != 2 or probe_vecs.shape[0] != 1:
-                raise ValueError(f"embedding probe shape mismatch: expected (1, D), got {probe_vecs.shape}")
+            probe_vecs = _embed_batch_checked([wanted[sample_key][:MAX_EMBED_CHARS]], fn, label="embedding probe")
+            assert probe_vecs is not None
             live_dim = int(probe_vecs.shape[1])
             stored_dim = next(iter(stored_dims))
             if live_dim != stored_dim:
@@ -273,11 +275,8 @@ def index_embeddings(
             batch_keys = queue[idx_pos : idx_pos + batch_size]
             idx_pos += len(batch_keys)
             batch_texts = [wanted[k][:MAX_EMBED_CHARS] for k in batch_keys]
-            vecs = np.asarray(fn(batch_texts), dtype=np.float32)
-            if vecs.ndim != 2 or vecs.shape[0] != len(batch_keys):
-                raise ValueError(
-                    f"embedding batch shape mismatch: expected ({len(batch_keys)}, D), got {vecs.shape}"
-                )
+            vecs = _embed_batch_checked(batch_texts, fn, label="embedding batch")
+            assert vecs is not None
             with ws.db.transaction(actor="human", record_revision=False) as tx:
                 cleared = ws.embeddings.clear_mismatched_dim(tx, s.provider, s.model, int(vecs.shape[1]))
                 embedded += ws.embeddings.put(tx, s.provider, s.model, list(zip(batch_keys, vecs)))
@@ -478,11 +477,8 @@ def search_workspace(
                     max_items=eff_auto_embed_max,
                 )
                 if missing_pairs:
-                    vecs = np.asarray(
-                        emb_client.embed([txt[:MAX_EMBED_CHARS] for _, txt in missing_pairs], query=False, s=s),
-                        dtype=np.float32,
-                    )
-                    if vecs.ndim == 2 and vecs.shape[0] == len(missing_pairs):
+                    vecs = _embed_batch_checked([t[:MAX_EMBED_CHARS] for _, t in missing_pairs], lambda ts: emb_client.embed(ts, query=False, s=s), raise_on_invalid=False)
+                    if vecs is not None:
                         with ws.db.transaction(actor="human", record_revision=False) as tx:
                             ws.embeddings.put(
                                 tx,
@@ -643,17 +639,8 @@ def _embed_source_missing_units(
             return
         for i in range(0, len(missing), DOC_EMBED_BATCH_SIZE):
             batch = missing[i : i + DOC_EMBED_BATCH_SIZE]
-            vecs = np.asarray(
-                emb_client.embed([txt[:MAX_EMBED_CHARS] for _, txt in batch], query=False, s=s),
-                dtype=np.float32,
-            )
-            if (
-                vecs.ndim != 2
-                or vecs.shape[0] != len(batch)
-                or vecs.shape[1] == 0
-                or not np.all(np.isfinite(vecs))
-                or (expected_dim is not None and vecs.shape[1] != expected_dim)
-            ):
+            vecs = _embed_batch_checked([t[:MAX_EMBED_CHARS] for _, t in batch], lambda ts: emb_client.embed(ts, query=False, s=s), expected_dim=expected_dim, raise_on_invalid=False)
+            if vecs is None:
                 return
             with ws.db.transaction(actor="human", record_revision=False) as tx:
                 ws.embeddings.put(
@@ -759,14 +746,8 @@ def _search_manuscript_semantic(
                 parts: list[np.ndarray] = []
                 for i in range(0, len(embed_texts), DOC_EMBED_BATCH_SIZE):
                     batch = embed_texts[i : i + DOC_EMBED_BATCH_SIZE]
-                    bvecs = np.asarray(emb_client.embed(batch, query=False, s=s), dtype=np.float32)
-                    if (
-                        bvecs.ndim != 2
-                        or bvecs.shape[0] != len(batch)
-                        or bvecs.shape[1] != qvec.size
-                        or not np.all(np.isfinite(bvecs))
-                    ):
-                        raise ValueError(f"unexpected manuscript embedding shape/values: {bvecs.shape}")
+                    bvecs = _embed_batch_checked(batch, lambda ts: emb_client.embed(ts, query=False, s=s), expected_dim=qvec.size, label="manuscript embedding")
+                    assert bvecs is not None
                     norms = np.linalg.norm(bvecs, axis=1, keepdims=True)
                     parts.append((bvecs / np.maximum(norms, 1e-12)).astype(np.float32, copy=False))
                 mat = np.vstack(parts) if parts else np.zeros((0, 0), dtype=np.float32)
@@ -785,14 +766,9 @@ def _search_manuscript_semantic(
             total_candidates = len(dense_order)
             kept = [(idx, float(sims[idx])) for idx in dense_order[:cap]]
         else:
-            rr: Counter[int] = Counter()
-            denom_base = float(eff_rrf_k) + 1.0
-            for rank, idx in enumerate(lex_order):
-                rr[idx] += w_lex * denom_base / (denom_base + rank)
-            for rank, idx in enumerate(dense_order):
-                rr[idx] += w_sem * denom_base / (denom_base + rank)
-            total_candidates = len(rr)
-            kept = sorted(rr.items(), key=lambda kv: (-kv[1], kv[0]))[:cap]
+            ranked_rrf = weighted_rrf(lex_order, dense_order, rrf_k=eff_rrf_k, w_lex=w_lex, w_sem=w_sem)
+            total_candidates = len(ranked_rrf)
+            kept = ranked_rrf[:cap]
         unindexed = max(0, len(rows) - len(embed_rows))
         for idx, sc in kept:
             r = rows[idx]
