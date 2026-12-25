@@ -5,12 +5,37 @@ owner, origin_actor, origin_model, approved_at, check_state, check_sig, check_no
 """
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
+from pydantic import AfterValidator, Field, StrictBool, StrictInt, model_validator
 
 from .common import GradeAssessment, LocatorType, StrictModel, forbid_user_keys
 from .entities import EvalCategory, ItemKind, ModelType, ProposalKind, RelationKind, RQCoverageStatus, Stance
+
+
+def _require_non_blank(v: str) -> str:
+    if not v.strip():
+        raise ValueError("must not be blank")
+    return v
+
+
+def _require_non_blank_opt(v: str | None) -> str | None:
+    if v is not None and not v.strip():
+        raise ValueError("must not be blank when provided")
+    return v
+
+
+def _forbid_keys_field(where: str) -> AfterValidator:
+    def _check(v: Any) -> Any:
+        if v is not None:
+            forbid_user_keys(v, where)
+        return v
+
+    return AfterValidator(_check)
+
+
+_NonBlankStr = Annotated[str, AfterValidator(_require_non_blank)]
+_NonBlankOptStr = Annotated[str | None, AfterValidator(_require_non_blank_opt)]
 
 
 class AgentQuoteInput(StrictModel):
@@ -105,19 +130,12 @@ class AgentObjectionInput(StrictModel):
 
 class AgentProfileFieldInput(StrictModel):
     source_id: str
-    field: str = Field(
+    field: _NonBlankStr = Field(
         min_length=1,
         description="PICOTS field (population|intervention|comparison|outcome|time|setting|design) or 'type' for a paper type label",
     )
-    value: str = Field(min_length=1)
+    value: _NonBlankStr = Field(min_length=1)
     quote_id: str | None = None
-
-    @field_validator("field", "value")
-    @classmethod
-    def _non_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("must not be blank")
-        return v
 
 
 class AgentSourceCardInput(StrictModel):
@@ -210,42 +228,24 @@ class AgentProposalInput(StrictModel):
         "ID of the target; profile: <source_id>:<field>; code_assignment: <code_id>:<quote_id>; review_inclusion: "
         "<review_id>:<source_id>; source_block: <source_id>:<block_id>; cluster: <cluster_id>:<group_id>"
     ))
-    after: dict[str, Any]
+    after: Annotated[dict[str, Any], _forbid_keys_field("after")]
     reason: str = ""
     score: float | None = None
-
-    @field_validator("after")
-    @classmethod
-    def _no_forged_keys(cls, v: dict[str, Any]) -> dict[str, Any]:
-        forbid_user_keys(v, "after")
-        return v
 
 
 class AgentBlindWriteInput(StrictModel):
     review_id: str
     source_id: str
     stance: Stance | None = None
-    cells: dict[str, Any]
-
-    @field_validator("cells")
-    @classmethod
-    def _no_forged_keys(cls, v: dict[str, Any]) -> dict[str, Any]:
-        forbid_user_keys(v, "cells")
-        return v
+    cells: Annotated[dict[str, Any], _forbid_keys_field("cells")]
 
 
 class AgentEvalFindingInput(StrictModel):
     review_id: str
     category: EvalCategory
     verdict_kind: str
-    payload: dict[str, Any]
+    payload: Annotated[dict[str, Any], _forbid_keys_field("payload")]
     ai_comment: str = ""
-
-    @field_validator("payload")
-    @classmethod
-    def _no_forged_keys(cls, v: dict[str, Any]) -> dict[str, Any]:
-        forbid_user_keys(v, "payload")
-        return v
 
 
 class AgentInboxFileInput(StrictModel):
@@ -260,19 +260,12 @@ class AgentInboxFileInput(StrictModel):
 class AgentVizSaveInput(StrictModel):
     slug: str = Field(min_length=1)
     title: str | None = None
-    spec: dict[str, Any] | None = None
-    patch: dict[str, Any] | None = None
+    spec: Annotated[dict[str, Any] | None, _forbid_keys_field("spec/patch")] = None
+    patch: Annotated[dict[str, Any] | None, _forbid_keys_field("spec/patch")] = None
     source_id: str | None = None
     collection_id: str | None = None
     prompt: str = ""
     reason: str = ""
-
-    @field_validator("spec", "patch")
-    @classmethod
-    def _no_forged_keys(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
-        if v is not None:
-            forbid_user_keys(v, "spec/patch")
-        return v
 
     @model_validator(mode="after")
     def _exactly_one_mode(self) -> "AgentVizSaveInput":
@@ -287,13 +280,7 @@ class AgentVizSaveInput(StrictModel):
 
 class AgentNoteMarksInput(StrictModel):
     note_id: str
-    marks: list[dict[str, Any]]
-
-    @field_validator("marks")
-    @classmethod
-    def _no_forged_keys(cls, v: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        forbid_user_keys(v, "marks")
-        return v
+    marks: Annotated[list[dict[str, Any]], _forbid_keys_field("marks")]
 
 
 class AgentItemDropInput(StrictModel):
@@ -359,21 +346,10 @@ class AgentNoteWriteInput(StrictModel):
     project_id: str | None = Field(default=None, description="Optional synthesis project id or slug to attach the note to")
 
 
-def _require_non_blank_opt(v: str | None) -> str | None:
-    if v is not None and not v.strip():
-        raise ValueError("must not be blank when provided")
-    return v
-
-
 class AgentSourceGetInput(StrictModel):
-    ref: str | None = Field(default=None, description="Source id or slug to show; omit to list non-manuscript sources")
+    ref: _NonBlankOptStr = Field(default=None, description="Source id or slug to show; omit to list non-manuscript sources")
     offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset when listing sources")
     limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit when listing sources")
-
-    @field_validator("ref")
-    @classmethod
-    def _ref_non_blank(cls, v: str | None) -> str | None:
-        return _require_non_blank_opt(v)
 
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentSourceGetInput":
@@ -383,20 +359,15 @@ class AgentSourceGetInput(StrictModel):
 
 
 class AgentKReadInput(StrictModel):
-    item_id: str | None = Field(default=None, description="Knowledge item id to show; omit to list items")
+    item_id: _NonBlankOptStr = Field(default=None, description="Knowledge item id to show; omit to list items")
     impact: StrictBool = Field(default=False, description="When true (requires item_id), return downstream items resting on it")
-    kind: str | None = Field(default=None, description="Filter by item kind when listing")
-    source_id: str | None = Field(default=None, description="Filter by source id or slug when listing")
-    review_id: str | None = Field(default=None, description="Filter by review id or slug when listing")
+    kind: _NonBlankOptStr = Field(default=None, description="Filter by item kind when listing")
+    source_id: _NonBlankOptStr = Field(default=None, description="Filter by source id or slug when listing")
+    review_id: _NonBlankOptStr = Field(default=None, description="Filter by review id or slug when listing")
     active_only: StrictBool | None = Field(default=None, description="When true, exclude retracted and rejected items when listing")
     compact: StrictBool = Field(default=False, description="When true in list mode, omit verbose current_sig and quote body text")
     offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset when listing")
     limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit when listing")
-
-    @field_validator("item_id", "kind", "source_id", "review_id")
-    @classmethod
-    def _str_non_blank(cls, v: str | None) -> str | None:
-        return _require_non_blank_opt(v)
 
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentKReadInput":
@@ -421,7 +392,7 @@ class AgentWorkspaceListInput(StrictModel):
 
 
 class AgentReviewGridInput(StrictModel):
-    review_ref: str = Field(min_length=1, description="Literature review id or slug")
+    review_ref: _NonBlankStr = Field(min_length=1, description="Literature review id or slug")
     view: Literal["summary", "rows", "full"] = Field(
         default="rows",
         description="summary = review metadata, question_labels, counts & syntheses; rows = compact paginated rows (default); full = full unstripped rows",
@@ -433,13 +404,6 @@ class AgentReviewGridInput(StrictModel):
         description="Include paper-level critiques (defaults to true when review.appraisal is enabled and view != 'summary')",
     )
 
-    @field_validator("review_ref")
-    @classmethod
-    def _ref_non_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("must not be blank")
-        return v
-
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentReviewGridInput":
         if self.view == "summary" and (self.offset is not None or self.limit is not None):
@@ -448,29 +412,19 @@ class AgentReviewGridInput(StrictModel):
 
 
 class AgentBlindClaimsInput(StrictModel):
-    source_ref: str | None = Field(default=None, description="Optional source id or slug filter")
-    source_id: str | None = Field(default=None, description="Alias for source_ref (backward compatibility)")
-    item_id: str | None = Field(default=None, description="Optional single knowledge item id filter")
+    source_ref: _NonBlankOptStr = Field(default=None, description="Optional source id or slug filter")
+    source_id: _NonBlankOptStr = Field(default=None, description="Alias for source_ref (backward compatibility)")
+    item_id: _NonBlankOptStr = Field(default=None, description="Optional single knowledge item id filter")
     offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset")
     limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit")
-
-    @field_validator("source_ref", "source_id", "item_id")
-    @classmethod
-    def _str_non_blank(cls, v: str | None) -> str | None:
-        return _require_non_blank_opt(v)
 
 
 class AgentEvalReadInput(StrictModel):
     view: Literal["evaluation", "citations", "rubrics"] | None = Field(
         default=None, description="rubrics (default if eval_ref omitted) | evaluation (default with eval_ref) | citations"
     )
-    eval_ref: str | None = Field(default=None, description="Evaluation id or slug (required for evaluation/citations)")
+    eval_ref: _NonBlankOptStr = Field(default=None, description="Evaluation id or slug (required for evaluation/citations)")
     citation_ids: list[str] | None = Field(default=None, description="Optional citation_id filter for view='citations'")
-
-    @field_validator("eval_ref")
-    @classmethod
-    def _ref_non_blank(cls, v: str | None) -> str | None:
-        return _require_non_blank_opt(v)
 
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentEvalReadInput":
@@ -487,15 +441,10 @@ class AgentEvalReadInput(StrictModel):
 
 
 class AgentCodeReadInput(StrictModel):
-    codebook_ref: str | None = Field(default=None, description="Codebook id or slug; omit to list codebooks")
+    codebook_ref: _NonBlankOptStr = Field(default=None, description="Codebook id or slug; omit to list codebooks")
     view: Literal["tree", "style"] | None = Field(default=None, description="tree (default) | style")
-    source_id: str | None = Field(default=None, description="Optional source id or slug filter for view='tree'")
+    source_id: _NonBlankOptStr = Field(default=None, description="Optional source id or slug filter for view='tree'")
     max_examples: StrictInt | None = Field(default=None, ge=1, description="Optional max examples (clamped to 1..10) for view='style'")
-
-    @field_validator("codebook_ref", "source_id")
-    @classmethod
-    def _str_non_blank(cls, v: str | None) -> str | None:
-        return _require_non_blank_opt(v)
 
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentCodeReadInput":
@@ -512,14 +461,9 @@ class AgentCodeReadInput(StrictModel):
 
 
 class AgentVizReadInput(StrictModel):
-    slug: str | None = Field(default=None, description="Visualization slug to inspect; omit to list visualizations")
+    slug: _NonBlankOptStr = Field(default=None, description="Visualization slug to inspect; omit to list visualizations")
     offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset when listing visualizations")
     limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit when listing visualizations")
-
-    @field_validator("slug")
-    @classmethod
-    def _slug_non_blank(cls, v: str | None) -> str | None:
-        return _require_non_blank_opt(v)
 
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentVizReadInput":
@@ -529,14 +473,9 @@ class AgentVizReadInput(StrictModel):
 
 
 class AgentNoteReadInput(StrictModel):
-    note_ref: str | None = Field(default=None, description="Note id or slug to read; omit to list research notes")
+    note_ref: _NonBlankOptStr = Field(default=None, description="Note id or slug to read; omit to list research notes")
     offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset when listing notes")
     limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit when listing notes")
-
-    @field_validator("note_ref")
-    @classmethod
-    def _ref_non_blank(cls, v: str | None) -> str | None:
-        return _require_non_blank_opt(v)
 
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentNoteReadInput":
