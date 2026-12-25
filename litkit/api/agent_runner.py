@@ -1167,8 +1167,7 @@ class AgentRunner:
                 keys = [k for k in settings["extract_defaults"] if src["kind"] != "transcript" or k in _TRANSCRIPT_EXTRACT]
                 if not keys or not settings["extract_on_add"]:
                     continue
-                full = " --full" if settings["extract_mode"] == "full" else ""
-                cmd_text = f"{src['id']} --only {','.join(keys)}{full}"
+                cmd_text = f"{src['id']} --only {','.join(keys)}"
                 job = self.start_job(cmd="read", text=cmd_text)
                 while self.ws.db.conn.execute("SELECT 1 FROM jobs WHERE status = 'running' AND (id = ? OR cmd = 'verify')", (job["id"],)).fetchone():
                     time.sleep(0.5)

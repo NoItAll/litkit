@@ -783,7 +783,7 @@ export class GlobalSearchModalComponent {
 
   openSettings(): void {
     this.close();
-    this.ws.openSettings('settings');
+    this.ws.openSettings();
   }
 
   async runSearch(preserveCategory = false): Promise<void> {

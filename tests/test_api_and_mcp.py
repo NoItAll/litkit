@@ -782,12 +782,14 @@ class TestPhase4APIAndMCP(unittest.TestCase):
 
                 r_set1 = client.patch(
                     "/api/settings",
-                    json={"default_model": "anthropic/claude-sonnet-4", "verifier_model": "openai/gpt-5", "extract_mode": "full"},
+                    json={"default_model": "anthropic/claude-sonnet-4", "verifier_model": "openai/gpt-5"},
                     headers=hdr,
                 )
                 self.assertEqual(r_set1.status_code, 200)
                 self.assertEqual(r_set1.json()["default_model"], "anthropic/claude-sonnet-4")
-                self.assertEqual(r_set1.json()["extract_mode"], "full")
+                self.assertNotIn("extract_mode", r_set1.json())
+                r_mode = client.patch("/api/settings", json={"extract_mode": "full"}, headers=hdr)
+                self.assertGreaterEqual(r_mode.status_code, 400)
                 self.assertEqual(os.stat(ws.litkit_dir / "settings.json").st_mode & 0o777, 0o600)
 
                 # Whole-paper search (PDF & text) + results overview payload
@@ -806,12 +808,11 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 self.assertEqual(r_stances.json()["devil"]["command"], "/devil")
 
                 # ENV-var defaults for post-ingestion settings apply when settings.json hasn't overridden them
-                with mock.patch.dict(os.environ, {"LITKIT_AUTO_NAME_ON_UPLOAD": "0", "LITKIT_EXTRACT_ON_ADD": "1", "LITKIT_EXTRACT_MODE": "full"}):
+                with mock.patch.dict(os.environ, {"LITKIT_AUTO_NAME_ON_UPLOAD": "0", "LITKIT_EXTRACT_ON_ADD": "1"}):
                     from litkit.services.workspace import _default_settings_copy
                     env_defaults = _default_settings_copy()
                     self.assertFalse(env_defaults["auto_name_on_upload"])
                     self.assertTrue(env_defaults["extract_on_add"])
-                    self.assertEqual(env_defaults["extract_mode"], "full")
 
                 with mock.patch("litkit.embeddings.embed", side_effect=lambda texts, **kw: np.ones((len(texts), 4), dtype=np.float32)):
                     r_idx = client.post("/api/search/index", headers=hdr)

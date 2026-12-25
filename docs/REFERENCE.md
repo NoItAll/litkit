@@ -86,7 +86,7 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
   spot-checks (`/verify`, post-read checks, blind second-reader) use the primary model unless overridden below.
 - **Verification models**: `verifier_model` (`verifier`, `point-checker`, and `/verify --manuscript`) and
   `second_reader_model` (`second-reader`, `blind-auditor`) override the primary model for those checks (unless an
-  explicit per-job model is chosen); `extract_mode` (`search | full`) sets how `/read` reads.
+  explicit per-job model is chosen).
 - **Reject vs Delete**: rejecting (`✗`) records a verdict and `check_note` (preserving rejection memory for agents);
   deleting (`Delete`) permanently removes the finding or workspace-wide study profile field across all reviews.
 - **Extract on add** (`extract_on_add`, off): runs `/read` with the default fields (Extract > Make this my default) on every

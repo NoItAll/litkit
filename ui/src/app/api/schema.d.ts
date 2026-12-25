@@ -3918,8 +3918,6 @@ export interface components {
             verify_after_read?: boolean | null;
             /** Extract Defaults */
             extract_defaults?: string[] | null;
-            /** Extract Mode */
-            extract_mode?: ("search" | "full") | null;
         };
         /** SourceCollectionsBody */
         SourceCollectionsBody: {

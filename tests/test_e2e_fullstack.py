@@ -159,6 +159,8 @@ class TestFullStackBackendE2E(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        if hasattr(cls, "human_app"):
+            cls.human_app.state.runner.hub.close()   # stop the event thread before the mock OpenCode goes away
         for srv_attr, th_attr in (("_h_srv", "_h_thread"), ("_a_srv", "_a_thread")):
             if hasattr(cls, srv_attr):
                 getattr(cls, srv_attr).should_exit = True

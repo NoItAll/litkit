@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import queue
@@ -1419,12 +1420,13 @@ class TestLiveProposeGatingBriefCarryoverAndContextUsage(unittest.TestCase):
         from litkit.agent import OpenCode
         from litkit.api.human_app import create_human_app
 
-        with MockOpenCode() as mock_oc:
+        with MockOpenCode() as mock_oc, contextlib.ExitStack() as stack:  # stack exits first: the hub stops before the mock
             app = create_human_app(self.ws, token="tok")
             runner = app.state.runner
             runner.oc = OpenCode(url=mock_oc.url)
             runner.hub = Hub(runner.oc)
             runner.hub.start()
+            stack.callback(runner.hub.close)
             mock_oc.subscribed.wait(5)
             client = TestClient(app, base_url="http://127.0.0.1:8765")
             hdrs = {"Cookie": "litdesk_tok_8765=tok", "X-Litdesk": "1", "Origin": "http://127.0.0.1:8765"}

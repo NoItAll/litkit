@@ -24,7 +24,6 @@ PROMPT_TAG_RE = re.compile(
     r"<(/?(?:system|user-question|user|assistant|tool|reader-context|manuscript-context|source-extract|source-page|source-page-note|detached-page|reader-annotations|detached-annotations|paper-text|papers|paper|inbox-text|full-source|current-note|attached-notes|attached-context|detached-note|detached-context|note|spar-stance|ask-scope|library-scope|propose-mode|recent-chat|chat-history|collections|collection|sources|existing-collections|review)[^>]*)>",
     re.I,
 )
-_EXTRACT_MODES = frozenset({"search", "full"})
 _EXTRACT_DEFAULTS_ALLOWLIST = frozenset({
     "profile", "findings", "cited", "claims", "models", "paper_rqs",
     "methods", "limitations", "definitions", "critique",
@@ -69,7 +68,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "extract_on_add": False,
     "verify_after_read": True,
     "extract_defaults": ["paper_rqs", "findings", "limitations"],
-    "extract_mode": "search",
 }
 
 
@@ -83,13 +81,10 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def _default_settings_copy() -> dict[str, Any]:
-    raw_mode = (os.environ.get("LITKIT_EXTRACT_MODE") or "").strip().lower()
-    extract_mode = raw_mode if raw_mode in _EXTRACT_MODES else DEFAULT_SETTINGS["extract_mode"]
     return {
         **DEFAULT_SETTINGS,
         "auto_name_on_upload": _env_bool("LITKIT_AUTO_NAME_ON_UPLOAD", bool(DEFAULT_SETTINGS["auto_name_on_upload"])),
         "extract_on_add": _env_bool("LITKIT_EXTRACT_ON_ADD", bool(DEFAULT_SETTINGS["extract_on_add"])),
-        "extract_mode": extract_mode,
         "extract_defaults": list(DEFAULT_SETTINGS["extract_defaults"]),
     }
 
@@ -163,10 +158,6 @@ def _validate_setting_value(key: str, value: Any) -> Any:
                 seen.add(tok)
                 out.append(tok)
         return out
-    if key == "extract_mode":
-        if not isinstance(value, str) or value.strip() not in _EXTRACT_MODES:
-            raise ValueError(f"extract_mode must be one of {sorted(_EXTRACT_MODES)}")
-        return value.strip()
     raise ValueError(f"unknown setting: {key!r}")
 
 
