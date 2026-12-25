@@ -6,7 +6,7 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { diffWords, WordSegment } from '../../core/text-diff';
 import { ToastService } from '../../core/toast.service';
-import { extractError, kindLabel, shortModelName } from '../../core/ui-utils';
+import { asRecord, asStringList, extractError, kindLabel, shortModelName, truncateText } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 
@@ -848,7 +848,6 @@ const FIELD_LABELS: Record<string, string> = {
     .alert.between > button { flex-shrink: 0; }
     .warn-chip { background: var(--warn-bg); color: var(--warn-fg); border-color: transparent; }
     .danger-chip { background: var(--danger-bg); color: var(--danger-fg); border-color: transparent; }
-    .danger-text { color: var(--danger-fg); }
     .accent-chip { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
     .deny-row { margin-top: 0.45rem; }
     .deny-input { width: 100%; max-width: 420px; min-height: 30px; font-size: 0.82rem; }
@@ -1053,7 +1052,7 @@ export class DeskComponent {
       .map((s) => String(s['id'] ?? '').trim())
       .filter(Boolean),
   );
-  readonly recentSynthesesOverflowQuery = computed<Record<string, string>>(() => {
+  private readonly recentSynthesesOverflow = computed(() => {
     const items = this.recentSyntheses();
     const kinds = new Set(items.map((s) => String(s['kind'] ?? '')));
     const sharedKind =
@@ -1067,22 +1066,16 @@ export class DeskComponent {
       ? { check: 'unchecked' }
       : { owner: 'agent', sort: 'check', dir: 'asc' };
     if (sharedKind) query['kind'] = sharedKind;
-    return query;
+    const label =
+      sharedKind === 'synthesized'
+        ? allUnchecked ? 'unchecked syntheses' : 'syntheses to check'
+        : sharedKind === 'model'
+          ? 'models to check'
+          : 'syntheses & models to check';
+    return { query, label };
   });
-  readonly recentSynthesesOverflowLabel = computed(() => {
-    const items = this.recentSyntheses();
-    const kinds = new Set(items.map((s) => String(s['kind'] ?? '')));
-    const allUnchecked =
-      items.length > 0 &&
-      items.every((s) => String(s['effective_check_state'] || s['check_state'] || 'unchecked') === 'unchecked');
-    if (kinds.size === 1 && kinds.has('synthesized')) {
-      return allUnchecked ? 'unchecked syntheses' : 'syntheses to check';
-    }
-    if (kinds.size === 1 && kinds.has('model')) {
-      return 'models to check';
-    }
-    return 'syntheses & models to check';
-  });
+  readonly recentSynthesesOverflowQuery = computed<Record<string, string>>(() => this.recentSynthesesOverflow().query);
+  readonly recentSynthesesOverflowLabel = computed(() => this.recentSynthesesOverflow().label);
   readonly check = inject(CheckService);
   readonly sources = signal<Record<string, unknown>[]>([]);
   readonly jobs = signal<Record<string, unknown>[]>([]);
@@ -1221,8 +1214,7 @@ export class DeskComponent {
 
   groupCheckTitle(g: Record<string, unknown>): string {
     const kind = String(g['kind'] ?? '');
-    const rawTitle = String(g['title'] ?? '').trim();
-    const title = rawTitle.length > 80 ? `${rawTitle.slice(0, 79)}…` : rawTitle;
+    const title = truncateText(String(g['title'] ?? ''), 80, { trim: true });
     if (kind === 'changed') return 'Your changed claims';
     if (kind === 'review') return title ? `Review: ${title}` : 'Review claims';
     if (kind === 'note') return title ? `Note: ${title}` : 'Note claims';
@@ -1467,7 +1459,7 @@ export class DeskComponent {
 
   // --- Proposals ---
   proposalDisplay(p: Record<string, unknown>): Record<string, unknown> {
-    return this.asObject(p['display']);
+    return asRecord(p['display']) ?? {};
   }
 
   proposalLabel(p: Record<string, unknown>): string {
@@ -1503,7 +1495,7 @@ export class DeskComponent {
 
   dropImpactSummary(p: Record<string, unknown>): string {
     const disp = this.proposalDisplay(p);
-    const deps = this.asObject(disp['dependents']);
+    const deps = asRecord(disp['dependents']) ?? {};
     const parts: string[] = [];
     const synths = Number(deps['syntheses'] ?? 0);
     const models = Number(deps['models'] ?? 0);
@@ -1539,8 +1531,8 @@ export class DeskComponent {
   }
 
   proposalDiffs(p: Record<string, unknown>): DiffEntry[] {
-    const before = this.asObject(p['before']);
-    const after = this.asObject(p['after']);
+    const before = asRecord(p['before']) ?? {};
+    const after = asRecord(p['after']) ?? {};
     const keys = Object.keys(after).filter((k) => !HIDDEN_DIFF_KEYS.has(k));
     if (keys.length === 0) return [];
     const entries: DiffEntry[] = [];
@@ -1562,11 +1554,6 @@ export class DeskComponent {
     return entries;
   }
 
-  private asObject(val: unknown): Record<string, unknown> {
-    if (!val || typeof val !== 'object' || Array.isArray(val)) return {};
-    return val as Record<string, unknown>;
-  }
-
   private formatVal(v: unknown): string {
     if (v === null || v === undefined || v === '') return '';
     if (typeof v === 'string') return v;
@@ -1584,10 +1571,10 @@ export class DeskComponent {
         reason: String(s['reason'] ?? ''),
       })).filter((s) => Boolean(s.name));
     }
-    const after = this.asObject(p['after']);
+    const after = asRecord(p['after']) ?? {};
     const rawAdd = after['add'];
-    const add = typeof rawAdd === 'string' ? [rawAdd] : Array.isArray(rawAdd) ? (rawAdd as unknown[]).map(String) : [];
-    const reasons = this.asObject(after['reasons']);
+    const add = typeof rawAdd === 'string' ? [rawAdd] : asStringList(rawAdd);
+    const reasons = asRecord(after['reasons']) ?? {};
     return add.filter(Boolean).map((name) => ({
       name,
       path: name,
@@ -1603,9 +1590,9 @@ export class DeskComponent {
         path: String(r['path'] || r['name'] || ''),
       })).filter((r) => Boolean(r.name));
     }
-    const after = this.asObject(p['after']);
+    const after = asRecord(p['after']) ?? {};
     const rawRem = after['remove'];
-    const rem = typeof rawRem === 'string' ? [rawRem] : Array.isArray(rawRem) ? (rawRem as unknown[]).map(String) : [];
+    const rem = typeof rawRem === 'string' ? [rawRem] : asStringList(rawRem);
     return rem.filter(Boolean).map((name) => ({ name, path: name }));
   }
 
@@ -1622,8 +1609,7 @@ export class DeskComponent {
   }
 
   proposalCurrentCols(p: Record<string, unknown>): string[] {
-    const raw = p['current_collections'];
-    return Array.isArray(raw) ? raw.map(String) : [];
+    return asStringList(p['current_collections']);
   }
 
   isColSuggestionChecked(p: Record<string, unknown>, colName: string): boolean {

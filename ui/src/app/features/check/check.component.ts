@@ -5,7 +5,7 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService } from '../../core/api.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { ToastService } from '../../core/toast.service';
-import { extractError, kindLabel } from '../../core/ui-utils';
+import { extractError, formatAuthorsShort, kindLabel, truncateText } from '../../core/ui-utils';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 import { type SourceJumpTarget, SourceViewerComponent } from '../../shared/source-viewer.component';
@@ -14,6 +14,15 @@ type Rec = Record<string, unknown>;
 type Outcome = 'approved' | 'rejected' | 'edited' | 'skipped' | 'missing';
 
 const TERMINAL_OUTCOMES: ReadonlySet<Outcome> = new Set(['approved', 'edited', 'rejected', 'missing']);
+const BADGE_META: Readonly<Record<'current' | Outcome | 'pending', { symbol: string; title: string }>> = {
+  current: { symbol: '●', title: 'Current claim' },
+  approved: { symbol: '✓', title: 'Approved' },
+  rejected: { symbol: '✗', title: 'Rejected' },
+  edited: { symbol: '✎', title: 'Edited' },
+  skipped: { symbol: '↷', title: 'Skipped' },
+  missing: { symbol: '–', title: 'Missing (removed)' },
+  pending: { symbol: '○', title: 'Not checked yet' },
+};
 
 export interface QueueEntry {
   id: string;
@@ -439,10 +448,7 @@ export class CheckComponent {
   readonly ids = computed(() => [...new Set((this.params()?.get('items') ?? '').split(',').filter(Boolean))], {
     equal: (a, b) => a.join() === b.join(),
   });
-  readonly queueTitle = computed(() => {
-    const raw = (this.params()?.get('title') ?? '').trim();
-    return raw.length > 120 ? `${raw.slice(0, 119).trimEnd()}…` : raw;
-  });
+  readonly queueTitle = computed(() => truncateText(this.params()?.get('title') ?? '', 120, { trim: true, trimEnd: true }));
   readonly index = signal(0);
   readonly finished = computed(() => this.index() >= this.ids().length);
   readonly queueOpen = signal(false);
@@ -481,23 +487,21 @@ export class CheckComponent {
     }
     return groups;
   });
-  readonly paperCount = computed(
-    () => this.queueGroups().filter((g) => g.sourceKey !== '__unlinked__' && g.sourceKey !== '__missing__').length,
+  private readonly paperQueueGroups = computed(
+    () => this.queueGroups().filter((g) => g.sourceKey !== '__unlinked__' && g.sourceKey !== '__missing__'),
   );
+  readonly paperCount = computed(() => this.paperQueueGroups().length);
   readonly currentPaperNumber = computed(() => {
     const id = this.ids()[this.index()];
     if (!id) return 0;
-    const papers = this.queueGroups().filter((g) => g.sourceKey !== '__unlinked__' && g.sourceKey !== '__missing__');
-    const idx = papers.findIndex((g) => g.entries.some((e) => e.id === id));
+    const idx = this.paperQueueGroups().findIndex((g) => g.entries.some((e) => e.id === id));
     return idx >= 0 ? idx + 1 : 0;
   });
   readonly paperClaimPos = computed(() => {
     if (this.paperCount() <= 1) return '';
     const id = this.ids()[this.index()];
     if (!id) return '';
-    const group = this.queueGroups().find(
-      (g) => g.sourceKey !== '__unlinked__' && g.sourceKey !== '__missing__' && g.entries.some((e) => e.id === id),
-    );
+    const group = this.paperQueueGroups().find((g) => g.entries.some((e) => e.id === id));
     if (!group || group.entries.length <= 1) return '';
     const pos = group.entries.findIndex((e) => e.id === id) + 1;
     return pos > 0 ? `claim ${pos} of ${group.entries.length} in this paper` : '';
@@ -616,22 +620,11 @@ export class CheckComponent {
   }
 
   entryBadgeSymbol(e: QueueEntry): string {
-    const kind = this.entryBadgeKind(e);
-    if (kind === 'current') return '●';
-    if (kind === 'approved') return '✓';
-    if (kind === 'rejected') return '✗';
-    if (kind === 'edited') return '✎';
-    if (kind === 'skipped') return '↷';
-    if (kind === 'missing') return '–';
-    return '○';
+    return BADGE_META[this.entryBadgeKind(e)].symbol;
   }
 
   entryBadgeTitle(e: QueueEntry): string {
-    const kind = this.entryBadgeKind(e);
-    if (kind === 'current') return 'Current claim';
-    if (kind === 'pending') return 'Not checked yet';
-    if (kind === 'missing') return 'Missing (removed)';
-    return kind.charAt(0).toUpperCase() + kind.slice(1);
+    return BADGE_META[this.entryBadgeKind(e)].title;
   }
 
   @HostListener('document:click')
@@ -643,17 +636,7 @@ export class CheckComponent {
 
   sourceByline(src: Rec | null): string {
     if (!src) return '';
-    const rawAuthors = Array.isArray(src['authors'])
-      ? (src['authors'] as unknown[]).map((a) => String(a ?? '').trim()).filter(Boolean)
-      : [];
-    const authorLabel =
-      rawAuthors.length === 0
-        ? ''
-        : rawAuthors.length === 1
-          ? rawAuthors[0]
-          : rawAuthors.length === 2
-            ? `${rawAuthors[0]} & ${rawAuthors[1]}`
-            : `${rawAuthors[0]} et al.`;
+    const authorLabel = formatAuthorsShort(src['authors'], { pairSep: ' & ', arrayOnly: true });
     const year = src['year'] ? String(src['year']) : '';
     return [authorLabel, year].filter(Boolean).join(', ');
   }

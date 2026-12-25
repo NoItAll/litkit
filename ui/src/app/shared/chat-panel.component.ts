@@ -2163,7 +2163,7 @@ export class ChatPanelComponent implements OnDestroy {
 
   readonly availableVariants = computed<string[]>(() => this.ws.modelVariants(this.selectedModel()));
 
-  readonly effectiveModelId = computed<string>(() => (this.selectedModel() || '').trim() || this.ws.defaultModel());
+  readonly effectiveModelId = computed<string>(() => this.ws.effectivePrimaryModel(this.selectedModel()));
   readonly effectiveModelUnavailable = computed<boolean>(() => this.ws.isModelUnavailable(this.effectiveModelId()));
 
   readonly effectiveThinkingValue = computed<string>(() => {
@@ -2330,9 +2330,7 @@ export class ChatPanelComponent implements OnDestroy {
     return this.effectiveModelUnavailable() ? `${lbl} (unavailable)` : lbl;
   });
 
-  readonly workspaceSmallModel = computed<string>(() =>
-    String(this.ws.settings()?.['small_model'] ?? '').trim(),
-  );
+  readonly workspaceSmallModel = this.ws.smallModel;
 
   readonly hasSecondaryOverride = computed<boolean>(
     () => this.isDocChat() && Boolean((this.smallModel() || '').trim()),
@@ -2345,11 +2343,9 @@ export class ChatPanelComponent implements OnDestroy {
     return 'Model & thinking';
   });
 
-  readonly effectiveSmallModelId = computed<string>(() => {
-    const picked = (this.smallModel() || '').trim();
-    if (picked) return picked;
-    return this.workspaceSmallModel() || this.effectiveModelId();
-  });
+  readonly effectiveSmallModelId = computed<string>(() =>
+    this.ws.effectiveSmallModel(this.smallModel(), this.selectedModel()),
+  );
 
   readonly smallModelPlaceholder = computed<string>(() => {
     const wsSmall = this.workspaceSmallModel();
@@ -2653,7 +2649,7 @@ export class ChatPanelComponent implements OnDestroy {
       if (!cur) return;
       const sel = (this.selectedModel() || '').trim();
       if (!sel && !this.ws.settingsLoaded()) return;
-      const effModelId = sel || this.ws.defaultModel();
+      const effModelId = this.ws.effectivePrimaryModel(sel);
       if (!effModelId) return;
       const matched = this.ws.models().find((m) => m.id === effModelId);
       if (!matched) return;

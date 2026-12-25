@@ -83,15 +83,15 @@ const FOCUSABLE_SELECTOR =
                   <label class="field-row">
                     <span>Secondary LLM</span>
                     <lk-model-picker
-                      [model]="String(cfg['small_model'] || '')"
+                      [model]="ws.smallModel()"
                       placeholder="Use Primary LLM"
                       ariaLabel="Secondary LLM"
                       [syncRev]="modelSyncRev()"
                       (modelChange)="savePatch({ small_model: $event })"
                     />
                   </label>
-                  @if (ws.isModelUnavailable(String(cfg['small_model'] || ''))) {
-                    <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Configured model <code class="mono">{{ String(cfg['small_model']) }}</code> is not in OpenCode’s available models list.</p>
+                  @if (ws.isModelUnavailable(ws.smallModel())) {
+                    <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Configured model <code class="mono">{{ ws.smallModel() }}</code> is not in OpenCode’s available models list.</p>
                   }
                   <p class="field-hint muted">Secondary LLM for /read extraction (both search and full mode, except --for and critique), full-source chat briefs (also configurable per chat), abstract screening, inbox, and auto-naming. Automated verification and spot-checks use the Primary LLM unless overridden below. On single-GPU Ollama setups, leave unset to avoid model swapping.</p>
                 </div>

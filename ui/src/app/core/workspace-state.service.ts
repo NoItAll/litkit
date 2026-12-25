@@ -76,6 +76,13 @@ export interface QueuedChatMessage {
   createdAt: number;
 }
 
+export function resolveSettingModel(
+  settings: Record<string, unknown> | null | undefined,
+  key: string,
+): string {
+  return String(settings?.[key] ?? '').trim();
+}
+
 export function firstLine(raw: unknown, maxLen = 160): string {
   const txt = String(raw ?? '').trim();
   if (!txt) return '';
@@ -192,17 +199,15 @@ export class WorkspaceStateService {
   }
 
   modelVariants(modelId: string): string[] {
-    const eff = (modelId || '').trim() || this.defaultModel();
+    const eff = this.effectivePrimaryModel(modelId);
     if (!eff) return [];
-    const found = this.models().find((m) => m.id === eff);
-    return found?.variants ?? [];
+    return this.models().find((m) => m.id === eff)?.variants ?? [];
   }
 
   modelContextLimit(modelId: string): number | null {
-    const eff = (modelId || '').trim() || this.defaultModel();
+    const eff = this.effectivePrimaryModel(modelId);
     if (!eff) return null;
-    const found = this.models().find((m) => m.id === eff);
-    return found?.context_limit ?? null;
+    return this.models().find((m) => m.id === eff)?.context_limit ?? null;
   }
 
   readonly opencodeDefaultModel = computed<string>(() => {
@@ -212,11 +217,19 @@ export class WorkspaceStateService {
     return String(dm['id'] ?? '');
   });
 
-  readonly defaultModel = computed<string>(() => {
-    const configured = String(this.settings()?.['default_model'] ?? '').trim();
-    if (configured) return configured;
-    return this.opencodeDefaultModel();
-  });
+  readonly defaultModel = computed<string>(() =>
+    resolveSettingModel(this.settings(), 'default_model') || this.opencodeDefaultModel(),
+  );
+
+  readonly smallModel = computed<string>(() => resolveSettingModel(this.settings(), 'small_model'));
+
+  effectivePrimaryModel(override?: string | null): string {
+    return (override || '').trim() || this.defaultModel();
+  }
+
+  effectiveSmallModel(override?: string | null, fallbackPrimary?: string | null): string {
+    return (override || '').trim() || this.smallModel() || this.effectivePrimaryModel(fallbackPrimary);
+  }
 
 
   readonly permissions = computed<Record<string, unknown>[]>(

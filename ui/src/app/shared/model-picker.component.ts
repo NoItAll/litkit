@@ -93,7 +93,7 @@ export class ModelPickerComponent {
 
   readonly defaultLabel = computed(() => {
     if (this.placeholder()) return this.placeholder();
-    const def = this.ws.defaultModel();
+    const def = this.ws.effectivePrimaryModel();
     return def ? `Default (${this.shortName(def)})` : 'OpenCode default';
   });
 
