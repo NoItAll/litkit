@@ -2726,6 +2726,8 @@ export interface components {
             propose: boolean;
             /** Model */
             model?: string | null;
+            /** Small Model */
+            small_model?: string | null;
             /** Thinking */
             thinking?: string | null;
             /** Note Slug */

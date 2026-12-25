@@ -61,6 +61,7 @@ export class ModelPickerComponent {
   readonly model = input<string>('');
   readonly disabled = input<boolean>(false);
   readonly placeholder = input<string>('');
+  readonly ariaLabelInput = input<string>('', { alias: 'ariaLabel' });
   readonly syncRev = input<number>(0);
   readonly modelChange = output<string>();
 
@@ -95,7 +96,7 @@ export class ModelPickerComponent {
     return def ? `Default (${this.shortName(def)})` : 'OpenCode default';
   });
 
-  readonly ariaLabel = computed(() => this.placeholder() || 'Select model');
+  readonly ariaLabel = computed(() => this.ariaLabelInput() || this.placeholder() || 'Select model');
 
   optionLabel(m: WorkspaceModelOption): string {
     const mid = m.model || this.shortName(m.id);

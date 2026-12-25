@@ -9231,6 +9231,17 @@
             ],
             "title": "Model"
           },
+          "small_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Small Model"
+          },
           "thinking": {
             "anyOf": [
               {

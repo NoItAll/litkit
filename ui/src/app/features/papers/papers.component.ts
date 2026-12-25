@@ -1577,9 +1577,11 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
                         }
                         }
                         <div class="extract-model-row">
-                          <span class="muted tiny-hint">Model (optional — pick another LLM to enrich)</span>
+                          <span class="muted tiny-hint">Model (optional — defaults to Small/Secondary LLM, or Primary LLM for For a question / Critique)</span>
                           <lk-model-picker
                             [model]="extractModel()"
+                            [placeholder]="extractModelPlaceholder()"
+                            ariaLabel="Extraction model"
                             [disabled]="!ws.online()"
                             (modelChange)="extractModel.set($event)"
                           />
@@ -1726,6 +1728,7 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
                           mode="reader"
                           [chat]="readerChat()"
                           [selectedModel]="chatModel()"
+                          [smallModel]="chatSmallModel()"
                           [thinking]="chatThinking()"
                           [stance]="chatStance()"
                           [propose]="chatPropose()"
@@ -1749,6 +1752,7 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
                           [showInsertVizInNote]="true"
                           emptyHint="Discuss this source, or type /viz to create a figure (locked to this source by default; enable Search library in options to cross-read other sources)."
                           (modelChange)="onChatModelChange($event)"
+                          (smallModelChange)="onChatSmallModelChange($event)"
                           (thinkingChange)="onChatThinkingChange($event)"
                           (stanceChange)="chatStance.set($event)"
                           (proposeChange)="chatPropose.set($event)"
@@ -2860,6 +2864,7 @@ export class PapersComponent {
   readonly deletingReaderChatId = signal('');
   readonly confirmDeleteReaderChatId = signal('');
   readonly chatModel = signal('');
+  readonly chatSmallModel = signal('');
   readonly chatThinking = signal('');
   readonly chatLinkedRefs = signal<string[]>([]);
   readonly chatSearchLibrary = signal(false);
@@ -4446,6 +4451,19 @@ export class PapersComponent {
 
   extractKeys(sel: Record<string, unknown>): string[] { return this.extractTargets(sel).map((t) => t.key).filter((k) => this.extractOnly().has(k)); }
 
+  extractModelPlaceholder(): string {
+    const cfg = this.ws.settings();
+    const primary = String(cfg?.['default_model'] ?? '').trim();
+    const small = String(cfg?.['small_model'] ?? '').trim();
+    const shortName = (id: string) => {
+      const idx = id.lastIndexOf('/');
+      return idx >= 0 ? id.slice(idx + 1) : id;
+    };
+    const needsPrimary = this.extractFor() || this.extractOnly().has('critique');
+    if (!needsPrimary && small) return `Secondary (${shortName(small)})`;
+    return primary ? `Primary (${shortName(primary)})` : 'Primary (OpenCode default)';
+  }
+
   startExtractFor(): void { this.extractFor.set(true); void this.loadQuestions(); }
 
   private async loadQuestions(): Promise<void> {
@@ -5152,6 +5170,7 @@ export class PapersComponent {
     this.readerHistoryOpen.set(false);
     this.confirmDeleteReaderChatId.set('');
     this.chatModel.set('');
+    this.chatSmallModel.set('');
     this.chatThinking.set('');
     this.chatLinkedRefs.set([]);
     this.chatSearchLibrary.set(false);
@@ -5179,6 +5198,7 @@ export class PapersComponent {
       this.chatFullSource.set(false);
     }
     const sc = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
+    this.chatSmallModel.set(String(sc['small_model'] ?? '').trim());
     this.chatLinkedRefs.set(Array.isArray(sc['linked_refs']) ? (sc['linked_refs'] as unknown[]).map(String) : []);
     this.chatSearchLibrary.set(Boolean(sc['search_library']));
     this.chatLibraryCollections.set(Array.isArray(sc['collections']) ? (sc['collections'] as unknown[]).map(String) : []);
@@ -5482,7 +5502,7 @@ export class PapersComponent {
   }
 
   private buildReaderChatScope(base: Record<string, unknown>): Record<string, unknown> {
-    return {
+    const next: Record<string, unknown> = {
       ...base,
       search_library: this.chatSearchLibrary(),
       collections: this.chatLibraryCollections(),
@@ -5492,6 +5512,45 @@ export class PapersComponent {
       context_pages: this.chatContextPages(),
       include_annotations: this.chatIncludeAnnotations(),
     };
+    const sm = this.chatSmallModel().trim();
+    if (sm) next['small_model'] = sm;
+    else delete next['small_model'];
+    return next;
+  }
+
+  async onChatSmallModelChange(model: string): Promise<void> {
+    const ch = this.readerChat();
+    const prev = this.chatSmallModel();
+    const next = model.trim();
+    this.chatSmallModel.set(next);
+    if (!ch) return;
+    const chatId = String(ch['id']);
+    const prevScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
+    const nextScope = this.buildReaderChatScope(prevScope);
+    this.readerChat.set({ ...ch, scope: nextScope });
+    try {
+      const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
+        params: { path: { chat_id: chatId } },
+        body: { scope: nextScope },
+      });
+      if (res.error) {
+        if (String(this.readerChat()?.['id'] ?? '') === chatId) {
+          this.chatSmallModel.set(prev);
+          this.readerChat.set(ch);
+        }
+        this.toast.show(extractError(res.error, 'Could not save secondary model'), 'error');
+        return;
+      }
+      if (res.data) {
+        this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
+      }
+    } catch {
+      if (String(this.readerChat()?.['id'] ?? '') === chatId) {
+        this.chatSmallModel.set(prev);
+        this.readerChat.set(ch);
+      }
+      this.toast.show('Could not save secondary model — network error', 'error');
+    }
   }
 
   private async patchReaderChatScope(): Promise<void> {
@@ -5591,6 +5650,7 @@ export class PapersComponent {
           content: contentWithPassage,
           propose: ev.propose,
           model: ev.model || null,
+          small_model: ev.smallModel ?? '',
           thinking: ev.thinking,
           linked_refs: effLinked.length > 0 ? effLinked : null,
           stance: ev.stance || 'discuss',

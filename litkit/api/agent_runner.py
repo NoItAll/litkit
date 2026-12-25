@@ -1847,6 +1847,7 @@ class AgentRunner:
         content: str,
         propose: bool = False,
         model: str | None = None,
+        small_model: str | None = None,
         thinking: str | None = None,
         note_slug: str | None = None,
         note_slugs: list[str] | None = None,
@@ -1897,9 +1898,11 @@ class AgentRunner:
 
             requested_thinking = row_thinking if thinking is None else parse_thinking_variant(thinking)
             effective_thinking = self._resolve_model_thinking(effective_model, requested_thinking)
+            requested_small_model = parse_model_spec(small_model) if small_model is not None else None
 
             scope = json.loads(row["scope_json"] or "{}")
             scope_dirty = False
+            chat_small_model: str | None = None
             if kind in ("reader", "manuscript"):
                 if search_library is not None and bool(scope.get("search_library", False)) != bool(search_library):
                     scope["search_library"] = bool(search_library)
@@ -1914,6 +1917,15 @@ class AgentRunner:
                     if scope.get("sources") != clean_srcs:
                         scope["sources"] = clean_srcs
                         scope_dirty = True
+                if small_model is not None:
+                    if requested_small_model:
+                        if scope.get("small_model") != requested_small_model:
+                            scope["small_model"] = requested_small_model
+                            scope_dirty = True
+                    elif "small_model" in scope:
+                        scope.pop("small_model", None)
+                        scope_dirty = True
+                chat_small_model = parse_model_spec(scope.get("small_model"))
                 if scope_dirty:
                     with self.ws.db.transaction(actor="human", record_revision=False) as tx:
                         tx.update_row("chats", {"id": chat_id}, {"scope_json": dump_json(scope), "updated_at": now_iso()})
@@ -2211,6 +2223,7 @@ class AgentRunner:
                                 prior_msgs=prior_msgs,
                                 settings=settings,
                                 effective_model=effective_model,
+                                small_model_override=chat_small_model,
                                 pre_tools=pre_tools,
                             )
                         if cached_extract_block:
@@ -2325,6 +2338,7 @@ class AgentRunner:
                                 prior_msgs=prior_msgs,
                                 settings=settings,
                                 effective_model=effective_model,
+                                small_model_override=chat_small_model,
                                 pre_tools=pre_tools,
                             )
                         if cached_extract_block:
@@ -2752,6 +2766,7 @@ class AgentRunner:
         prior_msgs: list[dict[str, Any]] | None = None,
         settings: dict[str, Any],
         effective_model: str | None,
+        small_model_override: str | None = None,
         pre_tools: list[dict[str, Any]],
     ) -> tuple[str, dict[str, Any] | None]:
         """Build an XML <source-extract> block from raw.md via the isolated small-LLM sub-session."""
@@ -2763,7 +2778,7 @@ class AgentRunner:
         raw_txt = full_raw[:80000]
         if not raw_txt.strip():
             return "", None
-        small_model = (settings.get("small_model") or "").strip() or effective_model
+        small_model = (small_model_override or "").strip() or (settings.get("small_model") or "").strip() or effective_model
         extract_md, tool_rec = self._extract_full_source_with_small_llm(
             chat_id=chat_id,
             src=src,

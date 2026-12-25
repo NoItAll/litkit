@@ -693,6 +693,7 @@ class ChatTurnBody(StrictModel):
     content: str
     propose: bool = False
     model: str | None = None
+    small_model: str | None = None
     thinking: str | None = None
     note_slug: str | None = None
     note_slugs: list[str] | None = None
@@ -2272,6 +2273,18 @@ def create_human_app(
             out.append(d)
         return out
 
+    def _clean_chat_scope(raw_scope: dict[str, Any] | None) -> dict[str, Any] | None:
+        if raw_scope is None:
+            return None
+        cleaned = dict(raw_scope)
+        if "small_model" in cleaned:
+            parsed_sm = parse_model_spec(cleaned.get("small_model"))
+            if parsed_sm:
+                cleaned["small_model"] = parsed_sm
+            else:
+                cleaned.pop("small_model", None)
+        return cleaned
+
     @app.post("/api/chats")
     def api_create_chat(body: ChatCreateBody) -> dict[str, Any]:
         clean_model = (parse_model_spec(body.model) or "") if body.model.strip() else ""
@@ -2281,7 +2294,7 @@ def create_human_app(
             title=body.title,
             source_id=body.source_id,
             project_id=body.project_id,
-            scope=body.scope,
+            scope=_clean_chat_scope(body.scope),
             note_id=body.note_id,
             model=clean_model,
             thinking=body.thinking,
@@ -2300,7 +2313,7 @@ def create_human_app(
             thinking=body.thinking,
             project_id=body.project_id,
             clear_project=body.clear_project,
-            scope=body.scope,
+            scope=_clean_chat_scope(body.scope),
             note_id=body.note_id,
             clear_note=body.clear_note,
             actor="human",
@@ -2322,6 +2335,7 @@ def create_human_app(
             content=body.content,
             propose=body.propose,
             model=body.model,
+            small_model=body.small_model,
             thinking=body.thinking,
             note_slug=body.note_slug,
             note_slugs=body.note_slugs,

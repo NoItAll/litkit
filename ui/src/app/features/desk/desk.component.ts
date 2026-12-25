@@ -712,7 +712,7 @@ const FIELD_LABELS: Record<string, string> = {
       <section class="card" aria-label="New from reading">
         <div class="row between section-head">
           <h2>New from reading</h2>
-          <button type="button" class="ghost sm" title="Five random unchecked claims, to see how reliable extraction is" (click)="checkSample()">Check five at random</button>
+          <button type="button" class="ghost sm" title="Open 5 random unchecked AI claims beside their source PDF passages for you to spot-check manually (no LLM call; automated /verify spot-checks use the Primary LLM)" (click)="checkSample()">Check five at random</button>
         </div>
         @for (r of recent(); track String(r['slug'])) {
           <div class="row between check-row">

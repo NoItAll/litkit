@@ -237,7 +237,7 @@ const FOCUSABLE_SELECTOR =
                     @if (ws.isModelUnavailable(String(cfg['default_model'] || ''))) {
                       <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Configured model <code class="mono">{{ String(cfg['default_model']) }}</code> is not in OpenCode’s available models list.</p>
                     }
-                    <p class="field-hint muted">Used for chat, synthesis, analysis, and default jobs. Leave unset to use OpenCode’s own default.</p>
+                    <p class="field-hint muted">Used for chat, synthesis, analysis, review Fill cells, and automated verification / spot-checks (/verify, post-read checks, blind second-reader). Leave unset to use OpenCode’s own default.</p>
                   </div>
 
                   <div class="field-block">
@@ -253,11 +253,11 @@ const FOCUSABLE_SELECTOR =
                     @if (ws.isModelUnavailable(String(cfg['small_model'] || ''))) {
                       <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Configured model <code class="mono">{{ String(cfg['small_model']) }}</code> is not in OpenCode’s available models list.</p>
                     }
-                    <p class="field-hint muted">Runs the full-source reader, extraction, inbox naming, and auto-naming to keep primary chat context clean. On single-GPU Ollama setups, leave unset to avoid model swapping.</p>
+                    <p class="field-hint muted">Secondary LLM for /read extraction (both search and full mode, except --for and critique), full-source chat briefs (also configurable per chat), abstract screening, inbox, and auto-naming. Automated verification and spot-checks use the Primary LLM unless overridden below. On single-GPU Ollama setups, leave unset to avoid model swapping.</p>
                   </div>
 
                   <details class="adv-models">
-                    <summary class="muted">Verification model overrides</summary>
+                    <summary class="muted">Verification model overrides (defaults to Primary LLM)</summary>
                     <div class="adv-models-body">
                       <div class="field-block">
                         <label class="field-row">
@@ -322,7 +322,7 @@ const FOCUSABLE_SELECTOR =
                       [checked]="Boolean(cfg['verify_after_read'])"
                       (change)="saveBoolSetting('verify_after_read', $event)"
                     />
-                    <span>Check new claims automatically after reading (uses extra model calls)</span>
+                    <span>Check new claims automatically after reading (uses Primary LLM / verifier override)</span>
                   </label>
                   <label class="field-row">
                     <span>Extract mode</span>

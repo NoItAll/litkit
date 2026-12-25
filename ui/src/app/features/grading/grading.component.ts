@@ -1470,7 +1470,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                             <span class="muted tiny-note">{{ selectedVerifiableIds().length }} selected</span>
                           </div>
                           <div class="row preset-row">
-                            <button type="button" class="pill" (click)="applyCitationPreset('spot_check', 10)">Spot-check 10</button>
+                            <button type="button" class="pill" title="Select 10 stratified citations to verify with the Primary LLM (or verifier override)" (click)="applyCitationPreset('spot_check', 10)">Spot-check 10</button>
                             <button type="button" class="pill" (click)="applyCitationPreset('high_risk', 15)">High-risk (numbers/quotes)</button>
                             <button type="button" class="pill" (click)="applyCitationPreset('core_refs', 15)">Core refs</button>
                             <button type="button" class="pill" (click)="applyCitationPreset('all_in_library', 50)">All in library</button>
@@ -2189,6 +2189,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                           mode="manuscript"
                           [chat]="gradingChat()"
                           [selectedModel]="chatModel()"
+                          [smallModel]="chatSmallModel()"
                           [thinking]="chatThinking()"
                           [stance]="chatStance()"
                           [propose]="chatPropose()"
@@ -2210,6 +2211,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                           [selectedAnnotationIds]="chatSelectedAnnotationIds()"
                           emptyHint="Ask about this dossier and its attached materials (enable Allow annotations or Search library in chat options)."
                           (modelChange)="onChatModelChange($event)"
+                          (smallModelChange)="onChatSmallModelChange($event)"
                           (thinkingChange)="onChatThinkingChange($event)"
                           (stanceChange)="chatStance.set($event)"
                           (proposeChange)="chatPropose.set($event)"
@@ -2993,6 +2995,7 @@ export class GradingComponent {
   readonly deletingGradingChatId = signal('');
   readonly confirmDeleteGradingChatId = signal('');
   readonly chatModel = signal('');
+  readonly chatSmallModel = signal('');
   readonly chatThinking = signal('');
   readonly chatLinkedRefs = signal<string[]>([]);
   readonly chatSearchLibrary = signal(false);
@@ -3208,6 +3211,7 @@ export class GradingComponent {
       ++this.gradingTurnSeq;
       this.chatSending.set(false);
       this.chatModel.set('');
+      this.chatSmallModel.set('');
       this.chatThinking.set('');
       this.chatStance.set('discuss');
       this.chatPropose.set(false);
@@ -5303,6 +5307,7 @@ export class GradingComponent {
       this.chatFullSource.set(false);
     }
     const sc = this.asRecord(ch['scope']);
+    this.chatSmallModel.set(String(sc['small_model'] ?? '').trim());
     this.chatLinkedRefs.set(this.stringList(sc['linked_refs']));
     this.chatSearchLibrary.set(Boolean(sc['search_library']));
     this.chatLibraryCollections.set(this.stringList(sc['collections']));
@@ -5600,7 +5605,7 @@ export class GradingComponent {
   }
 
   private buildGradingChatScope(base: Record<string, unknown>): Record<string, unknown> {
-    return {
+    const next: Record<string, unknown> = {
       ...base,
       search_library: this.chatSearchLibrary(),
       collections: this.chatLibraryCollections(),
@@ -5610,6 +5615,45 @@ export class GradingComponent {
       context_pages_by_doc: this.chatContextPagesByDoc(),
       include_annotations: this.chatIncludeAnnotations(),
     };
+    const sm = this.chatSmallModel().trim();
+    if (sm) next['small_model'] = sm;
+    else delete next['small_model'];
+    return next;
+  }
+
+  async onChatSmallModelChange(model: string): Promise<void> {
+    const ch = this.gradingChat();
+    const prev = this.chatSmallModel();
+    const next = model.trim();
+    this.chatSmallModel.set(next);
+    if (!ch) return;
+    const chatId = String(ch['id']);
+    const slug = this.activeSlug();
+    const nextScope = this.buildGradingChatScope(this.asRecord(ch['scope']));
+    this.gradingChat.set({ ...ch, scope: nextScope });
+    try {
+      const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
+        params: { path: { chat_id: chatId } },
+        body: { scope: nextScope },
+      });
+      if (res.error) {
+        if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) {
+          this.chatSmallModel.set(prev);
+          this.gradingChat.set(ch);
+        }
+        this.toast.show(extractError(res.error, 'Could not save secondary model'), 'error');
+        return;
+      }
+      if (res.data) {
+        this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
+      }
+    } catch {
+      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) {
+        this.chatSmallModel.set(prev);
+        this.gradingChat.set(ch);
+      }
+      this.toast.show('Could not save secondary model — network error', 'error');
+    }
   }
 
   private async patchGradingChatScope(): Promise<void> {
@@ -5712,6 +5756,7 @@ export class GradingComponent {
           content: ev.content,
           propose: ev.propose,
           model: ev.model || null,
+          small_model: ev.smallModel ?? '',
           thinking: ev.thinking,
           linked_refs: ev.searchLibrary && ev.linkedRefs.length > 0 ? ev.linkedRefs : null,
           stance: ev.stance || 'discuss',
