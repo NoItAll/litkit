@@ -1,17 +1,23 @@
-import { Component, computed, effect, input, output, signal, untracked } from '@angular/core';
+import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { PROFILE_FIELD_OPTIONS } from '../../core/ui-utils';
-import { ReviewColumn } from './review-helpers';
+import { PROFILE_FIELD_OPTIONS, slugify } from '../../core/ui-utils';
+import {
+  ReviewColumn,
+  buildScopeCollectionOptions,
+  extractReviewScopeCollections,
+  mergeScopeCollections,
+  normalizeQuestionText,
+  parseReviewQuestions,
+  resolveQuestionLabel,
+  syncColumnsWithQuestions,
+} from './review-helpers';
 import { REVIEWS_SHARED_STYLES } from './reviews-shared.styles';
+import { ReviewsStore } from './reviews.store';
 
 export interface ProfileFieldOption {
   key: string;
   label: string;
 }
-
-export type AddReviewColumnEvent =
-  | { kind: 'finding'; label: string }
-  | { kind: 'profile'; profileKey: string };
 
 @Component({
   selector: 'lk-review-config-form',
@@ -21,24 +27,18 @@ export type AddReviewColumnEvent =
     <section class="card config-card">
       <div class="row between mb-sm">
         <h2>Review Configuration</h2>
-        <button type="button" class="ghost sm" (click)="close.emit()">Close</button>
+        <button type="button" class="ghost sm" (click)="close()">Close</button>
       </div>
-      <form class="stack" (ngSubmit)="save.emit()">
+      <form class="stack" (ngSubmit)="saveConfig()">
         <label class="field">
           <span class="label">Title</span>
-          <input
-            type="text"
-            [ngModel]="title()"
-            (ngModelChange)="titleChange.emit($event)"
-            name="ctitle"
-            required
-          />
+          <input type="text" [(ngModel)]="cfgTitle" name="ctitle" required />
         </label>
         <label class="field">
           <span class="label">Research Questions (one question per line — updates grid RQ headers)</span>
           <textarea
-            [ngModel]="questionsText()"
-            (ngModelChange)="questionsTextChange.emit($event)"
+            [ngModel]="cfgQuestionsText"
+            (ngModelChange)="onQuestionsChanged($event)"
             name="cqs"
             rows="3"
           ></textarea>
@@ -46,36 +46,24 @@ export type AddReviewColumnEvent =
         <div class="form-grid">
           <label class="field grow">
             <span class="label">Inclusion Criteria (one per line)</span>
-            <textarea
-              [ngModel]="includeText()"
-              (ngModelChange)="includeTextChange.emit($event)"
-              name="cinc"
-              rows="3"
-              placeholder="Peer-reviewed empirical studies…"
-            ></textarea>
+            <textarea [(ngModel)]="cfgIncludeText" name="cinc" rows="3" placeholder="Peer-reviewed empirical studies…"></textarea>
           </label>
           <label class="field grow">
             <span class="label">Exclusion Criteria (one per line)</span>
-            <textarea
-              [ngModel]="excludeText()"
-              (ngModelChange)="excludeTextChange.emit($event)"
-              name="cexc"
-              rows="3"
-              placeholder="Case reports, non-English…"
-            ></textarea>
+            <textarea [(ngModel)]="cfgExcludeText" name="cexc" rows="3" placeholder="Case reports, non-English…"></textarea>
           </label>
         </div>
 
-        @if (collections().length > 0 || scopeCollections().length > 0) {
+        @if (store.collections().length > 0 || cfgScopeCollections().length > 0) {
           <div class="field">
             <span class="label">Collection scope (leave unselected for all sources)</span>
             <div class="row scope-pills" role="group" aria-label="Restrict review to collections">
               <button
                 type="button"
                 class="pill"
-                [class.active]="scopeCollections().length === 0"
-                [attr.aria-pressed]="scopeCollections().length === 0"
-                (click)="clearScopeCollections.emit()"
+                [class.active]="cfgScopeCollections().length === 0"
+                [attr.aria-pressed]="cfgScopeCollections().length === 0"
+                (click)="cfgScopeCollections.set([])"
               >
                 All sources
               </button>
@@ -83,10 +71,10 @@ export type AddReviewColumnEvent =
                 <button
                   type="button"
                   class="pill"
-                  [class.active]="scopeCollections().includes(col.name)"
-                  [attr.aria-pressed]="scopeCollections().includes(col.name)"
+                  [class.active]="cfgScopeCollections().includes(col.name)"
+                  [attr.aria-pressed]="cfgScopeCollections().includes(col.name)"
                   [title]="col.path"
-                  (click)="toggleScopeCollection.emit(col.name)"
+                  (click)="toggleScopeCollection(col.name)"
                 >
                   {{ col.path }}
                 </button>
@@ -98,11 +86,11 @@ export type AddReviewColumnEvent =
         <!-- Configurable Extraction Grid Columns (U6-11) -->
         <div class="cfg-cols-box">
           <div class="row between mb-xs">
-            <span class="label">Extraction Grid Columns ({{ columns().length }})</span>
+            <span class="label">Extraction Grid Columns ({{ cfgColumns().length }})</span>
             <span class="muted sub-meta">Keys stay stable; editing questions above updates RQ column labels.</span>
           </div>
           <div class="stack col-edit-list">
-            @for (col of columns(); track col.key; let i = $index) {
+            @for (col of cfgColumns(); track col.key; let i = $index) {
               @let fcnt = columnFindingCount(col.key);
               <div class="row col-edit-row">
                 <span class="mono muted col-key-tag">{{ col.key }}</span>
@@ -111,7 +99,7 @@ export type AddReviewColumnEvent =
                   type="text"
                   class="grow"
                   [ngModel]="col.label"
-                  (ngModelChange)="columnLabelChange.emit({ index: i, label: $event })"
+                  (ngModelChange)="updateColLabel(i, $event)"
                   [name]="'ccol_' + col.key"
                   aria-label="Column label"
                 />
@@ -181,12 +169,7 @@ export type AddReviewColumnEvent =
 
         <div class="critique-field">
           <label class="row check-opt">
-            <input
-              type="checkbox"
-              [ngModel]="appraisal()"
-              (ngModelChange)="appraisalChange.emit($event)"
-              name="capp"
-            />
+            <input type="checkbox" [(ngModel)]="cfgAppraisal" name="capp" />
             <span>Include critical appraisal (critique)</span>
           </label>
           <p class="muted sub-meta critique-explain">
@@ -195,9 +178,9 @@ export type AddReviewColumnEvent =
         </div>
 
         <div class="row end">
-          <button type="button" class="ghost" (click)="close.emit()">Cancel</button>
-          <button type="submit" class="primary" [disabled]="saving()">
-            {{ saving() ? 'Saving…' : 'Save Config' }}
+          <button type="button" class="ghost" (click)="close()">Cancel</button>
+          <button type="submit" class="primary" [disabled]="store.saving()">
+            {{ store.saving() ? 'Saving…' : 'Save Config' }}
           </button>
         </div>
       </form>
@@ -208,13 +191,7 @@ export type AddReviewColumnEvent =
     `
       :host { display: block; }
       .config-card { margin-bottom: 1rem; }
-      .danger-text { color: var(--danger-fg); }
-      .cfg-cols-box {
-        padding: 0.65rem 0.75rem;
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        background: var(--surface-2);
-      }
+      .cfg-cols-box { padding: 0.65rem 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
       .col-edit-list { gap: 0.4rem; }
       .col-edit-row { flex-wrap: wrap; }
       .col-key-tag { min-width: 96px; font-size: 0.76rem; }
@@ -222,118 +199,180 @@ export type AddReviewColumnEvent =
   ],
 })
 export class ReviewConfigFormComponent {
-  readonly title = input.required<string>();
-  readonly questionsText = input.required<string>();
-  readonly includeText = input.required<string>();
-  readonly excludeText = input.required<string>();
-  readonly appraisal = input(false);
-  readonly scopeCollections = input<readonly string[]>([]);
-  readonly columns = input<readonly ReviewColumn[]>([]);
-  readonly collections = input<readonly Record<string, unknown>[]>([]);
-  readonly availableProfileFields = input<readonly ProfileFieldOption[] | undefined>(undefined);
-  readonly columnFindingCounts = input<Readonly<Record<string, number>>>({});
-  readonly saving = input(false);
+  readonly store = inject(ReviewsStore);
 
-  readonly titleChange = output<string>();
-  readonly questionsTextChange = output<string>();
-  readonly includeTextChange = output<string>();
-  readonly excludeTextChange = output<string>();
-  readonly appraisalChange = output<boolean>();
-  readonly clearScopeCollections = output<void>();
-  readonly toggleScopeCollection = output<string>();
-  readonly columnLabelChange = output<{ index: number; label: string }>();
-  readonly removeColumn = output<string>();
-  readonly addColumn = output<AddReviewColumnEvent>();
-  readonly save = output<void>();
-  readonly close = output<void>();
+  cfgTitle = '';
+  cfgQuestionsText = '';
+  cfgIncludeText = '';
+  cfgExcludeText = '';
+  cfgAppraisal = false;
+  readonly cfgScopeCollections = signal<string[]>([]);
+  readonly cfgColumns = signal<ReviewColumn[]>([]);
 
   readonly pendingRemoveColKey = signal('');
   readonly newColKind = signal<'finding' | 'profile'>('finding');
   readonly newColLabel = signal('');
   readonly newColProfileKey = signal('');
 
+  private cfgPrevQuestions: string[] = [];
+  private cfgRemovedColKeys = new Set<string>();
+  private cfgResolvedRqIdByLine = new Map<string, string>();
+
   readonly resolvedProfileFields = computed<readonly ProfileFieldOption[]>(() => {
-    const provided = this.availableProfileFields();
-    if (provided !== undefined) return provided;
-    const used = new Set(this.columns().map((c) => c.key));
+    const used = new Set(this.cfgColumns().map((c) => c.key));
     return PROFILE_FIELD_OPTIONS.filter((f) => !used.has(f.key));
   });
 
-  readonly scopeCollectionOptions = computed<{ name: string; path: string }[]>(() => {
-    const seen = new Set<string>();
-    const out: { name: string; path: string }[] = [];
-    for (const col of this.collections()) {
-      const name = String(col['name'] ?? '').trim();
-      if (!name || seen.has(name)) continue;
-      seen.add(name);
-      out.push({ name, path: String(col['path'] || name) });
-    }
-    for (const name of this.scopeCollections()) {
-      if (name && !seen.has(name)) {
-        seen.add(name);
-        out.push({ name, path: name });
-      }
-    }
-    return out;
-  });
+  readonly scopeCollectionOptions = computed(() =>
+    buildScopeCollectionOptions(this.store.collections(), this.cfgScopeCollections()),
+  );
 
   constructor() {
+    this.initFromStore();
+
+    let prevReset = untracked(() => this.store.resetSeq());
     effect(() => {
-      const cols = this.columns();
-      const pending = untracked(() => this.pendingRemoveColKey());
-      if (pending && !cols.some((c) => c.key === pending)) {
-        this.pendingRemoveColKey.set('');
+      const seq = this.store.resetSeq();
+      if (seq !== prevReset) {
+        prevReset = seq;
+        untracked(() => this.initFromStore());
       }
     });
 
     effect(() => {
-      const kind = this.newColKind();
+      const cols = this.cfgColumns();
+      const pending = untracked(() => this.pendingRemoveColKey());
+      if (pending && !cols.some((c) => c.key === pending)) this.pendingRemoveColKey.set('');
+    });
+
+    effect(() => {
+      if (this.newColKind() !== 'profile') return;
       const avail = this.resolvedProfileFields();
-      if (kind !== 'profile') return;
       const cur = untracked(() => this.newColProfileKey());
-      if (!avail.some((f) => f.key === cur)) {
-        this.newColProfileKey.set(avail[0]?.key ?? '');
-      }
+      if (!avail.some((f) => f.key === cur)) this.newColProfileKey.set(avail[0]?.key ?? '');
     });
   }
 
+  initFromStore(): void {
+    const g = this.store.grid();
+    if (!g) return;
+    this.cfgTitle = this.store.activeReviewTitle();
+    const rqMap = this.store.rqLabelById();
+    this.cfgResolvedRqIdByLine = new Map<string, string>();
+    const displayQuestions = this.store.activeReviewQuestions().map((q) => {
+      const resolved = resolveQuestionLabel(q, rqMap);
+      if (resolved !== q) this.cfgResolvedRqIdByLine.set(normalizeQuestionText(resolved), q);
+      return resolved;
+    });
+    this.cfgQuestionsText = displayQuestions.join('\n');
+    this.cfgPrevQuestions = [...displayQuestions];
+    this.cfgIncludeText = this.store.activeReviewIncludeCriteria().join('\n');
+    this.cfgExcludeText = this.store.activeReviewExcludeCriteria().join('\n');
+    this.cfgAppraisal = this.store.activeReviewAppraisal();
+    this.cfgScopeCollections.set(extractReviewScopeCollections(g));
+    const cols = this.store.gridColumnsList().map((c) => ({
+      key: String(c['key'] ?? ''),
+      label: String(c['label'] || c['key'] || ''),
+      kind: String(c['kind'] || 'finding'),
+    }));
+    this.cfgColumns.set(cols);
+    const colKeySet = new Set(cols.map((c) => c.key));
+    this.cfgRemovedColKeys = new Set<string>();
+    for (let idx = 0; idx < displayQuestions.length; idx++) {
+      const rqKey = `rq_${idx + 1}`;
+      if (!colKeySet.has(rqKey)) this.cfgRemovedColKeys.add(rqKey);
+    }
+    this.pendingRemoveColKey.set('');
+  }
+
   columnFindingCount(key: string): number {
-    return this.columnFindingCounts()[key] ?? 0;
+    return this.store.columnDataCounts()[key] ?? 0;
+  }
+
+  toggleScopeCollection(name: string): void {
+    const clean = name.trim();
+    if (!clean) return;
+    this.cfgScopeCollections.update((list) => (list.includes(clean) ? list.filter((c) => c !== clean) : [...list, clean]));
+  }
+
+  onQuestionsChanged(raw: string): void {
+    this.cfgQuestionsText = raw;
+    const newQs = parseReviewQuestions(raw);
+    this.cfgColumns.update((cols) =>
+      syncColumnsWithQuestions(cols, newQs, this.store.columnDataCounts(), {
+        previousQuestions: this.cfgPrevQuestions,
+        removedKeys: this.cfgRemovedColKeys,
+        rqLabelById: this.store.rqLabelById(),
+      }),
+    );
+    this.cfgPrevQuestions = newQs;
+  }
+
+  updateColLabel(index: number, label: string): void {
+    this.cfgColumns.update((cols) => cols.map((c, idx) => (idx === index ? { ...c, label } : c)));
   }
 
   onNewColKindChange(kind: 'finding' | 'profile'): void {
     this.newColKind.set(kind);
     if (kind === 'profile') {
       const avail = this.resolvedProfileFields();
-      if (!avail.some((f) => f.key === this.newColProfileKey())) {
-        this.newColProfileKey.set(avail[0]?.key ?? '');
-      }
+      if (!avail.some((f) => f.key === this.newColProfileKey())) this.newColProfileKey.set(avail[0]?.key ?? '');
     }
   }
 
   requestRemoveCol(key: string, filledCount: number): void {
-    if (filledCount > 0) {
-      this.pendingRemoveColKey.set(key);
-    } else {
-      this.confirmRemoveCol(key);
-    }
+    if (filledCount > 0) this.pendingRemoveColKey.set(key);
+    else this.confirmRemoveCol(key);
   }
 
   confirmRemoveCol(key: string): void {
     this.pendingRemoveColKey.set('');
-    this.removeColumn.emit(key);
+    this.cfgColumns.update((cols) => cols.filter((c) => c.key !== key));
+    if (/^rq_\d+$/.test(key)) this.cfgRemovedColKeys.add(key);
   }
 
   submitAddCol(): void {
     if (this.newColKind() === 'profile') {
-      const profileKey = this.newColProfileKey();
-      if (!profileKey) return;
-      this.addColumn.emit({ kind: 'profile', profileKey });
+      const opt = PROFILE_FIELD_OPTIONS.find((f) => f.key === this.newColProfileKey());
+      if (!opt || this.cfgColumns().some((c) => c.key === opt.key)) return;
+      this.cfgColumns.update((cols) => [...cols, { key: opt.key, label: opt.label, kind: 'profile' }]);
       return;
     }
     const label = this.newColLabel().trim();
     if (!label) return;
-    this.addColumn.emit({ kind: 'finding', label });
+    const baseKey = slugify(label, 28).replace(/-/g, '_') || 'col';
+    const existingKeys = new Set(this.cfgColumns().map((c) => c.key));
+    let key = baseKey;
+    let n = 2;
+    while (existingKeys.has(key)) key = `${baseKey}_${n++}`;
+    this.cfgRemovedColKeys.delete(key);
+    this.cfgColumns.update((cols) => [...cols, { key, label, kind: 'finding' }]);
     this.newColLabel.set('');
+  }
+
+  async saveConfig(): Promise<void> {
+    if (!this.cfgTitle.trim()) return;
+    const questions = parseReviewQuestions(this.cfgQuestionsText).map(
+      (line) => this.cfgResolvedRqIdByLine.get(normalizeQuestionText(line)) ?? line,
+    );
+    const inc = this.cfgIncludeText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const exc = this.cfgExcludeText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const columns: Record<string, unknown>[] = this.cfgColumns().map((c) => ({
+      key: c.key,
+      label: c.label.trim() || c.key,
+      kind: c.kind || 'finding',
+    }));
+    await this.store.saveReviewConfig({
+      title: this.cfgTitle.trim(),
+      questions,
+      columns,
+      criteria: { include: inc, exclude: exc },
+      appraisal: this.cfgAppraisal,
+      scope: mergeScopeCollections(this.store.activeReviewScope(), this.cfgScopeCollections()),
+    });
+  }
+
+  close(): void {
+    this.store.configOpen.set(false);
   }
 }

@@ -1,4 +1,6 @@
-import { expandCollectionDescendants } from '../../core/ui-utils';
+import { asRecord, checkStateGlyph, expandCollectionDescendants, formatAuthorsShort, parseAuthors } from '../../core/ui-utils';
+import { resolveSettingModel } from '../../core/workspace-state.service';
+export { buildReviewRqOptions, normalizeQuestionText, type ReviewRqOption } from '../../core/synthesis';
 
 export type ReviewStep = 'scope' | 'grid' | 'synthesize';
 export type PicotsPreset = 'picots' | 'picot' | 'design' | 'none';
@@ -19,15 +21,6 @@ export interface PendingBatchConfirm extends BatchConfirmDetails {
   reviewId: string;
   reviewSlug: string;
   candidateIds?: string[];
-}
-
-export interface ReviewRqOption {
-  value: string;
-  label: string;
-  statement: string;
-  existingId: string | null;
-  fromReview: boolean;
-  reviewIndex?: number;
 }
 
 export interface ReviewColumn {
@@ -180,14 +173,6 @@ export const PRESET_COLUMNS: Record<PicotsPreset, ReviewColumn[]> = Object.fromE
   COLUMN_PRESETS.map((p) => [p.key, p.columns]),
 ) as Record<PicotsPreset, ReviewColumn[]>;
 
-const CELL_STATE_GLYPHS: Record<string, string> = {
-  unchecked: '○',
-  objection: '⚠',
-  checked: '✓',
-  rejected: '✗',
-  expired: '↻',
-};
-
 const CELL_STATE_URGENCY: Record<string, number> = {
   objection: 0,
   expired: 1,
@@ -200,9 +185,26 @@ export function getColumnPresetMeta(preset: PicotsPreset): ColumnPresetMeta {
   return COLUMN_PRESETS.find((p) => p.key === preset) ?? COLUMN_PRESETS[0];
 }
 
-export function normalizeQuestionText(text: string): string {
-  const clean = text.trim().toLowerCase();
-  return clean.replace(/[^\p{L}\p{N}]+/gu, ' ').trim() || clean;
+/** Build deduplicated collection pill options, retaining any selected names absent from the workspace list. */
+export function buildScopeCollectionOptions(
+  collections: readonly Record<string, unknown>[],
+  selected: readonly string[],
+): { name: string; path: string }[] {
+  const seen = new Set<string>();
+  const out: { name: string; path: string }[] = [];
+  for (const col of collections) {
+    const name = String(col['name'] ?? '').trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({ name, path: String(col['path'] || name) });
+  }
+  for (const name of selected) {
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push({ name, path: name });
+    }
+  }
+  return out;
 }
 
 /** Resolve a workspace `rq-...` ID against known research question statements, falling back to the input string. */
@@ -212,86 +214,8 @@ export function resolveQuestionLabel(
 ): string {
   const clean = String(question ?? '').trim();
   if (!clean) return '';
-  if (rqLabelById && rqLabelById.has(clean)) {
-    const resolved = String(rqLabelById.get(clean) ?? '').trim();
-    if (resolved) return resolved;
-  }
-  return clean;
-}
-
-/** Build grouped dropdown options for "Answers Research Question" (review RQs first, then other workspace RQs). */
-export function buildReviewRqOptions(
-  reviewQuestions: readonly string[],
-  vaultQuestions: readonly Record<string, unknown>[],
-): { reviewOptions: ReviewRqOption[]; otherOptions: ReviewRqOption[] } {
-  const activeVault = vaultQuestions.filter(
-    (it) =>
-      String(it['kind'] ?? '') === 'question' &&
-      !Boolean(it['retracted']) &&
-      String(it['check_state'] ?? '') !== 'rejected',
-  );
-  const byId = new Map<string, Record<string, unknown>>();
-  const byNorm = new Map<string, Record<string, unknown>>();
-  for (const it of activeVault) {
-    const id = String(it['id'] ?? '').trim();
-    if (!id) continue;
-    byId.set(id, it);
-    const norm = normalizeQuestionText(String(it['statement'] ?? ''));
-    if (norm && !byNorm.has(norm)) byNorm.set(norm, it);
-  }
-
-  const usedVaultIds = new Set<string>();
-  const seenReviewNorms = new Set<string>();
-  const reviewOptions: ReviewRqOption[] = [];
-  reviewQuestions.forEach((rawQ, idx) => {
-    const clean = String(rawQ ?? '').trim();
-    if (!clean) return;
-    const hit = byId.get(clean) ?? byNorm.get(normalizeQuestionText(clean));
-    if (hit) {
-      const id = String(hit['id'] ?? '').trim();
-      if (!id || usedVaultIds.has(id)) return;
-      usedVaultIds.add(id);
-      const stmt = String(hit['statement'] || clean).trim();
-      const norm = normalizeQuestionText(stmt);
-      if (norm) seenReviewNorms.add(norm);
-      reviewOptions.push({
-        value: id,
-        label: `RQ${idx + 1}: ${stmt} (${id})`,
-        statement: stmt,
-        existingId: id,
-        fromReview: true,
-        reviewIndex: idx,
-      });
-      return;
-    }
-    const norm = normalizeQuestionText(clean);
-    if (norm && seenReviewNorms.has(norm)) return;
-    if (norm) seenReviewNorms.add(norm);
-    reviewOptions.push({
-      value: `review-q:${idx}`,
-      label: `RQ${idx + 1}: ${clean}`,
-      statement: clean,
-      existingId: null,
-      fromReview: true,
-      reviewIndex: idx,
-    });
-  });
-
-  const otherOptions: ReviewRqOption[] = [];
-  for (const it of activeVault) {
-    const id = String(it['id'] ?? '').trim();
-    if (!id || usedVaultIds.has(id)) continue;
-    const stmt = String(it['statement'] || id).trim();
-    otherOptions.push({
-      value: id,
-      label: `${id} — ${stmt}`,
-      statement: stmt,
-      existingId: id,
-      fromReview: false,
-    });
-  }
-
-  return { reviewOptions, otherOptions };
+  const resolved = rqLabelById?.get(clean)?.trim();
+  return resolved || clean;
 }
 
 /** Build cost/scope confirmation details before starting a batch AI operation in a literature review. */
@@ -305,9 +229,9 @@ export function buildBatchConfirmDetails(opts: {
   online?: boolean;
   settings?: Record<string, unknown> | null;
 }): BatchConfirmDetails {
-  const defaultModel = String(opts.settings?.['default_model'] ?? '').trim();
-  const smallModel = String(opts.settings?.['small_model'] ?? '').trim();
-  const secondReaderModel = String(opts.settings?.['second_reader_model'] ?? '').trim();
+  const defaultModel = resolveSettingModel(opts.settings, 'default_model');
+  const smallModel = resolveSettingModel(opts.settings, 'small_model');
+  const secondReaderModel = resolveSettingModel(opts.settings, 'second_reader_model');
   const primaryLabel = defaultModel || 'OpenCode default';
   const n = Math.max(0, opts.paperCount);
   const paperWord = n === 1 ? 'paper' : 'papers';
@@ -321,8 +245,10 @@ export function buildBatchConfirmDetails(opts: {
     if (opts.appraisal) {
       notes.push('Include critique is enabled — adds an extra Primary LLM critical-appraisal pass per included paper.');
     }
-    notes.push('Human-owned cells are never overwritten; AI writes start unchecked.');
-    notes.push('This batch job makes multiple LLM calls and may incur significant API cost.');
+    notes.push(
+      'Human-owned cells are never overwritten; AI writes start unchecked.',
+      'This batch job makes multiple LLM calls and may incur significant API cost.',
+    );
     return {
       kind: 'fill_cells',
       title: 'Confirm Fill cells (/propose)',
@@ -339,9 +265,7 @@ export function buildBatchConfirmDetails(opts: {
       title: 'Confirm Blind second-reader (/verify)',
       confirmLabel: 'Start Blind second-reader',
       summary: `Run an independent blind extraction across ${n} included ${paperWord} without seeing existing grid cells.`,
-      modelLabel: secondReaderModel
-        ? `Second-reader override (${secondReaderModel})`
-        : `Primary LLM (${primaryLabel})`,
+      modelLabel: secondReaderModel ? `Second-reader override (${secondReaderModel})` : `Primary LLM (${primaryLabel})`,
       notes: [
         'Spot-checks and blind verification use the Primary LLM (or your second-reader override).',
         'This batch job makes multiple LLM calls across all included papers and may incur significant API cost.',
@@ -349,8 +273,7 @@ export function buildBatchConfirmDetails(opts: {
     };
   }
 
-  const isOnline = opts.online !== false;
-  if (!isOnline) {
+  if (opts.online === false) {
     return {
       kind: 'screen_abstracts',
       title: 'Confirm Screen abstracts (offline heuristic)',
@@ -369,9 +292,7 @@ export function buildBatchConfirmDetails(opts: {
     title: 'Confirm Screen abstracts',
     confirmLabel: 'Start screening',
     summary: `Screen ${n} undecided candidate ${paperWord} from title and abstract.`,
-    modelLabel: smallModel
-      ? `Small / Secondary LLM (${smallModel})`
-      : `Primary LLM (${primaryLabel})`,
+    modelLabel: smallModel ? `Small / Secondary LLM (${smallModel})` : `Primary LLM (${primaryLabel})`,
     notes: [
       'Runs one paper at a time and proposes include/exclude decisions (you can click Stop at any time).',
       'Makes one LLM call per undecided paper and may incur API cost.',
@@ -383,19 +304,11 @@ export function buildBatchConfirmDetails(opts: {
 export function statusIconMeta(
   st: Pick<ScreeningStatus, 'decision' | 'owner' | 'cssClass' | 'label'>,
 ): StatusIconMeta {
-  if (st.cssClass === 'included') {
-    return { glyph: '✓', label: 'Included', kind: 'included' };
-  }
-  if (st.cssClass === 'excluded') {
-    return { glyph: '✗', label: 'Excluded', kind: 'excluded' };
-  }
+  if (st.cssClass === 'included') return { glyph: '✓', label: 'Included', kind: 'included' };
+  if (st.cssClass === 'excluded') return { glyph: '✗', label: 'Excluded', kind: 'excluded' };
   if (st.cssClass === 'proposed') {
-    if (st.decision === 'include') {
-      return { glyph: '✓', label: 'Proposed: include (AI)', kind: 'proposed-include' };
-    }
-    if (st.decision === 'exclude') {
-      return { glyph: '✗', label: 'Proposed: exclude (AI)', kind: 'proposed-exclude' };
-    }
+    if (st.decision === 'include') return { glyph: '✓', label: 'Proposed: include (AI)', kind: 'proposed-include' };
+    if (st.decision === 'exclude') return { glyph: '✗', label: 'Proposed: exclude (AI)', kind: 'proposed-exclude' };
     return { glyph: '?', label: 'Proposed: maybe (AI)', kind: 'proposed-maybe' };
   }
   return { glyph: '○', label: 'Undecided', kind: 'undecided' };
@@ -413,10 +326,7 @@ export function filterCandidatesByCollections(
   const allowed = new Set<string>();
   for (const name of wanted) {
     allowed.add(name);
-    const desc = descendantsMap.get(name);
-    if (desc) {
-      for (const d of desc) allowed.add(d);
-    }
+    for (const d of descendantsMap.get(name) ?? []) allowed.add(d);
   }
   return papers.filter((p) => {
     const pCols = Array.isArray(p['collections']) ? (p['collections'] as unknown[]).map(String) : [];
@@ -427,12 +337,8 @@ export function filterCandidatesByCollections(
 /** Extract collection names from a review or review-grid object's `scope.collections`. */
 export function extractReviewScopeCollections(reviewOrGrid: Record<string, unknown> | null | undefined): string[] {
   if (!reviewOrGrid) return [];
-  const rev =
-    reviewOrGrid['review'] && typeof reviewOrGrid['review'] === 'object'
-      ? (reviewOrGrid['review'] as Record<string, unknown>)
-      : reviewOrGrid;
-  const scope = (rev['scope'] as Record<string, unknown> | undefined) ?? {};
-  const cols = scope['collections'];
+  const rev = asRecord(reviewOrGrid['review']) ?? reviewOrGrid;
+  const cols = asRecord(rev['scope'])?.['collections'];
   return Array.isArray(cols) ? cols.map((c) => String(c ?? '').trim()).filter(Boolean) : [];
 }
 
@@ -443,21 +349,14 @@ export function mergeScopeCollections(
 ): Record<string, unknown> {
   const next: Record<string, unknown> = { ...(existingScope ?? {}) };
   const cleaned = Array.from(new Set(collections.map((c) => c.trim()).filter(Boolean)));
-  if (cleaned.length > 0) {
-    next['collections'] = cleaned;
-  } else {
-    delete next['collections'];
-  }
+  if (cleaned.length > 0) next['collections'] = cleaned;
+  else delete next['collections'];
   return next;
 }
 
 /** Parse research questions one per line without splitting commas inside a question (U6-12). */
 export function parseReviewQuestions(raw: string): string[] {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return Array.from(new Set(lines));
+  return Array.from(new Set(raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)));
 }
 
 export function formatRqColumnLabel(
@@ -466,9 +365,7 @@ export function formatRqColumnLabel(
   rqLabelById?: ReadonlyMap<string, string>,
 ): string {
   const clean = resolveQuestionLabel(question, rqLabelById);
-  if (/^rq\d+\s*:/i.test(clean)) {
-    return clean.length > 42 ? `${clean.slice(0, 39)}…` : clean;
-  }
+  if (/^rq\d+\s*:/i.test(clean)) return clean.length > 42 ? `${clean.slice(0, 39)}…` : clean;
   return clean.length > 36 ? `RQ${index + 1}: ${clean.slice(0, 33)}…` : `RQ${index + 1}: ${clean}`;
 }
 
@@ -485,11 +382,8 @@ export function syncColumnsWithQuestions(
   const nonRqCols: ReviewColumn[] = [];
   const existingRqByKey = new Map<string, ReviewColumn>();
   for (const col of existingColumns) {
-    if (/^rq_\d+$/.test(col.key)) {
-      existingRqByKey.set(col.key, { ...col });
-    } else {
-      nonRqCols.push({ ...col });
-    }
+    if (/^rq_\d+$/.test(col.key)) existingRqByKey.set(col.key, { ...col });
+    else nonRqCols.push({ ...col });
   }
 
   if (newQuestions.length === 0) {
@@ -503,53 +397,36 @@ export function syncColumnsWithQuestions(
     (c) => !(c.key === 'finding' && c.kind !== 'profile' && (columnFindingCounts['finding'] ?? 0) === 0),
   );
 
-  const prevQs = options.previousQuestions;
-  const removedKeys = options.removedKeys;
-  const rqLabelById = options.rqLabelById;
-
+  const { previousQuestions: prevQs, removedKeys, rqLabelById } = options;
   const rqCols: ReviewColumn[] = [];
   newQuestions.forEach((q, idx) => {
     const key = `rq_${idx + 1}`;
     const existing = existingRqByKey.get(key);
-    if (!existing && removedKeys?.has(key)) {
-      return;
-    }
+    if (!existing && removedKeys?.has(key)) return;
     const autoLabel = formatRqColumnLabel(q, idx, rqLabelById);
     let label = autoLabel;
-    if (existing) {
-      const curLabel = existing.label.trim();
-      if (curLabel) {
-        if (prevQs) {
-          const oldQ = prevQs[idx];
-          const matchesPrevAuto =
-            oldQ !== undefined &&
-            (curLabel === formatRqColumnLabel(oldQ, idx, rqLabelById) ||
-              curLabel === formatRqColumnLabel(oldQ, idx));
-          const matchesNewAuto = curLabel === autoLabel || curLabel === formatRqColumnLabel(q, idx);
-          const matchesBareDefault = curLabel.toLowerCase() === `rq${idx + 1}`;
-          if (!matchesPrevAuto && !matchesNewAuto && !matchesBareDefault) {
-            label = existing.label;
-          }
-        } else if (!/^rq\d+(?:\s*:|$)/i.test(curLabel)) {
+    const curLabel = existing?.label.trim() ?? '';
+    if (existing && curLabel) {
+      if (prevQs) {
+        const oldQ = prevQs[idx];
+        const matchesPrevAuto =
+          oldQ !== undefined &&
+          (curLabel === formatRqColumnLabel(oldQ, idx, rqLabelById) || curLabel === formatRqColumnLabel(oldQ, idx));
+        const matchesNewAuto = curLabel === autoLabel || curLabel === formatRqColumnLabel(q, idx);
+        if (!matchesPrevAuto && !matchesNewAuto && curLabel.toLowerCase() !== `rq${idx + 1}`) {
           label = existing.label;
         }
+      } else if (!/^rq\d+(?:\s*:|$)/i.test(curLabel)) {
+        label = existing.label;
       }
     }
-    rqCols.push({
-      key,
-      label,
-      kind: existing?.kind || 'finding',
-    });
+    rqCols.push({ key, label, kind: existing?.kind || 'finding' });
   });
 
   // Preserve any extra rq_N columns beyond newQuestions.length only if they already contain findings.
   for (const [key, col] of existingRqByKey.entries()) {
-    const idx = Number(key.slice(3));
-    if (idx > newQuestions.length && (columnFindingCounts[key] ?? 0) > 0) {
-      rqCols.push(col);
-    }
+    if (Number(key.slice(3)) > newQuestions.length && (columnFindingCounts[key] ?? 0) > 0) rqCols.push(col);
   }
-
   return [...keptNonRq, ...rqCols];
 }
 
@@ -561,9 +438,7 @@ export function parseStepParam(raw: string | null | undefined): ReviewStep {
 }
 
 export function stepToParam(step: ReviewStep): '1' | '2' | '3' {
-  if (step === 'grid') return '2';
-  if (step === 'synthesize') return '3';
-  return '1';
+  return step === 'grid' ? '2' : step === 'synthesize' ? '3' : '1';
 }
 
 /**
@@ -576,13 +451,8 @@ export function resolveScreeningReason(
   decision: 'include' | 'exclude' | 'maybe',
   status: Pick<ScreeningStatus, 'decision' | 'reason'>,
 ): string {
-  if (Object.prototype.hasOwnProperty.call(drafts, sourceId)) {
-    return (drafts[sourceId] ?? '').trim();
-  }
-  if (decision === status.decision) {
-    return (status.reason ?? '').trim();
-  }
-  return '';
+  if (Object.prototype.hasOwnProperty.call(drafts, sourceId)) return (drafts[sourceId] ?? '').trim();
+  return decision === status.decision ? (status.reason ?? '').trim() : '';
 }
 
 /**
@@ -602,11 +472,7 @@ export function planScreeningAction(
       dismissProposal: false,
     };
   }
-  return {
-    mode: 'set_inclusion',
-    updateReasonAfterAccept: false,
-    dismissProposal: hasProposal,
-  };
+  return { mode: 'set_inclusion', updateReasonAfterAccept: false, dismissProposal: hasProposal };
 }
 
 /** Aggregate worst check state across all findings in a cell; owner is 'human' only if all are human (U6-18). */
@@ -624,54 +490,34 @@ export function summarizeCellBadge(
     pool.sort((a, b) => (CELL_STATE_URGENCY[a] ?? 2) - (CELL_STATE_URGENCY[b] ?? 2));
     const worstState = pool[0] ?? 'unchecked';
     const allHuman = items.every((f) => String(f['owner'] || 'agent') === 'human');
-    return {
-      state: worstState,
-      glyph: CELL_STATE_GLYPHS[worstState] ?? '○',
-      owner: allHuman ? 'human' : 'agent',
-      count: items.length,
-    };
+    return { state: worstState, glyph: checkStateGlyph(worstState), owner: allHuman ? 'human' : 'agent', count: items.length };
   }
-  if (typeof val === 'object') {
-    const obj = val as Record<string, unknown>;
+  const obj = asRecord(val);
+  if (obj) {
     const state = String(obj['check_state'] || 'unchecked');
     const owner = String(obj['owner'] || 'agent') === 'human' ? 'human' : 'agent';
-    return { state, glyph: CELL_STATE_GLYPHS[state] ?? '○', owner, count: 1 };
+    return { state, glyph: checkStateGlyph(state), owner, count: 1 };
   }
   return null;
 }
 
 /** Format a compact author line ("A, B" or "A et al."), supporting arrays or semicolon/newline-delimited strings. */
 export function formatSourceAuthorsShort(src: Record<string, unknown>): string {
-  const raw = src['authors'];
-  const list = Array.isArray(raw)
-    ? raw.map((a) => String(a ?? '').trim()).filter(Boolean)
-    : typeof raw === 'string' && raw.trim()
-      ? raw.split(/;\s*|\n+/).map((a) => a.trim()).filter(Boolean)
-      : [];
-  if (list.length === 0) return '';
-  if (list.length <= 2) return list.join(', ');
-  return `${list[0]} et al.`;
+  return formatAuthorsShort(src['authors']);
 }
 
 function firstAuthorKey(row: Record<string, unknown>): string {
-  const a = row['authors'];
-  if (Array.isArray(a) && a.length > 0) return String(a[0] ?? '').trim();
-  if (typeof a === 'string') {
-    const first = a.split(/;\s*|\n+/).map((s) => s.trim()).find(Boolean);
-    if (first) return first;
-  }
-  return String(row['title'] ?? row['slug'] ?? '').trim();
+  return parseAuthors(row['authors'])[0] || String(row['title'] ?? row['slug'] ?? '').trim();
 }
 
 /** Deterministic natural sort for extraction grid rows (U6-20). */
 export function sortGridRows(rows: Record<string, unknown>[], mode: GridSortMode = 'title'): Record<string, unknown>[] {
-  const copy = [...rows];
   const cmpStr = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
   const yearNum = (r: Record<string, unknown>) => {
     const n = Number(r['year']);
     return Number.isFinite(n) && n > 0 ? n : null;
   };
-  copy.sort((a, b) => {
+  return [...rows].sort((a, b) => {
     if (mode === 'year_asc' || mode === 'year_desc') {
       const ya = yearNum(a);
       const yb = yearNum(b);
@@ -691,18 +537,13 @@ export function sortGridRows(rows: Record<string, unknown>[], mode: GridSortMode
     if (ya !== yb) return ya - yb;
     return cmpStr(String(a['slug'] ?? a['source_id'] ?? ''), String(b['slug'] ?? b['source_id'] ?? ''));
   });
-  return copy;
 }
 
 function normalizeBlindCell(raw: unknown): BlindCellInfo {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
+  const obj = asRecord(raw);
+  if (obj) {
     const val = obj['value'] ?? obj['statement'] ?? obj['text'] ?? '';
-    return {
-      value: val ? String(val) : '',
-      stance: obj['stance'] ? String(obj['stance']) : '',
-      quote: obj['quote'] ? String(obj['quote']) : '',
-    };
+    return { value: val ? String(val) : '', stance: obj['stance'] ? String(obj['stance']) : '', quote: obj['quote'] ? String(obj['quote']) : '' };
   }
   return { value: raw == null ? '' : String(raw), stance: '', quote: '' };
 }
@@ -710,7 +551,6 @@ function normalizeBlindCell(raw: unknown): BlindCellInfo {
 function parseBlindRecord(rec: Record<string, unknown>): BlindSourceEntry | null {
   const sourceId = String(rec['source_id'] ?? rec['sourceId'] ?? '').trim();
   if (!sourceId) return null;
-  const stance = rec['stance'] ? String(rec['stance']) : '';
   let rawCells: unknown = rec['cells'];
   if (!rawCells && typeof rec['cells_json'] === 'string') {
     try {
@@ -720,12 +560,11 @@ function parseBlindRecord(rec: Record<string, unknown>): BlindSourceEntry | null
     }
   }
   const cells: Record<string, BlindCellInfo> = {};
-  if (rawCells && typeof rawCells === 'object' && !Array.isArray(rawCells)) {
-    for (const [k, v] of Object.entries(rawCells as Record<string, unknown>)) {
-      cells[k] = normalizeBlindCell(v);
-    }
+  const cellObj = asRecord(rawCells);
+  if (cellObj) {
+    for (const [k, v] of Object.entries(cellObj)) cells[k] = normalizeBlindCell(v);
   }
-  return { sourceId, stance, cells };
+  return { sourceId, stance: rec['stance'] ? String(rec['stance']) : '', cells };
 }
 
 /** Extract any blind second-reader records attached to grid or compare-blind payloads (U6-9). */
@@ -734,58 +573,47 @@ export function extractBlindData(
   extraData?: unknown,
 ): { count: number; bySource: Map<string, BlindSourceEntry> } {
   const bySource = new Map<string, BlindSourceEntry>();
+  const addRec = (rec: Record<string, unknown>) => {
+    const parsed = parseBlindRecord(rec);
+    if (parsed) bySource.set(parsed.sourceId, parsed);
+  };
   const ingestCollection = (collection: unknown) => {
     if (Array.isArray(collection)) {
       for (const item of collection) {
-        if (item && typeof item === 'object') {
-          const parsed = parseBlindRecord(item as Record<string, unknown>);
-          if (parsed) bySource.set(parsed.sourceId, parsed);
-        }
+        const obj = asRecord(item);
+        if (obj) addRec(obj);
       }
-    } else if (collection && typeof collection === 'object') {
-      for (const [sid, item] of Object.entries(collection as Record<string, unknown>)) {
-        if (item && typeof item === 'object') {
-          const parsed = parseBlindRecord({ source_id: sid, ...(item as Record<string, unknown>) });
-          if (parsed) bySource.set(parsed.sourceId, parsed);
-        }
-      }
+      return;
+    }
+    const mapObj = asRecord(collection);
+    if (!mapObj) return;
+    for (const [sid, item] of Object.entries(mapObj)) {
+      const obj = asRecord(item);
+      if (obj) addRec({ source_id: sid, ...obj });
     }
   };
 
-  if (grid) {
-    ingestCollection(grid['blind_extractions']);
-    ingestCollection(grid['blinds']);
-    const rows = (grid['rows'] as Record<string, unknown>[] | undefined) ?? [];
-    for (const row of rows) {
-      const sid = String(row['source_id'] ?? '');
-      if (!sid) continue;
-      if (row['blind'] && typeof row['blind'] === 'object') {
-        const b = row['blind'] as Record<string, unknown>;
-        const parsed = parseBlindRecord({ source_id: sid, ...b });
-        if (parsed) bySource.set(sid, parsed);
-      } else if (row['blind_cells'] && typeof row['blind_cells'] === 'object') {
-        const parsed = parseBlindRecord({
-          source_id: sid,
-          stance: row['blind_stance'] ?? '',
-          cells: row['blind_cells'],
-        });
-        if (parsed) bySource.set(sid, parsed);
-      }
-    }
-  }
-
   let explicitCount = 0;
-  if (grid && typeof grid['blind_count'] === 'number') {
-    explicitCount = Math.max(explicitCount, grid['blind_count']);
-  }
-  if (extraData && typeof extraData === 'object' && !Array.isArray(extraData)) {
-    const obj = extraData as Record<string, unknown>;
-    ingestCollection(obj['blinds']);
-    ingestCollection(obj['blind_extractions']);
-    if (typeof obj['blind_count'] === 'number') {
-      explicitCount = Math.max(explicitCount, obj['blind_count']);
+  const ingestContainer = (container: Record<string, unknown> | null) => {
+    if (!container) return;
+    ingestCollection(container['blind_extractions']);
+    ingestCollection(container['blinds']);
+    if (typeof container['blind_count'] === 'number') {
+      explicitCount = Math.max(explicitCount, container['blind_count']);
+    }
+  };
+
+  ingestContainer(grid);
+  for (const row of ((grid?.['rows'] as Record<string, unknown>[] | undefined) ?? [])) {
+    const sid = String(row['source_id'] ?? '');
+    if (!sid) continue;
+    const b = asRecord(row['blind']);
+    if (b) addRec({ source_id: sid, ...b });
+    else if (asRecord(row['blind_cells'])) {
+      addRec({ source_id: sid, stance: row['blind_stance'] ?? '', cells: row['blind_cells'] });
     }
   }
+  ingestContainer(asRecord(extraData));
 
   return { count: Math.max(bySource.size, explicitCount), bySource };
 }
@@ -795,16 +623,14 @@ export function parseCompareBlindResponse(
   data: unknown,
   grid: Record<string, unknown> | null,
 ): { diffs: BlindDiff[]; blindCount: number; hasBlindData: boolean } {
-  let diffs: BlindDiff[] = [];
-  if (Array.isArray(data)) {
-    diffs = data as BlindDiff[];
-  } else if (data && typeof data === 'object') {
-    const obj = data as Record<string, unknown>;
-    if (Array.isArray(obj['diffs'])) diffs = obj['diffs'] as BlindDiff[];
-  }
+  const obj = asRecord(data);
+  const diffs: BlindDiff[] = Array.isArray(data)
+    ? (data as BlindDiff[])
+    : Array.isArray(obj?.['diffs'])
+      ? (obj['diffs'] as BlindDiff[])
+      : [];
   const blindInfo = extractBlindData(grid, data);
   const diffSourceCount = new Set(diffs.map((d) => d.source_id).filter(Boolean)).size;
   const blindCount = Math.max(blindInfo.count, diffSourceCount);
-  const hasBlindData = blindCount > 0 || diffs.length > 0;
-  return { diffs, blindCount, hasBlindData };
+  return { diffs, blindCount, hasBlindData: blindCount > 0 || diffs.length > 0 };
 }

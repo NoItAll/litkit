@@ -33,11 +33,10 @@ import {
   filterCodeTreeNodes,
   matchesPassageFilters,
 } from '../features/coding/coding.component';
+import { PROFILE_FIELD_OPTIONS } from './ui-utils';
 import {
   COLUMN_PRESETS,
   OFFLINE_AGENT_TOOLTIP,
-  PROFILE_FIELD_OPTIONS,
-  ReviewsComponent,
   buildBatchConfirmDetails,
   buildReviewRqOptions,
   extractBlindData,
@@ -57,8 +56,11 @@ import {
   stepToParam,
   summarizeCellBadge,
   syncColumnsWithQuestions,
-} from '../features/reviews/reviews.component';
-import { AddReviewColumnEvent, ReviewConfigFormComponent } from '../features/reviews/review-config-form.component';
+} from '../features/reviews/review-helpers';
+import { ReviewsComponent } from '../features/reviews/reviews.component';
+import { ReviewsStore } from '../features/reviews/reviews.store';
+import { ReviewCellInspectorComponent } from '../features/reviews/review-cell-inspector.component';
+import { ReviewConfigFormComponent } from '../features/reviews/review-config-form.component';
 import { ReviewGridComponent } from '../features/reviews/review-grid.component';
 import { ReviewScreeningComponent } from '../features/reviews/review-screening.component';
 import { ReviewSynthesizeComponent } from '../features/reviews/review-synthesize.component';
@@ -504,7 +506,7 @@ describe('Coding helpers', () => {
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     try {
       const api = new ApiService();
-      const injector = Injector.create({
+      const baseInjector = Injector.create({
         providers: [
           { provide: ApiService, useValue: api },
           { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
@@ -521,8 +523,13 @@ describe('Coding helpers', () => {
           { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
         ],
       });
-      const comp = runInInjectionContext(injector, () => new ReviewsComponent());
-      comp.papers.set([
+      const store = runInInjectionContext(baseInjector, () => new ReviewsStore());
+      const injector = Injector.create({
+        parent: baseInjector,
+        providers: [{ provide: ReviewsStore, useValue: store }],
+      });
+      const screening = runInInjectionContext(injector, () => new ReviewScreeningComponent());
+      store.papers.set([
         { id: 's1', slug: 'p1', title: 'AI Teamwork' },
         { id: 's2', slug: 'p2', title: 'Already Decided' },
         { id: 's3', slug: 'p3', title: 'Qubits' },
@@ -540,35 +547,35 @@ describe('Coding helpers', () => {
           },
         },
       };
-      comp.grid.set(gridData);
+      store.grid.set(gridData);
 
       // Only undecided s1 and s3 are screenable (s2 already decided by human)
-      expect(comp.screenableCandidates().map((s) => s['id'])).toEqual(['s1', 's3']);
+      expect(store.screenableCandidates().map((s) => s['id'])).toEqual(['s1', 's3']);
 
-      await comp.screenReviewAbstracts(gridData);
+      await store.screenReviewAbstracts(undefined, gridData);
       expect(screenCalls.map((c) => c.body?.['source_ids'])).toEqual([['s1'], ['s3']]);
 
       // Annotated abstract preview highlights the verbatim reason inline and is shown by default
-      const prev = comp.candidateAbstractPreview('s1', 'We evaluate AI pair programming across 42 engineering teams.');
+      const prev = screening.candidateAbstractPreview('s1', 'We evaluate AI pair programming across 42 engineering teams.');
       expect(prev.hasAbstract).toBe(true);
       expect(prev.hasMatch).toBe(true);
       expect(prev.snippetSegments.some((seg) => seg.highlight && seg.text.includes('42 engineering teams'))).toBe(true);
-      expect(comp.showAbstracts()).toBe(true);
-      expect(comp.isAbstractVisible('s1')).toBe(true);
-      comp.toggleAbstractVisible('s1');
-      expect(comp.isAbstractVisible('s1')).toBe(false);
-      expect(comp.collapsedAbstracts().has('s1')).toBe(true);
-      comp.toggleAbstractVisible('s1');
-      expect(comp.isAbstractVisible('s1')).toBe(true);
+      expect(store.showAbstracts()).toBe(true);
+      expect(screening.isAbstractVisible('s1')).toBe(true);
+      screening.toggleAbstractVisible('s1');
+      expect(screening.isAbstractVisible('s1')).toBe(false);
+      expect(screening.collapsedAbstracts().has('s1')).toBe(true);
+      screening.toggleAbstractVisible('s1');
+      expect(screening.isAbstractVisible('s1')).toBe(true);
 
       // Navigating to another review mid-screening does not overwrite the newly opened review's grid
       const gridB = { review: { id: 'rev-2', slug: 'other-rev', title: 'Other Review' }, inclusions: [], rows: [], abstracts: {} };
-      comp.grid.set(gridB);
+      store.grid.set(gridB);
       const gridCallsBefore = fetchMock.mock.calls.filter(([u]) => String(u instanceof Request ? u.url : u).includes('/api/reviews/rev-1/grid')).length;
-      await comp.screenReviewAbstracts(gridData);
+      await store.screenReviewAbstracts(undefined, gridData);
       const gridCallsAfter = fetchMock.mock.calls.filter(([u]) => String(u instanceof Request ? u.url : u).includes('/api/reviews/rev-1/grid')).length;
       expect(gridCallsAfter).toBe(gridCallsBefore);
-      expect((comp.grid()?.['review'] as Record<string, unknown>)?.['id']).toBe('rev-2');
+      expect((store.grid()?.['review'] as Record<string, unknown>)?.['id']).toBe('rev-2');
     } finally {
       globalThis.fetch = origFetch;
       (globalThis as Record<string, unknown>)['Request'] = OrigReq;
@@ -588,6 +595,8 @@ describe('Literature Reviews UI improvements', () => {
     fetchImpl: (url: string, method: string, body: Record<string, unknown> | null) => Response | Promise<Response>,
   ): {
     comp: ReviewsComponent;
+    store: ReviewsStore;
+    injector: Injector;
     toastShow: ReturnType<typeof vi.fn>;
     cleanup: () => void;
   } {
@@ -623,7 +632,7 @@ describe('Literature Reviews UI improvements', () => {
 
     const toastShow = vi.fn();
     const api = new ApiService();
-    const injector = Injector.create({
+    const baseInjector = Injector.create({
       providers: [
         { provide: ApiService, useValue: api },
         { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
@@ -640,9 +649,16 @@ describe('Literature Reviews UI improvements', () => {
         { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
       ],
     });
+    const store = runInInjectionContext(baseInjector, () => new ReviewsStore());
+    const injector = Injector.create({
+      parent: baseInjector,
+      providers: [{ provide: ReviewsStore, useValue: store }],
+    });
     const comp = runInInjectionContext(injector, () => new ReviewsComponent());
     return {
       comp,
+      store,
+      injector,
       toastShow,
       cleanup: () => {
         globalThis.fetch = origFetch;
@@ -747,7 +763,7 @@ describe('Literature Reviews UI improvements', () => {
 
     const patchCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
     const postCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
-    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+    const { comp, store, cleanup } = makeReviewsComponent((url, method, body) => {
       if (method === 'PATCH' && url.includes('/api/reviews/rev-1')) {
         patchCalls.push({ url, body });
         return new Response(JSON.stringify({ id: 'rev-1', slug: 'r1', title: 'R1', scope: body?.['scope'] ?? {} }), {
@@ -766,8 +782,8 @@ describe('Literature Reviews UI improvements', () => {
     });
 
     try {
-      comp.collections.set(collections);
-      comp.papers.set(papers);
+      store.collections.set(collections);
+      store.papers.set(papers);
       const gridData = {
         review: { id: 'rev-1', slug: 'r1', title: 'R1', scope: { studies: ['st-1'], collections: ['Sleep'] } },
         inclusions: [
@@ -776,20 +792,20 @@ describe('Literature Reviews UI improvements', () => {
         rows: [],
         abstracts: {},
       };
-      comp.grid.set(gridData);
+      store.grid.set(gridData);
 
       expect(extractReviewScopeCollections(gridData)).toEqual(['Sleep']);
-      expect(comp.scopedPapers().map((p) => p['id'])).toEqual(['s2', 's3']);
-      expect(comp.screenableCandidates().map((p) => p['id'])).toEqual(['s2', 's3']);
-      expect(comp.screeningStats()).toEqual({ included: 0, excluded: 0, proposed: 0, undecided: 2 });
-      expect(comp.outOfScopeDecidedCount()).toBe(1);
+      expect(store.scopedPapers().map((p) => p['id'])).toEqual(['s2', 's3']);
+      expect(store.screenableCandidates().map((p) => p['id'])).toEqual(['s2', 's3']);
+      expect(store.screeningStats()).toEqual({ included: 0, excluded: 0, proposed: 0, undecided: 2 });
+      expect(store.outOfScopeDecidedCount()).toBe(1);
 
       // Toggling collection persists via PATCH while preserving other scope keys
-      await comp.toggleReviewScopeCollection(gridData, 'Finance');
+      await store.toggleReviewScopeCollection('Finance');
       expect(patchCalls).toHaveLength(1);
       expect(patchCalls[0].body).toEqual({ scope: { studies: ['st-1'], collections: ['Sleep', 'Finance'] } });
-      expect(comp.scopedPapers().map((p) => p['id'])).toEqual(['s2', 's3', 's4']);
-      expect(comp.outOfScopeDecidedCount()).toBe(0);
+      expect(store.scopedPapers().map((p) => p['id'])).toEqual(['s2', 's3', 's4']);
+      expect(store.outOfScopeDecidedCount()).toBe(0);
 
       // Creating a new review with selected collections sends scope: { collections: [...] }
       comp.newTitle = 'Scoped Review';
@@ -917,7 +933,7 @@ describe('Literature Reviews UI improvements', () => {
 
   it('strictly separates ✗ Reject (verdict + required check_note) from explicit Delete (FE-H2)', async () => {
     const requests: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
-    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+    const { store, injector, cleanup } = makeReviewsComponent((url, method, body) => {
       requests.push({ method, url, body });
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,
@@ -926,22 +942,25 @@ describe('Literature Reviews UI improvements', () => {
     });
 
     try {
+      const colPop = { key: 'population', label: 'Population', kind: 'profile' };
       const gridData = {
-        review: { id: 'rev-1', slug: 'r1', title: 'R1' },
+        review: { id: 'rev-1', slug: 'r1', title: 'R1', columns: [colPop] },
         inclusions: [],
-        rows: [],
+        rows: [{ source_id: 'src-1', slug: 'p1', title: 'Paper 1', cells: {} }],
         abstracts: {},
       };
-      comp.grid.set(gridData);
+      store.grid.set(gridData);
+      const inspector = runInInjectionContext(injector, () => new ReviewCellInspectorComponent());
+      store.selectCell(gridData.rows[0], colPop);
 
       // Profile cell: reject requires a non-empty note and NEVER calls DELETE
-      comp.openRejectTarget('profile:src-1:population');
-      comp.rejectNote = '';
-      await comp.rejectProfileCell('src-1', 'population');
+      inspector.openRejectTarget('profile:src-1:population');
+      inspector.rejectNote = '';
+      await inspector.executeReject('profile', '');
       expect(requests).toHaveLength(0);
 
-      comp.rejectNote = 'Wrong cohort';
-      await comp.rejectProfileCell('src-1', 'population');
+      inspector.rejectNote = 'Wrong cohort';
+      await inspector.executeReject('profile', '');
       expect(requests.some((r) => r.method === 'DELETE')).toBe(false);
       const checkProfileReq = requests.find((r) => r.url.includes('/api/sources/src-1/profile/population/check'));
       expect(checkProfileReq).toBeDefined();
@@ -949,23 +968,23 @@ describe('Literature Reviews UI improvements', () => {
       expect(checkProfileReq?.body).toEqual({ verdict: 'reject', note: 'Wrong cohort' });
 
       // Finding cell: reject requires a non-empty note and NEVER calls DELETE
-      comp.openRejectTarget('item:fn-42');
-      comp.rejectNote = '   ';
+      inspector.openRejectTarget('item:fn-42');
+      inspector.rejectNote = '   ';
       const beforeFindingRej = requests.length;
-      await comp.rejectFinding('fn-42');
+      await inspector.executeReject('finding', 'fn-42');
       expect(requests.length).toBe(beforeFindingRej);
 
-      comp.rejectNote = 'Unsupported claim';
-      await comp.rejectFinding('fn-42');
+      inspector.rejectNote = 'Unsupported claim';
+      await inspector.executeReject('finding', 'fn-42');
       expect(requests.some((r) => r.method === 'DELETE')).toBe(false);
       const checkFindingReq = requests.find((r) => r.url.includes('/api/knowledge/items/fn-42/check'));
       expect(checkFindingReq).toBeDefined();
       expect(checkFindingReq?.body).toEqual({ verdict: 'reject', note: 'Unsupported claim' });
 
       // Explicit delete methods perform hard DELETE separately
-      await comp.deleteProfileCell('src-2', 'outcome');
+      await store.deleteProfileCell('src-2', 'outcome');
       expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/sources/src-2/profile/outcome'))).toBe(true);
-      await comp.deleteFindingCell('fn-99');
+      await store.deleteFindingCell('fn-99');
       expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/knowledge/items/fn-99'))).toBe(true);
     } finally {
       cleanup();
@@ -974,7 +993,7 @@ describe('Literature Reviews UI improvements', () => {
 
   it('preserves custom column labels and removed rq_N columns on saveConfig and resolves workspace rq- IDs (FE-H1)', async () => {
     const patchBodies: Array<Record<string, unknown> | null> = [];
-    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+    const { store, injector, cleanup } = makeReviewsComponent((url, method, body) => {
       if (method === 'PATCH' && url.includes('/api/reviews/rev-1')) {
         patchBodies.push(body);
       }
@@ -985,7 +1004,7 @@ describe('Literature Reviews UI improvements', () => {
     });
 
     try {
-      comp.vaultItems.set([
+      store.vaultItems.set([
         { id: 'rq-111111', kind: 'question', statement: 'Does caffeine improve reaction time?', retracted: false, check_state: 'checked' },
       ]);
       const gridData = {
@@ -1003,16 +1022,16 @@ describe('Literature Reviews UI improvements', () => {
         inclusions: [],
         rows: [],
       };
-      comp.grid.set(gridData);
+      store.grid.set(gridData);
 
-      comp.toggleConfig(gridData);
+      const cfg = runInInjectionContext(injector, () => new ReviewConfigFormComponent());
       // Config textarea displays resolved statement text rather than raw rq- ID
-      expect(comp.cfgQuestionsText).toBe('Does caffeine improve reaction time?\nWhat are side effects?');
+      expect(cfg.cfgQuestionsText).toBe('Does caffeine improve reaction time?\nWhat are side effects?');
 
       // User renames rq_1 and removes rq_2
-      comp.updateCfgColLabel(1, 'Reaction Time Delta');
-      comp.confirmRemoveCfgCol('rq_2');
-      await comp.saveConfig('rev-1');
+      cfg.updateColLabel(1, 'Reaction Time Delta');
+      cfg.confirmRemoveCol('rq_2');
+      await cfg.saveConfig();
 
       expect(patchBodies).toHaveLength(1);
       expect(patchBodies[0]?.['columns']).toEqual([
@@ -1032,7 +1051,7 @@ describe('Literature Reviews UI improvements', () => {
 
     let resolveFirstQuotes!: (res: Response) => void;
     let resolveSecondQuotes!: (res: Response) => void;
-    const { comp, toastShow, cleanup } = makeReviewsComponent((url, method) => {
+    const { comp, store, injector, toastShow, cleanup } = makeReviewsComponent((url, method) => {
       if (method === 'GET' && url.includes('/api/quotes') && url.includes('source_id=s1')) {
         return new Promise<Response>((r) => {
           resolveFirstQuotes = r;
@@ -1069,21 +1088,22 @@ describe('Literature Reviews UI improvements', () => {
           { source_id: 's2', slug: 'p2', title: 'Paper 2', cells: {} },
         ],
       };
-      comp.grid.set(gridData);
-      comp.inclusionProposals.set([
+      store.grid.set(gridData);
+      store.inclusionProposals.set([
         { id: 'prop-err', target_id: 'rev-1:s1', after: { decision: 'include', reason: 'AI' } },
       ]);
 
       // Proposal dismiss error is surfaced rather than silently ignored
-      await comp.decideSource('rev-1', 's1', 'p1', 'exclude', 'prop-err');
+      await store.decideSource('s1', 'p1', 'exclude', 'prop-err');
       expect(toastShow).toHaveBeenCalledWith('Dismiss failed', 'error');
-      expect(comp.rowErrors()['s1']).toBe('Dismiss failed');
+      expect(store.rowErrors()['s1']).toBe('Dismiss failed');
 
       // Stale quote response from Paper 1 cannot overwrite Paper 2's add-finding dropdown
-      comp.selectCell(gridData.rows[0], gridData.review.columns[0]);
-      const p1Req = comp.openAddFindingForm(comp.selectedCell()!);
-      comp.selectCell(gridData.rows[1], gridData.review.columns[0]);
-      const p2Req = comp.openAddFindingForm(comp.selectedCell()!);
+      const inspector = runInInjectionContext(injector, () => new ReviewCellInspectorComponent());
+      store.selectCell(gridData.rows[0], gridData.review.columns[0]);
+      const p1Req = inspector.openAddFindingForm();
+      store.selectCell(gridData.rows[1], gridData.review.columns[0]);
+      const p2Req = inspector.openAddFindingForm();
 
       resolveSecondQuotes(
         new Response(JSON.stringify([{ id: 'q-p2', text: 'Quote from Paper 2' }]), {
@@ -1092,8 +1112,8 @@ describe('Literature Reviews UI improvements', () => {
         }),
       );
       await p2Req;
-      expect(comp.cellSourceQuotes().map((q) => q['id'])).toEqual(['q-p2']);
-      expect(comp.addFindingQuoteId).toBe('q-p2');
+      expect(inspector.cellSourceQuotes().map((q) => q['id'])).toEqual(['q-p2']);
+      expect(inspector.addFindingQuoteId).toBe('q-p2');
 
       resolveFirstQuotes(
         new Response(JSON.stringify([{ id: 'q-p1', text: 'Stale quote from Paper 1' }]), {
@@ -1102,18 +1122,18 @@ describe('Literature Reviews UI improvements', () => {
         }),
       );
       await p1Req;
-      expect(comp.cellSourceQuotes().map((q) => q['id'])).toEqual(['q-p2']);
-      expect(comp.addFindingQuoteId).toBe('q-p2');
+      expect(inspector.cellSourceQuotes().map((q) => q['id'])).toEqual(['q-p2']);
+      expect(inspector.addFindingQuoteId).toBe('q-p2');
 
       // Escape cancels active inspector subform first, then closes inspector on second press
-      comp.step.set('grid');
-      expect(comp.addingFindingOpen()).toBe(true);
+      store.step.set('grid');
+      expect(inspector.addingFindingOpen()).toBe(true);
       const fakeTextarea = { tagName: 'TEXTAREA', isContentEditable: false } as unknown as HTMLElement;
       comp.onDocumentKeydown({ key: 'Escape', target: fakeTextarea, preventDefault: vi.fn() } as unknown as KeyboardEvent);
-      expect(comp.addingFindingOpen()).toBe(false);
-      expect(comp.selectedCell()).not.toBeNull();
+      expect(inspector.addingFindingOpen()).toBe(false);
+      expect(store.selectedCell()).not.toBeNull();
       comp.onDocumentKeydown({ key: 'Escape', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
-      expect(comp.selectedCell()).toBeNull();
+      expect(store.selectedCell()).toBeNull();
     } finally {
       cleanup();
     }
@@ -1258,7 +1278,7 @@ describe('Literature Reviews UI improvements', () => {
 
   it('auto-creates a workspace rq- item when saving a synthesized finding for a plain-text review RQ and handles SSE sync race', async () => {
     const createdBodies: Array<Record<string, unknown>> = [];
-    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+    const { store, injector, cleanup } = makeReviewsComponent((url, method, body) => {
       if (method === 'POST' && url.includes('/api/knowledge/items') && body) {
         createdBodies.push(body);
         const id = body['kind'] === 'question' ? 'rq-created1' : 'sf-created1';
@@ -1274,21 +1294,22 @@ describe('Literature Reviews UI improvements', () => {
     });
 
     try {
-      comp.grid.set({
+      store.grid.set({
         review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['How does AI help?'], columns: [] },
         inclusions: [],
         rows: [],
         syntheses: [],
       });
-      comp.vaultItems.set([]);
-      expect(comp.synthRqOptions().reviewOptions).toHaveLength(1);
-      expect(comp.synthRqOptions().reviewOptions[0].value).toBe('review-q:0');
+      store.vaultItems.set([]);
+      expect(store.synthRqOptions().reviewOptions).toHaveLength(1);
+      expect(store.synthRqOptions().reviewOptions[0].value).toBe('review-q:0');
 
-      comp.sfStatement = 'AI speeds up literature synthesis.';
-      comp.sfAnswerRqId = 'review-q:0';
-      comp.sfGradeLevel = 'moderate';
-      comp.sfGradeBasis = '4 empirical studies';
-      await comp.saveSynthFinding('rev-1');
+      const synth = runInInjectionContext(injector, () => new ReviewSynthesizeComponent());
+      synth.sfStatement = 'AI speeds up literature synthesis.';
+      synth.sfAnswerRqId = 'review-q:0';
+      synth.sfGradeLevel = 'moderate';
+      synth.sfGradeBasis = '4 empirical studies';
+      await synth.saveSynthFinding('rev-1');
 
       expect(createdBodies).toHaveLength(2);
       expect(createdBodies[0]).toMatchObject({ kind: 'question', statement: 'How does AI help?', review_id: 'rev-1' });
@@ -1302,12 +1323,12 @@ describe('Literature Reviews UI improvements', () => {
 
       // SSE race: vaultItems refreshes with matching rq- while sfAnswerRqId still holds 'review-q:0'
       createdBodies.length = 0;
-      comp.vaultItems.set([
+      store.vaultItems.set([
         { id: 'rq-synced', kind: 'question', statement: 'How does AI help?', retracted: false, check_state: 'checked' },
       ]);
-      comp.sfStatement = 'Second synthesized finding.';
-      comp.sfAnswerRqId = 'review-q:0';
-      await comp.saveSynthFinding('rev-1');
+      synth.sfStatement = 'Second synthesized finding.';
+      synth.sfAnswerRqId = 'review-q:0';
+      await synth.saveSynthFinding('rev-1');
       expect(createdBodies).toHaveLength(1);
       expect(createdBodies[0]).toMatchObject({
         kind: 'synthesized',
@@ -1323,7 +1344,7 @@ describe('Literature Reviews UI improvements', () => {
     const createdBodies: Array<Record<string, unknown>> = [];
     let failFirstSynth = true;
     let rqPostMode: 'ok' | 'dup' | 'err' = 'ok';
-    const { comp, toastShow, cleanup } = makeReviewsComponent((url, method, body) => {
+    const { store, injector, toastShow, cleanup } = makeReviewsComponent((url, method, body) => {
       if (method === 'POST' && url.includes('/api/knowledge/items') && body) {
         createdBodies.push(body);
         if (body['kind'] === 'question') {
@@ -1369,25 +1390,26 @@ describe('Literature Reviews UI improvements', () => {
     });
 
     try {
-      comp.grid.set({
+      store.grid.set({
         review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['Q1?', 'Q2?', 'Q3?'], columns: [] },
         inclusions: [],
         rows: [],
         syntheses: [],
       });
-      comp.vaultItems.set([]);
+      store.vaultItems.set([]);
+      const synth = runInInjectionContext(injector, () => new ReviewSynthesizeComponent());
 
       // 1. rq- POST succeeds, synthesized POST fails -> rq- ID is stored optimistically in sfAnswerRqId & vaultItems
-      comp.sfStatement = 'Retried synthesis claim.';
-      comp.sfAnswerRqId = 'review-q:0';
-      await comp.saveSynthFinding('rev-1');
-      expect(comp.sfAnswerRqId).toBe('rq-persisted1');
-      expect(comp.vaultItems().some((it) => it['id'] === 'rq-persisted1')).toBe(true);
+      synth.sfStatement = 'Retried synthesis claim.';
+      synth.sfAnswerRqId = 'review-q:0';
+      await synth.saveSynthFinding('rev-1');
+      expect(synth.sfAnswerRqId).toBe('rq-persisted1');
+      expect(store.vaultItems().some((it) => it['id'] === 'rq-persisted1')).toBe(true);
       expect(toastShow).toHaveBeenCalledWith('Synthesis save failed', 'error');
 
       // Retrying skips re-creating rq- and posts synthesized finding directly with answers: ['rq-persisted1']
       createdBodies.length = 0;
-      await comp.saveSynthFinding('rev-1');
+      await synth.saveSynthFinding('rev-1');
       expect(createdBodies).toHaveLength(1);
       expect(createdBodies[0]).toMatchObject({
         kind: 'synthesized',
@@ -1398,9 +1420,9 @@ describe('Literature Reviews UI improvements', () => {
       // 2. Duplicate rq- error regex recovery reuses existing rq-deadbeef
       createdBodies.length = 0;
       rqPostMode = 'dup';
-      comp.sfStatement = 'Finding linked via dup recovery.';
-      comp.sfAnswerRqId = 'review-q:1';
-      await comp.saveSynthFinding('rev-1');
+      synth.sfStatement = 'Finding linked via dup recovery.';
+      synth.sfAnswerRqId = 'review-q:1';
+      await synth.saveSynthFinding('rev-1');
       expect(createdBodies).toHaveLength(2);
       expect(createdBodies[1]).toMatchObject({
         kind: 'synthesized',
@@ -1410,9 +1432,9 @@ describe('Literature Reviews UI improvements', () => {
       // 3. Non-duplicate rq- error aborts before posting synthesized finding
       createdBodies.length = 0;
       rqPostMode = 'err';
-      comp.sfStatement = 'Should abort on rq error.';
-      comp.sfAnswerRqId = 'review-q:2';
-      await comp.saveSynthFinding('rev-1');
+      synth.sfStatement = 'Should abort on rq error.';
+      synth.sfAnswerRqId = 'review-q:2';
+      await synth.saveSynthFinding('rev-1');
       expect(createdBodies).toHaveLength(1);
       expect(createdBodies[0]['kind']).toBe('question');
       expect(toastShow).toHaveBeenCalledWith('Database busy', 'error');
@@ -1424,7 +1446,7 @@ describe('Literature Reviews UI improvements', () => {
   it('gates batch review operations behind a cost confirmation dialog with accurate model and scope details', async () => {
     const jobs: Array<Record<string, unknown>> = [];
     const screenCalls: Array<Record<string, unknown>> = [];
-    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+    const { store, cleanup } = makeReviewsComponent((url, method, body) => {
       if (method === 'POST' && url.includes('/api/jobs') && body) {
         jobs.push(body);
         return new Response(JSON.stringify({ id: 'job-1', status: 'running' }), {
@@ -1494,61 +1516,61 @@ describe('Literature Reviews UI improvements', () => {
         inclusions: [],
         rows: [{ source_id: 's1', slug: 'p1', title: 'Paper 1', cells: { population: null } }],
       };
-      comp.grid.set(gridData);
-      comp.papers.set([{ id: 's2', slug: 'p2', title: 'Undecided Paper' }]);
+      store.grid.set(gridData);
+      store.papers.set([{ id: 's2', slug: 'p2', title: 'Undecided Paper' }]);
 
       // Request + cancel does NOT launch job
-      comp.requestBatchConfirm('fill_cells', gridData);
-      expect(comp.pendingBatchConfirm()?.kind).toBe('fill_cells');
-      comp.cancelBatchConfirm();
-      expect(comp.pendingBatchConfirm()).toBeNull();
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()?.kind).toBe('fill_cells');
+      store.cancelBatchConfirm();
+      expect(store.pendingBatchConfirm()).toBeNull();
       expect(jobs).toHaveLength(0);
 
       // Request + confirm launches /propose cells
-      comp.requestBatchConfirm('fill_cells', gridData);
-      await comp.confirmBatchAction();
-      expect(comp.pendingBatchConfirm()).toBeNull();
+      store.requestBatchConfirm('fill_cells');
+      await store.confirmBatchAction();
+      expect(store.pendingBatchConfirm()).toBeNull();
       expect(jobs).toEqual([{ cmd: 'propose', text: 'cells --review ai-sci' }]);
 
       // Request + confirm blind_second_reader launches /verify --blind
-      comp.requestBatchConfirm('blind_second_reader', gridData);
-      await comp.confirmBatchAction();
+      store.requestBatchConfirm('blind_second_reader');
+      await store.confirmBatchAction();
       expect(jobs[1]).toEqual({ cmd: 'verify', text: '--blind ai-sci' });
 
       // Request + confirm screen_abstracts runs screening
-      comp.requestBatchConfirm('screen_abstracts', gridData);
-      expect(comp.pendingBatchConfirm()?.kind).toBe('screen_abstracts');
-      await comp.confirmBatchAction();
+      store.requestBatchConfirm('screen_abstracts');
+      expect(store.pendingBatchConfirm()?.kind).toBe('screen_abstracts');
+      await store.confirmBatchAction();
       expect(screenCalls).toEqual([{ source_ids: ['s2'] }]);
 
       // Empty/offline guards in requestBatchConfirm and confirmBatchAction (TEST-M2)
-      comp.papers.set([]);
-      comp.requestBatchConfirm('screen_abstracts', gridData);
-      expect(comp.pendingBatchConfirm()).toBeNull();
+      store.papers.set([]);
+      store.requestBatchConfirm('screen_abstracts');
+      expect(store.pendingBatchConfirm()).toBeNull();
 
       const emptyRowsGrid = { ...gridData, rows: [] };
-      comp.grid.set(emptyRowsGrid);
-      comp.requestBatchConfirm('fill_cells', emptyRowsGrid);
-      expect(comp.pendingBatchConfirm()).toBeNull();
-      comp.requestBatchConfirm('blind_second_reader', emptyRowsGrid);
-      expect(comp.pendingBatchConfirm()).toBeNull();
+      store.grid.set(emptyRowsGrid);
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()).toBeNull();
+      store.requestBatchConfirm('blind_second_reader');
+      expect(store.pendingBatchConfirm()).toBeNull();
 
       // Offline guard blocks fill_cells & blind_second_reader both at request and confirm time
-      comp.grid.set(gridData);
-      const wsAny = (comp as unknown as { wsState: { online: () => boolean } }).wsState;
+      store.grid.set(gridData);
+      const wsAny = (store as unknown as { wsState: { online: () => boolean } }).wsState;
       wsAny.online = () => false;
-      comp.requestBatchConfirm('fill_cells', gridData);
-      expect(comp.pendingBatchConfirm()).toBeNull();
-      comp.requestBatchConfirm('blind_second_reader', gridData);
-      expect(comp.pendingBatchConfirm()).toBeNull();
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()).toBeNull();
+      store.requestBatchConfirm('blind_second_reader');
+      expect(store.pendingBatchConfirm()).toBeNull();
 
       // If agent goes offline after modal opened, confirmBatchAction aborts without launching jobs
       wsAny.online = () => true;
-      comp.requestBatchConfirm('fill_cells', gridData);
-      expect(comp.pendingBatchConfirm()?.kind).toBe('fill_cells');
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()?.kind).toBe('fill_cells');
       wsAny.online = () => false;
       const jobsBeforeOffline = jobs.length;
-      await comp.confirmBatchAction();
+      await store.confirmBatchAction();
       expect(jobs.length).toBe(jobsBeforeOffline);
     } finally {
       cleanup();
@@ -1561,7 +1583,7 @@ describe('Literature Reviews UI improvements', () => {
     (globalThis as Record<string, unknown>)['document'] = {
       querySelector: vi.fn((sel: string) => (modalOpen && sel === '[role="dialog"][aria-modal="true"]' ? { role: 'dialog' } : null)),
     };
-    const { comp, cleanup } = makeReviewsComponent(() => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const { comp, store, injector, cleanup } = makeReviewsComponent(() => new Response(JSON.stringify({ ok: true }), { status: 200 }));
     try {
       const gridData = {
         review: {
@@ -1573,47 +1595,49 @@ describe('Literature Reviews UI improvements', () => {
         inclusions: [],
         rows: [{ source_id: 's1', slug: 'p1', title: 'Paper 1', cells: { population: { value: 'Adults', check_state: 'rejected', check_note: 'Wrong cohort' } } }],
       };
-      comp.grid.set(gridData);
-      comp.papers.set([{ id: 's1', slug: 'p1', title: 'Paper 1' }]);
-      comp.step.set('grid');
-      comp.selectCell(gridData.rows[0], gridData.review.columns[0], 0, 0);
-      comp.editingProfileCell.set(true);
+      store.grid.set(gridData);
+      store.papers.set([{ id: 's1', slug: 'p1', title: 'Paper 1' }]);
+      store.step.set('grid');
+      const gridComp = runInInjectionContext(injector, () => new ReviewGridComponent());
+      const inspector = runInInjectionContext(injector, () => new ReviewCellInspectorComponent());
+      store.selectCell(gridData.rows[0], gridData.review.columns[0], 0, 0);
+      inspector.editingProfileCell.set(true);
 
       // 1. When a global modal dialog (Settings / Search) is open, Escape and Step 1 hotkeys are ignored
       modalOpen = true;
       const tdTarget = { tagName: 'TD', isContentEditable: false } as unknown as HTMLElement;
       comp.onDocumentKeydown({ key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent);
-      expect(comp.editingProfileCell()).toBe(true);
-      expect(comp.selectedCell()).not.toBeNull();
+      expect(inspector.editingProfileCell()).toBe(true);
+      expect(store.selectedCell()).not.toBeNull();
 
-      comp.step.set('scope');
-      comp.focusedSourceId.set('');
+      store.step.set('scope');
+      store.focusedSourceId.set('');
       comp.onDocumentKeydown({ key: 'j', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
-      expect(comp.focusedSourceId()).toBe('');
+      expect(store.focusedSourceId()).toBe('');
 
       // Batch confirmation dialog Escape still works because pendingBatchConfirm is checked before the generic dialog guard
-      comp.requestBatchConfirm('fill_cells', gridData);
-      expect(comp.pendingBatchConfirm()).not.toBeNull();
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()).not.toBeNull();
       comp.onDocumentKeydown({ key: 'Escape', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
-      expect(comp.pendingBatchConfirm()).toBeNull();
+      expect(store.pendingBatchConfirm()).toBeNull();
 
       // 2. With no modal open and focus on a .grid-cell, Escape bubbling through onGridCellKeydown -> onDocumentKeydown
       // cancels ONLY the subform on first press and closes the Cell Inspector on second press
       modalOpen = false;
-      comp.step.set('grid');
-      expect(comp.editingProfileCell()).toBe(true);
-      expect(comp.selectedCell()).not.toBeNull();
+      store.step.set('grid');
+      expect(inspector.editingProfileCell()).toBe(true);
+      expect(store.selectedCell()).not.toBeNull();
 
       const escEv1 = { key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent;
-      comp.onGridCellKeydown(escEv1, gridData, 0, 0, gridData.rows[0], gridData.review.columns[0]);
+      gridComp.onGridCellKeydown(escEv1, 0, 0, gridData.rows[0], gridData.review.columns[0]);
       comp.onDocumentKeydown(escEv1);
-      expect(comp.editingProfileCell()).toBe(false);
-      expect(comp.selectedCell()).not.toBeNull();
+      expect(inspector.editingProfileCell()).toBe(false);
+      expect(store.selectedCell()).not.toBeNull();
 
       const escEv2 = { key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent;
-      comp.onGridCellKeydown(escEv2, gridData, 0, 0, gridData.rows[0], gridData.review.columns[0]);
+      gridComp.onGridCellKeydown(escEv2, 0, 0, gridData.rows[0], gridData.review.columns[0]);
       comp.onDocumentKeydown(escEv2);
-      expect(comp.selectedCell()).toBeNull();
+      expect(store.selectedCell()).toBeNull();
     } finally {
       (globalThis as Record<string, unknown>)['document'] = origDoc;
       cleanup();
@@ -1622,31 +1646,51 @@ describe('Literature Reviews UI improvements', () => {
 });
 
 describe('Review child components', () => {
-  function makeBaseInjector(): Injector {
-    return Injector.create({
+  function makeChildStoreContext(): { store: ReviewsStore; injector: Injector } {
+    const baseInjector = Injector.create({
       providers: [
+        { provide: ApiService, useValue: new ApiService() },
         { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
         { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
         { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
         { provide: ɵAfterRenderManager, useValue: { execute: () => {}, impl: null } },
+        { provide: EventsService, useValue: { revision: () => 0, lastTables: () => [] } },
+        { provide: ActivatedRoute, useValue: { paramMap: of(convertToParamMap({})), queryParamMap: of(convertToParamMap({})) } },
+        { provide: Router, useValue: { navigate: vi.fn() } },
+        { provide: ToastService, useValue: { show: vi.fn(), copy: vi.fn() } },
+        { provide: CheckService, useValue: {} },
+        { provide: CiteModalService, useValue: { openSource: vi.fn(), openItem: vi.fn(), state: () => null } },
+        { provide: WorkspaceStateService, useValue: { online: () => true, settings: () => ({}) } },
         { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
       ],
     });
-  }
-
-  function setInputSignal<T>(comp: object, prop: string, val: T): ReturnType<typeof signal<T>> {
-    const sig = signal<T>(val);
-    Object.defineProperty(comp, prop, { value: sig, configurable: true, writable: true });
-    return sig;
+    const store = runInInjectionContext(baseInjector, () => new ReviewsStore());
+    const injector = Injector.create({
+      parent: baseInjector,
+      providers: [{ provide: ReviewsStore, useValue: store }],
+    });
+    return { store, injector };
   }
 
   it('ReviewConfigFormComponent filters profile fields and handles add/remove column flows', () => {
-    const comp = runInInjectionContext(makeBaseInjector(), () => new ReviewConfigFormComponent());
-    setInputSignal(comp, 'columns', [
-      { key: 'population', label: 'Population', kind: 'profile' },
-      { key: 'rq_1', label: 'RQ1', kind: 'finding' },
-    ]);
-    setInputSignal(comp, 'columnFindingCounts', { population: 2, rq_1: 0 });
+    const { store, injector } = makeChildStoreContext();
+    store.grid.set({
+      review: {
+        id: 'rev-1',
+        slug: 'r1',
+        title: 'R1',
+        columns: [
+          { key: 'population', label: 'Population', kind: 'profile' },
+          { key: 'rq_1', label: 'RQ1', kind: 'finding' },
+        ],
+      },
+      rows: [
+        { source_id: 's1', cells: { population: { value: 'Adults' } } },
+        { source_id: 's2', cells: { population: { value: 'Youth' } } },
+      ],
+      inclusions: [],
+    });
+    const comp = runInInjectionContext(injector, () => new ReviewConfigFormComponent());
 
     // Filters already-used profile fields out of resolvedProfileFields
     expect(comp.resolvedProfileFields().some((f) => f.key === 'population')).toBe(false);
@@ -1654,35 +1698,32 @@ describe('Review child components', () => {
     expect(comp.columnFindingCount('population')).toBe(2);
     expect(comp.columnFindingCount('missing')).toBe(0);
 
-    // Removing a populated column asks for confirmation first; removing an empty one emits immediately
-    const removed: string[] = [];
-    comp.removeColumn.subscribe((k) => removed.push(k));
+    // Removing a populated column asks for confirmation first; removing an empty one removes immediately
     comp.requestRemoveCol('population', 2);
     expect(comp.pendingRemoveColKey()).toBe('population');
-    expect(removed).toEqual([]);
+    expect(comp.cfgColumns().map((c) => c.key)).toEqual(['population', 'rq_1']);
     comp.confirmRemoveCol('population');
     expect(comp.pendingRemoveColKey()).toBe('');
-    expect(removed).toEqual(['population']);
+    expect(comp.cfgColumns().map((c) => c.key)).toEqual(['rq_1']);
 
     comp.requestRemoveCol('rq_1', 0);
-    expect(removed).toEqual(['population', 'rq_1']);
+    expect(comp.cfgColumns().map((c) => c.key)).toEqual([]);
 
-    // Adding finding & profile columns emits typed AddReviewColumnEvent and resets finding label
-    const added: AddReviewColumnEvent[] = [];
-    comp.addColumn.subscribe((e) => added.push(e));
+    // Adding finding & profile columns updates cfgColumns and resets finding label
     comp.newColLabel.set('  Effect size  ');
     comp.submitAddCol();
-    expect(added).toEqual([{ kind: 'finding', label: 'Effect size' }]);
+    expect(comp.cfgColumns()).toEqual([{ key: 'effect_size', label: 'Effect size', kind: 'finding' }]);
     expect(comp.newColLabel()).toBe('');
 
     comp.onNewColKindChange('profile');
-    expect(comp.newColProfileKey()).toBe(comp.resolvedProfileFields()[0].key);
+    const firstProfile = comp.resolvedProfileFields()[0];
+    expect(comp.newColProfileKey()).toBe(firstProfile.key);
     comp.submitAddCol();
-    expect(added[1]).toEqual({ kind: 'profile', profileKey: comp.resolvedProfileFields()[0].key });
+    expect(comp.cfgColumns()[1]).toEqual({ key: firstProfile.key, label: firstProfile.label, kind: 'profile' });
   });
 
   it('ReviewGridComponent builds cell aria-labels, badge summaries, and blind diff lookups', () => {
-    const comp = runInInjectionContext(makeBaseInjector(), () => new ReviewGridComponent());
+    const { store, injector } = makeChildStoreContext();
     const longStatement = 'A'.repeat(95);
     const row: Record<string, unknown> = {
       source_id: 's1',
@@ -1699,13 +1740,15 @@ describe('Review child components', () => {
     const colPop = { key: 'population', label: 'Population', kind: 'profile' };
     const colRq1 = { key: 'rq_1', label: 'RQ1', kind: 'finding' };
     const colEmpty = { key: 'outcome', label: 'Outcome', kind: 'profile' };
-    setInputSignal(comp, 'rows', [row]);
-    setInputSignal(comp, 'columns', [colPop, colRq1, colEmpty]);
-    setInputSignal(
-      comp,
-      'blindBySource',
-      new Map([['s1', { stance: 'contests', cells: { rq_1: { value: 'Blind says no effect', stance: 'contests', quote: '' } } }]]),
-    );
+    store.grid.set({
+      review: { id: 'rev-1', slug: 'r1', title: 'R1', columns: [colPop, colRq1, colEmpty] },
+      rows: [row],
+      inclusions: [],
+      blind_extractions: [
+        { source_id: 's1', stance: 'contests', cells: { rq_1: { value: 'Blind says no effect', stance: 'contests', quote: '' } } },
+      ],
+    });
+    const comp = runInInjectionContext(injector, () => new ReviewGridComponent());
 
     expect(comp.cellAriaLabel(row, colEmpty)).toBe('Sleep Study, Outcome: empty');
     expect(comp.cellAriaLabel(row, colPop)).toBe('Sleep Study, Population: Adults (N=80) (yours, checked)');
@@ -1724,44 +1767,24 @@ describe('Review child components', () => {
   });
 
   it('ReviewScreeningComponent toggles per-source abstract previews and resolves selected source cards', () => {
-    const comp = runInInjectionContext(makeBaseInjector(), () => new ReviewScreeningComponent());
-    const filtersSig = setInputSignal(comp, 'filters', {
-      query: '',
-      undecidedOnly: false,
-      showAbstracts: true,
-      statusFilter: 'all' as const,
-      stats: { included: 0, excluded: 0, proposed: 0, undecided: 1 },
+    const { store, injector } = makeChildStoreContext();
+    store.collections.set([{ name: 'Sleep', path: 'Medicine › Sleep' }]);
+    store.papers.set([{ id: 's1', slug: 'p1', title: 'Sleep Trial', collections: ['Sleep'] }]);
+    store.grid.set({
+      review: { id: 'rev-1', slug: 'r1', title: 'R1', scope: { collections: ['Sleep'] } },
+      inclusions: [],
+      rows: [],
+      abstracts: {
+        s1: { text: 'Intro sentence. Sleep restriction reduced working memory accuracy by 14 percent. End sentence.', is_abstract: true },
+      },
     });
-    setInputSignal(comp, 'scope', {
-      reviewId: 'rev-1',
-      questionLabels: [],
-      includeCriteria: [],
-      excludeCriteria: [],
-      activeCollections: ['Sleep'],
-      outOfScopeDecidedCount: 0,
-      totalPapersCount: 1,
-      scopedPapersCount: 1,
-      screenableCount: 1,
-    });
-    setInputSignal(comp, 'candidates', [{ id: 's1', slug: 'p1', title: 'Sleep Trial' }]);
-    setInputSignal(comp, 'collections', [{ name: 'Sleep', path: 'Medicine › Sleep' }]);
-    setInputSignal(comp, 'abstracts', {
-      s1: { text: 'Intro sentence. Sleep restriction reduced working memory accuracy by 14 percent. End sentence.', is_abstract: true },
-    });
-    setInputSignal(comp, 'rowState', {
-      focusedSourceId: 's1',
-      focusedRowAnnouncement: '',
-      selectedSourceCardId: 's1',
-      reasonDrafts: {},
-      reasonStatuses: {},
-      busySources: {},
-      rowErrors: {},
-    });
+    store.selectedSourceCardId.set('s1');
+    const comp = runInInjectionContext(injector, () => new ReviewScreeningComponent());
 
     const prev = comp.candidateAbstractPreview('s1', 'Sleep restriction reduced working memory accuracy by 14 percent.');
     expect(prev.hasAbstract).toBe(true);
     expect(prev.hasMatch).toBe(true);
-    expect(comp.selectedSourceCard()?.['slug']).toBe('p1');
+    expect(store.selectedSourceCard()?.['slug']).toBe('p1');
     expect(comp.scopeCollectionOptions()).toEqual([{ name: 'Sleep', path: 'Medicine › Sleep' }]);
 
     expect(comp.isAbstractVisible('s1')).toBe(true);
@@ -1771,7 +1794,7 @@ describe('Review child components', () => {
     expect(comp.isAbstractVisible('s1')).toBe(true);
 
     // When global showAbstracts is false, per-row toggle expands individual abstracts
-    filtersSig.set({ ...filtersSig(), showAbstracts: false });
+    store.showAbstracts.set(false);
     expect(comp.isAbstractVisible('s1')).toBe(false);
     comp.toggleAbstractVisible('s1');
     expect(comp.isAbstractVisible('s1')).toBe(true);
@@ -1782,8 +1805,11 @@ describe('Review child components', () => {
   });
 
   it('ReviewSynthesizeComponent extracts GRADE levels and resolves answered research questions', () => {
-    const comp = runInInjectionContext(makeBaseInjector(), () => new ReviewSynthesizeComponent());
-    setInputSignal(comp, 'rqLabelById', new Map([['rq-1', 'Does sleep restriction impair memory?']]));
+    const { store, injector } = makeChildStoreContext();
+    store.vaultItems.set([
+      { id: 'rq-1', kind: 'question', statement: 'Does sleep restriction impair memory?' },
+    ]);
+    const comp = runInInjectionContext(injector, () => new ReviewSynthesizeComponent());
 
     expect(comp.gradeLevel({ grade: { overall: 'moderate' } })).toBe('moderate');
     expect(comp.gradeLevel({ grade: { level: 'high' } })).toBe('high');
