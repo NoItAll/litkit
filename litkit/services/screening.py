@@ -330,12 +330,12 @@ def clamp_sentences(text: str, *, max_sentences: int = 2, max_chars: int = 500) 
     return _trim_word_boundary(chosen, max_chars)
 
 
-def screening_tokens(text: str) -> set[str]:
+def screening_tokens(text: str, *, stop_words: frozenset[str] = _STOP_WORDS) -> set[str]:
     """Extract normalized content tokens for deterministic screening heuristics."""
     return {
         w
         for w in re.findall(r"[a-z0-9]{3,}", grounding.fold(text))
-        if w not in _STOP_WORDS
+        if w not in stop_words
     }
 
 

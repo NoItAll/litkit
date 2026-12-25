@@ -1,0 +1,141 @@
+"""Shared verbatim passage verification and PDF page/rect resolution for quotes and annotations."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .. import anchor, grounding
+from .workspace import Workspace, safe_child
+
+
+def split_raw_pages(raw_md: str) -> list[tuple[int, str]]:
+    """Split raw.md into [(page_no, text)] using <!-- page N --> markers."""
+    pages: list[tuple[int, str]] = []
+    cur_pg, buf, saw_marker = 1, [], False
+    for line in raw_md.splitlines():
+        m = grounding.PAGE.match(line.strip())
+        if m and "<!-- page " in line:
+            if saw_marker or any(x.strip() for x in buf):
+                pages.append((cur_pg, "\n".join(buf)))
+            cur_pg, buf, saw_marker = int(m.group(1)), [], True
+        else:
+            buf.append(line)
+    if saw_marker or any(x.strip() for x in buf):
+        pages.append((cur_pg, "\n".join(buf)))
+    return pages
+
+
+def load_source_haystacks(ws: Workspace, src: dict[str, Any]) -> dict[str, Any]:
+    """Load raw.md, tables/*.md, figure captions, and source_blocks for verbatim verification."""
+    mdir = ws.source_dir(src["id"], src["kind"])
+    raw_path = safe_child(mdir, "raw.md")
+    raw_md = raw_path.read_text(encoding="utf-8") if raw_path.is_file() else ""
+    table_texts: list[tuple[str, str]] = []
+    tables_dir = safe_child(mdir, "tables")
+    if tables_dir.is_dir() and not tables_dir.is_symlink():
+        for tf in sorted(tables_dir.glob("*.md")):
+            tf_safe = safe_child(mdir, Path("tables") / tf.name)
+            if tf_safe.is_file():
+                table_texts.append((str(Path("tables") / tf.name), tf_safe.read_text(encoding="utf-8")))
+    fig_rows = [
+        dict(r)
+        for r in ws.db.conn.execute("SELECT page, caption, table_md_path FROM source_figures WHERE source_id = ?", (src["id"],)).fetchall()
+    ]
+    block_rows = [
+        dict(r)
+        for r in ws.db.conn.execute(
+            "SELECT block_id, page, line_start, line_end, speaker, section, text FROM source_blocks "
+            "WHERE source_id = ? ORDER BY COALESCE(line_start, page, 0), rowid",
+            (src["id"],),
+        ).fetchall()
+    ]
+    haystacks: list[str] = [raw_md] if raw_md else []
+    haystacks.extend(ttxt for _, ttxt in table_texts)
+    haystacks.extend(str(f["caption"]) for f in fig_rows if f.get("caption"))
+    haystacks.extend(str(b["text"]) for b in block_rows if b.get("text"))
+    return {"mdir": mdir, "raw_md": raw_md, "table_texts": table_texts, "fig_rows": fig_rows, "block_rows": block_rows, "haystacks": haystacks}
+
+
+def match_verbatim_haystacks(
+    ws: Workspace, src: dict[str, Any], text: str, *,
+    line_mode: bool, kind_label: str, not_found_label: str, no_text_noun: str,
+    dehyphenate_fn: Callable[[str, list[str]], str | None],
+) -> tuple[dict[str, Any], str, str, bool, list[dict[str, Any]]]:
+    """Validate and match `text` verbatim against loaded source haystacks."""
+    if "<!--" in text or "-->" in text:
+        raise ValueError(f"{kind_label} text cannot contain HTML comment markers")
+    needle = grounding.fold(text, lines=line_mode)
+    if not needle or not any(ch.isalnum() for ch in needle):
+        raise ValueError(f"{kind_label} text has no verifiable content")
+    loaded = load_source_haystacks(ws, src)
+    if not loaded["haystacks"]:
+        raise ValueError(f"source {src['slug']} has no extracted text to verify verbatim {no_text_noun} against")
+    folded_hays = [grounding.fold(h, lines=line_mode) for h in loaded["haystacks"]]
+    matched_text = text
+    if not any(grounding.find(fh, needle) >= 0 for fh in folded_hays):
+        dehyph = None if line_mode else dehyphenate_fn(text, folded_hays)
+        if dehyph is None:
+            raise ValueError(f"{not_found_label} not found verbatim in source {src['slug']}")
+        matched_text = dehyph
+        needle = grounding.fold(matched_text, lines=False)
+    in_table = any(grounding.find(grounding.fold(ttxt, lines=line_mode), needle) >= 0 for _, ttxt in loaded["table_texts"])
+    matched_blocks = [b for b in loaded["block_rows"] if grounding.find(grounding.fold(b["text"] or "", lines=line_mode), needle) >= 0]
+    return loaded, matched_text, needle, in_table, matched_blocks
+
+
+def _try_page_rects(pdf_path: Path, page_no: int, text: str) -> list[list[float]]:
+    try:
+        return [list(r) for r in anchor.page_rects(pdf_path, page_no, text)]
+    except Exception:
+        return []
+
+
+def resolve_pdf_page_and_rects(
+    loaded: dict[str, Any], src: dict[str, Any], matched_text: str, needle: str,
+    page: int | None, matched_blocks: list[dict[str, Any]], *, cross_page_refold: bool = False,
+) -> tuple[int | None, list[list[float]], list[int]]:
+    """Derive matching PDF page(s) and highlight rects from raw.md, blocks, figures, and source.pdf."""
+    raw_md: str = loaded["raw_md"]
+    table_texts: list[tuple[str, str]] = loaded["table_texts"]
+    matched_pages: list[int] = []
+    if raw_md:
+        raw_pages = split_raw_pages(raw_md)
+        folded_pages = [(pg_no, grounding.fold(ptxt, lines=False)) for pg_no, ptxt in raw_pages]
+        matched_pages = [pg_no for pg_no, fpg in folded_pages if grounding.find(fpg, needle) >= 0]
+        if not matched_pages and len(raw_pages) >= 2:
+            for (p1, t1), (_, t2), (_, f1), (_, f2) in zip(raw_pages, raw_pages[1:], folded_pages, folded_pages[1:]):
+                if grounding.find(f"{f1} {f2}", needle) >= 0 or (
+                    cross_page_refold and grounding.find(grounding.fold(f"{t1}\n{t2}", lines=False), needle) >= 0
+                ):
+                    matched_pages.append(p1)
+    if not matched_pages and matched_blocks:
+        matched_pages = list(dict.fromkeys(int(b["page"]) for b in matched_blocks if b["page"] is not None))
+    if not matched_pages:
+        for f in loaded["fig_rows"]:
+            fpg = f.get("page")
+            if not fpg:
+                continue
+            hit_cap = f.get("caption") and grounding.find(grounding.fold(f["caption"]), needle) >= 0
+            hit_tab = not hit_cap and f.get("table_md_path") and any(
+                rel_t == f["table_md_path"] and grounding.find(grounding.fold(ttxt), needle) >= 0 for rel_t, ttxt in table_texts
+            )
+            if (hit_cap or hit_tab) and int(fpg) not in matched_pages:
+                matched_pages.append(int(fpg))
+
+    total_pages = int(src.get("pages") or 0)
+    if matched_pages:
+        resolved_page = page if (page is not None and page in matched_pages) else matched_pages[0]
+    else:
+        resolved_page = page if (page is not None and (total_pages <= 0 or 1 <= page <= total_pages)) else None
+
+    rects: list[list[float]] = []
+    pdf_path = safe_child(loaded["mdir"], "source.pdf")
+    if pdf_path.is_file() and resolved_page:
+        rects = _try_page_rects(pdf_path, resolved_page, matched_text)
+        if not rects and len(matched_pages) > 1 and page is None:
+            for alt_pg in matched_pages[1:]:
+                if alt_rects := _try_page_rects(pdf_path, alt_pg, matched_text):
+                    resolved_page, rects = alt_pg, alt_rects
+                    break
+    return resolved_page, rects, matched_pages

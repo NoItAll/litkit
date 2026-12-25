@@ -5,7 +5,6 @@ import json
 import re
 import secrets
 import shutil
-from pathlib import Path
 from typing import Any
 
 from .. import anchor
@@ -13,11 +12,13 @@ from .. import embeddings as emb_client
 from .. import grounding
 from ..db import (
     AuthorityError,
+    JSON_EACH_SQL,
     delete_search_unit,
     delete_search_units_for_source,
     embed_key,
     index_note,
     index_source,
+    json_id_array,
     promote_record_to_human,
     require_non_manuscript,
     require_write_permission,
@@ -32,7 +33,7 @@ from ..models import (
     now_iso,
     short_id,
 )
-from . import screening, venues as venues_svc
+from . import _passage, screening, venues as venues_svc
 from .workspace import Workspace, dump_json, refuse_remote, safe_child, slugify, valid_slug
 
 
@@ -344,6 +345,19 @@ def _reindex_source_title(tx: Any, source_id: str, new_title: str) -> None:
             )
 
 
+def _normalize_source_venue(tx: Any, source_id: str, raw_venue: str) -> tuple[str, str]:
+    """Normalize `raw_venue` against existing library venues, returning `(canonical, venue_raw)`."""
+    existing_venues = [
+        str(r["venue"])
+        for r in tx.conn.execute(
+            "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript' AND id != ?",
+            (source_id,),
+        ).fetchall()
+    ]
+    canon = venues_svc.normalize_venue(raw_venue, existing_venues=existing_venues)
+    return canon, (raw_venue if raw_venue != canon else "")
+
+
 def update_meta(
     ws: Workspace,
     ref: str,
@@ -380,16 +394,7 @@ def update_meta(
         if venue is not None:
             raw_v = venue.strip()
             if raw_v and standardize_venue:
-                existing_venues = [
-                    str(r["venue"])
-                    for r in tx.conn.execute(
-                        "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript' AND id != ?",
-                        (src["id"],),
-                    ).fetchall()
-                ]
-                canon_v = venues_svc.normalize_venue(raw_v, existing_venues=existing_venues)
-                updates["venue"] = canon_v
-                updates["venue_raw"] = raw_v if raw_v != canon_v else ""
+                updates["venue"], updates["venue_raw"] = _normalize_source_venue(tx, src["id"], raw_v)
             else:
                 updates["venue"] = raw_v
                 if not raw_v:
@@ -440,15 +445,7 @@ def rename_from_meta(
     ts = now_iso()
     with ws.db.transaction(actor="human", tool="rename_from_meta", summary=f"rename {src['slug']}") as tx:
         if raw_v:
-            existing_venues = [
-                str(r["venue"])
-                for r in tx.conn.execute(
-                    "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript' AND id != ?",
-                    (src["id"],),
-                ).fetchall()
-            ]
-            new_venue = venues_svc.normalize_venue(raw_v, existing_venues=existing_venues)
-            new_venue_raw = raw_v if raw_v != new_venue else ""
+            new_venue, new_venue_raw = _normalize_source_venue(tx, src["id"], raw_v)
         else:
             new_venue = src["venue"]
             new_venue_raw = src.get("venue_raw") or ""
@@ -583,10 +580,6 @@ def set_profile_field(
         existing = tx.fetch_one("source_profile_fields", {"source_id": src["id"], "field": field})
         if existing:
             require_write_permission(existing, actor, entity=f"profile {src['slug']}:{field}")
-            if actor == "agent" and existing.get("check_state") == "rejected":
-                raise AuthorityError(
-                    f"profile {src['slug']}:{field} was rejected by you; submit an edit proposal instead"
-                )
             tx.update_row(
                 "source_profile_fields",
                 {"source_id": src["id"], "field": field},
@@ -626,42 +619,43 @@ def set_profile_field(
     return _row(ws, "SELECT * FROM source_profile_fields WHERE source_id = ? AND field = ?", (src["id"], field)) or {}
 
 
-def check_profile_field(
-    ws: Workspace,
-    ref: str,
-    field: str,
-    verdict: str,
-    *,
-    note: str = "",
-    actor: Actor = "human",
+def _check_source_record(
+    ws: Workspace, ref: str, *, table: str, verdict: str, note: str, actor: Actor,
+    auth_msg: str, reject_note_msg: str, tool: str, resolve: Any,
 ) -> dict[str, Any]:
-    """Human accept/reject on a study profile field; accept promotes owner='human' & cascades to quote."""
     if actor != "human":
-        raise AuthorityError("checking profile fields is human-only")
+        raise AuthorityError(auth_msg)
     if verdict not in ("accept", "reject"):
         raise ValueError("verdict must be accept or reject")
-    if verdict == "reject" and not note.strip():
-        raise ValueError("rejecting a profile field requires a non-empty note")
+    clean_note = note.strip()
+    if verdict == "reject" and not clean_note:
+        raise ValueError(reject_note_msg)
     src = get_source(ws, ref)
-    existing = _row(ws, "SELECT * FROM source_profile_fields WHERE source_id = ? AND field = ?", (src["id"], field))
-    if not existing:
-        raise LookupError(f"profile field not found: {src['slug']}:{field}")
-    sig = _profile_sig(field, existing["value"], existing.get("quote_id"))
-    with ws.db.transaction(actor="human", tool="profile_check", summary=f"{verdict} {src['slug']}:{field}") as tx:
+    pk, missing_msg, summary, sig_and_quotes, check_src_id = resolve(src)
+    with ws.db.transaction(actor="human", tool=tool, summary=summary) as tx:
+        row = tx.fetch_one(table, pk)
+        if row is None or (check_src_id and row["source_id"] != src["id"]):
+            raise LookupError(missing_msg)
+        sig, cascade_qids = sig_and_quotes(row)
         if verdict == "accept":
-            return promote_record_to_human(
-                tx,
-                "source_profile_fields",
-                {"source_id": src["id"], "field": field},
-                check_sig=sig,
-                check_note=note.strip(),
-                cascade_quote_ids=[existing["quote_id"]] if existing.get("quote_id") else (),
-            )
-        return tx.update_row(
-            "source_profile_fields",
-            {"source_id": src["id"], "field": field},
-            {"check_state": "rejected", "check_sig": sig, "check_note": note.strip(), "updated_at": now_iso()},
-        )
+            return promote_record_to_human(tx, table, pk, check_sig=sig, check_note=clean_note, cascade_quote_ids=cascade_qids)
+        return tx.update_row(table, pk, {"check_state": "rejected", "check_sig": sig, "check_note": clean_note, "updated_at": now_iso()})
+
+
+def check_profile_field(
+    ws: Workspace, ref: str, field: str, verdict: str, *, note: str = "", actor: Actor = "human",
+) -> dict[str, Any]:
+    """Human accept/reject on a study profile field; accept promotes owner='human' & cascades to quote."""
+    return _check_source_record(
+        ws, ref, table="source_profile_fields", verdict=verdict, note=note, actor=actor,
+        auth_msg="checking profile fields is human-only",
+        reject_note_msg="rejecting a profile field requires a non-empty note",
+        tool="profile_check",
+        resolve=lambda src: (
+            {"source_id": src["id"], "field": field}, f"profile field not found: {src['slug']}:{field}", f"{verdict} {src['slug']}:{field}",
+            lambda row: (_profile_sig(field, row["value"], row.get("quote_id")), (row["quote_id"],) if row.get("quote_id") else ()), False,
+        ),
+    )
 
 
 def delete_profile_field(
@@ -956,23 +950,15 @@ def _unique_collection_id(conn: Any, name: str) -> str:
     return cid
 
 
-def _propagate_collection_rename(tx: Any, old_name: str, new_name: str) -> None:
-    """Propagate a collection rename into persisted scope_json, card touches_collections, and open proposals."""
-    def _replace_list(vals: list[Any]) -> tuple[list[Any], bool]:
-        changed = False
-        out: list[Any] = []
-        seen: set[Any] = set()
-        for v in vals:
-            nv = new_name if v == old_name else v
-            if nv != v:
-                changed = True
-            if nv not in seen:
-                seen.add(nv)
-                out.append(nv)
-            elif nv == new_name:
-                changed = True
-        return out, changed
-
+def _rewrite_collection_refs(
+    tx: Any,
+    rewrite_list: Any,
+    rewrite_reasons: Any,
+    *,
+    preserve_sole_scope: bool = False,
+    dismiss_empty_ts: str | None = None,
+) -> None:
+    """Rewrite collection references across persisted scopes, source cards, and open proposals."""
     for tbl in _SCOPE_TABLES:
         for r in tx.conn.execute(f'SELECT id, scope_json FROM "{tbl}" WHERE scope_json IS NOT NULL AND scope_json != \'\'').fetchall():
             try:
@@ -980,20 +966,22 @@ def _propagate_collection_rename(tx: Any, old_name: str, new_name: str) -> None:
             except Exception:
                 continue
             if isinstance(scope, dict) and isinstance(scope.get("collections"), list):
-                updated_cols, changed = _replace_list(scope["collections"])
-                if changed:
+                updated_cols, changed = rewrite_list(scope["collections"])
+                if changed and (
+                    not preserve_sole_scope
+                    or updated_cols
+                    or any(scope.get(k) for k in _SCOPE_KEYS if k != "collections")
+                ):
                     scope["collections"] = updated_cols
                     tx.update_row(tbl, {"id": r["id"]}, {"scope_json": dump_json(scope)})
 
-    for r in tx.conn.execute(
-        "SELECT id, card_json FROM sources WHERE card_json IS NOT NULL AND card_json != ''",
-    ).fetchall():
+    for r in tx.conn.execute("SELECT id, card_json FROM sources WHERE card_json IS NOT NULL AND card_json != ''").fetchall():
         try:
             card = json.loads(r["card_json"] or "{}")
         except Exception:
             continue
         if isinstance(card, dict) and isinstance(card.get("touches_collections"), list):
-            updated_tc, changed = _replace_list(card["touches_collections"])
+            updated_tc, changed = rewrite_list(card["touches_collections"])
             if changed:
                 card["touches_collections"] = updated_tc
                 tx.update_row("sources", {"id": r["id"]}, {"card_json": dump_json(card)})
@@ -1011,22 +999,53 @@ def _propagate_collection_rename(tx: Any, old_name: str, new_name: str) -> None:
         if r["target_type"] == "collections":
             for key in ("add", "remove", "collections"):
                 if isinstance(after.get(key), list):
-                    updated_vals, did_change = _replace_list(after[key])
+                    updated_vals, did_change = rewrite_list(after[key])
                     if did_change:
                         after[key] = updated_vals
                         changed = True
-            if isinstance(after.get("reasons"), dict) and old_name in after["reasons"]:
-                val = after["reasons"].pop(old_name)
-                if new_name not in after["reasons"]:
-                    after["reasons"][new_name] = val
+            if isinstance(after.get("reasons"), dict) and rewrite_reasons(after["reasons"]):
                 changed = True
+            if changed:
+                upd: dict[str, Any] = {"after_json": dump_json(after)}
+                if dismiss_empty_ts is not None and not any(
+                    isinstance(after.get(k), list) and len(after[k]) > 0 for k in ("add", "remove", "collections")
+                ):
+                    upd["status"] = "dismissed"
+                    upd["resolved_at"] = dismiss_empty_ts
+                tx.update_row("proposals", {"id": r["id"]}, upd)
         elif r["target_type"] == "card" and isinstance(after.get("touches_collections"), list):
-            updated_tc, did_change = _replace_list(after["touches_collections"])
+            updated_tc, did_change = rewrite_list(after["touches_collections"])
             if did_change:
                 after["touches_collections"] = updated_tc
+                tx.update_row("proposals", {"id": r["id"]}, {"after_json": dump_json(after)})
+
+
+def _propagate_collection_rename(tx: Any, old_name: str, new_name: str) -> None:
+    """Propagate a collection rename into persisted scope_json, card touches_collections, and open proposals."""
+    def _replace_list(vals: list[Any]) -> tuple[list[Any], bool]:
+        changed = False
+        out: list[Any] = []
+        seen: set[Any] = set()
+        for v in vals:
+            nv = new_name if v == old_name else v
+            if nv != v:
                 changed = True
-        if changed:
-            tx.update_row("proposals", {"id": r["id"]}, {"after_json": dump_json(after)})
+            if nv not in seen:
+                seen.add(nv)
+                out.append(nv)
+            elif nv == new_name:
+                changed = True
+        return out, changed
+
+    def _rename_reason(reasons: dict[str, Any]) -> bool:
+        if old_name not in reasons:
+            return False
+        val = reasons.pop(old_name)
+        if new_name not in reasons:
+            reasons[new_name] = val
+        return True
+
+    _rewrite_collection_refs(tx, _replace_list, _rename_reason)
 
 
 def upsert_collection(
@@ -1113,68 +1132,15 @@ def _propagate_collection_delete(tx: Any, col_name: str, col_id: str, ts: str) -
         out = [v for v in vals if v not in dead]
         return out, len(out) != len(vals)
 
-    for tbl in _SCOPE_TABLES:
-        for r in tx.conn.execute(f'SELECT id, scope_json FROM "{tbl}" WHERE scope_json IS NOT NULL AND scope_json != \'\'').fetchall():
-            try:
-                scope = json.loads(r["scope_json"] or "{}")
-            except Exception:
-                continue
-            if isinstance(scope, dict) and isinstance(scope.get("collections"), list):
-                updated_cols, changed = _strip_list(scope["collections"])
-                if changed and (updated_cols or any(scope.get(k) for k in _SCOPE_KEYS if k != "collections")):
-                    scope["collections"] = updated_cols
-                    tx.update_row(tbl, {"id": r["id"]}, {"scope_json": dump_json(scope)})
+    def _strip_reasons(reasons: dict[str, Any]) -> bool:
+        removed = False
+        for dk in list(dead):
+            if dk in reasons:
+                reasons.pop(dk, None)
+                removed = True
+        return removed
 
-    for r in tx.conn.execute(
-        "SELECT id, card_json FROM sources WHERE card_json IS NOT NULL AND card_json != ''",
-    ).fetchall():
-        try:
-            card = json.loads(r["card_json"] or "{}")
-        except Exception:
-            continue
-        if isinstance(card, dict) and isinstance(card.get("touches_collections"), list):
-            updated_tc, changed = _strip_list(card["touches_collections"])
-            if changed:
-                card["touches_collections"] = updated_tc
-                tx.update_row("sources", {"id": r["id"]}, {"card_json": dump_json(card)})
-
-    for r in tx.conn.execute(
-        "SELECT id, target_type, after_json FROM proposals WHERE status = 'open' AND after_json IS NOT NULL AND after_json != ''",
-    ).fetchall():
-        try:
-            after = json.loads(r["after_json"] or "{}")
-        except Exception:
-            continue
-        if not isinstance(after, dict):
-            continue
-        changed = False
-        if r["target_type"] == "collections":
-            for key in ("add", "remove", "collections"):
-                if isinstance(after.get(key), list):
-                    updated_vals, did_change = _strip_list(after[key])
-                    if did_change:
-                        after[key] = updated_vals
-                        changed = True
-            if isinstance(after.get("reasons"), dict):
-                for dk in list(dead):
-                    if dk in after["reasons"]:
-                        after["reasons"].pop(dk, None)
-                        changed = True
-            if changed:
-                has_remaining = any(
-                    isinstance(after.get(k), list) and len(after[k]) > 0
-                    for k in ("add", "remove", "collections")
-                )
-                upd: dict[str, Any] = {"after_json": dump_json(after)}
-                if not has_remaining:
-                    upd["status"] = "dismissed"
-                    upd["resolved_at"] = ts
-                tx.update_row("proposals", {"id": r["id"]}, upd)
-        elif r["target_type"] == "card" and isinstance(after.get("touches_collections"), list):
-            updated_tc, did_change = _strip_list(after["touches_collections"])
-            if did_change:
-                after["touches_collections"] = updated_tc
-                tx.update_row("proposals", {"id": r["id"]}, {"after_json": dump_json(after)})
+    _rewrite_collection_refs(tx, _strip_list, _strip_reasons, preserve_sole_scope=True, dismiss_empty_ts=ts)
 
 
 def delete_collection(ws: Workspace, ref: str, *, actor: Actor = "human") -> dict[str, Any]:
@@ -1288,36 +1254,10 @@ def set_source_collections(
 
 
 def _overlap_tokens(text: str) -> set[str]:
-    return {
-        w
-        for w in re.findall(r"[a-z0-9]{3,}", grounding.fold(text))
-        if w not in _SUGGEST_STOP
-    }
+    return screening.screening_tokens(text, stop_words=_SUGGEST_STOP)
 
 
-_SHORT_STEM_SUFFIXES = frozenset({"s", "es", "ed", "er", "ers", "ing", "work", "mate", "mates"})
-
-
-def _tokens_stem_match(col_tok: str, src_tok: str) -> bool:
-    """Lightweight morphological/prefix match (e.g. team/teamwork, learn/learning, collaborate/collaboration)."""
-    if col_tok == src_tok:
-        return True
-    shorter, longer = (col_tok, src_tok) if len(col_tok) <= len(src_tok) else (src_tok, col_tok)
-    if len(shorter) < 4:
-        return False
-    if longer.startswith(shorter):
-        if len(shorter) >= 5:
-            return True
-        return longer[len(shorter):] in _SHORT_STEM_SUFFIXES
-    if len(shorter) >= 6:
-        pref = 0
-        for a, b in zip(shorter, longer):
-            if a != b:
-                break
-            pref += 1
-        if pref >= 6 and pref / len(shorter) >= 0.7:
-            return True
-    return False
+_tokens_stem_match = screening.token_stem_match
 
 
 def suggest_collections(ws: Workspace, source_ref: str, *, limit: int | None = 10) -> list[dict[str, Any]]:
@@ -1344,7 +1284,7 @@ def suggest_collections(ws: Workspace, source_ref: str, *, limit: int | None = 1
             if ct in src_tokens:
                 matched.append(ct)
                 weight += 1.0
-            elif any(_tokens_stem_match(ct, st) for st in src_tokens):
+            elif any(screening.token_stem_match(ct, st) for st in src_tokens):
                 matched.append(ct)
                 weight += 0.75
         if not matched:
@@ -1506,27 +1446,6 @@ _MIN_AGENT_ANN_CHARS = 8
 _MIN_AGENT_ANN_WORDS = 2
 
 
-def _split_raw_md_pages(raw_md: str) -> list[tuple[int, str]]:
-    """Split raw.md into [(page_no, text)] using <!-- page N --> markers."""
-    pages: list[tuple[int, str]] = []
-    cur_pg = 1
-    buf: list[str] = []
-    saw_marker = False
-    for line in raw_md.splitlines():
-        m = grounding.PAGE.match(line.strip())
-        if m and "<!-- page " in line:
-            if saw_marker or any(x.strip() for x in buf):
-                pages.append((cur_pg, "\n".join(buf)))
-            cur_pg = int(m.group(1))
-            buf = []
-            saw_marker = True
-        else:
-            buf.append(line)
-    if saw_marker or any(x.strip() for x in buf):
-        pages.append((cur_pg, "\n".join(buf)))
-    return pages
-
-
 def read_source_pages(
     ws: Workspace,
     src: dict[str, Any],
@@ -1561,7 +1480,7 @@ def read_source_pages(
         return []
     page_map: dict[int, str] = {}
     if raw_md:
-        for pg_no, pg_txt in _split_raw_md_pages(raw_md):
+        for pg_no, pg_txt in _passage.split_raw_pages(raw_md):
             if pg_no not in page_map:
                 page_map[pg_no] = pg_txt.strip()
             elif pg_txt.strip():
@@ -1602,66 +1521,17 @@ def _locate_annotation_passage(
     page: int | None,
 ) -> dict[str, Any]:
     """Verify verbatim passage for an AI annotation and resolve page, block_id, section, and PDF rects."""
-    if "<!--" in text or "-->" in text:
-        raise ValueError("annotation text cannot contain HTML comment markers")
-    total_pages = int(src.get("pages") or 0)
-    line_mode = src.get("kind") == "transcript" or total_pages <= 0
-    needle = grounding.fold(text, lines=line_mode)
-    if not needle or not any(ch.isalnum() for ch in needle):
-        raise ValueError("annotation text has no verifiable content")
-
-    mdir = ws.source_dir(src["id"], src["kind"])
-    raw_path = safe_child(mdir, "raw.md")
-    raw_md = raw_path.read_text(encoding="utf-8") if raw_path.is_file() else ""
-    table_texts: list[tuple[str, str]] = []
-    tables_dir = safe_child(mdir, "tables")
-    if tables_dir.is_dir() and not tables_dir.is_symlink():
-        for tf in sorted(tables_dir.glob("*.md")):
-            tf_safe = safe_child(mdir, Path("tables") / tf.name)
-            if tf_safe.is_file():
-                table_texts.append((str(Path("tables") / tf.name), tf_safe.read_text(encoding="utf-8")))
-    fig_rows = [
-        dict(r)
-        for r in ws.db.conn.execute(
-            "SELECT page, caption, table_md_path FROM source_figures WHERE source_id = ?",
-            (src["id"],),
-        ).fetchall()
-    ]
-    block_rows = [
-        dict(r)
-        for r in ws.db.conn.execute(
-            "SELECT block_id, page, line_start, line_end, section, text FROM source_blocks WHERE source_id = ? ORDER BY COALESCE(line_start, page, 0), rowid",
-            (src["id"],),
-        ).fetchall()
-    ]
-
-    haystacks: list[str] = []
-    if raw_md:
-        haystacks.append(raw_md)
-    haystacks.extend(ttxt for _, ttxt in table_texts)
-    haystacks.extend(str(f.get("caption") or "") for f in fig_rows if f.get("caption"))
-    haystacks.extend(str(b.get("text") or "") for b in block_rows if b.get("text"))
-    if not haystacks:
-        raise ValueError(f"source {src['slug']} has no extracted text to verify verbatim passages against")
-    folded_hays = [grounding.fold(h, lines=line_mode) for h in haystacks]
-    matched_text = text
-    if not any(grounding.find(fh, needle) >= 0 for fh in folded_hays):
-        if not line_mode:
-            dehyph = _match_dehyphenated_ann(text, folded_hays)
-            if dehyph is not None:
-                matched_text = dehyph
-                needle = grounding.fold(matched_text, lines=False)
-            else:
-                raise ValueError(f"passage not found verbatim in source {src['slug']}")
-        else:
-            raise ValueError(f"passage not found verbatim in source {src['slug']}")
-
-    in_table = any(grounding.find(grounding.fold(ttxt, lines=line_mode), needle) >= 0 for _, ttxt in table_texts)
-    matched_blocks = [
-        b for b in block_rows
-        if grounding.find(grounding.fold(b["text"] or "", lines=line_mode), needle) >= 0
-    ]
-
+    line_mode = src.get("kind") == "transcript" or int(src.get("pages") or 0) <= 0
+    loaded, matched_text, needle, in_table, matched_blocks = _passage.match_verbatim_haystacks(
+        ws,
+        src,
+        text,
+        line_mode=line_mode,
+        kind_label="annotation",
+        not_found_label="passage",
+        no_text_noun="passages",
+        dehyphenate_fn=_match_dehyphenated_ann,
+    )
     words = re.findall(r"[^\W_]+", matched_text)
     if (len(matched_text) < _MIN_AGENT_ANN_CHARS or len(words) < _MIN_AGENT_ANN_WORDS) and not in_table:
         whole_block = bool(
@@ -1674,7 +1544,6 @@ def _locate_annotation_passage(
 
     if line_mode:
         chosen = matched_blocks[0] if matched_blocks else None
-        resolved_block_id = chosen["block_id"] if chosen else None
         resolved_section = ""
         if chosen and chosen["line_start"] is not None:
             ls = int(chosen["line_start"])
@@ -1682,57 +1551,11 @@ def _locate_annotation_passage(
             resolved_section = f"l.{ls}" if le == ls else f"l.{ls}-{le}"
         elif chosen and chosen.get("section"):
             resolved_section = str(chosen["section"])
-        return {"text": matched_text, "page": None, "rects": [], "block_id": resolved_block_id, "section": resolved_section}
+        return {"text": matched_text, "page": None, "rects": [], "block_id": chosen["block_id"] if chosen else None, "section": resolved_section}
 
-    matched_pages: list[int] = []
-    if raw_md:
-        raw_pages = _split_raw_md_pages(raw_md)
-        folded_pages = [(pg_no, grounding.fold(ptxt, lines=False)) for pg_no, ptxt in raw_pages]
-        for pg_no, fpg in folded_pages:
-            if grounding.find(fpg, needle) >= 0:
-                matched_pages.append(pg_no)
-        if not matched_pages and len(folded_pages) >= 2:
-            for (p1, f1), (_, f2) in zip(folded_pages, folded_pages[1:]):
-                if grounding.find(f"{f1} {f2}", needle) >= 0:
-                    matched_pages.append(p1)
-    if not matched_pages and matched_blocks:
-        for b in matched_blocks:
-            if b["page"] is not None and int(b["page"]) not in matched_pages:
-                matched_pages.append(int(b["page"]))
-    if not matched_pages:
-        for f in fig_rows:
-            if f.get("page") and f.get("caption") and grounding.find(grounding.fold(f["caption"]), needle) >= 0:
-                if int(f["page"]) not in matched_pages:
-                    matched_pages.append(int(f["page"]))
-            elif f.get("page") and f.get("table_md_path"):
-                for rel_t, ttxt in table_texts:
-                    if rel_t == f["table_md_path"] and grounding.find(grounding.fold(ttxt), needle) >= 0:
-                        if int(f["page"]) not in matched_pages:
-                            matched_pages.append(int(f["page"]))
-
-    if matched_pages:
-        resolved_page = page if (page is not None and page in matched_pages) else matched_pages[0]
-    else:
-        resolved_page = page if (page is not None and 1 <= page <= total_pages) else None
-
-    rects: list[list[float]] = []
-    pdf_path = safe_child(mdir, "source.pdf")
-    if pdf_path.is_file() and resolved_page:
-        try:
-            rects = [list(r) for r in anchor.page_rects(pdf_path, resolved_page, matched_text)]
-        except Exception:
-            rects = []
-        if not rects and len(matched_pages) > 1 and page is None:
-            for alt_pg in matched_pages[1:]:
-                try:
-                    alt_rects = [list(r) for r in anchor.page_rects(pdf_path, alt_pg, matched_text)]
-                except Exception:
-                    alt_rects = []
-                if alt_rects:
-                    resolved_page = alt_pg
-                    rects = alt_rects
-                    break
-
+    resolved_page, rects, _ = _passage.resolve_pdf_page_and_rects(
+        loaded, src, matched_text, needle, page, matched_blocks, cross_page_refold=False
+    )
     chosen = next((b for b in matched_blocks if b["page"] == resolved_page), matched_blocks[0] if matched_blocks else None)
     return {
         "text": matched_text,
@@ -1979,28 +1802,16 @@ def add_paper_rq(ws: Workspace, ref: str, question: str, *, quote_id: str | None
 
 def check_paper_rq(ws: Workspace, ref: str, paper_rq_id: str, verdict: str, *, note: str = "", actor: Actor = "human") -> dict[str, Any]:
     """Human accept/reject on one of a paper's own questions/aims; accept promotes owner='human' & cascades to its quote."""
-    if actor != "human":
-        raise AuthorityError("checking paper questions is human-only")
-    if verdict not in ("accept", "reject"):
-        raise ValueError("verdict must be accept or reject")
-    if verdict == "reject" and not note.strip():
-        raise ValueError("rejecting a paper question requires a non-empty note")
-    src = get_source(ws, ref)
-    with ws.db.transaction(actor="human", tool="paper_rq_check", summary=f"{verdict} {paper_rq_id}") as tx:
-        row = tx.fetch_one("source_paper_rqs", {"id": paper_rq_id})
-        if row is None or row["source_id"] != src["id"]:
-            raise LookupError(f"paper question not found: {src['slug']}:{paper_rq_id}")
-        sig = canonical_digest({"question": row["question"], "quote_id": row["quote_id"]})
-        if verdict == "accept":
-            return promote_record_to_human(
-                tx,
-                "source_paper_rqs",
-                {"id": paper_rq_id},
-                check_sig=sig,
-                check_note=note.strip(),
-                cascade_quote_ids=(row["quote_id"],) if row["quote_id"] else (),
-            )
-        return tx.update_row("source_paper_rqs", {"id": paper_rq_id}, {"check_state": "rejected", "check_sig": sig, "check_note": note.strip(), "updated_at": now_iso()})
+    return _check_source_record(
+        ws, ref, table="source_paper_rqs", verdict=verdict, note=note, actor=actor,
+        auth_msg="checking paper questions is human-only",
+        reject_note_msg="rejecting a paper question requires a non-empty note",
+        tool="paper_rq_check",
+        resolve=lambda src: (
+            {"id": paper_rq_id}, f"paper question not found: {src['slug']}:{paper_rq_id}", f"{verdict} {paper_rq_id}",
+            lambda row: (canonical_digest({"question": row["question"], "quote_id": row["quote_id"]}), (row["quote_id"],) if row["quote_id"] else ()), True,
+        ),
+    )
 
 
 def _coverage_sig(source_id: str, rq_id: str, coverage: str, note: str, quote_ids: list[str]) -> str:
@@ -2009,23 +1820,16 @@ def _coverage_sig(source_id: str, rq_id: str, coverage: str, note: str, quote_id
 
 def check_rq_coverage(ws: Workspace, ref: str, rq_id: str, verdict: str, *, note: str = "", actor: Actor = "human") -> dict[str, Any]:
     """Human accept/reject on whether a source addresses a question; a rejected record counts as not read."""
-    if actor != "human":
-        raise AuthorityError("checking question coverage is human-only")
-    if verdict not in ("accept", "reject"):
-        raise ValueError("verdict must be accept or reject")
-    if verdict == "reject" and not note.strip():
-        raise ValueError("rejecting question coverage requires a non-empty note")
-    src = get_source(ws, ref)
-    pk = {"source_id": src["id"], "rq_id": rq_id}
-    with ws.db.transaction(actor="human", tool="rq_coverage_check", summary=f"{verdict} rq-cov {src['slug']}:{rq_id}") as tx:
-        row = tx.fetch_one("source_rq_coverage", pk)
-        if row is None:
-            raise LookupError(f"no coverage recorded: {src['slug']}:{rq_id}")
-        qids = json.loads(row["quote_ids_json"])
-        sig = _coverage_sig(src["id"], rq_id, row["coverage"], row["note"], qids)
-        if verdict == "accept":
-            return promote_record_to_human(tx, "source_rq_coverage", pk, check_sig=sig, check_note=note.strip(), cascade_quote_ids=qids)
-        return tx.update_row("source_rq_coverage", pk, {"check_state": "rejected", "check_sig": sig, "check_note": note.strip(), "updated_at": now_iso()})
+    return _check_source_record(
+        ws, ref, table="source_rq_coverage", verdict=verdict, note=note, actor=actor,
+        auth_msg="checking question coverage is human-only",
+        reject_note_msg="rejecting question coverage requires a non-empty note",
+        tool="rq_coverage_check",
+        resolve=lambda src: (
+            {"source_id": src["id"], "rq_id": rq_id}, f"no coverage recorded: {src['slug']}:{rq_id}", f"{verdict} rq-cov {src['slug']}:{rq_id}",
+            lambda row: (_coverage_sig(src["id"], rq_id, row["coverage"], row["note"], (qids := json.loads(row["quote_ids_json"]))), qids), False,
+        ),
+    )
 
 
 def set_rq_coverage(ws: Workspace, ref: str, rq_id: str, coverage: str, *, note: str = "", quote_ids: list[str] | None = None, actor: Actor = "human", model: str | None = None, session_id: str | None = None) -> dict[str, Any]:
@@ -2204,18 +2008,13 @@ def _delete_orphaned_embeddings(ws: Workspace, tx: Any, removed_hashes: set[str]
     """Delete cached embeddings for embed_hashes no longer referenced by any surviving search_unit."""
     if not removed_hashes:
         return 0
-    remaining: set[str] = set()
-    hash_list = list(removed_hashes)
-    for i in range(0, len(hash_list), 500):
-        chunk = hash_list[i : i + 500]
-        ph = ", ".join("?" for _ in chunk)
-        remaining.update(
-            r["embed_hash"]
-            for r in tx.conn.execute(
-                f"SELECT DISTINCT embed_hash FROM search_units WHERE embed_hash IN ({ph})",
-                chunk,
-            ).fetchall()
-        )
+    remaining = {
+        r["embed_hash"]
+        for r in tx.conn.execute(
+            f"SELECT DISTINCT embed_hash FROM search_units WHERE embed_hash IN ({JSON_EACH_SQL})",
+            (json_id_array(removed_hashes),),
+        ).fetchall()
+    }
     orphaned = removed_hashes - remaining
     if not orphaned:
         return 0
@@ -2229,18 +2028,14 @@ def _delete_orphaned_embeddings(ws: Workspace, tx: Any, removed_hashes: set[str]
         doc_prefix=str(cfg.get("embed_doc_prefix") or ""),
     )
     prefixes = list(dict.fromkeys([s.doc, ""]))
-    cand_keys: list[str] = []
-    for row in models:
-        prov, mod = str(row["provider"]), str(row["model"])
-        for pfx in prefixes:
-            for eh in orphaned:
-                cand_keys.append(embed_key(prov, mod, pfx, eh))
-    deleted = 0
-    for i in range(0, len(cand_keys), 500):
-        chunk = cand_keys[i : i + 500]
-        ph = ", ".join("?" for _ in chunk)
-        cur = tx.conn.execute(f"DELETE FROM embeddings WHERE key IN ({ph})", chunk)
-        deleted += int(cur.rowcount or 0)
+    cand_keys = [
+        embed_key(str(row["provider"]), str(row["model"]), pfx, eh)
+        for row in models
+        for pfx in prefixes
+        for eh in orphaned
+    ]
+    cur = tx.conn.execute(f"DELETE FROM embeddings WHERE key IN ({JSON_EACH_SQL})", (json_id_array(cand_keys),))
+    deleted = int(cur.rowcount or 0)
     if deleted > 0:
         tx.touched_tables.add("embeddings")
     return deleted
@@ -2401,7 +2196,7 @@ def _delete_orphaned_proposals(
     )
 
 
-def _open_basis_objection(tx: Any, item_id: str, why: str, ref: str, ts: str) -> None:
+def open_basis_objection(tx: Any, item_id: str, why: str, ref: str, ts: str) -> None:
     """Open a `basis` objection on a live claim if no identical unsettled objection exists."""
     row = tx.conn.execute(
         "SELECT id FROM items WHERE id = ? AND retracted = 0 AND check_state != 'rejected'",
@@ -2468,7 +2263,7 @@ def delete_source(ws: Workspace, ref: str, *, delete_item_ids: list[str] | None 
                 (iid,),
             ).fetchall():
                 if dep["src_item_id"] not in del_id_set:
-                    _open_basis_objection(tx, dep["src_item_id"], why_del, iid, ts_del)
+                    open_basis_objection(tx, dep["src_item_id"], why_del, iid, ts_del)
             delete_item_rows(tx, iid)
 
         # Explicitly log nullifying source_id / about_source_id on preserved items so Undo conflict checks see them.
@@ -2497,18 +2292,17 @@ def delete_source(ws: Workspace, ref: str, *, delete_item_ids: list[str] | None 
         ]
         deleted_quote_id_set = set(deleted_quote_ids)
         quote_affected_items: set[str] = set()
-        for i in range(0, len(deleted_quote_ids), 500):
-            qchunk = deleted_quote_ids[i : i + 500]
-            qph = ", ".join("?" for _ in qchunk)
-            for r in tx.conn.execute(f"SELECT item_id, quote_id FROM item_quotes WHERE quote_id IN ({qph})", qchunk).fetchall():
+        if deleted_quote_ids:
+            q_json = json_id_array(deleted_quote_ids)
+            for r in tx.conn.execute(f"SELECT item_id, quote_id FROM item_quotes WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
                 if r["item_id"] not in del_id_set:
                     quote_affected_items.add(r["item_id"])
                 tx.delete_row("item_quotes", {"item_id": r["item_id"], "quote_id": r["quote_id"]})
-            for r in tx.conn.execute(f"SELECT method_id, quote_id FROM method_quotes WHERE quote_id IN ({qph})", qchunk).fetchall():
+            for r in tx.conn.execute(f"SELECT method_id, quote_id FROM method_quotes WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
                 tx.delete_row("method_quotes", {"method_id": r["method_id"], "quote_id": r["quote_id"]})
-            for r in tx.conn.execute(f"SELECT id FROM compare_evidence WHERE quote_id IN ({qph})", qchunk).fetchall():
+            for r in tx.conn.execute(f"SELECT id FROM compare_evidence WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
                 tx.delete_row("compare_evidence", {"id": r["id"]})
-            for r in tx.conn.execute(f"SELECT code_id, quote_id FROM code_assignments WHERE quote_id IN ({qph})", qchunk).fetchall():
+            for r in tx.conn.execute(f"SELECT code_id, quote_id FROM code_assignments WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
                 tx.delete_row("code_assignments", {"code_id": r["code_id"], "quote_id": r["quote_id"]})
             for tbl, pk_cols in (
                 ("source_profile_fields", ("source_id", "field")),
@@ -2517,14 +2311,14 @@ def delete_source(ws: Workspace, ref: str, *, delete_item_ids: list[str] | None 
             ):
                 sel = ", ".join(f'"{c}"' for c in pk_cols)
                 for r in tx.conn.execute(
-                    f'SELECT {sel} FROM "{tbl}" WHERE quote_id IN ({qph}) AND source_id NOT IN ({ph_owned})',
-                    qchunk + owned_list,
+                    f'SELECT {sel} FROM "{tbl}" WHERE quote_id IN ({JSON_EACH_SQL}) AND source_id NOT IN ({ph_owned})',
+                    [q_json, *owned_list],
                 ).fetchall():
                     tx.update_row(tbl, {c: r[c] for c in pk_cols}, {"quote_id": None})
 
         # Flag surviving live claims that lost backing quotes from the deleted source (B1-6)
         for affected_iid in sorted(quote_affected_items):
-            _open_basis_objection(tx, affected_iid, f"evidence source {src['slug']} was deleted", sid, ts_del)
+            open_basis_objection(tx, affected_iid, f"evidence source {src['slug']} was deleted", sid, ts_del)
 
         # Findings kept after their source goes lose the links to that paper's own questions.
         for r in tx.conn.execute(
