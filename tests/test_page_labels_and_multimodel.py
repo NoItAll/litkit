@@ -249,6 +249,84 @@ class MultiModelJobTests(unittest.TestCase):
             self.assertEqual(j_code1["model"], "anthropic/main")
             self.assertEqual(j_code2["model"], "openai/gpt-5")
 
+            # 5. /read --full stays on small_model (secondary LLM) while /verify uses primary model
+            runner.hub.set_model_policy.reset_mock()
+            j_full = runner.start_job(cmd="read", text="paper-b --only findings --full")
+            self.assertEqual(j_full["model"], "anthropic/small")
+            runner.hub.set_model_policy.assert_called_with(j_full["session_id"], agents={"extractor": "anthropic/small"})
+
+            j_verify = runner.start_job(cmd="verify", text="paper-b")
+            self.assertEqual(j_verify["model"], "anthropic/main")
+
+    def test_per_chat_secondary_llm_persists_and_overrides_full_source_brief_model(self) -> None:
+        pdf = _make_pdf(self.root / "brief.pdf", ["Study text about neural scaling laws and dataset efficiency."])
+        src = ingest.ingest_pdf(self.ws, pdf, title="Scaling Study", actor="human")
+        app = create_human_app(self.ws, token="tok-chat-sm")
+        client = TestClient(app, base_url="http://127.0.0.1:8765")
+        client.get("/?token=tok-chat-sm", follow_redirects=False)
+        hdrs = {"X-Litdesk": "1"}
+
+        # Create reader chat and configure scope.small_model via PATCH
+        cr = client.post("/api/chats", json={"kind": "reader", "source_id": src["id"], "title": "Reader"}, headers=hdrs)
+        self.assertEqual(cr.status_code, 200, cr.text)
+        chat_id = cr.json()["id"]
+
+        p1 = client.patch(f"/api/chats/{chat_id}", json={"scope": {"small_model": "openai/gpt-4o-mini"}}, headers=hdrs)
+        self.assertEqual(p1.status_code, 200, p1.text)
+        self.assertEqual(p1.json()["scope"].get("small_model"), "openai/gpt-4o-mini")
+
+        # Invalid model spec and non-string values are rejected (preserving remote-Ollama guard)
+        p_bad = client.patch(f"/api/chats/{chat_id}", json={"scope": {"small_model": "bad model spec!"}}, headers=hdrs)
+        self.assertEqual(p_bad.status_code, 400)
+        p_list = client.patch(f"/api/chats/{chat_id}", json={"scope": {"small_model": ["ollama/llama3:cloud"]}}, headers=hdrs)
+        self.assertEqual(p_list.status_code, 400)
+
+        # Invalid small_model on a synth chat turn is also rejected
+        cr_syn = client.post("/api/chats", json={"kind": "synth", "title": "Synth"}, headers=hdrs)
+        self.assertEqual(cr_syn.status_code, 200, cr_syn.text)
+        with mock.patch("litkit.api.agent_runner.require_sandbox"):
+            t_bad = client.post(
+                f"/api/chats/{cr_syn.json()['id']}/turn",
+                json={"content": "hello", "small_model": "bad model spec!"},
+                headers=hdrs,
+            )
+        self.assertEqual(t_bad.status_code, 400)
+
+        # Empty string clears per-chat small_model override
+        p_clr = client.patch(f"/api/chats/{chat_id}", json={"scope": {"small_model": ""}}, headers=hdrs)
+        self.assertEqual(p_clr.status_code, 200, p_clr.text)
+        self.assertNotIn("small_model", p_clr.json()["scope"])
+
+        # _build_full_source_extract_block prefers per-chat override over workspace small_model
+        runner, _ = self._make_runner()
+        runner.update_settings({"default_model": "anthropic/main", "small_model": "anthropic/small"})
+        captured: list[str | None] = []
+
+        def _fake_extract(**kwargs):
+            captured.append(kwargs.get("model"))
+            return "Brief summary.", {"tool": "small-reader", "status": "completed", "title": "ok"}
+
+        with mock.patch.object(runner, "_extract_full_source_with_small_llm", side_effect=_fake_extract):
+            runner._build_full_source_extract_block(
+                chat_id=chat_id,
+                src=src,
+                question="What did they find?",
+                settings=runner.get_settings(),
+                effective_model="anthropic/main",
+                small_model_override="openai/gpt-4o-mini",
+                pre_tools=[],
+            )
+            runner._build_full_source_extract_block(
+                chat_id=chat_id,
+                src=src,
+                question="What did they find?",
+                settings=runner.get_settings(),
+                effective_model="anthropic/main",
+                small_model_override=None,
+                pre_tools=[],
+            )
+        self.assertEqual(captured, ["openai/gpt-4o-mini", "anthropic/small"])
+
 
 if __name__ == "__main__":
     unittest.main()

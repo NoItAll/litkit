@@ -2870,6 +2870,181 @@ class TestBrowserE2E(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_review_critique_copy_batch_confirm_and_step3_rqs_in_browser(self) -> None:
+        from playwright.sync_api import expect
+
+        p1_pdf = _make_pdf(
+            self.tmp_path / "ai-p1.pdf",
+            ["AI Hypothesis Study", "Abstract", "Automated hypothesis generation doubled screening throughput across 4 labs."],
+        )
+        p2_pdf = _make_pdf(
+            self.tmp_path / "ai-p2.pdf",
+            ["Bench Evaluation Study", "Abstract", "Benchmark contamination inflates reported reasoning gains by 15 percent."],
+        )
+        p1 = ingest.ingest_pdf(self.ws, p1_pdf, title="AI Hypothesis Study", year=2025, actor="human")
+        ingest.ingest_pdf(self.ws, p2_pdf, title="Bench Evaluation Study", year=2025, actor="human")
+
+        self.app.state.runner.update_settings({"default_model": "litellm/mock-strong", "small_model": "litellm/mock-fast"})
+        rev = reviews.create_review(
+            self.ws,
+            "ai-science-ux",
+            title="AI and Science UX",
+            questions=["How does AI accelerate discovery?", "What are the main failure modes?"],
+            columns=[
+                {"key": "population", "label": "Population", "kind": "profile"},
+                {"key": "rq_1", "label": "RQ1: How does AI accelerate discovery?", "kind": "finding"},
+            ],
+            appraisal=True,
+            actor="human",
+        )
+        reviews.set_inclusion(self.ws, rev["id"], p1["id"], "include", actor="human")
+
+        ctx, page, *errors = self._open_authenticated_page()
+        try:
+            # 1. Create Review form shows clear always-visible Critique explanation
+            page.goto(f"{self.base_url}/reviews", wait_until="domcontentloaded")
+            page.get_by_role("button", name="+ New Review").click()
+            expect(page.locator(".critique-explain")).to_contain_text("critiques each included paper", timeout=5000)
+
+            # 2. Step 1: Config shows Critique explanation; Screen abstracts opens cost confirmation dialog
+            page.goto(f"{self.base_url}/reviews/{rev['slug']}?step=1", wait_until="domcontentloaded")
+            page.get_by_role("button", name="Config").click()
+            expect(page.locator(".config-card .critique-explain")).to_contain_text("critiques each included paper", timeout=5000)
+            page.locator(".config-card").get_by_role("button", name="Close").click()
+
+            page.get_by_role("button", name="Screen abstracts (1)").click()
+            dlg = page.locator('[role="dialog"].confirm-modal')
+            expect(dlg).to_be_visible(timeout=5000)
+            expect(dlg).to_contain_text("1 undecided candidate paper")
+            expect(dlg).to_contain_text("litellm/mock-fast")
+            dlg.get_by_role("button", name="Cancel").click()
+            expect(dlg).to_have_count(0, timeout=5000)
+
+            # Confirming Screen abstracts dispatches screening for the undecided paper
+            page.get_by_role("button", name="Screen abstracts (1)").click()
+            with page.expect_response(lambda r: "/screen-sources" in r.url and r.request.method == "POST" and r.status == 200):
+                dlg.get_by_role("button", name="Start screening").click()
+            expect(dlg).to_have_count(0, timeout=5000)
+
+            # 3. Step 2: Fill cells & Blind second-reader require confirmation; Cancel launches no job, Confirm launches job
+            page.locator("nav.stepper button.step-btn", has_text="Extraction Grid").click()
+            self.assertEqual(len(self.app.state.runner.list_jobs()), 0)
+
+            page.get_by_role("button", name="Fill cells (/propose)").click()
+            expect(dlg).to_be_visible(timeout=5000)
+            expect(dlg).to_contain_text("1 included paper × 2 columns")
+            expect(dlg).to_contain_text("litellm/mock-strong")
+            expect(dlg).to_contain_text("Include critique is enabled")
+            dlg.get_by_role("button", name="Cancel").click()
+            expect(dlg).to_have_count(0, timeout=5000)
+            self.assertEqual(len(self.app.state.runner.list_jobs()), 0)
+
+            page.get_by_role("button", name="Fill cells (/propose)").click()
+            with page.expect_response(lambda r: r.url.endswith("/api/jobs") and r.request.method == "POST" and r.status == 200):
+                dlg.get_by_role("button", name="Start Fill cells").click()
+            expect(dlg).to_have_count(0, timeout=5000)
+            jobs_after_fill = self.app.state.runner.list_jobs()
+            self.assertTrue(any(j["cmd"] == "propose" and "cells --review ai-science-ux" in j["args_text"] for j in jobs_after_fill))
+
+            page.get_by_role("button", name="Blind second-reader (/verify)").click()
+            expect(dlg).to_be_visible(timeout=5000)
+            expect(dlg).to_contain_text("litellm/mock-strong")
+            with page.expect_response(lambda r: r.url.endswith("/api/jobs") and r.request.method == "POST" and r.status == 200):
+                dlg.get_by_role("button", name="Start Blind second-reader").click()
+            expect(dlg).to_have_count(0, timeout=5000)
+            jobs_after_blind = self.app.state.runner.list_jobs()
+            self.assertTrue(any(j["cmd"] == "verify" and "--blind ai-science-ux" in j["args_text"] for j in jobs_after_blind))
+
+            # 4. Step 3: Answers Research Question lists review's own RQs, GRADE uses domain-neutral guidance, saving links rq-
+            page.locator("nav.stepper button.step-btn", has_text="Synthesize & Export").click()
+            rq_select = page.locator('select[name="sfrq"]')
+            expect(rq_select).to_be_visible(timeout=5000)
+            opt_texts = rq_select.locator("option").all_inner_texts()
+            self.assertTrue(any("How does AI accelerate discovery?" in t for t in opt_texts), opt_texts)
+            self.assertTrue(any("What are the main failure modes?" in t for t in opt_texts), opt_texts)
+
+            basis_input = page.locator('input[name="sfbasis"]')
+            expect(basis_input).to_have_attribute("placeholder", re.compile(r"empirical studies", re.I))
+            expect(page.locator("section.card", has_text="Save Synthesized Finding")).to_contain_text("GRADE rates your overall certainty")
+
+            page.locator('textarea[name="sfstmt"]').fill("AI tools speed up hypothesis screening across labs.")
+            rq_select.select_option("review-q:0")
+            page.locator('select[name="sfgrade"]').select_option("moderate")
+            basis_input.fill("2 empirical studies, consistent direction")
+            page.get_by_role("button", name="Save Synthesized Finding").click()
+
+            linked_card = page.locator("section.card", has_text="Linked Synthesized Findings")
+            expect(linked_card).to_contain_text("AI tools speed up hypothesis screening across labs.", timeout=10000)
+            expect(linked_card).to_contain_text("Answers: How does AI accelerate discovery?", timeout=10000)
+            expect(linked_card).to_contain_text("GRADE: moderate")
+
+            # Verify persisted workspace rq- item + answers relation in SQLite
+            rqs = knowledge.list_items(self.ws, kind="question", active_only=True)
+            self.assertTrue(any(q["statement"] == "How does AI accelerate discovery?" for q in rqs))
+            sfs = knowledge.list_items(self.ws, kind="synthesized", active_only=True)
+            sf_hit = next(s for s in sfs if s["statement"] == "AI tools speed up hypothesis screening across labs.")
+            self.assertTrue(any(r["rel"] == "answers" for r in sf_hit["relations"]))
+
+            self._assert_clean_browser(page, *errors)
+        finally:
+            ctx.close()
+
+    def test_chat_secondary_llm_configurable_in_browser(self) -> None:
+        from playwright.sync_api import expect
+
+        p_pdf = _make_pdf(
+            self.tmp_path / "chat-sm.pdf",
+            ["Neural Scaling Paper", "Training compute scales smoothly with validation loss."],
+        )
+        src = ingest.ingest_pdf(self.ws, p_pdf, title="Neural Scaling Paper", year=2025, actor="human")
+        self.app.state.runner.update_settings({"default_model": "litellm/mock-strong", "small_model": "litellm/mock-fast"})
+
+        ctx, page, *errors = self._open_authenticated_page()
+        try:
+            page.goto(f"{self.base_url}/sources/{src['slug']}", wait_until="domcontentloaded")
+            page.get_by_role("tab", name="Chat").click()
+            expect(page.locator("lk-chat-panel")).to_be_visible(timeout=10000)
+
+            # Open Model & thinking popover and select a per-chat Secondary LLM
+            page.locator("lk-chat-panel button.model-trigger").click()
+            popover = page.locator("lk-chat-panel .model-popover")
+            expect(popover).to_be_visible(timeout=5000)
+            expect(popover).to_contain_text("Secondary LLM (full-source brief)")
+
+            secondary_select = popover.locator("lk-model-picker").nth(1).locator("select")
+            expect(secondary_select).to_have_attribute("aria-label", "Secondary LLM (full-source brief)")
+            with page.expect_response(lambda r: "/api/chats/" in r.url and r.request.method == "PATCH" and r.status == 200):
+                secondary_select.select_option("anthropic/claude-sonnet")
+
+            # Verify persisted on chat.scope.small_model
+            import json as _json
+            row = self.ws.db.conn.execute(
+                "SELECT scope_json FROM chats WHERE kind = 'reader' AND source_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (src["id"],),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(_json.loads(row["scope_json"] or "{}").get("small_model"), "anthropic/claude-sonnet")
+
+            # Close model popover and open Chat options -> Full source brief hint shows the configured secondary LLM
+            page.locator("lk-chat-panel button.model-trigger").click()
+            page.locator("lk-chat-panel button.options-trigger").click()
+            opts_pop = page.locator("lk-chat-panel .options-popover")
+            expect(opts_pop).to_be_visible(timeout=5000)
+            expect(opts_pop).to_contain_text("claude-sonnet")
+
+            # Reload page and verify Secondary LLM picker rehydrates persisted selection
+            page.reload(wait_until="domcontentloaded")
+            page.get_by_role("tab", name="Chat").click()
+            expect(page.locator("lk-chat-panel")).to_be_visible(timeout=10000)
+            page.locator("lk-chat-panel button.model-trigger").click()
+            expect(page.locator("lk-chat-panel .model-popover lk-model-picker").nth(1).locator("select")).to_have_value(
+                "anthropic/claude-sonnet", timeout=5000
+            )
+
+            self._assert_clean_browser(page, *errors)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

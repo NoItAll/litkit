@@ -37,6 +37,8 @@ import {
   OFFLINE_AGENT_TOOLTIP,
   PROFILE_FIELD_OPTIONS,
   ReviewsComponent,
+  buildBatchConfirmDetails,
+  buildReviewRqOptions,
   extractBlindData,
   extractReviewScopeCollections,
   filterCandidatesByCollections,
@@ -483,7 +485,7 @@ describe('Coding helpers', () => {
           { provide: ToastService, useValue: { show: vi.fn() } },
           { provide: CheckService, useValue: {} },
           { provide: CiteModalService, useValue: { openSource: vi.fn() } },
-          { provide: WorkspaceStateService, useValue: { online: () => true } },
+          { provide: WorkspaceStateService, useValue: { online: () => true, settings: () => ({ default_model: 'litellm/main', small_model: 'litellm/small', second_reader_model: '' }) } },
           { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
         ],
       });
@@ -599,7 +601,7 @@ describe('Literature Reviews UI improvements', () => {
         { provide: ToastService, useValue: { show: toastShow, copy: vi.fn() } },
         { provide: CheckService, useValue: {} },
         { provide: CiteModalService, useValue: { openSource: vi.fn(), state: () => null } },
-        { provide: WorkspaceStateService, useValue: { online: () => true } },
+        { provide: WorkspaceStateService, useValue: { online: () => true, settings: () => ({ default_model: 'litellm/main', small_model: 'litellm/small', second_reader_model: '' }) } },
         { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
       ],
     });
@@ -870,6 +872,197 @@ describe('Literature Reviews UI improvements', () => {
       expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/sources/src-2/profile/outcome'))).toBe(true);
       await comp.deleteFindingCell('fn-99');
       expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/knowledge/items/fn-99'))).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('populates Step 3 Answers Research Question options from review RQs first and deduplicates against workspace rq- items (including Unicode)', () => {
+    const res = buildReviewRqOptions(
+      ['How does AI accelerate discovery?', 'What are the main bottlenecks?', 'rq-direct', 'Wie wirkt sich KI auf Forschung aus (Überblick)?', '人工知能は研究を加速するか？'],
+      [
+        { id: 'rq-match', kind: 'question', statement: 'How does AI accelerate discovery?', retracted: false, check_state: 'checked' },
+        { id: 'rq-direct', kind: 'question', statement: 'Direct ID question', retracted: false, check_state: 'checked' },
+        { id: 'rq-de', kind: 'question', statement: 'Wie wirkt sich KI auf Forschung aus — Überblick?', retracted: false, check_state: 'checked' },
+        { id: 'rq-jp', kind: 'question', statement: '人工知能は研究を加速するか', retracted: false, check_state: 'checked' },
+        { id: 'rq-other', kind: 'question', statement: 'Unrelated workspace question', retracted: false, check_state: 'unchecked' },
+        { id: 'rq-rej', kind: 'question', statement: 'Rejected question', retracted: false, check_state: 'rejected' },
+        { id: 'rq-ret', kind: 'question', statement: 'Retracted question', retracted: true, check_state: 'checked' },
+      ],
+    );
+    expect(res.reviewOptions.map((o) => ({ value: o.value, existingId: o.existingId, fromReview: o.fromReview }))).toEqual([
+      { value: 'rq-match', existingId: 'rq-match', fromReview: true },
+      { value: 'review-q:1', existingId: null, fromReview: true },
+      { value: 'rq-direct', existingId: 'rq-direct', fromReview: true },
+      { value: 'rq-de', existingId: 'rq-de', fromReview: true },
+      { value: 'rq-jp', existingId: 'rq-jp', fromReview: true },
+    ]);
+    expect(res.reviewOptions[1].statement).toBe('What are the main bottlenecks?');
+    expect(res.otherOptions.map((o) => o.value)).toEqual(['rq-other']);
+  });
+
+  it('auto-creates a workspace rq- item when saving a synthesized finding for a plain-text review RQ and handles SSE sync race', async () => {
+    const createdBodies: Array<Record<string, unknown>> = [];
+    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'POST' && url.includes('/api/knowledge/items') && body) {
+        createdBodies.push(body);
+        const id = body['kind'] === 'question' ? 'rq-created1' : 'sf-created1';
+        return new Response(JSON.stringify({ id, ...body }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['How does AI help?'], columns: [] }, inclusions: [], rows: [], syntheses: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      comp.grid.set({
+        review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['How does AI help?'], columns: [] },
+        inclusions: [],
+        rows: [],
+        syntheses: [],
+      });
+      comp.vaultItems.set([]);
+      expect(comp.synthRqOptions().reviewOptions).toHaveLength(1);
+      expect(comp.synthRqOptions().reviewOptions[0].value).toBe('review-q:0');
+
+      comp.sfStatement = 'AI speeds up literature synthesis.';
+      comp.sfAnswerRqId = 'review-q:0';
+      comp.sfGradeLevel = 'moderate';
+      comp.sfGradeBasis = '4 empirical studies';
+      await comp.saveSynthFinding('rev-1');
+
+      expect(createdBodies).toHaveLength(2);
+      expect(createdBodies[0]).toMatchObject({ kind: 'question', statement: 'How does AI help?', review_id: 'rev-1' });
+      expect(createdBodies[1]).toMatchObject({
+        kind: 'synthesized',
+        statement: 'AI speeds up literature synthesis.',
+        review_id: 'rev-1',
+        answers: ['rq-created1'],
+        grade: { overall: 'moderate', basis: '4 empirical studies' },
+      });
+
+      // SSE race: vaultItems refreshes with matching rq- while sfAnswerRqId still holds 'review-q:0'
+      createdBodies.length = 0;
+      comp.vaultItems.set([
+        { id: 'rq-synced', kind: 'question', statement: 'How does AI help?', retracted: false, check_state: 'checked' },
+      ]);
+      comp.sfStatement = 'Second synthesized finding.';
+      comp.sfAnswerRqId = 'review-q:0';
+      await comp.saveSynthFinding('rev-1');
+      expect(createdBodies).toHaveLength(1);
+      expect(createdBodies[0]).toMatchObject({
+        kind: 'synthesized',
+        statement: 'Second synthesized finding.',
+        answers: ['rq-synced'],
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('gates batch review operations behind a cost confirmation dialog with accurate model and scope details', async () => {
+    const jobs: Array<Record<string, unknown>> = [];
+    const screenCalls: Array<Record<string, unknown>> = [];
+    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'POST' && url.includes('/api/jobs') && body) {
+        jobs.push(body);
+        return new Response(JSON.stringify({ id: 'job-1', status: 'running' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'POST' && url.includes('/screen-sources') && body) {
+        screenCalls.push(body);
+        return new Response(JSON.stringify({ included: 1, excluded: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const fillDetails = buildBatchConfirmDetails({
+        kind: 'fill_cells',
+        paperCount: 5,
+        columnCount: 4,
+        emptyCellCount: 18,
+        totalCellCount: 20,
+        appraisal: true,
+        settings: { default_model: 'anthropic/sonnet', small_model: 'anthropic/haiku' },
+      });
+      expect(fillDetails.modelLabel).toContain('anthropic/sonnet');
+      expect(fillDetails.summary).toContain('5 included papers');
+      expect(fillDetails.summary).toContain('18 of 20 currently empty');
+      expect(fillDetails.notes.some((n) => n.includes('Include critique is enabled'))).toBe(true);
+
+      const blindDetails = buildBatchConfirmDetails({
+        kind: 'blind_second_reader',
+        paperCount: 3,
+        settings: { default_model: 'anthropic/sonnet', second_reader_model: 'openai/o3' },
+      });
+      expect(blindDetails.modelLabel).toContain('openai/o3');
+
+      const screenDetails = buildBatchConfirmDetails({
+        kind: 'screen_abstracts',
+        paperCount: 12,
+        online: true,
+        settings: { default_model: 'anthropic/sonnet', small_model: 'anthropic/haiku' },
+      });
+      expect(screenDetails.modelLabel).toContain('anthropic/haiku');
+
+      const screenOffline = buildBatchConfirmDetails({
+        kind: 'screen_abstracts',
+        paperCount: 4,
+        online: false,
+        settings: { default_model: 'anthropic/sonnet', small_model: 'anthropic/haiku' },
+      });
+      expect(screenOffline.modelLabel).toContain('Offline keyword heuristic');
+
+      const gridData = {
+        review: {
+          id: 'rev-1',
+          slug: 'ai-sci',
+          title: 'AI',
+          appraisal: true,
+          columns: [{ key: 'population', label: 'Population', kind: 'profile' }],
+        },
+        inclusions: [],
+        rows: [{ source_id: 's1', slug: 'p1', title: 'Paper 1', cells: { population: null } }],
+      };
+      comp.grid.set(gridData);
+      comp.papers.set([{ id: 's2', slug: 'p2', title: 'Undecided Paper' }]);
+
+      // Request + cancel does NOT launch job
+      comp.requestBatchConfirm('fill_cells', gridData);
+      expect(comp.pendingBatchConfirm()?.kind).toBe('fill_cells');
+      comp.cancelBatchConfirm();
+      expect(comp.pendingBatchConfirm()).toBeNull();
+      expect(jobs).toHaveLength(0);
+
+      // Request + confirm launches /propose cells
+      comp.requestBatchConfirm('fill_cells', gridData);
+      await comp.confirmBatchAction();
+      expect(comp.pendingBatchConfirm()).toBeNull();
+      expect(jobs).toEqual([{ cmd: 'propose', text: 'cells --review ai-sci' }]);
+
+      // Request + confirm blind_second_reader launches /verify --blind
+      comp.requestBatchConfirm('blind_second_reader', gridData);
+      await comp.confirmBatchAction();
+      expect(jobs[1]).toEqual({ cmd: 'verify', text: '--blind ai-sci' });
+
+      // Request + confirm screen_abstracts runs screening
+      comp.requestBatchConfirm('screen_abstracts', gridData);
+      expect(comp.pendingBatchConfirm()?.kind).toBe('screen_abstracts');
+      await comp.confirmBatchAction();
+      expect(screenCalls).toEqual([{ source_ids: ['s2'] }]);
     } finally {
       cleanup();
     }
