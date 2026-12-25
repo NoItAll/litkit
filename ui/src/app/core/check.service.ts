@@ -29,7 +29,14 @@ export class CheckService {
     return false;
   }
 
-  open(itemIds: string[]): Promise<boolean> {
-    return this.router.navigate(['/check'], { queryParams: { items: itemIds.join(','), back: this.router.url } });
+  open(itemIds: string[], title?: string): Promise<boolean> {
+    const cleanTitle = title?.trim();
+    return this.router.navigate(['/check'], {
+      queryParams: {
+        items: itemIds.join(','),
+        back: this.router.url,
+        ...(cleanTitle ? { title: cleanTitle } : {}),
+      },
+    });
   }
 }

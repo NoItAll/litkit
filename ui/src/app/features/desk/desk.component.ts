@@ -7,7 +7,7 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { diffWords, WordSegment } from '../../core/text-diff';
 import { ToastService } from '../../core/toast.service';
-import { extractError } from '../../core/ui-utils';
+import { extractError, kindLabel } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { ModelPickerComponent } from '../../shared/model-picker.component';
 
@@ -290,7 +290,7 @@ const FIELD_LABELS: Record<string, string> = {
             </li>
           </ol>
         </section>
-      } @else if (loaded() && !loadError() && !proposalsError() && checkGroups().length + proposals().length + recent().length === 0) {
+      } @else if (loaded() && !loadError() && !proposalsError() && checkGroups().length + proposals().length + recent().length + recentSyntheses().length === 0) {
         <div class="empty">
           Nothing is waiting for you. Open a paper in <a routerLink="/sources" class="prop-link">Sources</a> and click <strong>Extract…</strong> to have it read.
         </div>
@@ -311,7 +311,7 @@ const FIELD_LABELS: Record<string, string> = {
               }
               <div class="muted check-why">{{ groupWhy(g) }}</div>
             </div>
-            <button type="button" class="primary sm" (click)="check.open(groupIds(g))">Check {{ groupIds(g).length }}</button>
+            <button type="button" class="primary sm" (click)="check.open(groupIds(g), groupCheckTitle(g))">Check {{ groupIds(g).length }}</button>
           </div>
         }
       </section>
@@ -673,6 +673,41 @@ const FIELD_LABELS: Record<string, string> = {
       </section>
       }
 
+      @if (recentSyntheses().length > 0) {
+      <section class="card" aria-label="New from synthesis">
+        <div class="row between section-head">
+          <h2>New from synthesis</h2>
+          <button
+            type="button"
+            class="primary sm"
+            (click)="check.open(recentSynthesisIds(), 'New syntheses')"
+          >
+            Check {{ recentSynthesisIds().length }}
+          </button>
+        </div>
+        @for (s of recentSyntheses(); track String(s['id'])) {
+          <div class="row between check-row">
+            <div class="minw0 synth-row-main">
+              <div class="row synth-row-head">
+                <span class="chip">{{ synthesisKindLabel(s) }}</span>
+                <button
+                  type="button"
+                  class="link-btn synth-stmt"
+                  (click)="citeModal.openItem(String(s['id']))"
+                >
+                  {{ s['statement'] }}
+                </button>
+              </div>
+              @if (synthesisSupportText(s); as sup) {
+                <div class="muted check-why">{{ sup }}</div>
+              }
+            </div>
+            <button type="button" class="ghost sm" (click)="check.open([String(s['id'])], synthesisKindLabel(s))">Check</button>
+          </div>
+        }
+      </section>
+      }
+
       @if (recent().length > 0) {
       <section class="card" aria-label="New from reading">
         <div class="row between section-head">
@@ -997,6 +1032,9 @@ const FIELD_LABELS: Record<string, string> = {
     .check-row > .minw0 { flex: 1 1 0; min-width: 0; overflow-wrap: break-word; }
     .check-row > :last-child { flex: 0 0 auto; flex-wrap: nowrap; margin-left: auto; }
     .check-why { font-size: 0.84rem; }
+    .synth-row-main { display: flex; flex-direction: column; gap: 0.22rem; }
+    .synth-row-head { align-items: baseline; gap: 0.45rem; flex-wrap: wrap; }
+    .synth-stmt { text-align: left; font-weight: 500; overflow-wrap: break-word; }
     .minw0 { min-width: 0; }
     .nowrap { white-space: nowrap; }
     .launch-row { margin-bottom: 1.1rem; }
@@ -1051,6 +1089,12 @@ export class DeskComponent {
   readonly proposals = signal<Record<string, unknown>[]>([]);
   readonly checkGroups = signal<Record<string, unknown>[]>([]);
   readonly recent = signal<Record<string, unknown>[]>([]);
+  readonly recentSyntheses = signal<Record<string, unknown>[]>([]);
+  readonly recentSynthesisIds = computed(() =>
+    this.recentSyntheses()
+      .map((s) => String(s['id'] ?? '').trim())
+      .filter(Boolean),
+  );
   readonly check = inject(CheckService);
   readonly sources = signal<Record<string, unknown>[]>([]);
   readonly jobs = signal<Record<string, unknown>[]>([]);
@@ -1155,9 +1199,12 @@ export class DeskComponent {
         if (p.data) this.proposals.set(p.data as Record<string, unknown>[]);
       }
       if (queue.data) {
-        const q = queue.data as Record<string, Record<string, unknown>[]>;
-        this.checkGroups.set(q['groups'] ?? []);
-        this.recent.set(q['recent'] ?? []);
+        const q = queue.data as Record<string, unknown>;
+        this.checkGroups.set(Array.isArray(q['groups']) ? (q['groups'] as Record<string, unknown>[]) : []);
+        this.recent.set(Array.isArray(q['recent']) ? (q['recent'] as Record<string, unknown>[]) : []);
+        this.recentSyntheses.set(
+          Array.isArray(q['recent_syntheses']) ? (q['recent_syntheses'] as Record<string, unknown>[]) : [],
+        );
       }
       if (srcs.data) this.sources.set(srcs.data as Record<string, unknown>[]);
       if (queue.error || srcs.error) {
@@ -1175,14 +1222,42 @@ export class DeskComponent {
 
   groupIds(g: Record<string, unknown>): string[] { return (g['item_ids'] as string[] | undefined) ?? []; }
 
+  groupCheckTitle(g: Record<string, unknown>): string {
+    const kind = String(g['kind'] ?? '');
+    const rawTitle = String(g['title'] ?? '').trim();
+    const title = rawTitle.length > 80 ? `${rawTitle.slice(0, 79)}…` : rawTitle;
+    if (kind === 'changed') return 'Your changed claims';
+    if (kind === 'review') return title ? `Review: ${title}` : 'Review claims';
+    if (kind === 'note') return title ? `Note: ${title}` : 'Note claims';
+    if (kind === 'model') {
+      const raw = kindLabel(g);
+      const lbl = raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Explanation';
+      return title ? `${lbl}: ${title}` : `${lbl} claims`;
+    }
+    return title ? `Synthesis: ${title}` : 'Synthesis claims';
+  }
+
   groupWhy(g: Record<string, unknown>): string {
     const [objections, expired] = [Number(g['objections'] ?? 0), Number(g['expired'] ?? 0)];
-    const unchecked = this.groupIds(g).length - objections - expired;
+    const unchecked = Math.max(0, this.groupIds(g).length - objections - expired);
+    const sourceCount = Number(g['source_count'] ?? 0);
     return [
       objections && `${objections} with an objection`,
       expired && `${expired} changed since the check`,
       unchecked && `${unchecked} unchecked`,
+      sourceCount > 1 && `${sourceCount} papers`,
     ].filter(Boolean).join(' · ');
+  }
+
+  synthesisKindLabel(s: Record<string, unknown>): string {
+    const raw = kindLabel(s);
+    return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Synthesis';
+  }
+
+  synthesisSupportText(s: Record<string, unknown>): string {
+    const count = Number(s['support_count'] ?? 0);
+    if (count <= 0) return '';
+    return `based on ${count} ${count === 1 ? 'claim' : 'claims'}`;
   }
 
   readingCounts(r: Record<string, unknown>): string {

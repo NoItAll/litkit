@@ -3988,6 +3988,15 @@ export class SynthComponent implements OnDestroy {
         quote_ids: [],
       };
       if (this.activeProjectId()) body['project_id'] = this.activeProjectId();
+      const scopeReview = this.activeScope().review.trim();
+      if (scopeReview) {
+        const matched = this.reviews().find(
+          (r) => String(r['slug'] ?? '') === scopeReview || String(r['id'] ?? '') === scopeReview,
+        );
+        if (matched && matched['id']) {
+          body['review_id'] = String(matched['id']);
+        }
+      }
       if (this.synthGrade) body['grade'] = { overall: this.synthGrade };
       if (this.synthRqId) body['answers'] = [this.synthRqId];
       const res = await this.api.client.POST('/api/knowledge/items', {
