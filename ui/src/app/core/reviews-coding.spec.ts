@@ -7,6 +7,7 @@ import {
   ElementRef,
   Injector,
   runInInjectionContext,
+  signal,
   ɵAfterRenderManager,
   ɵChangeDetectionScheduler,
   ɵEffectScheduler,
@@ -57,6 +58,10 @@ import {
   summarizeCellBadge,
   syncColumnsWithQuestions,
 } from '../features/reviews/reviews.component';
+import { AddReviewColumnEvent, ReviewConfigFormComponent } from '../features/reviews/review-config-form.component';
+import { ReviewGridComponent } from '../features/reviews/review-grid.component';
+import { ReviewScreeningComponent } from '../features/reviews/review-screening.component';
+import { ReviewSynthesizeComponent } from '../features/reviews/review-synthesize.component';
 import { SourceCardComponent, extractSourceCardView } from '../shared/source-card.component';
 import { Location } from '@angular/common';
 import { SynthComponent } from '../features/synth/synth.component';
@@ -574,6 +579,9 @@ describe('Coding helpers', () => {
 describe('Literature Reviews UI improvements', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const reviewsSrc = readFileSync(resolve(here, '../features/reviews/reviews.component.ts'), 'utf-8');
+  const reviewScreeningSrc = readFileSync(resolve(here, '../features/reviews/review-screening.component.ts'), 'utf-8');
+  const reviewInspectorSrc = readFileSync(resolve(here, '../features/reviews/review-cell-inspector.component.ts'), 'utf-8');
+  const batchConfirmSrc = readFileSync(resolve(here, '../features/reviews/batch-confirm-modal.component.ts'), 'utf-8');
   const sourceCardSrc = readFileSync(resolve(here, '../shared/source-card.component.ts'), 'utf-8');
 
   function makeReviewsComponent(
@@ -677,24 +685,37 @@ describe('Literature Reviews UI improvements', () => {
   });
 
   it('renders Step 1 columns in Source | Reason | Status | Decision order with multi-line textarea, accessible controls, and honest Delete copy', () => {
-    const theadMatch = reviewsSrc.match(
+    // Parent wires all 6 extracted child components
+    expect(reviewsSrc).toContain('<lk-review-config-form');
+    expect(reviewsSrc).toContain('<lk-review-screening');
+    expect(reviewsSrc).toContain('<lk-review-grid');
+    expect(reviewsSrc).toContain('<lk-review-cell-inspector');
+    expect(reviewsSrc).toContain('<lk-review-synthesize');
+    expect(reviewsSrc).toContain('<lk-batch-confirm-modal');
+    expect(reviewsSrc).toContain('textarea[data-reason-src=');
+
+    // Step 1 Screening table & source card drawer live in ReviewScreeningComponent
+    const theadMatch = reviewScreeningSrc.match(
       /<th>Source<\/th>\s*<th class="reason-col">Reason<\/th>\s*<th class="status-col">Status<\/th>\s*<th class="col-screen">Decision<\/th>/,
     );
     expect(theadMatch).not.toBeNull();
-    expect(reviewsSrc).toMatch(/<textarea\b[^>]*\brows="3"[^>]*\bclass="inline-reason"/s);
-    expect(reviewsSrc).toContain('textarea[data-reason-src=');
-    expect(reviewsSrc).toContain('aria-label="Close cell inspector"');
-    expect(reviewsSrc).toContain('class="ghost sm icon-close-btn"');
-    expect(reviewsSrc).not.toContain('Delete entry from grid');
-    expect(reviewsSrc).not.toContain('Reject & Delete');
-    expect(reviewsSrc).toContain('Delete profile field from this paper (affects all reviews)?');
-    expect(reviewsSrc).toContain('Delete finding everywhere?');
-    expect(reviewsSrc).toContain("pcell['check_note']");
-    expect(reviewsSrc).toContain("pcell['check_state'] === 'rejected' ? 'Rejection note:' : 'Note:'");
-    expect(reviewsSrc).toContain('<lk-source-card');
-    expect(reviewsSrc).toContain('background: var(--backdrop)');
-    expect(reviewsSrc).toMatch(/<button\b[^>]*\bdata-autofocus\b[^>]*\(click\)="cancelBatchConfirm\(\)"/);
-    expect(reviewsSrc).toContain('aria-live="polite"');
+    expect(reviewScreeningSrc).toMatch(/<textarea\b[^>]*\brows="3"[^>]*\bclass="inline-reason"/s);
+    expect(reviewScreeningSrc).toContain('<lk-source-card');
+    expect(reviewScreeningSrc).toContain('aria-live="polite"');
+
+    // Cell Inspector close button, rejection note, and honest Delete copy live in ReviewCellInspectorComponent
+    expect(reviewInspectorSrc).toContain('aria-label="Close cell inspector"');
+    expect(reviewInspectorSrc).toContain('class="ghost sm icon-close-btn"');
+    expect(reviewInspectorSrc).not.toContain('Delete entry from grid');
+    expect(reviewInspectorSrc).not.toContain('Reject & Delete');
+    expect(reviewInspectorSrc).toContain('Delete profile field from this paper (affects all reviews)?');
+    expect(reviewInspectorSrc).toContain('Delete finding everywhere?');
+    expect(reviewInspectorSrc).toContain("pcell['check_note']");
+    expect(reviewInspectorSrc).toContain("pcell['check_state'] === 'rejected' ? 'Rejection note:' : 'Note:'");
+
+    // Batch confirmation modal backdrop and autofocus cancel button live in BatchConfirmModalComponent
+    expect(batchConfirmSrc).toContain('background: var(--backdrop)');
+    expect(batchConfirmSrc).toMatch(/<button\b[^>]*\bdata-autofocus\b[^>]*\(click\)="cancel\.emit\(\)"/);
   });
 
   it('filters candidate papers by collection scope including nested sub-collections and preserves out-of-scope decisions', async () => {
@@ -1597,5 +1618,185 @@ describe('Literature Reviews UI improvements', () => {
       (globalThis as Record<string, unknown>)['document'] = origDoc;
       cleanup();
     }
+  });
+});
+
+describe('Review child components', () => {
+  function makeBaseInjector(): Injector {
+    return Injector.create({
+      providers: [
+        { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+        { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+        { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+        { provide: ɵAfterRenderManager, useValue: { execute: () => {}, impl: null } },
+        { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
+      ],
+    });
+  }
+
+  function setInputSignal<T>(comp: object, prop: string, val: T): ReturnType<typeof signal<T>> {
+    const sig = signal<T>(val);
+    Object.defineProperty(comp, prop, { value: sig, configurable: true, writable: true });
+    return sig;
+  }
+
+  it('ReviewConfigFormComponent filters profile fields and handles add/remove column flows', () => {
+    const comp = runInInjectionContext(makeBaseInjector(), () => new ReviewConfigFormComponent());
+    setInputSignal(comp, 'columns', [
+      { key: 'population', label: 'Population', kind: 'profile' },
+      { key: 'rq_1', label: 'RQ1', kind: 'finding' },
+    ]);
+    setInputSignal(comp, 'columnFindingCounts', { population: 2, rq_1: 0 });
+
+    // Filters already-used profile fields out of resolvedProfileFields
+    expect(comp.resolvedProfileFields().some((f) => f.key === 'population')).toBe(false);
+    expect(comp.resolvedProfileFields().some((f) => f.key === 'outcome')).toBe(true);
+    expect(comp.columnFindingCount('population')).toBe(2);
+    expect(comp.columnFindingCount('missing')).toBe(0);
+
+    // Removing a populated column asks for confirmation first; removing an empty one emits immediately
+    const removed: string[] = [];
+    comp.removeColumn.subscribe((k) => removed.push(k));
+    comp.requestRemoveCol('population', 2);
+    expect(comp.pendingRemoveColKey()).toBe('population');
+    expect(removed).toEqual([]);
+    comp.confirmRemoveCol('population');
+    expect(comp.pendingRemoveColKey()).toBe('');
+    expect(removed).toEqual(['population']);
+
+    comp.requestRemoveCol('rq_1', 0);
+    expect(removed).toEqual(['population', 'rq_1']);
+
+    // Adding finding & profile columns emits typed AddReviewColumnEvent and resets finding label
+    const added: AddReviewColumnEvent[] = [];
+    comp.addColumn.subscribe((e) => added.push(e));
+    comp.newColLabel.set('  Effect size  ');
+    comp.submitAddCol();
+    expect(added).toEqual([{ kind: 'finding', label: 'Effect size' }]);
+    expect(comp.newColLabel()).toBe('');
+
+    comp.onNewColKindChange('profile');
+    expect(comp.newColProfileKey()).toBe(comp.resolvedProfileFields()[0].key);
+    comp.submitAddCol();
+    expect(added[1]).toEqual({ kind: 'profile', profileKey: comp.resolvedProfileFields()[0].key });
+  });
+
+  it('ReviewGridComponent builds cell aria-labels, badge summaries, and blind diff lookups', () => {
+    const comp = runInInjectionContext(makeBaseInjector(), () => new ReviewGridComponent());
+    const longStatement = 'A'.repeat(95);
+    const row: Record<string, unknown> = {
+      source_id: 's1',
+      slug: 'smith-2025',
+      title: 'Sleep Study',
+      cells: {
+        population: { value: 'Adults (N=80)', owner: 'human', check_state: 'checked' },
+        rq_1: [
+          { id: 'fn-1', statement: longStatement, owner: 'agent', effective_check_state: 'objection' },
+          { id: 'fn-2', statement: 'Secondary finding', owner: 'human', effective_check_state: 'checked' },
+        ],
+      },
+    };
+    const colPop = { key: 'population', label: 'Population', kind: 'profile' };
+    const colRq1 = { key: 'rq_1', label: 'RQ1', kind: 'finding' };
+    const colEmpty = { key: 'outcome', label: 'Outcome', kind: 'profile' };
+    setInputSignal(comp, 'rows', [row]);
+    setInputSignal(comp, 'columns', [colPop, colRq1, colEmpty]);
+    setInputSignal(
+      comp,
+      'blindBySource',
+      new Map([['s1', { stance: 'contests', cells: { rq_1: { value: 'Blind says no effect', stance: 'contests', quote: '' } } }]]),
+    );
+
+    expect(comp.cellAriaLabel(row, colEmpty)).toBe('Sleep Study, Outcome: empty');
+    expect(comp.cellAriaLabel(row, colPop)).toBe('Sleep Study, Population: Adults (N=80) (yours, checked)');
+    expect(comp.cellAriaLabel(row, colRq1)).toContain('… (AI, objection)');
+    expect(comp.cellBadgeSummary(row, 'rq_1')).toEqual({
+      state: 'objection',
+      glyph: '⚠',
+      owner: 'agent',
+      count: 2,
+    });
+    expect(comp.sourceTitleById('s1')).toBe('Sleep Study');
+    expect(comp.colLabelByKey('rq_1')).toBe('RQ1');
+    expect(
+      comp.blindDiffSummaryText({ item_id: 'fn-1', source_id: 's1', column: 'rq_1', first: 'supports', blind: 'contests' }),
+    ).toBe('Blind says no effect');
+  });
+
+  it('ReviewScreeningComponent toggles per-source abstract previews and resolves selected source cards', () => {
+    const comp = runInInjectionContext(makeBaseInjector(), () => new ReviewScreeningComponent());
+    const filtersSig = setInputSignal(comp, 'filters', {
+      query: '',
+      undecidedOnly: false,
+      showAbstracts: true,
+      statusFilter: 'all' as const,
+      stats: { included: 0, excluded: 0, proposed: 0, undecided: 1 },
+    });
+    setInputSignal(comp, 'scope', {
+      reviewId: 'rev-1',
+      questionLabels: [],
+      includeCriteria: [],
+      excludeCriteria: [],
+      activeCollections: ['Sleep'],
+      outOfScopeDecidedCount: 0,
+      totalPapersCount: 1,
+      scopedPapersCount: 1,
+      screenableCount: 1,
+    });
+    setInputSignal(comp, 'candidates', [{ id: 's1', slug: 'p1', title: 'Sleep Trial' }]);
+    setInputSignal(comp, 'collections', [{ name: 'Sleep', path: 'Medicine › Sleep' }]);
+    setInputSignal(comp, 'abstracts', {
+      s1: { text: 'Intro sentence. Sleep restriction reduced working memory accuracy by 14 percent. End sentence.', is_abstract: true },
+    });
+    setInputSignal(comp, 'rowState', {
+      focusedSourceId: 's1',
+      focusedRowAnnouncement: '',
+      selectedSourceCardId: 's1',
+      reasonDrafts: {},
+      reasonStatuses: {},
+      busySources: {},
+      rowErrors: {},
+    });
+
+    const prev = comp.candidateAbstractPreview('s1', 'Sleep restriction reduced working memory accuracy by 14 percent.');
+    expect(prev.hasAbstract).toBe(true);
+    expect(prev.hasMatch).toBe(true);
+    expect(comp.selectedSourceCard()?.['slug']).toBe('p1');
+    expect(comp.scopeCollectionOptions()).toEqual([{ name: 'Sleep', path: 'Medicine › Sleep' }]);
+
+    expect(comp.isAbstractVisible('s1')).toBe(true);
+    comp.toggleAbstractVisible('s1');
+    expect(comp.isAbstractVisible('s1')).toBe(false);
+    comp.toggleAbstractVisible('s1');
+    expect(comp.isAbstractVisible('s1')).toBe(true);
+
+    // When global showAbstracts is false, per-row toggle expands individual abstracts
+    filtersSig.set({ ...filtersSig(), showAbstracts: false });
+    expect(comp.isAbstractVisible('s1')).toBe(false);
+    comp.toggleAbstractVisible('s1');
+    expect(comp.isAbstractVisible('s1')).toBe(true);
+
+    expect(comp.isAbstractFullExpanded('s1')).toBe(false);
+    comp.toggleAbstractFullExpanded('s1');
+    expect(comp.isAbstractFullExpanded('s1')).toBe(true);
+  });
+
+  it('ReviewSynthesizeComponent extracts GRADE levels and resolves answered research questions', () => {
+    const comp = runInInjectionContext(makeBaseInjector(), () => new ReviewSynthesizeComponent());
+    setInputSignal(comp, 'rqLabelById', new Map([['rq-1', 'Does sleep restriction impair memory?']]));
+
+    expect(comp.gradeLevel({ grade: { overall: 'moderate' } })).toBe('moderate');
+    expect(comp.gradeLevel({ grade: { level: 'high' } })).toBe('high');
+    expect(comp.gradeLevel({ grade: null })).toBe('');
+
+    expect(
+      comp.answeredQuestions({
+        relations: [
+          { rel: 'answers', dst_item_id: 'rq-1' },
+          { rel: 'supports', dst_item_id: 'fn-9' },
+          { rel: 'answers', dst_item_id: 'rq-unknown' },
+        ],
+      }),
+    ).toEqual(['Does sleep restriction impair memory?', 'rq-unknown']);
   });
 });
