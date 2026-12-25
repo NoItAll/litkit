@@ -931,25 +931,25 @@ describe('PapersComponent — extractModelPlaceholder & Reader chat Secondary LL
       scope: { search_library: true },
       messages: [{ role: 'user', content: 'Initial question' }],
     };
-    comp.readerChats.set([chat]);
-    comp.readerChat.set(chat);
+    comp.docChat.chats.set([chat]);
+    comp.docChat.chat.set(chat);
 
-    await comp.onChatSmallModelChange('litellm/mock-fast');
-    expect(comp.chatSmallModel()).toBe('litellm/mock-fast');
-    expect((comp.readerChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    await comp.docChat.onSmallModelChange('litellm/mock-fast');
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
 
     failPatch = true;
-    const pErr = comp.onChatSmallModelChange('ollama/llama3:cloud');
-    comp.readerChat.update((c) => ({
+    const pErr = comp.docChat.onSmallModelChange('ollama/llama3:cloud');
+    comp.docChat.chat.update((c) => ({
       ...c!,
       messages: [...(c!['messages'] as unknown[]), { role: 'assistant', content: 'Concurrent answer' }],
     }));
     await pErr;
 
-    expect(comp.chatSmallModel()).toBe('litellm/mock-fast');
-    expect((comp.readerChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
-    expect((comp.readerChat()?.['scope'] as Record<string, unknown>)['search_library']).toBe(true);
-    expect((comp.readerChat()?.['messages'] as unknown[]).length).toBe(2);
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['search_library']).toBe(true);
+    expect((comp.docChat.chat()?.['messages'] as unknown[]).length).toBe(2);
     expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('Blocked remote ollama model'))).toBe(true);
   });
 
@@ -982,12 +982,12 @@ describe('PapersComponent — extractModelPlaceholder & Reader chat Secondary LL
       scope: { small_model: 'litellm/initial' },
       messages: [],
     };
-    comp.readerChats.set([chat]);
-    comp.readerChat.set(chat);
+    comp.docChat.chats.set([chat]);
+    comp.docChat.chat.set(chat);
 
     // Rapid pick -> reset while both PATCHes are in flight
-    const pPick = comp.onChatSmallModelChange('litellm/mock-fast');
-    const pReset = comp.onChatSmallModelChange('');
+    const pPick = comp.docChat.onSmallModelChange('litellm/mock-fast');
+    const pReset = comp.docChat.onSmallModelChange('');
     await new Promise((r) => setTimeout(r, 0));
     expect(patchResolvers).toHaveLength(2);
 
@@ -1012,13 +1012,13 @@ describe('PapersComponent — extractModelPlaceholder & Reader chat Secondary LL
       includeAnnotations: true,
       selectedAnnotationIds: null,
     };
-    await comp.sendReaderTurn(turnEv, { id: 's1', pages: 5 });
+    await comp.docChat.sendTurn(turnEv, { id: 's1', pages: 5 });
     expect(turnBodies[0]?.['small_model']).toBe('');
 
     // Once the reset PATCH commits as latest, smallModelTouchedChatId clears and subsequent turns send null
     patchResolvers[1](jsonResponse({ id: 'rchat-race', source_id: 's1', scope: {}, messages: [] }));
     await pReset;
-    await comp.sendReaderTurn(turnEv, { id: 's1', pages: 5 });
+    await comp.docChat.sendTurn(turnEv, { id: 's1', pages: 5 });
     expect(turnBodies[1]?.['small_model']).toBeNull();
   });
 });

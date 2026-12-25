@@ -455,31 +455,31 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
         { role: 'assistant', content: 'fresh live reply' },
       ],
     };
-    comp.gradingChats.set([initialChat]);
-    comp.gradingChat.set(initialChat);
+    comp.docChat.chats.set([initialChat]);
+    comp.docChat.chat.set(initialChat);
 
     // 1. Successful update persists scope.small_model to active chat & list without wiping newer messages
-    await comp.onChatSmallModelChange('litellm/mock-fast');
-    expect(comp.chatSmallModel()).toBe('litellm/mock-fast');
+    await comp.docChat.onSmallModelChange('litellm/mock-fast');
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
     expect(patchCalls).toHaveLength(1);
     expect(patchCalls[0].body?.['scope']).toEqual({ search_library: true, small_model: 'litellm/mock-fast' });
-    expect((comp.gradingChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
-    expect((comp.gradingChats()[0]['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
-    expect((comp.gradingChat()?.['messages'] as unknown[]).length).toBe(2);
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    expect((comp.docChat.chats()[0]['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['messages'] as unknown[]).length).toBe(2);
 
-    // 2. Failed update rolls back chatSmallModel & scope.small_model WITHOUT clobbering concurrent messages
+    // 2. Failed update rolls back smallModel & scope.small_model WITHOUT clobbering concurrent messages
     failNext = true;
-    const errPromise = comp.onChatSmallModelChange('ollama/bad:cloud');
-    comp.gradingChat.update((c) => ({
+    const errPromise = comp.docChat.onSmallModelChange('ollama/bad:cloud');
+    comp.docChat.chat.update((c) => ({
       ...c!,
       messages: [...(c!['messages'] as unknown[]), { role: 'user', content: 'concurrent message' }],
     }));
     await errPromise;
 
-    expect(comp.chatSmallModel()).toBe('litellm/mock-fast');
-    expect((comp.gradingChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
-    expect((comp.gradingChat()?.['scope'] as Record<string, unknown>)['search_library']).toBe(true);
-    expect((comp.gradingChat()?.['messages'] as unknown[]).length).toBe(3);
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['search_library']).toBe(true);
+    expect((comp.docChat.chat()?.['messages'] as unknown[]).length).toBe(3);
     expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('Invalid secondary model'))).toBe(true);
   });
 
@@ -504,11 +504,11 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     });
 
     comp.dossierData.set({ manuscript: { id: 'ms-1', slug: 'thesis-1', title: 'Thesis 1', has_body: true } });
-    comp.chatModel.set('anthropic/claude-sonnet');
-    comp.chatSmallModel.set('litellm/mock-fast');
+    comp.docChat.model.set('anthropic/claude-sonnet');
+    comp.docChat.smallModel.set('litellm/mock-fast');
 
     // Creating a new chat carries chatSmallModel in scope
-    await comp.startNewGradingChat(true);
+    await comp.docChat.startNewChat(true);
     expect(postBodies).toHaveLength(1);
     expect(postBodies[0]).toMatchObject({
       kind: 'manuscript',
@@ -516,7 +516,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       model: 'anthropic/claude-sonnet',
       scope: { small_model: 'litellm/mock-fast' },
     });
-    expect(comp.chatSmallModel()).toBe('litellm/mock-fast');
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
 
     // Switching chats restores each chat's persisted scope.small_model
     const chatA: Record<string, unknown> = {
@@ -531,17 +531,17 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       scope: { small_model: '' },
       messages: [],
     };
-    comp.gradingChats.set([chatA, chatB]);
-    comp.selectGradingChat(chatA);
-    expect(comp.chatSmallModel()).toBe('litellm/fast-a');
-    comp.selectGradingChat(chatB);
-    expect(comp.chatSmallModel()).toBe('');
-    comp.selectGradingChat(chatA);
-    expect(comp.chatSmallModel()).toBe('litellm/fast-a');
+    comp.docChat.chats.set([chatA, chatB]);
+    comp.docChat.selectChat(chatA);
+    expect(comp.docChat.smallModel()).toBe('litellm/fast-a');
+    comp.docChat.selectChat(chatB);
+    expect(comp.docChat.smallModel()).toBe('');
+    comp.docChat.selectChat(chatA);
+    expect(comp.docChat.smallModel()).toBe('litellm/fast-a');
 
-    // New chat with empty chatSmallModel omits scope rather than sending empty small_model
-    comp.selectGradingChat(chatB);
-    await comp.startNewGradingChat(true);
+    // New chat with empty smallModel omits scope rather than sending empty small_model
+    comp.docChat.selectChat(chatB);
+    await comp.docChat.startNewChat(true);
     expect(postBodies).toHaveLength(2);
     expect(postBodies[1]?.['scope']).toBeUndefined();
   });
@@ -577,8 +577,8 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       scope: { small_model: 'litellm/persisted' },
       messages: [],
     };
-    comp.gradingChats.set([baseChat]);
-    comp.gradingChat.set(baseChat);
+    comp.docChat.chats.set([baseChat]);
+    comp.docChat.chat.set(baseChat);
 
     const baseEv = {
       content: 'Check methodology',
@@ -599,17 +599,17 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     };
 
     // 1. Untouched empty smallModel sends null (preserves server-side scope.small_model)
-    await comp.sendGradingChatTurn(baseEv);
+    await comp.docChat.sendTurn(baseEv);
     expect(turnBodies[0]?.['small_model']).toBeNull();
 
     // 2. Explicit smallModel override forwards that model string
-    await comp.sendGradingChatTurn({ ...baseEv, smallModel: 'openai/gpt-4o-mini' });
+    await comp.docChat.sendTurn({ ...baseEv, smallModel: 'openai/gpt-4o-mini' });
     expect(turnBodies[1]?.['small_model']).toBe('openai/gpt-4o-mini');
 
-    // 3. Explicitly clearing chatSmallModel while PATCH is still in flight sends '' to clear server-side value
-    comp.chatSmallModel.set('litellm/persisted');
-    const clearPatch = comp.onChatSmallModelChange('');
-    await comp.sendGradingChatTurn({ ...baseEv, smallModel: '' });
+    // 3. Explicitly clearing smallModel while PATCH is still in flight sends '' to clear server-side value
+    comp.docChat.smallModel.set('litellm/persisted');
+    const clearPatch = comp.docChat.onSmallModelChange('');
+    await comp.docChat.sendTurn({ ...baseEv, smallModel: '' });
     expect(turnBodies[2]?.['small_model']).toBe('');
 
     releasePendingClearPatch?.(
@@ -647,11 +647,11 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       scope: { small_model: 'litellm/persisted' },
       messages: [],
     };
-    comp.gradingChats.set([baseChat]);
-    comp.gradingChat.set(baseChat);
+    comp.docChat.chats.set([baseChat]);
+    comp.docChat.chat.set(baseChat);
 
-    const pPick = comp.onChatSmallModelChange('litellm/mock-fast');
-    const pReset = comp.onChatSmallModelChange('');
+    const pPick = comp.docChat.onSmallModelChange('litellm/mock-fast');
+    const pReset = comp.docChat.onSmallModelChange('');
     await new Promise((r) => setTimeout(r, 0));
     expect(patchResolvers).toHaveLength(2);
 
@@ -682,7 +682,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       selectedAnnotationIds: null,
     };
 
-    await comp.sendGradingChatTurn(baseEv);
+    await comp.docChat.sendTurn(baseEv);
     expect(turnBodies[0]?.['small_model']).toBe('');
 
     // Once the reset PATCH commits as latest, smallModelTouchedChatId clears
@@ -694,7 +694,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     );
     await pReset;
 
-    await comp.sendGradingChatTurn(baseEv);
+    await comp.docChat.sendTurn(baseEv);
     expect(turnBodies[1]?.['small_model']).toBeNull();
   });
 });
