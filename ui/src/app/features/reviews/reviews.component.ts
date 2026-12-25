@@ -9,11 +9,12 @@ import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { ToastService } from '../../core/toast.service';
-import { extractError, slugify } from '../../core/ui-utils';
+import { expandCollectionDescendants, extractError, slugify } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
+import { SourceCardComponent } from '../../shared/source-card.component';
 
 export type ReviewStep = 'scope' | 'grid' | 'synthesize';
 type PicotsPreset = 'picots' | 'picot' | 'design' | 'none';
@@ -33,6 +34,92 @@ export interface ScreeningStatus {
   label: string;
   cssClass: string;
   proposalId: string;
+}
+
+export type StatusIconKind =
+  | 'undecided'
+  | 'included'
+  | 'excluded'
+  | 'proposed-include'
+  | 'proposed-exclude'
+  | 'proposed-maybe';
+
+export interface StatusIconMeta {
+  glyph: string;
+  label: string;
+  kind: StatusIconKind;
+}
+
+/** Map a candidate screening status to a compact icon glyph, tooltip/aria label, and visual kind. */
+export function statusIconMeta(
+  st: Pick<ScreeningStatus, 'decision' | 'owner' | 'cssClass' | 'label'>,
+): StatusIconMeta {
+  if (st.cssClass === 'included') {
+    return { glyph: '✓', label: 'Included', kind: 'included' };
+  }
+  if (st.cssClass === 'excluded') {
+    return { glyph: '✗', label: 'Excluded', kind: 'excluded' };
+  }
+  if (st.cssClass === 'proposed') {
+    if (st.decision === 'include') {
+      return { glyph: '✓', label: 'Proposed: include (AI)', kind: 'proposed-include' };
+    }
+    if (st.decision === 'exclude') {
+      return { glyph: '✗', label: 'Proposed: exclude (AI)', kind: 'proposed-exclude' };
+    }
+    return { glyph: '?', label: 'Proposed: maybe (AI)', kind: 'proposed-maybe' };
+  }
+  return { glyph: '○', label: 'Undecided', kind: 'undecided' };
+}
+
+/** Filter candidate sources to those belonging to any selected collection (or its sub-collections). */
+export function filterCandidatesByCollections(
+  papers: Record<string, unknown>[],
+  selectedCollections: readonly string[],
+  allCollections: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  const wanted = selectedCollections.map((s) => s.trim()).filter(Boolean);
+  if (wanted.length === 0) return papers;
+  const descendantsMap = expandCollectionDescendants(allCollections);
+  const allowed = new Set<string>();
+  for (const name of wanted) {
+    allowed.add(name);
+    const desc = descendantsMap.get(name);
+    if (desc) {
+      for (const d of desc) allowed.add(d);
+    }
+  }
+  return papers.filter((p) => {
+    const pCols = Array.isArray(p['collections']) ? (p['collections'] as unknown[]).map(String) : [];
+    return pCols.some((c) => allowed.has(c));
+  });
+}
+
+/** Extract collection names from a review or review-grid object's `scope.collections`. */
+export function extractReviewScopeCollections(reviewOrGrid: Record<string, unknown> | null | undefined): string[] {
+  if (!reviewOrGrid) return [];
+  const rev =
+    reviewOrGrid['review'] && typeof reviewOrGrid['review'] === 'object'
+      ? (reviewOrGrid['review'] as Record<string, unknown>)
+      : reviewOrGrid;
+  const scope = (rev['scope'] as Record<string, unknown> | undefined) ?? {};
+  const cols = scope['collections'];
+  return Array.isArray(cols) ? cols.map((c) => String(c ?? '').trim()).filter(Boolean) : [];
+}
+
+/** Return a new scope object with updated `collections` while preserving all other scope keys. */
+export function mergeScopeCollections(
+  existingScope: Record<string, unknown> | null | undefined,
+  collections: readonly string[],
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...(existingScope ?? {}) };
+  const cleaned = Array.from(new Set(collections.map((c) => c.trim()).filter(Boolean)));
+  if (cleaned.length > 0) {
+    next['collections'] = cleaned;
+  } else {
+    delete next['collections'];
+  }
+  return next;
 }
 
 interface SelectedCell {
@@ -84,6 +171,8 @@ const REVIEWS_SSE_TABLES = new Set([
   'reviews',
   'review_inclusions',
   'sources',
+  'collections',
+  'source_collections',
   'source_profile_fields',
   'items',
   'item_quotes',
@@ -483,9 +572,9 @@ export function parseCompareBlindResponse(
 @Component({
   selector: 'lk-reviews',
   standalone: true,
-  imports: [FormsModule, ExportMenuComponent, OwnerBadgeComponent, CheckBadgeComponent],
+  imports: [FormsModule, ExportMenuComponent, OwnerBadgeComponent, CheckBadgeComponent, SourceCardComponent],
   template: `
-    <div class="page-wrap" [class.wide-wrap]="Boolean(activeSlug()) && step() === 'grid'">
+    <div class="page-wrap" [class.wide-wrap]="Boolean(activeSlug()) && (step() === 'grid' || (step() === 'scope' && Boolean(selectedSourceCard())))">
       @if (error()) {
         <div class="alert row between">
           <span>{{ error() }}</span>
@@ -583,6 +672,36 @@ export function parseCompareBlindResponse(
                 </div>
               </div>
 
+              @if (collections().length > 0) {
+                <div class="field">
+                  <span class="label">Collection scope (optional — leave unselected for all sources)</span>
+                  <div class="row scope-pills" role="group" aria-label="Restrict new review to collections">
+                    <button
+                      type="button"
+                      class="pill"
+                      [class.active]="newScopeCollections().length === 0"
+                      [attr.aria-pressed]="newScopeCollections().length === 0"
+                      (click)="newScopeCollections.set([])"
+                    >
+                      All sources
+                    </button>
+                    @for (col of collections(); track col['id'] || col['name']) {
+                      @let cname = String(col['name'] ?? '');
+                      <button
+                        type="button"
+                        class="pill"
+                        [class.active]="newScopeCollections().includes(cname)"
+                        [attr.aria-pressed]="newScopeCollections().includes(cname)"
+                        [title]="String(col['path'] || cname)"
+                        (click)="toggleNewScopeCollection(cname)"
+                      >
+                        {{ col['path'] || cname }}
+                      </button>
+                    }
+                  </div>
+                </div>
+              }
+
               <div class="row between">
                 <label class="row check-opt">
                   <input type="checkbox" [(ngModel)]="newAppraisal" name="napp" />
@@ -629,6 +748,10 @@ export function parseCompareBlindResponse(
                     </td>
                     <td class="muted">
                       {{ reviewQuestionsCount(r) }} RQs · {{ reviewColumnsCount(r) }} columns
+                      @let rScopeCols = reviewScopeCollections(r);
+                      @if (rScopeCols.length > 0) {
+                        · {{ rScopeCols.join(', ') }}
+                      }
                     </td>
                     <td class="col-actions">
                       <lk-export-menu kind="review" [entityId]="String(r['id'])" [includeCsv]="true" [compact]="true" />
@@ -715,6 +838,35 @@ export function parseCompareBlindResponse(
                   <textarea [(ngModel)]="cfgExcludeText" name="cexc" rows="3" placeholder="Case reports, non-English…"></textarea>
                 </label>
               </div>
+
+              @if (collections().length > 0 || cfgScopeCollections().length > 0) {
+                <div class="field">
+                  <span class="label">Collection scope (leave unselected for all sources)</span>
+                  <div class="row scope-pills" role="group" aria-label="Restrict review to collections">
+                    <button
+                      type="button"
+                      class="pill"
+                      [class.active]="cfgScopeCollections().length === 0"
+                      [attr.aria-pressed]="cfgScopeCollections().length === 0"
+                      (click)="cfgScopeCollections.set([])"
+                    >
+                      All sources
+                    </button>
+                    @for (col of cfgScopeCollectionOptions(); track col.name) {
+                      <button
+                        type="button"
+                        class="pill"
+                        [class.active]="cfgScopeCollections().includes(col.name)"
+                        [attr.aria-pressed]="cfgScopeCollections().includes(col.name)"
+                        [title]="col.path"
+                        (click)="toggleCfgScopeCollection(col.name)"
+                      >
+                        {{ col.path }}
+                      </button>
+                    }
+                  </div>
+                </div>
+              }
 
               <!-- Configurable Extraction Grid Columns (U6-11) -->
               <div class="cfg-cols-box">
@@ -901,6 +1053,43 @@ export function parseCompareBlindResponse(
                 </div>
               </div>
             }
+
+            @if (collections().length > 0 || activeScopeCollections().length > 0) {
+              <div class="scope-bar row" role="group" aria-label="Restrict screening to collections">
+                <span class="label">Collection scope:</span>
+                <button
+                  type="button"
+                  class="pill"
+                  [class.active]="activeScopeCollections().length === 0"
+                  [attr.aria-pressed]="activeScopeCollections().length === 0"
+                  [disabled]="mutating()"
+                  (click)="setReviewScopeCollections(g, [])"
+                >
+                  All sources
+                </button>
+                @for (col of scopeCollectionOptions(); track col.name) {
+                  <button
+                    type="button"
+                    class="pill"
+                    [class.active]="activeScopeCollections().includes(col.name)"
+                    [attr.aria-pressed]="activeScopeCollections().includes(col.name)"
+                    [disabled]="mutating()"
+                    [title]="col.path"
+                    (click)="toggleReviewScopeCollection(g, col.name)"
+                  >
+                    {{ col.path }}
+                  </button>
+                }
+                @if (outOfScopeDecidedCount() > 0) {
+                  <span
+                    class="muted sub-meta out-of-scope-note"
+                    title="Human include/exclude decisions outside the selected collection(s) are preserved."
+                  >
+                    +{{ outOfScopeDecidedCount() }} decided outside scope
+                  </span>
+                }
+              </div>
+            }
           </section>
 
           <div class="row between mb-sm screen-toolbar">
@@ -921,6 +1110,15 @@ export function parseCompareBlindResponse(
                 (click)="toggleUndecidedOnly()"
               >
                 Undecided only
+              </button>
+              <button
+                type="button"
+                class="pill"
+                [class.active]="showAbstracts()"
+                [attr.aria-pressed]="showAbstracts()"
+                (click)="toggleShowAbstracts()"
+              >
+                {{ showAbstracts() ? 'Abstracts: On' : 'Abstracts: Off' }}
               </button>
               <div class="row stat-pills" role="group" aria-label="Filter by screening status">
                 <button
@@ -965,6 +1163,11 @@ export function parseCompareBlindResponse(
           @if (filteredCandidates().length === 0) {
             @if (papers().length === 0) {
               <div class="empty">No candidate sources in the workspace yet.</div>
+            } @else if (scopedPapers().length === 0 && activeScopeCollections().length > 0) {
+              <div class="empty">
+                No sources in the selected collection scope.
+                <button type="button" class="sm ml-xs" (click)="setReviewScopeCollections(g, [])">Show all sources</button>
+              </div>
             } @else {
               <div class="empty">
                 No matching sources.
@@ -972,134 +1175,196 @@ export function parseCompareBlindResponse(
               </div>
             }
           } @else {
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Source</th>
-                    <th>Status</th>
-                    <th>Reason</th>
-                    <th class="col-screen">Decision</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  @for (src of filteredCandidates(); track src['id']) {
-                    @let sid = String(src['id']);
-                    @let sslug = String(src['slug']);
-                    @let st = candidateStatus(sid, sslug);
-                    @let rowBusy = isSourceBusy(sid);
-                    @let rowErr = rowErrors()[sid];
-                    <tr
-                      [class.focused-row]="focusedSourceId() === sid"
-                      [attr.data-screen-row]="sid"
-                      (click)="focusedSourceId.set(sid)"
-                    >
-                      <td>
-                        <button type="button" class="link-btn" (click)="cite.openSource(sslug)">
-                          {{ src['title'] }}
-                        </button>
-                        <div class="muted sub-meta">
-                          <span class="mono">{{ sslug }}</span>
-                          @if (src['year']) { · {{ src['year'] }} }
-                        </div>
-                        @let absPrev = candidateAbstractPreview(sid, reasonDraft(sid, st.reason));
-                        @if (absPrev.hasAbstract) {
-                          @let absExp = isAbstractExpanded(sid);
-                          @if (absPrev.hasMatch || absExp) {
-                            <div class="abs-preview" (click)="$event.stopPropagation()">
-                              <p class="abs-preview-text">
-                                @for (seg of (absExp ? absPrev.fullSegments : absPrev.snippetSegments); track $index) {
-                                  @if (seg.highlight) {
-                                    <mark class="abs-hl">{{ seg.text }}</mark>
-                                  } @else {
-                                    <span>{{ seg.text }}</span>
-                                  }
-                                }
-                              </p>
-                              @if (absPrev.truncated || !absPrev.hasMatch) {
-                                <button
-                                  type="button"
-                                  class="link-btn abs-toggle"
-                                  (click)="toggleAbstractExpanded(sid)"
-                                >
-                                  {{ absExp ? 'Show less' : 'Full abstract' }}
-                                </button>
-                              }
-                            </div>
-                          } @else {
+            <div class="screen-workspace" [class.with-card]="Boolean(selectedSourceCard())">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Source</th>
+                      <th class="reason-col">Reason</th>
+                      <th class="status-col">Status</th>
+                      <th class="col-screen">Decision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (src of filteredCandidates(); track src['id']) {
+                      @let sid = String(src['id']);
+                      @let sslug = String(src['slug']);
+                      @let st = candidateStatus(sid, sslug);
+                      @let rowBusy = isSourceBusy(sid);
+                      @let rowErr = rowErrors()[sid];
+                      <tr
+                        [class.focused-row]="focusedSourceId() === sid"
+                        [attr.data-screen-row]="sid"
+                        (click)="focusedSourceId.set(sid)"
+                      >
+                        <td>
+                          <div class="src-head-line">
+                            <button type="button" class="link-btn src-title-btn" (click)="cite.openSource(sslug)">
+                              {{ src['title'] }}
+                            </button>
                             <button
                               type="button"
-                              class="link-btn abs-toggle muted"
-                              (click)="toggleAbstractExpanded(sid); $event.stopPropagation()"
+                              class="ghost sm card-open-btn"
+                              [class.active-toggle]="selectedSourceCardId() === sid"
+                              [attr.aria-expanded]="selectedSourceCardId() === sid"
+                              [attr.aria-label]="'Source card for ' + String(src['title'] || sslug)"
+                              (click)="toggleSourceCard(sid); $event.stopPropagation()"
                             >
-                              Preview abstract ▸
+                              Card
                             </button>
-                          }
-                        }
-                        @if (rowErr) {
-                          <div class="row-error" role="alert">
-                            <span>{{ rowErr }}</span>
-                            <button type="button" class="ghost sm" (click)="clearRowError(sid); $event.stopPropagation()">×</button>
                           </div>
-                        }
-                      </td>
-                      <td>
-                        <span class="status-pill" [class]="st.cssClass">{{ st.label }}</span>
-                      </td>
-                      <td class="reason-col">
-                        <input
-                          type="text"
-                          class="inline-reason"
-                          [attr.data-reason-src]="sid"
-                          [ngModel]="reasonDraft(sid, st.reason)"
-                          (ngModelChange)="setReasonDraft(sid, $event)"
-                          (keydown.enter)="onReasonEnter($event, reviewId(g), sid, sslug, st)"
-                          (blur)="saveReasonIfChanged(reviewId(g), sid, sslug, st)"
-                          [name]="'r_' + sid"
-                          placeholder="Add reason…"
-                        />
-                        @if (reasonStatus(sid) === 'saved') {
-                          <div class="reason-hint ok-text">Saved</div>
-                        } @else if (reasonStatus(sid) === 'saving') {
-                          <div class="reason-hint muted">Saving…</div>
-                        } @else if (hasUndecidedDraft(sid, st)) {
-                          <div class="reason-hint muted">Saved with your decision</div>
-                        }
-                      </td>
-                      <td class="col-screen">
-                        <div class="row nowrap">
-                          <button
-                            type="button"
-                            class="sm"
-                            [class.primary]="st.decision === 'include' && st.owner === 'human'"
-                            [disabled]="rowBusy"
-                            (click)="decideSource(reviewId(g), sid, sslug, 'include', st.proposalId)"
+                          <div class="muted sub-meta src-bib-line">
+                            @let authLine = sourceAuthorsShort(src);
+                            @if (authLine) {
+                              <span>{{ authLine }}</span>
+                            }
+                            @if (src['venue']) {
+                              @if (authLine) { <span> · </span> }
+                              <span>{{ src['venue'] }}</span>
+                            }
+                            @if (src['year']) {
+                              @if (authLine || src['venue']) { <span> · </span> }
+                              <span>{{ src['year'] }}</span>
+                            }
+                            @if (authLine || src['venue'] || src['year']) { <span> · </span> }
+                            <span class="mono">{{ sslug }}</span>
+                          </div>
+                          @let srcCols = sourceCollections(src);
+                          @if (srcCols.length > 0) {
+                            <div class="src-col-chips">
+                              @for (cname of srcCols; track cname) {
+                                <span class="chip tiny-chip">{{ cname }}</span>
+                              }
+                            </div>
+                          }
+                          @let cardSnip = sourceCardSnippet(src);
+                          @if (cardSnip) {
+                            <div class="src-card-snippet">{{ cardSnip }}</div>
+                          }
+                          @let absPrev = candidateAbstractPreview(sid, reasonDraft(sid, st.reason));
+                          @if (absPrev.hasAbstract) {
+                            @let absShown = isAbstractVisible(sid);
+                            @if (absShown) {
+                              <div class="abs-preview" (click)="$event.stopPropagation()">
+                                <p class="abs-preview-text">
+                                  @for (seg of absPrev.fullSegments; track $index) {
+                                    @if (seg.highlight) {
+                                      <mark class="abs-hl">{{ seg.text }}</mark>
+                                    } @else {
+                                      <span>{{ seg.text }}</span>
+                                    }
+                                  }
+                                </p>
+                                <button
+                                  type="button"
+                                  class="link-btn abs-toggle muted"
+                                  (click)="toggleAbstractVisible(sid)"
+                                >
+                                  Hide abstract
+                                </button>
+                              </div>
+                            } @else {
+                              <button
+                                type="button"
+                                class="link-btn abs-toggle muted"
+                                (click)="toggleAbstractVisible(sid); $event.stopPropagation()"
+                              >
+                                Show abstract
+                              </button>
+                            }
+                          }
+                          @if (rowErr) {
+                            <div class="row-error" role="alert">
+                              <span>{{ rowErr }}</span>
+                              <button type="button" class="ghost sm" (click)="clearRowError(sid); $event.stopPropagation()">×</button>
+                            </div>
+                          }
+                        </td>
+                        <td class="reason-col">
+                          <textarea
+                            rows="3"
+                            class="inline-reason"
+                            [attr.data-reason-src]="sid"
+                            [attr.aria-label]="'Screening reason for ' + String(src['title'] || sslug)"
+                            [ngModel]="reasonDraft(sid, st.reason)"
+                            (ngModelChange)="setReasonDraft(sid, $event)"
+                            (keydown.enter)="onReasonEnter($event, reviewId(g), sid, sslug, st)"
+                            (blur)="saveReasonIfChanged(reviewId(g), sid, sslug, st)"
+                            [name]="'r_' + sid"
+                            placeholder="Add reason… (Enter saves, Shift+Enter newline)"
+                          ></textarea>
+                          @if (reasonStatus(sid) === 'saved') {
+                            <div class="reason-hint ok-text">Saved</div>
+                          } @else if (reasonStatus(sid) === 'saving') {
+                            <div class="reason-hint muted">Saving…</div>
+                          } @else if (hasUndecidedDraft(sid, st)) {
+                            <div class="reason-hint muted">Saved with your decision</div>
+                          }
+                        </td>
+                        <td class="status-col">
+                          @let icon = statusIcon(st);
+                          <span
+                            class="status-icon"
+                            [class]="icon.kind"
+                            [title]="icon.label"
+                            [attr.aria-label]="icon.label"
+                            role="img"
                           >
-                            Include
-                          </button>
-                          <button
-                            type="button"
-                            class="sm"
-                            [class.danger]="st.decision === 'exclude' && st.owner === 'human'"
-                            [disabled]="rowBusy"
-                            (click)="decideSource(reviewId(g), sid, sslug, 'exclude', st.proposalId)"
-                          >
-                            Exclude
-                          </button>
-                          <button
-                            type="button"
-                            class="sm ghost"
-                            [disabled]="rowBusy"
-                            (click)="decideSource(reviewId(g), sid, sslug, 'maybe', st.proposalId)"
-                          >
-                            Clear
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  }
-                </tbody>
-              </table>
+                            <span aria-hidden="true">{{ icon.glyph }}</span>
+                          </span>
+                        </td>
+                        <td class="col-screen">
+                          <div class="row nowrap">
+                            <button
+                              type="button"
+                              class="sm"
+                              [class.primary]="st.decision === 'include' && st.owner === 'human'"
+                              [disabled]="rowBusy"
+                              (click)="decideSource(reviewId(g), sid, sslug, 'include', st.proposalId)"
+                            >
+                              Include
+                            </button>
+                            <button
+                              type="button"
+                              class="sm"
+                              [class.danger]="st.decision === 'exclude' && st.owner === 'human'"
+                              [disabled]="rowBusy"
+                              (click)="decideSource(reviewId(g), sid, sslug, 'exclude', st.proposalId)"
+                            >
+                              Exclude
+                            </button>
+                            <button
+                              type="button"
+                              class="sm ghost"
+                              [disabled]="rowBusy"
+                              (click)="decideSource(reviewId(g), sid, sslug, 'maybe', st.proposalId)"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+
+              @if (selectedSourceCard(); as cardSrc) {
+                @let csid = String(cardSrc['id']);
+                @let cslug = String(cardSrc['slug']);
+                @let cst = candidateStatus(csid, cslug);
+                @let cabs = candidateAbstractPreview(csid, reasonDraft(csid, cst.reason));
+                <aside class="source-card-drawer" aria-label="Source card drawer">
+                  <lk-source-card
+                    [source]="cardSrc"
+                    [abstractSegments]="cabs.hasAbstract ? cabs.fullSegments : null"
+                    [abstractText]="candidateAbstractText(csid)"
+                    (closeCard)="closeSourceCard()"
+                    (openReader)="cite.openSource($event)"
+                  />
+                </aside>
+              }
             </div>
           }
         }
@@ -1258,8 +1523,8 @@ export function parseCompareBlindResponse(
               <!-- Sticky Side / Docked Cell Inspector Drawer (U6-5, U6-8, U6-9) -->
               @if (selectedCell(); as sc) {
                 <aside class="card inspector-drawer" aria-label="Cell Inspector">
-                  <div class="row between mb-sm">
-                    <div>
+                  <div class="row between mb-sm inspector-head">
+                    <div class="grow">
                       <h3 class="inspector-title">Cell Inspector</h3>
                       <div class="row">
                         <button type="button" class="link-btn" (click)="cite.openSource(sc.sourceSlug)">
@@ -1269,11 +1534,18 @@ export function parseCompareBlindResponse(
                         <span class="chip">{{ sc.colLabel }}</span>
                       </div>
                     </div>
-                    <button type="button" class="ghost sm" (click)="closeCellInspector()">Close</button>
+                    <button
+                      type="button"
+                      class="ghost sm icon-close-btn"
+                      aria-label="Close cell inspector"
+                      title="Close (Esc)"
+                      (click)="closeCellInspector()"
+                    >✕</button>
                   </div>
 
                   @if (sc.colKind === 'profile') {
                     @let pcell = activeProfileCell(g, sc);
+                    @let pKey = 'profile:' + sc.sourceId + ':' + sc.colKey;
                     @if (editingProfileCell()) {
                       <form class="stack edit-box" (ngSubmit)="saveProfileCellEdit(sc, pcell)">
                         <label class="field">
@@ -1321,23 +1593,48 @@ export function parseCompareBlindResponse(
                             Edit
                           </button>
                           @if (pcell['check_state'] !== 'rejected') {
-                            <button type="button" class="danger sm" [disabled]="mutating()" (click)="openRejectTarget('profile:' + sc.sourceId + ':' + sc.colKey)">
+                            <button type="button" class="danger sm" [disabled]="mutating()" (click)="openRejectTarget(pKey)">
                               ✗ Reject
                             </button>
                           }
+                          @if (confirmDeleteCellKey() === pKey) {
+                            <button type="button" class="danger sm" [disabled]="mutating()" (click)="deleteProfileCell(sc.sourceId, sc.colKey)">
+                              Confirm delete
+                            </button>
+                            <button type="button" class="ghost sm" [disabled]="mutating()" (click)="confirmDeleteCellKey.set('')">
+                              Cancel
+                            </button>
+                          } @else {
+                            <button type="button" class="ghost sm danger-text" [disabled]="mutating()" (click)="requestDeleteCell(pKey)">
+                              Delete
+                            </button>
+                          }
                         </div>
-                        @if (rejectTarget() === 'profile:' + sc.sourceId + ':' + sc.colKey) {
-                          <form class="row inline-reject" (ngSubmit)="rejectProfileCell(sc.sourceId, sc.colKey)">
-                            <input
-                              type="text"
-                              [(ngModel)]="rejectNote"
-                              name="pnote"
-                              placeholder="Rejection reason (required)…"
-                              class="grow"
-                              required
-                            />
-                            <button type="submit" class="danger sm" [disabled]="!rejectNote.trim() || mutating()">Confirm Reject</button>
-                            <button type="button" class="ghost sm" (click)="cancelReject()">Cancel</button>
+                        @if (rejectTarget() === pKey) {
+                          <form class="stack inline-reject" (ngSubmit)="rejectProfileCell(sc.sourceId, sc.colKey)">
+                            <label class="row check-opt">
+                              <input type="checkbox" [(ngModel)]="rejectDeleteDefault" name="pdel" />
+                              <span>Delete entry from grid</span>
+                            </label>
+                            @if (!rejectDeleteDefault) {
+                              <input
+                                type="text"
+                                [(ngModel)]="rejectNote"
+                                name="pnote"
+                                placeholder="Rejection reason (required)…"
+                                required
+                              />
+                            }
+                            <div class="row">
+                              <button
+                                type="submit"
+                                class="danger sm"
+                                [disabled]="(!rejectDeleteDefault && !rejectNote.trim()) || mutating()"
+                              >
+                                {{ rejectDeleteDefault ? 'Reject & Delete' : 'Confirm Reject' }}
+                              </button>
+                              <button type="button" class="ghost sm" (click)="cancelReject()">Cancel</button>
+                            </div>
                           </form>
                         }
                       </div>
@@ -1444,20 +1741,45 @@ export function parseCompareBlindResponse(
                                     ✗ Reject
                                   </button>
                                 }
+                                @if (confirmDeleteCellKey() === 'item:' + fid) {
+                                  <button type="button" class="danger sm" [disabled]="mutating()" (click)="deleteFindingCell(fid)">
+                                    Confirm delete
+                                  </button>
+                                  <button type="button" class="ghost sm" [disabled]="mutating()" (click)="confirmDeleteCellKey.set('')">
+                                    Cancel
+                                  </button>
+                                } @else {
+                                  <button type="button" class="ghost sm danger-text" [disabled]="mutating()" (click)="requestDeleteCell('item:' + fid)">
+                                    Delete
+                                  </button>
+                                }
                               </div>
 
                               @if (rejectTarget() === 'item:' + fid) {
-                                <form class="row inline-reject mt-xs" (ngSubmit)="rejectFinding(fid)">
-                                  <input
-                                    type="text"
-                                    [(ngModel)]="rejectNote"
-                                    name="fnote"
-                                    placeholder="Rejection reason (required)…"
-                                    class="grow"
-                                    required
-                                  />
-                                  <button type="submit" class="danger sm" [disabled]="!rejectNote.trim() || mutating()">Confirm Reject</button>
-                                  <button type="button" class="ghost sm" (click)="cancelReject()">Cancel</button>
+                                <form class="stack inline-reject mt-xs" (ngSubmit)="rejectFinding(fid)">
+                                  <label class="row check-opt">
+                                    <input type="checkbox" [(ngModel)]="rejectDeleteDefault" [name]="'fdel_' + fid" />
+                                    <span>Delete finding everywhere (default)</span>
+                                  </label>
+                                  @if (!rejectDeleteDefault) {
+                                    <input
+                                      type="text"
+                                      [(ngModel)]="rejectNote"
+                                      [name]="'fnote_' + fid"
+                                      placeholder="Rejection reason (required)…"
+                                      required
+                                    />
+                                  }
+                                  <div class="row">
+                                    <button
+                                      type="submit"
+                                      class="danger sm"
+                                      [disabled]="(!rejectDeleteDefault && !rejectNote.trim()) || mutating()"
+                                    >
+                                      {{ rejectDeleteDefault ? 'Reject & Delete' : 'Confirm Reject' }}
+                                    </button>
+                                    <button type="button" class="ghost sm" (click)="cancelReject()">Cancel</button>
+                                  </div>
                                 </form>
                               }
                             }
@@ -1799,6 +2121,14 @@ export function parseCompareBlindResponse(
     .danger-text { color: var(--danger-fg); }
 
     .screen-toolbar { gap: 0.5rem; }
+    .scope-pills { gap: 0.3rem; }
+    .scope-bar {
+      margin-top: 0.65rem;
+      padding-top: 0.65rem;
+      border-top: 1px solid var(--border);
+      gap: 0.35rem;
+    }
+    .out-of-scope-note { margin-top: 0; margin-left: 0.25rem; }
     .filter-input { width: 220px; min-height: 30px; }
     .stat-pills { gap: 0.3rem; }
     .kbd-hint { font-size: 0.76rem; }
@@ -1824,31 +2154,118 @@ export function parseCompareBlindResponse(
       font-size: 0.78rem;
     }
 
-    .status-pill {
+    .screen-workspace { display: block; }
+    .screen-workspace.with-card {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 400px;
+      gap: 1rem;
+      align-items: start;
+    }
+    .source-card-drawer {
+      position: sticky;
+      top: 0.75rem;
+      max-height: calc(100vh - 110px);
+      overflow-y: auto;
+    }
+    @media (max-width: 1200px) {
+      .screen-workspace.with-card {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .source-card-drawer {
+        position: static;
+        max-height: none;
+      }
+    }
+
+    .src-head-line {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.45rem;
+    }
+    .src-title-btn { flex: 1 1 auto; }
+    .card-open-btn {
+      flex: 0 0 auto;
+      font-size: 0.74rem;
+      min-height: 22px;
+      padding: 0.08rem 0.45rem;
+    }
+    .src-bib-line { line-height: 1.38; }
+    .src-col-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.25rem;
+      margin-top: 0.25rem;
+    }
+    .tiny-chip {
+      font-size: 0.7rem;
+      padding: 0.05rem 0.4rem;
+    }
+    .src-card-snippet {
+      margin-top: 0.3rem;
+      font-size: 0.81rem;
+      line-height: 1.42;
+      color: var(--text);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .status-col {
+      width: 1%;
+      white-space: nowrap;
+      text-align: center;
+    }
+    .status-icon {
       display: inline-flex;
       align-items: center;
-      padding: 0.14rem 0.54rem;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
       border-radius: 999px;
-      font-size: 0.76rem;
-      font-weight: 600;
-      white-space: nowrap;
+      font-size: 0.88rem;
+      font-weight: 700;
+      line-height: 1;
+      user-select: none;
     }
-    .status-pill.included { background: var(--ok-bg); color: var(--ok-fg); }
-    .status-pill.excluded { background: var(--danger-bg); color: var(--danger-fg); }
-    .status-pill.proposed { background: var(--stale-bg); color: var(--stale-fg); }
-    .status-pill.undecided { background: var(--surface-2); color: var(--muted); }
+    .status-icon.undecided {
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .status-icon.included {
+      color: var(--ok-fg);
+      background: var(--ok-bg);
+      border: 1px solid transparent;
+    }
+    .status-icon.excluded {
+      color: var(--danger-fg);
+      background: var(--danger-bg);
+      border: 1px solid transparent;
+    }
+    .status-icon.proposed-include,
+    .status-icon.proposed-exclude,
+    .status-icon.proposed-maybe {
+      color: var(--warn-fg);
+      background: var(--warn-bg);
+      border: 1.5px dashed var(--warn-fg);
+    }
 
-    .reason-col { min-width: 190px; }
-    .inline-reason {
+    .reason-col { min-width: 260px; }
+    textarea.inline-reason {
       width: 100%;
-      min-height: 28px;
-      padding: 0.15rem 0.45rem;
+      min-height: 4.2rem;
+      padding: 0.35rem 0.5rem;
       background: transparent;
       border-color: transparent;
       font-size: 0.84rem;
+      line-height: 1.45;
+      resize: vertical;
+      field-sizing: content;
     }
-    .inline-reason:hover { border-color: var(--border); background: var(--surface); }
-    .inline-reason:focus { border-color: var(--accent); background: var(--surface); }
+    textarea.inline-reason:hover { border-color: var(--border); background: var(--surface); }
+    textarea.inline-reason:focus { border-color: var(--accent); background: var(--surface); }
     .reason-hint { font-size: 0.72rem; margin-top: 0.1rem; padding-left: 0.45rem; }
     .abs-preview {
       margin-top: 0.35rem;
@@ -1967,6 +2384,15 @@ export function parseCompareBlindResponse(
       border-color: var(--accent);
       margin-bottom: 0;
     }
+    .inspector-head { align-items: flex-start; }
+    .icon-close-btn {
+      flex: 0 0 auto;
+      min-width: 26px;
+      min-height: 26px;
+      padding: 0.1rem 0.35rem;
+      font-size: 0.92rem;
+      line-height: 1;
+    }
     .inspector-title { margin: 0 0 0.2rem; font-size: 1rem; }
     .edit-box {
       padding: 0.65rem 0.75rem;
@@ -2037,12 +2463,14 @@ export class ReviewsComponent {
 
   readonly reviews = signal<Record<string, unknown>[]>([]);
   readonly papers = signal<Record<string, unknown>[]>([]);
+  readonly collections = signal<Record<string, unknown>[]>([]);
   readonly inclusionProposals = signal<Record<string, unknown>[]>([]);
   readonly vaultItems = signal<Record<string, unknown>[]>([]);
 
   readonly grid = signal<Record<string, unknown> | null>(null);
   readonly selectedCell = signal<SelectedCell | null>(null);
   readonly rejectTarget = signal('');
+  readonly confirmDeleteCellKey = signal('');
   readonly blindDiffs = signal<BlindDiff[]>([]);
   readonly blindChecked = signal(false);
   readonly blindHasData = signal(false);
@@ -2056,6 +2484,7 @@ export class ReviewsComponent {
   newRqsText = '';
   newPreset: PicotsPreset = 'picots';
   newAppraisal = false;
+  readonly newScopeCollections = signal<string[]>([]);
 
   activePresetMeta(): ColumnPresetMeta {
     return getColumnPresetMeta(this.newPreset);
@@ -2074,6 +2503,7 @@ export class ReviewsComponent {
   cfgIncludeText = '';
   cfgExcludeText = '';
   cfgAppraisal = false;
+  readonly cfgScopeCollections = signal<string[]>([]);
   readonly cfgColumns = signal<ReviewColumn[]>([]);
   readonly pendingRemoveColKey = signal('');
   newColLabel = '';
@@ -2090,11 +2520,14 @@ export class ReviewsComponent {
   readonly undecidedOnly = signal(false);
   readonly screenStatusFilter = signal<ScreenStatusFilter>('all');
   readonly focusedSourceId = signal('');
+  readonly selectedSourceCardId = signal('');
+  readonly showAbstracts = signal(true);
+  readonly collapsedAbstracts = signal<Set<string>>(new Set());
+  private readonly expandedWhenHidden = signal<Set<string>>(new Set());
   private readonly reasonDrafts = signal<Record<string, string>>({});
   private readonly reasonStatuses = signal<Record<string, 'saving' | 'saved'>>({});
   private readonly busySources = signal<Record<string, boolean>>({});
   readonly rowErrors = signal<Record<string, string>>({});
-  readonly expandedAbstracts = signal<Set<string>>(new Set());
   readonly screeningReview = signal(false);
   readonly screeningReviewId = signal('');
   readonly screenProgress = signal<{ current: number; total: number; included: number; excluded: number } | null>(null);
@@ -2116,8 +2549,9 @@ export class ReviewsComponent {
   addFindingQuoteText = '';
   readonly cellSourceQuotes = signal<Record<string, unknown>[]>([]);
 
-  // Reject note
+  // Reject form state (defaults to deleting cell entry from grid)
   rejectNote = '';
+  rejectDeleteDefault = true;
 
   // Step 3 Synthesized Finding form
   sfStatement = '';
@@ -2156,11 +2590,46 @@ export class ReviewsComponent {
     return merged;
   });
 
+  readonly activeScopeCollections = computed(() => extractReviewScopeCollections(this.grid()));
+
+  readonly scopedPapers = computed(() =>
+    filterCandidatesByCollections(this.papers(), this.activeScopeCollections(), this.collections()),
+  );
+
+  readonly scopeCollectionOptions = computed(() =>
+    this.buildCollectionOptions(this.activeScopeCollections()),
+  );
+
+  readonly cfgScopeCollectionOptions = computed(() =>
+    this.buildCollectionOptions(this.cfgScopeCollections()),
+  );
+
+  readonly outOfScopeDecidedCount = computed(() => {
+    if (this.activeScopeCollections().length === 0) return 0;
+    const inScope = new Set(this.scopedPapers().map((p) => String(p['id'])));
+    let count = 0;
+    for (const src of this.papers()) {
+      const sid = String(src['id']);
+      if (inScope.has(sid)) continue;
+      const st = this.candidateStatus(sid, String(src['slug']));
+      if (st.owner === 'human' && (st.decision === 'include' || st.decision === 'exclude')) {
+        count++;
+      }
+    }
+    return count;
+  });
+
+  readonly selectedSourceCard = computed(() => {
+    const id = this.selectedSourceCardId();
+    if (!id) return null;
+    return this.scopedPapers().find((p) => String(p['id']) === id) ?? null;
+  });
+
   readonly filteredCandidates = computed(() => {
     const q = this.screenFilter().trim().toLowerCase();
     const undOnly = this.undecidedOnly();
     const stFilter = this.screenStatusFilter();
-    const list = [...this.papers()].sort((a, b) =>
+    const list = [...this.scopedPapers()].sort((a, b) =>
       String(a['title'] ?? a['slug'] ?? '').localeCompare(String(b['title'] ?? b['slug'] ?? ''), undefined, {
         numeric: true,
         sensitivity: 'base',
@@ -2184,7 +2653,7 @@ export class ReviewsComponent {
     let excluded = 0;
     let proposed = 0;
     let undecided = 0;
-    for (const src of this.papers()) {
+    for (const src of this.scopedPapers()) {
       const st = this.candidateStatus(String(src['id']), String(src['slug']));
       if (st.cssClass === 'included') included++;
       else if (st.cssClass === 'excluded') excluded++;
@@ -2195,11 +2664,29 @@ export class ReviewsComponent {
   });
 
   readonly screenableCandidates = computed(() =>
-    this.papers().filter((src) => {
+    this.scopedPapers().filter((src) => {
       const st = this.candidateStatus(String(src['id']), String(src['slug']));
       return st.cssClass === 'undecided';
     }),
   );
+
+  private buildCollectionOptions(selected: readonly string[]): { name: string; path: string }[] {
+    const seen = new Set<string>();
+    const out: { name: string; path: string }[] = [];
+    for (const col of this.collections()) {
+      const name = String(col['name'] ?? '').trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      out.push({ name, path: String(col['path'] || name) });
+    }
+    for (const name of selected) {
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        out.push({ name, path: name });
+      }
+    }
+    return out;
+  }
 
   constructor() {
     this.destroyRef.onDestroy(() => {
@@ -2227,7 +2714,10 @@ export class ReviewsComponent {
       this.reasonDrafts.set({});
       this.reasonStatuses.set({});
       this.rowErrors.set({});
-      this.expandedAbstracts.set(new Set());
+      this.collapsedAbstracts.set(new Set());
+      this.expandedWhenHidden.set(new Set());
+      this.selectedSourceCardId.set('');
+      this.confirmDeleteCellKey.set('');
       this.previewCache.clear();
       this.refreshError.set('');
       this.confirmDeleteReview.set(false);
@@ -2280,17 +2770,19 @@ export class ReviewsComponent {
   async loadBase(): Promise<void> {
     const seq = ++this.baseLoadSeq;
     try {
-      const [r, p, prop, items] = await Promise.all([
+      const [r, p, prop, items, cols] = await Promise.all([
         this.api.client.GET('/api/reviews', { params: { query: { kind: 'review' } } }),
         this.api.client.GET('/api/sources', { params: { query: { include_manuscripts: false } } }),
         this.api.client.GET('/api/proposals', { params: { query: { status: 'open', kind: 'inclusion' } } }),
         this.api.client.GET('/api/knowledge/items'),
+        this.api.client.GET('/api/collections'),
       ]);
       if (seq !== this.baseLoadSeq) return;
       if (r.data) this.reviews.set(r.data as Record<string, unknown>[]);
       if (p.data) this.papers.set(p.data as Record<string, unknown>[]);
       if (prop.data) this.inclusionProposals.set(prop.data as Record<string, unknown>[]);
       if (items.data) this.vaultItems.set(items.data as Record<string, unknown>[]);
+      if (cols.data) this.collections.set(cols.data as Record<string, unknown>[]);
     } catch {
       // Transient base refresh failure should not crash the page.
     }
@@ -2362,6 +2854,9 @@ export class ReviewsComponent {
   setStep(next: ReviewStep): void {
     this.step.set(next);
     const queryParams: Record<string, string | null> = { step: stepToParam(next) };
+    if (next !== 'scope') {
+      this.selectedSourceCardId.set('');
+    }
     if (next !== 'grid') {
       this.selectedCell.set(null);
       queryParams['cell'] = null;
@@ -2371,6 +2866,22 @@ export class ReviewsComponent {
       queryParams,
       queryParamsHandling: 'merge',
     });
+  }
+
+  toggleNewScopeCollection(name: string): void {
+    const clean = name.trim();
+    if (!clean) return;
+    this.newScopeCollections.update((list) =>
+      list.includes(clean) ? list.filter((c) => c !== clean) : [...list, clean],
+    );
+  }
+
+  toggleCfgScopeCollection(name: string): void {
+    const clean = name.trim();
+    if (!clean) return;
+    this.cfgScopeCollections.update((list) =>
+      list.includes(clean) ? list.filter((c) => c !== clean) : [...list, clean],
+    );
   }
 
   async createReview(): Promise<void> {
@@ -2391,7 +2902,7 @@ export class ReviewsComponent {
         ...baseCols.map((c) => ({ ...c })),
         ...(rqCols.length > 0 ? rqCols : [{ key: 'finding', label: 'Key Finding', kind: 'finding' }]),
       ];
-
+      const scopeCols = this.newScopeCollections();
       const res = await this.api.client.POST('/api/reviews', {
         body: {
           slug,
@@ -2401,25 +2912,31 @@ export class ReviewsComponent {
           columns,
           appraisal: this.newAppraisal,
           manuscript_source_id: null,
+          ...(scopeCols.length > 0 ? { scope: { collections: [...scopeCols] } } : {}),
         },
       });
-      if (res.error) {
+      if (res.error || !res.data) {
         const msg = extractError(res.error, 'Create review failed');
         this.error.set(msg);
         this.toast.show(msg, 'error');
         return;
       }
-      const created = (res.data as Record<string, unknown> | undefined) ?? {};
+      const created = res.data as Record<string, unknown>;
       const createdSlug = String(created['slug'] || slug);
       this.newTitle = '';
       this.newSlug = '';
       this.newRqsText = '';
       this.newPreset = 'picots';
       this.newAppraisal = false;
+      this.newScopeCollections.set([]);
       this.createOpen.set(false);
       this.toast.show('Literature review created', 'success');
       await this.loadBase();
       this.openReview(createdSlug);
+    } catch (e) {
+      const msg = extractError(e, 'Create review failed');
+      this.error.set(msg);
+      this.toast.show(msg, 'error');
     } finally {
       this.saving.set(false);
     }
@@ -2432,6 +2949,7 @@ export class ReviewsComponent {
       this.cfgIncludeText = this.criteriaList(g, 'include').join('\n');
       this.cfgExcludeText = this.criteriaList(g, 'exclude').join('\n');
       this.cfgAppraisal = Boolean((g['review'] as Record<string, unknown>)?.['appraisal']);
+      this.cfgScopeCollections.set(extractReviewScopeCollections(g));
       this.cfgColumns.set(
         this.gridColumns(g).map((c) => ({
           key: String(c['key'] ?? ''),
@@ -2545,6 +3063,7 @@ export class ReviewsComponent {
           columns,
           criteria: { include: inc, exclude: exc },
           appraisal: this.cfgAppraisal,
+          scope: mergeScopeCollections(g ? this.reviewScope(g) : {}, this.cfgScopeCollections()),
         },
       });
       if (res.error) {
@@ -2587,6 +3106,45 @@ export class ReviewsComponent {
     return ((g['inclusions'] as unknown[] | undefined) ?? []).length;
   }
 
+  async toggleReviewScopeCollection(g: Record<string, unknown>, name: string): Promise<void> {
+    const clean = name.trim();
+    if (!clean) return;
+    const current = extractReviewScopeCollections(g);
+    const next = current.includes(clean) ? current.filter((c) => c !== clean) : [...current, clean];
+    await this.setReviewScopeCollections(g, next);
+  }
+
+  async setReviewScopeCollections(g: Record<string, unknown>, nextCollections: string[]): Promise<void> {
+    const revId = this.reviewId(g);
+    if (!revId || this.mutating()) return;
+    const nextScope = mergeScopeCollections(this.reviewScope(g), nextCollections);
+    this.mutating.set(true);
+    try {
+      const res = await this.api.client.PATCH('/api/reviews/{ref}', {
+        params: { path: { ref: revId } },
+        body: { scope: nextScope },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Failed to update collection scope'), 'error');
+        return;
+      }
+      this.grid.update((cur) => {
+        if (!cur) return cur;
+        const curRev = (cur['review'] as Record<string, unknown> | undefined) ?? {};
+        const returned = res.data && typeof res.data === 'object' ? (res.data as Record<string, unknown>) : null;
+        const mergedRev = returned && returned['id'] ? returned : { ...curRev, scope: nextScope };
+        return { ...cur, review: mergedRev };
+      });
+      if (this.activeSlug()) {
+        await Promise.all([this.loadDetail(revId), this.loadBase()]);
+      }
+    } catch (e) {
+      this.toast.show(extractError(e, 'Failed to update collection scope'), 'error');
+    } finally {
+      this.mutating.set(false);
+    }
+  }
+
   // --- Step 1: Screening ---
   toggleUndecidedOnly(): void {
     this.undecidedOnly.update((v) => !v);
@@ -2611,6 +3169,48 @@ export class ReviewsComponent {
     this.screenStatusFilter.set('all');
   }
 
+  toggleShowAbstracts(): void {
+    this.showAbstracts.update((v) => !v);
+    this.collapsedAbstracts.set(new Set());
+    this.expandedWhenHidden.set(new Set());
+  }
+
+  toggleSourceCard(sourceId: string): void {
+    this.focusedSourceId.set(sourceId);
+    this.selectedSourceCardId.update((cur) => (cur === sourceId ? '' : sourceId));
+  }
+
+  closeSourceCard(): void {
+    this.selectedSourceCardId.set('');
+  }
+
+  statusIcon(st: ScreeningStatus): StatusIconMeta {
+    return statusIconMeta(st);
+  }
+
+  sourceAuthorsShort(src: Record<string, unknown>): string {
+    const raw = src['authors'];
+    const list = Array.isArray(raw)
+      ? raw.map((a) => String(a ?? '').trim()).filter(Boolean)
+      : typeof raw === 'string' && raw.trim()
+        ? [raw.trim()]
+        : [];
+    if (list.length === 0) return '';
+    if (list.length <= 2) return list.join(', ');
+    return `${list[0]} et al.`;
+  }
+
+  sourceCollections(src: Record<string, unknown>): string[] {
+    const cols = src['collections'];
+    return Array.isArray(cols) ? cols.map((c) => String(c ?? '').trim()).filter(Boolean) : [];
+  }
+
+  sourceCardSnippet(src: Record<string, unknown>): string {
+    const card = src['card'] && typeof src['card'] === 'object' ? (src['card'] as Record<string, unknown>) : null;
+    if (!card) return '';
+    return String(card['summary'] || card['main_result'] || '').trim();
+  }
+
   candidateAbstractText(sourceId: string): string {
     const g = this.grid();
     const map = (g?.['abstracts'] as Record<string, { text?: string; is_abstract?: boolean }> | undefined) ?? {};
@@ -2628,17 +3228,29 @@ export class ReviewsComponent {
     return preview;
   }
 
-  isAbstractExpanded(sourceId: string): boolean {
-    return this.expandedAbstracts().has(sourceId);
+  isAbstractVisible(sourceId: string): boolean {
+    if (this.showAbstracts()) {
+      return !this.collapsedAbstracts().has(sourceId);
+    }
+    return this.expandedWhenHidden().has(sourceId);
   }
 
-  toggleAbstractExpanded(sourceId: string): void {
-    this.expandedAbstracts.update((prev) => {
-      const next = new Set(prev);
-      if (next.has(sourceId)) next.delete(sourceId);
-      else next.add(sourceId);
-      return next;
-    });
+  toggleAbstractVisible(sourceId: string): void {
+    if (this.showAbstracts()) {
+      this.collapsedAbstracts.update((prev) => {
+        const next = new Set(prev);
+        if (next.has(sourceId)) next.delete(sourceId);
+        else next.add(sourceId);
+        return next;
+      });
+    } else {
+      this.expandedWhenHidden.update((prev) => {
+        const next = new Set(prev);
+        if (next.has(sourceId)) next.delete(sourceId);
+        else next.add(sourceId);
+        return next;
+      });
+    }
   }
 
   stopReviewScreen(): void {
@@ -2866,6 +3478,7 @@ export class ReviewsComponent {
     sourceSlug: string,
     st: ScreeningStatus,
   ): void {
+    if ('shiftKey' in ev && (ev as KeyboardEvent).shiftKey) return;
     ev.preventDefault();
     void this.saveReasonIfChanged(reviewId, sourceId, sourceSlug, st);
   }
@@ -2991,11 +3604,11 @@ export class ReviewsComponent {
       this.toast.show(`Screening saved: ${label}`, 'success');
       await Promise.all([this.loadDetail(reviewId), this.loadBase()]);
 
-      // After Exclude without a reason, focus that row's reason input (U6-3)
+      // After Exclude without a reason, focus that row's reason textarea (U6-3)
       if (decision === 'exclude' && !reason) {
         setTimeout(() => {
-          const inp = this.el.nativeElement.querySelector<HTMLInputElement>(
-            `input[data-reason-src="${CSS.escape(sourceId)}"]`,
+          const inp = this.el.nativeElement.querySelector<HTMLTextAreaElement>(
+            `textarea[data-reason-src="${CSS.escape(sourceId)}"]`,
           );
           inp?.focus();
         }, 0);
@@ -3018,6 +3631,12 @@ export class ReviewsComponent {
     const target = ev.target as HTMLElement | null;
     const tag = target?.tagName?.toLowerCase() ?? '';
     const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(target?.isContentEditable);
+
+    if (ev.key === 'Escape' && this.step() === 'scope' && this.selectedSourceCardId() && !isTyping) {
+      ev.preventDefault();
+      this.closeSourceCard();
+      return;
+    }
 
     if (ev.key === 'Escape' && this.step() === 'grid' && this.selectedCell() && !isTyping) {
       ev.preventDefault();
@@ -3072,6 +3691,8 @@ export class ReviewsComponent {
   private setSelectedCellInternal(row: Record<string, unknown>, col: Record<string, unknown>): void {
     this.rejectTarget.set('');
     this.rejectNote = '';
+    this.rejectDeleteDefault = true;
+    this.confirmDeleteCellKey.set('');
     this.editingProfileCell.set(false);
     this.editingFindingId.set('');
     this.addingFindingOpen.set(false);
@@ -3146,6 +3767,8 @@ export class ReviewsComponent {
     this.selectedCell.set(null);
     this.rejectTarget.set('');
     this.rejectNote = '';
+    this.rejectDeleteDefault = true;
+    this.confirmDeleteCellKey.set('');
     this.editingProfileCell.set(false);
     this.editingFindingId.set('');
     this.addingFindingOpen.set(false);
@@ -3339,11 +3962,61 @@ export class ReviewsComponent {
   openRejectTarget(key: string): void {
     this.rejectTarget.set(key);
     this.rejectNote = '';
+    this.rejectDeleteDefault = true;
+    this.confirmDeleteCellKey.set('');
   }
 
   cancelReject(): void {
     this.rejectTarget.set('');
     this.rejectNote = '';
+    this.rejectDeleteDefault = true;
+  }
+
+  requestDeleteCell(key: string): void {
+    this.confirmDeleteCellKey.set(key);
+    this.rejectTarget.set('');
+  }
+
+  async deleteProfileCell(sourceId: string, field: string): Promise<void> {
+    if (this.mutating()) return;
+    this.mutating.set(true);
+    try {
+      const res = await this.api.client.DELETE('/api/sources/{ref}/profile/{field}', {
+        params: { path: { ref: sourceId, field } },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Delete failed'), 'error');
+        return;
+      }
+      this.cancelReject();
+      this.confirmDeleteCellKey.set('');
+      this.toast.show('Cell entry deleted', 'info');
+      const g = this.grid();
+      if (g) await this.loadDetail(this.reviewId(g));
+    } finally {
+      this.mutating.set(false);
+    }
+  }
+
+  async deleteFindingCell(itemId: string): Promise<void> {
+    if (this.mutating()) return;
+    this.mutating.set(true);
+    try {
+      const res = await this.api.client.DELETE('/api/knowledge/items/{item_id}', {
+        params: { path: { item_id: itemId } },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Delete failed'), 'error');
+        return;
+      }
+      this.cancelReject();
+      this.confirmDeleteCellKey.set('');
+      this.toast.show('Finding deleted', 'info');
+      const g = this.grid();
+      if (g) await this.loadDetail(this.reviewId(g));
+    } finally {
+      this.mutating.set(false);
+    }
   }
 
   async approveProfileCell(sourceId: string, field: string): Promise<void> {
@@ -3367,6 +4040,10 @@ export class ReviewsComponent {
   }
 
   async rejectProfileCell(sourceId: string, field: string): Promise<void> {
+    if (this.rejectDeleteDefault) {
+      await this.deleteProfileCell(sourceId, field);
+      return;
+    }
     const note = this.rejectNote.trim();
     if (!note || this.mutating()) return;
     this.mutating.set(true);
@@ -3408,6 +4085,10 @@ export class ReviewsComponent {
   }
 
   async rejectFinding(itemId: string): Promise<void> {
+    if (this.rejectDeleteDefault) {
+      await this.deleteFindingCell(itemId);
+      return;
+    }
     const note = this.rejectNote.trim();
     if (!note || this.mutating()) return;
     this.mutating.set(true);
@@ -3549,6 +4230,14 @@ export class ReviewsComponent {
 
   reviewColumnsCount(r: Record<string, unknown>): number {
     return ((r['columns'] as unknown[] | undefined) ?? []).length;
+  }
+
+  reviewScope(g: Record<string, unknown>): Record<string, unknown> {
+    return ((g['review'] as Record<string, unknown> | undefined)?.['scope'] as Record<string, unknown> | undefined) ?? {};
+  }
+
+  reviewScopeCollections(r: Record<string, unknown>): string[] {
+    return extractReviewScopeCollections(r);
   }
 
   criteriaList(g: Record<string, unknown>, key: 'include' | 'exclude'): string[] {
