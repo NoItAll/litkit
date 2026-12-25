@@ -254,6 +254,20 @@ class LinkReverseBody(StrictModel):
     dst_item_id: str
 
 
+class ScopeSpec(StrictModel):
+    collections: list[str] | None = None
+    sources: list[str] | None = None
+    clusters: list[str] | None = None
+    codebooks: list[str] | None = None
+    studies: list[str] | None = None
+    review: str | None = None
+    reviews: list[str] | None = None
+
+
+def _dump_scope(scope: ScopeSpec | None) -> dict[str, Any] | None:
+    return scope.model_dump(exclude_none=True) if scope is not None else None
+
+
 class ReviewCreateBody(StrictModel):
     slug: str
     title: str
@@ -261,7 +275,7 @@ class ReviewCreateBody(StrictModel):
     questions: list[str] = []
     columns: list[dict[str, Any]] | None = None
     appraisal: bool = False
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
     manuscript_source_id: str | None = None
     rubric_id: str | None = None
 
@@ -277,7 +291,7 @@ class ClusterCreateBody(StrictModel):
     title: str = ""
     kind: Literal["claims", "quotes", "rqs"] = "claims"
     groups_count: int = 4
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
 
 
 class ClusterRenameBody(StrictModel):
@@ -291,7 +305,7 @@ class PaperMapCreateBody(StrictModel):
     x_pos: str
     y_neg: str
     y_pos: str
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
 
 
 class PaperMapRenameBody(StrictModel):
@@ -408,6 +422,7 @@ class ScanCollectionSourcesBody(StrictModel):
 class ScreenReviewSourcesBody(StrictModel):
     source_ids: list[str] | None = None
     model: str | None = None
+    force: bool = False
 
 
 class CollectionSourceReasonBody(StrictModel):
@@ -421,14 +436,14 @@ class ProposalAcceptBody(StrictModel):
 class SynthProjectCreateBody(StrictModel):
     title: str
     description: str = ""
-    scope: dict[str, Any] = {}
+    scope: ScopeSpec | None = None
     slug: str | None = None
 
 
 class SynthProjectUpdateBody(StrictModel):
     title: str | None = None
     description: str | None = None
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
 
 
 class SourceCollectionsBody(StrictModel):
@@ -512,13 +527,13 @@ class CodebookCreateBody(StrictModel):
     title: str
     slug: str | None = None
     description: str = ""
-    scope: dict[str, Any] = {}
+    scope: ScopeSpec | None = None
 
 
 class CodebookUpdateBody(StrictModel):
     title: str | None = None
     description: str | None = None
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
 
 
 class CodeNodeCreateBody(StrictModel):
@@ -580,7 +595,7 @@ class ReviewUpdateBody(StrictModel):
     criteria: dict[str, Any] | None = None
     columns: list[dict[str, Any]] | None = None
     appraisal: bool | None = None
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
     rubric_id: str | None = None
     doc_type: Literal["expose", "manuscript", "thesis", "artifacts", "other"] | None = None
     draft_label: str | None = None
@@ -908,7 +923,7 @@ def create_human_app(
             "items": conn.execute("SELECT COUNT(*) FROM items").fetchone()[0],
             "codebooks": conn.execute("SELECT COUNT(*) FROM codebooks").fetchone()[0],
             "pending_ai_codings": coding.count_pending_ai_codings(ws),
-            "to_check": checking.check_queue(ws)["to_check"],
+            "to_check": checking.check_queue(ws, include_recent=False)["to_check"],
             "open_proposals": proposals.count_open(ws),
             "reviews": conn.execute("SELECT COUNT(*) FROM reviews WHERE kind = 'review' AND manuscript_source_id IS NULL").fetchone()[0],
             "evaluations": conn.execute("SELECT COUNT(*) FROM reviews WHERE kind = 'evaluation'").fetchone()[0],
@@ -1763,13 +1778,11 @@ def create_human_app(
     # --- Reviews & Evaluations ---
     @app.get("/api/reviews")
     def api_list_reviews(kind: str | None = None) -> list[dict[str, Any]]:
-        sql = "SELECT id FROM reviews" + (" WHERE kind = ?" if kind else "") + " ORDER BY created_at DESC"
-        rows = ws.db.conn.execute(sql, (kind,) if kind else ()).fetchall()
-        return [reviews.get_review(ws, r["id"]) for r in rows]
+        return reviews.list_reviews(ws, kind=kind or None)
 
     @app.post("/api/reviews")
     def api_create_review(body: ReviewCreateBody) -> dict[str, Any]:
-        return reviews.create_review(ws, body.slug, title=body.title, kind=body.kind, questions=body.questions, columns=body.columns, appraisal=body.appraisal, scope=body.scope, manuscript_source_id=body.manuscript_source_id, rubric_id=body.rubric_id, actor="human")
+        return reviews.create_review(ws, body.slug, title=body.title, kind=body.kind, questions=body.questions, columns=body.columns, appraisal=body.appraisal, scope=_dump_scope(body.scope), manuscript_source_id=body.manuscript_source_id, rubric_id=body.rubric_id, actor="human")
 
     @app.patch("/api/reviews/{ref}")
     def api_update_review(ref: str, body: ReviewUpdateBody) -> dict[str, Any]:
@@ -1795,7 +1808,7 @@ def create_human_app(
             criteria=body.criteria,
             columns=body.columns,
             appraisal=body.appraisal,
-            scope=body.scope,
+            scope=_dump_scope(body.scope),
             rubric_id=body.rubric_id,
             doc_type=body.doc_type,
             draft_label=body.draft_label,
@@ -1828,6 +1841,7 @@ def create_human_app(
             ref,
             source_ids=b.source_ids,
             model=b.model,
+            force=b.force,
         )
 
     @app.patch("/api/evaluations/{ref}")
@@ -1899,7 +1913,7 @@ def create_human_app(
 
     @app.post("/api/synthesis/clusters")
     def api_create_cluster(body: ClusterCreateBody) -> dict[str, Any]:
-        return synthesis.build_cluster(ws, body.slug, title=body.title, kind=body.kind, groups_count=body.groups_count, scope=body.scope, actor="human")
+        return synthesis.build_cluster(ws, body.slug, title=body.title, kind=body.kind, groups_count=body.groups_count, scope=_dump_scope(body.scope), actor="human")
 
     @app.get("/api/clusters/{ref}")
     def api_get_cluster(ref: str) -> dict[str, Any]:
@@ -1924,7 +1938,7 @@ def create_human_app(
 
     @app.post("/api/codebooks")
     def api_create_codebook(body: CodebookCreateBody) -> dict[str, Any]:
-        return coding.create_codebook(ws, body.title, slug=body.slug, description=body.description, scope=body.scope, actor="human")
+        return coding.create_codebook(ws, body.title, slug=body.slug, description=body.description, scope=_dump_scope(body.scope), actor="human")
 
     @app.get("/api/codebooks/{ref}")
     def api_get_codebook(ref: str, source_id: str | None = None, include_rejected: bool = True) -> dict[str, Any]:
@@ -1932,7 +1946,7 @@ def create_human_app(
 
     @app.patch("/api/codebooks/{ref}")
     def api_update_codebook(ref: str, body: CodebookUpdateBody) -> dict[str, Any]:
-        return coding.update_codebook(ws, ref, title=body.title, description=body.description, scope=body.scope, actor="human")
+        return coding.update_codebook(ws, ref, title=body.title, description=body.description, scope=_dump_scope(body.scope), actor="human")
 
     @app.delete("/api/codebooks/{ref}")
     def api_delete_codebook(ref: str) -> dict[str, Any]:
@@ -2024,7 +2038,7 @@ def create_human_app(
 
     @app.post("/api/synthesis/paper-maps")
     def api_create_paper_map(body: PaperMapCreateBody) -> dict[str, Any]:
-        return synthesis.save_paper_map(ws, body.slug, title=body.title, x_neg=body.x_neg, x_pos=body.x_pos, y_neg=body.y_neg, y_pos=body.y_pos, scope=body.scope, actor="human")
+        return synthesis.save_paper_map(ws, body.slug, title=body.title, x_neg=body.x_neg, x_pos=body.x_pos, y_neg=body.y_neg, y_pos=body.y_pos, scope=_dump_scope(body.scope), actor="human")
 
     @app.patch("/api/synthesis/paper-maps/{ref}")
     def api_rename_paper_map(ref: str, body: PaperMapRenameBody) -> dict[str, Any]:
@@ -2193,7 +2207,7 @@ def create_human_app(
             ws,
             title=body.title,
             description=body.description,
-            scope=body.scope,
+            scope=_dump_scope(body.scope),
             slug=body.slug,
             actor="human",
         )
@@ -2209,7 +2223,7 @@ def create_human_app(
             ref,
             title=body.title,
             description=body.description,
-            scope=body.scope,
+            scope=_dump_scope(body.scope),
             actor="human",
         )
 
@@ -2273,18 +2287,6 @@ def create_human_app(
             out.append(d)
         return out
 
-    def _clean_chat_scope(raw_scope: dict[str, Any] | None) -> dict[str, Any] | None:
-        if raw_scope is None:
-            return None
-        cleaned = dict(raw_scope)
-        if "small_model" in cleaned:
-            parsed_sm = parse_model_spec(cleaned.get("small_model"))
-            if parsed_sm:
-                cleaned["small_model"] = parsed_sm
-            else:
-                cleaned.pop("small_model", None)
-        return cleaned
-
     @app.post("/api/chats")
     def api_create_chat(body: ChatCreateBody) -> dict[str, Any]:
         clean_model = (parse_model_spec(body.model) or "") if body.model.strip() else ""
@@ -2294,7 +2296,7 @@ def create_human_app(
             title=body.title,
             source_id=body.source_id,
             project_id=body.project_id,
-            scope=_clean_chat_scope(body.scope),
+            scope=body.scope,
             note_id=body.note_id,
             model=clean_model,
             thinking=body.thinking,
@@ -2313,7 +2315,7 @@ def create_human_app(
             thinking=body.thinking,
             project_id=body.project_id,
             clear_project=body.clear_project,
-            scope=_clean_chat_scope(body.scope),
+            scope=body.scope,
             note_id=body.note_id,
             clear_note=body.clear_note,
             actor="human",

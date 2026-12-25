@@ -9558,14 +9558,12 @@
           "scope": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/ScopeSpec"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Scope"
+            ]
           }
         },
         "additionalProperties": false,
@@ -9964,10 +9962,14 @@
             "default": ""
           },
           "scope": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Scope",
-            "default": {}
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScopeSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -10004,14 +10006,12 @@
           "scope": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/ScopeSpec"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Scope"
+            ]
           }
         },
         "additionalProperties": false,
@@ -11552,14 +11552,12 @@
           "scope": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/ScopeSpec"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Scope"
+            ]
           }
         },
         "additionalProperties": false,
@@ -11943,14 +11941,12 @@
           "scope": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/ScopeSpec"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Scope"
+            ]
           },
           "manuscript_source_id": {
             "anyOf": [
@@ -12051,14 +12047,12 @@
           "scope": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/ScopeSpec"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Scope"
+            ]
           },
           "rubric_id": {
             "anyOf": [
@@ -12237,6 +12231,108 @@
         "type": "object",
         "title": "ScanCollectionSourcesBody"
       },
+      "ScopeSpec": {
+        "properties": {
+          "collections": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collections"
+          },
+          "sources": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sources"
+          },
+          "clusters": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clusters"
+          },
+          "codebooks": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codebooks"
+          },
+          "studies": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Studies"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review"
+          },
+          "reviews": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviews"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "ScopeSpec"
+      },
       "ScreenReviewSourcesBody": {
         "properties": {
           "source_ids": {
@@ -12263,6 +12359,11 @@
               }
             ],
             "title": "Model"
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -12652,10 +12753,14 @@
             "default": ""
           },
           "scope": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Scope",
-            "default": {}
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScopeSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "slug": {
             "anyOf": [
@@ -12703,14 +12808,12 @@
           "scope": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "$ref": "#/components/schemas/ScopeSpec"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Scope"
+            ]
           }
         },
         "additionalProperties": false,

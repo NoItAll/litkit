@@ -232,6 +232,7 @@ def _filter_sql(
     unit_types: list[str] | None = None,
     unit_kinds: list[str] | None = None,
     source_ids: list[str] | None = None,
+    include_unlinked: bool = False,
     blind: bool = False,
     active_only: bool = False,
     alias: str = "u",
@@ -247,12 +248,18 @@ def _filter_sql(
         clauses.append(f"{alias}.unit_kind IN ({ph})")
         params.extend(unit_kinds)
     if source_ids is not None:
+        unlinked_sql = (
+            f"({alias}.source_id IS NULL AND ({alias}.unit_type = 'note' OR "
+            f"({alias}.unit_type = 'item' AND {alias}.unit_kind IN ('question', 'synthesized', 'model'))))"
+        )
         if not source_ids:
-            clauses.append("1 = 0")
+            clauses.append(unlinked_sql if include_unlinked else "1 = 0")
+        elif include_unlinked:
+            clauses.append(f"({alias}.source_id IN (SELECT value FROM json_each(?)) OR {unlinked_sql})")
+            params.append(json.dumps(list(source_ids)))
         else:
-            ph = ", ".join("?" for _ in source_ids)
-            clauses.append(f"{alias}.source_id IN ({ph})")
-            params.extend(source_ids)
+            clauses.append(f"{alias}.source_id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(source_ids)))
     if blind:
         clauses.append(f"{alias}.is_blind = 1")
     if active_only:
@@ -267,6 +274,7 @@ def fts_search(
     unit_types: list[str] | None = None,
     unit_kinds: list[str] | None = None,
     source_ids: list[str] | None = None,
+    include_unlinked: bool = False,
     blind: bool = False,
     active_only: bool = False,
     limit: int = 50,
@@ -282,6 +290,7 @@ def fts_search(
         unit_types=unit_types,
         unit_kinds=unit_kinds,
         source_ids=source_ids,
+        include_unlinked=include_unlinked,
         blind=blind,
         active_only=active_only,
     )
@@ -562,6 +571,7 @@ class EmbeddingStore:
         unit_types: list[str] | None = None,
         unit_kinds: list[str] | None = None,
         source_ids: list[str] | None = None,
+        include_unlinked: bool = False,
         blind: bool = False,
         active_only: bool = False,
         max_items: int = 32,
@@ -571,6 +581,7 @@ class EmbeddingStore:
             unit_types=unit_types,
             unit_kinds=unit_kinds,
             source_ids=source_ids,
+            include_unlinked=include_unlinked,
             blind=blind,
             active_only=active_only,
         )
@@ -601,6 +612,7 @@ class EmbeddingStore:
         unit_types: list[str] | None = None,
         unit_kinds: list[str] | None = None,
         source_ids: list[str] | None = None,
+        include_unlinked: bool = False,
         blind: bool = False,
         active_only: bool = False,
         limit: int = 10,
@@ -629,6 +641,7 @@ class EmbeddingStore:
                 unit_types=unit_types,
                 unit_kinds=unit_kinds,
                 source_ids=source_ids,
+                include_unlinked=include_unlinked,
                 blind=blind,
                 active_only=active_only,
                 limit=eff_limit,
@@ -649,6 +662,7 @@ class EmbeddingStore:
             unit_types=unit_types,
             unit_kinds=unit_kinds,
             source_ids=source_ids,
+            include_unlinked=include_unlinked,
             blind=blind,
             active_only=active_only,
         )
@@ -674,6 +688,7 @@ class EmbeddingStore:
                 unit_types=unit_types,
                 unit_kinds=unit_kinds,
                 source_ids=source_ids,
+                include_unlinked=include_unlinked,
                 blind=blind,
                 active_only=active_only,
                 limit=k_cand,
@@ -714,6 +729,7 @@ class EmbeddingStore:
                     unit_types=unit_types,
                     unit_kinds=unit_kinds,
                     source_ids=source_ids,
+                    include_unlinked=include_unlinked,
                     blind=blind,
                     active_only=active_only,
                     limit=eff_limit,

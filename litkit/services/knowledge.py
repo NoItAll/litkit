@@ -12,6 +12,7 @@ from typing import Any
 from .. import anchor, grounding
 from ..db import (
     AuthorityError,
+    ManuscriptError,
     delete_search_unit,
     promote_record_to_human,
     require_non_manuscript,
@@ -817,7 +818,16 @@ def get_item(ws: Workspace, item_id: str) -> dict[str, Any]:
     return _hydrate_item(ws, dict(r))
 
 
-def list_items(ws: Workspace, *, kind: str | None = None, source_id: str | None = None, project_id: str | None = None, owner: Actor | None = None, active_only: bool = False) -> list[dict[str, Any]]:
+def list_items(
+    ws: Workspace,
+    *,
+    kind: str | None = None,
+    source_id: str | None = None,
+    review_id: str | None = None,
+    project_id: str | None = None,
+    owner: Actor | None = None,
+    active_only: bool = False,
+) -> list[dict[str, Any]]:
     clauses, params = [], []
     if kind:
         clauses.append("kind = ?")
@@ -825,6 +835,9 @@ def list_items(ws: Workspace, *, kind: str | None = None, source_id: str | None 
     if source_id:
         clauses.append("source_id = ?")
         params.append(source_id)
+    if review_id:
+        clauses.append("review_id = ?")
+        params.append(review_id)
     if project_id:
         clauses.append("project_id = ?")
         params.append(project_id)
@@ -968,6 +981,18 @@ def create_item(
         require_non_manuscript(ws.db.conn, source_id, what="knowledge items")
     if about_source_id:
         require_non_manuscript(ws.db.conn, about_source_id, what="knowledge items")
+    resolved_review_id: str | None = None
+    if review_id is not None and str(review_id).strip():
+        clean_rev_ref = str(review_id).strip()
+        rrow = ws.db.conn.execute(
+            "SELECT id, kind FROM reviews WHERE id = ? OR slug = ?",
+            (clean_rev_ref, clean_rev_ref),
+        ).fetchone()
+        if rrow is None:
+            raise LookupError(f"review not found: {clean_rev_ref}")
+        if rrow["kind"] != "review":
+            raise ManuscriptError(f"{clean_rev_ref} is a manuscript evaluation, not a literature review")
+        resolved_review_id = str(rrow["id"])
     if grade and kind not in DERIVED:
         raise ValueError("GRADE assessment is only valid on synthesized findings and models")
     qids = list(dict.fromkeys(quote_ids or []))
@@ -1029,7 +1054,7 @@ def create_item(
                 "model_type": model_type if kind == "model" else "",
                 "expected_answer": expected_answer,
                 "study_id": study_id,
-                "review_id": review_id,
+                "review_id": resolved_review_id,
                 "review_col": review_col,
                 "project_id": project_id,
                 "from_note_id": from_note_id,
@@ -1504,13 +1529,30 @@ def impact_graph(ws: Workspace, item_id: str) -> dict[str, Any]:
     return {"root": item_id, "affected": nodes}
 
 
-def list_blind_claims(ws: Workspace, *, source_id: str | None = None) -> list[dict[str, Any]]:
+def list_blind_claims(
+    ws: Workspace,
+    *,
+    source_id: str | None = None,
+    source_ref: str | None = None,
+    item_id: str | None = None,
+) -> list[dict[str, Any]]:
     """Return bare claim statements stripped of quotes, objections, and attribution for blind-auditor."""
     clauses = ["retracted = 0", "check_state != 'rejected'", "kind IN ('cited', 'finding', 'synthesized', 'model')"]
     params: list[Any] = []
-    if source_id:
+    raw_src = source_ref if source_ref is not None else source_id
+    if raw_src is not None and str(raw_src).strip():
+        clean_src = str(raw_src).strip()
+        srow = ws.db.conn.execute(
+            "SELECT id, kind FROM sources WHERE id = ? OR slug = ?",
+            (clean_src, clean_src),
+        ).fetchone()
+        if srow is None or srow["kind"] == "manuscript":
+            return []
         clauses.append("source_id = ?")
-        params.append(source_id)
+        params.append(srow["id"])
+    if item_id is not None and str(item_id).strip():
+        clauses.append("id = ?")
+        params.append(str(item_id).strip())
     rows = ws.db.conn.execute(
         f"SELECT id, kind, statement, source_id FROM items WHERE {' AND '.join(clauses)} ORDER BY id",
         params,

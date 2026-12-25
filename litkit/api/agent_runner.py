@@ -166,12 +166,44 @@ def _escape_chat_tags(text: str) -> str:
     return escape_prompt_tags(text)
 
 
+_READ_NEEDS_PRIMARY_RE = re.compile(r"(?:^|\s)--for(?:\s|=|\Z)|(?:^|\s)--only(?:\s+|=)\S*\bcritique\b")
+_VERIFY_MANUSCRIPT_RE = re.compile(r"(?:^|\s)--manuscript(?:\s|=|\Z)")
+
+
+def _read_needs_primary(text: str) -> bool:
+    """True when /read flags (--for or --only critique) require the primary model instead of small_model."""
+    return bool(_READ_NEEDS_PRIMARY_RE.search(text or ""))
+
+
 def _one_line_prompt_text(val: Any, max_len: int | None = None) -> str:
     """Collapse newlines/whitespace into single spaces and escape prompt tags for single-line prompt fields."""
     text = " ".join(str(val or "").split())
     if max_len is not None:
         text = text[:max_len]
     return _escape_chat_tags(text)
+
+
+def _format_review_grid_hint(
+    review_slug: str,
+    *,
+    review_id: str = "",
+    title: str = "",
+    include_write_hint: bool = False,
+) -> str:
+    """Build a sanitized prompt hint pointing agents to `litkit_review_grid(review_ref=...)`."""
+    rslug = _xml_attr(" ".join(str(review_slug or "").split())[:120])
+    call_hint = (
+        f'call litkit_review_grid(review_ref="{rslug}") '
+        f"to inspect the full extraction grid (columns, PICOTS profile, findings, syntheses)"
+    )
+    if include_write_hint:
+        rid = _xml_attr(" ".join(str(review_id or "").split())[:64])
+        rtitle = _xml_attr(" ".join(str(title or "").split())[:200])
+        return (
+            f'review={rslug} (id={rid}, title="{rtitle}") — {call_hint} '
+            f'and pass review_id="{rid}" when recording synthesized findings for this review'
+        )
+    return f"  full grid: {call_hint}"
 
 
 def _build_chat_history_payload(
@@ -399,7 +431,7 @@ def _chat_permissions(
     if kind == "manuscript":
         rules: list[dict[str, str]] = [
             {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "skill", "resource": "lit-verify", "effect": "allow"},
+            {"action": "skill", "resource": "lit-verify-manuscript", "effect": "allow"},
         ]
         for t in _MANUSCRIPT_CHAT_MCP:
             rules.append({"action": f"litkit_{t}", "resource": "*", "effect": "allow"})
@@ -729,10 +761,13 @@ class AgentRunner:
             return explicit
         settings = self.get_settings()
         small_model = (settings.get("small_model") or "").strip()
-        if cmd == "read" and small_model and not re.search(r"--for\b|\bcritique\b", text):
+        if cmd == "read" and small_model and not _read_needs_primary(text):
             return small_model
         if cmd in ("inbox", "lint") and small_model:
             return small_model
+        verifier_model = (settings.get("verifier_model") or "").strip()
+        if cmd == "verify" and verifier_model and _VERIFY_MANUSCRIPT_RE.search(text or ""):
+            return verifier_model
         return (settings.get("default_model") or "").strip() or str(self.oc.model or "")
 
     def _canonical_job_key(self, cmd: str, text: str, model: str | None = None) -> tuple[str, str, str]:
@@ -850,7 +885,11 @@ class AgentRunner:
                 inbox_before_ids = set()
         settings = self.get_settings()
         explicit_model = (model or "").strip()
-        eff_model = explicit_model or (settings.get("default_model") or "").strip() or None
+        verifier_model = (settings.get("verifier_model") or "").strip()
+        if cmd == "verify" and not explicit_model and verifier_model and _VERIFY_MANUSCRIPT_RE.search(text or ""):
+            eff_model: str | None = verifier_model
+        else:
+            eff_model = explicit_model or (settings.get("default_model") or "").strip() or None
         small_model = (settings.get("small_model") or "").strip()
         agent_name = CMD_AGENT.get(cmd, "build")
         perms = _chat_permissions(kind="synth", propose=False) if agent_name == "analyst" else None
@@ -859,7 +898,7 @@ class AgentRunner:
         if cmd == "read":
             if explicit_model:
                 agent_overrides["extractor"] = explicit_model
-            elif small_model and not re.search(r"--for\b|\bcritique\b", text):  # judging needs the main model
+            elif small_model and not _read_needs_primary(text):  # judging needs the main model
                 agent_overrides["extractor"] = small_model
         elif cmd == "inbox":
             if explicit_model:
@@ -872,9 +911,9 @@ class AgentRunner:
             elif small_model:
                 agent_overrides["lint"] = small_model
         elif cmd == "verify":
-            if settings.get("verifier_model"):
-                agent_overrides["verifier"] = settings["verifier_model"]
-                agent_overrides["point-checker"] = settings["verifier_model"]
+            if verifier_model:
+                agent_overrides["verifier"] = verifier_model
+                agent_overrides["point-checker"] = verifier_model
             if settings.get("second_reader_model"):
                 agent_overrides["second-reader"] = settings["second_reader_model"]
                 agent_overrides["blind-auditor"] = settings["second_reader_model"]
@@ -1049,8 +1088,9 @@ class AgentRunner:
         threading.Thread(target=_worker, name=f"litkit-job-{jid}", daemon=True).start()
         return {**row, "tools": []}
 
-    def _verify_after_read(self, read_sid: str, model: str | None) -> None:
+    def _verify_after_read(self, read_sid: str, model: str | None = None) -> None:
         """Start `/verify` on the unchecked claims a `/read` wrote, batched to <= 480 chars per command."""
+        _ = model  # Never self-verify with a `/read` model override; use Primary LLM / verifier_model.
         if not self.get_settings()["verify_after_read"]:
             return
         items = [knowledge.get_item(self.ws, iid) for iid in items_written(self.ws.db, read_sid)]
@@ -1072,7 +1112,7 @@ class AgentRunner:
         if cur:
             batches.append(" ".join(cur))
         for idx, batch_text in enumerate(batches):
-            job = self.start_job(cmd="verify", text=batch_text, model=model)
+            job = self.start_job(cmd="verify", text=batch_text, model=None)
             record_session_parent(self.ws.db, job["session_id"], read_sid)  # Undo of the read includes the warnings
             if idx + 1 < len(batches):
                 while True:
@@ -1537,9 +1577,7 @@ class AgentRunner:
                         col_parts.append(f"{ckey} ({clabel})" if clabel and clabel.lower() != ckey.lower() else ckey)
                 if col_parts:
                     bits.append("  columns: " + ", ".join(col_parts))
-                bits.append(
-                    f'  full grid: call litkit_review_grid(review_ref="{rslug}") for the full extraction grid (all rows & PICOTS profile cells)'
-                )
+                bits.append(_format_review_grid_hint(rslug_raw))
                 rev_items = self.ws.db.conn.execute(
                     "SELECT id, kind, statement, review_col FROM items WHERE review_id = ? AND retracted = 0 AND check_state != 'rejected' ORDER BY updated_at DESC, id ASC LIMIT 12",
                     (data.get("id"),),
@@ -1925,7 +1963,11 @@ class AgentRunner:
                     elif "small_model" in scope:
                         scope.pop("small_model", None)
                         scope_dirty = True
-                chat_small_model = parse_model_spec(scope.get("small_model"))
+                try:
+                    chat_small_model = parse_model_spec(scope.get("small_model"))
+                except ValueError as exc:
+                    logger.warning("chat_turn: ignoring invalid persisted scope.small_model on %s: %s", chat_id, exc)
+                    chat_small_model = None
                 if scope_dirty:
                     with self.ws.db.transaction(actor="human", record_revision=False) as tx:
                         tx.update_row("chats", {"id": chat_id}, {"scope_json": dump_json(scope), "updated_at": now_iso()})
@@ -2357,10 +2399,9 @@ class AgentRunner:
                     elif not sids:
                         scope_txt = "(empty scope — 0 matching sources)"
                     else:
-                        ph = ", ".join("?" for _ in sids)
                         srows = self.ws.db.conn.execute(
-                            f"SELECT id, slug FROM sources WHERE id IN ({ph}) ORDER BY slug, id",
-                            sids,
+                            "SELECT id, slug FROM sources WHERE id IN (SELECT value FROM json_each(?)) ORDER BY slug, id",
+                            (json.dumps(sorted(sids)),),
                         ).fetchall()
                         scope_txt = ", ".join(f"{r['id']} ({r['slug']})" for r in srows) or ", ".join(sorted(sids))
                     scope_lines = [f"scope_in={scope_txt}"]
@@ -2384,13 +2425,13 @@ class AgentRunner:
                         ).fetchone()
                         if rrow is not None and rrow["id"] not in seen_rev_ids:
                             seen_rev_ids.add(rrow["id"])
-                            rslug = _xml_attr(" ".join(str(rrow["slug"] or "").split())[:120])
-                            rid = _xml_attr(" ".join(str(rrow["id"] or "").split())[:64])
-                            rtitle = _xml_attr(" ".join(str(rrow["title"] or "").split())[:200])
                             scope_lines.append(
-                                f'review={rslug} (id={rid}, title="{rtitle}") — call litkit_review_grid(review_ref="{rslug}") '
-                                f'to inspect the full extraction grid (columns, PICOTS profile, findings, syntheses) '
-                                f'and pass review_id="{rid}" when recording synthesized findings for this review'
+                                _format_review_grid_hint(
+                                    str(rrow["slug"] or ""),
+                                    review_id=str(rrow["id"] or ""),
+                                    title=str(rrow["title"] or ""),
+                                    include_write_hint=True,
+                                )
                             )
                     scope_block = "\n".join(scope_lines)
                     scope_hash = canonical_digest(scope_block)
@@ -3661,8 +3702,10 @@ class AgentRunner:
         *,
         source_ids: list[str] | None = None,
         model: str | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Screen candidate non-manuscript sources for a literature review using title and abstract."""
+        clean_model = parse_model_spec(model)
         rev = reviews.get_review(self.ws, review_ref)
         if rev["kind"] != "review":
             raise ValueError(f"{rev['slug']} is a manuscript evaluation, not a literature review")
@@ -3679,23 +3722,23 @@ class AgentRunner:
             for sid, row in existing_inclusions.items()
             if row["owner"] == "human" and row["decision"] in ("include", "exclude")
         }
+        already_screened = set(human_decided_ids) | {
+            sid
+            for sid, row in existing_inclusions.items()
+            if row["owner"] == "agent" and row["decision"] in ("include", "exclude")
+        }
+        open_prop_rows = self.ws.db.conn.execute(
+            "SELECT target_id FROM proposals WHERE status = 'open' AND kind = 'inclusion' AND target_type IN ('review_inclusion', 'inclusion')",
+        ).fetchall()
+        for pr in open_prop_rows:
+            tid = str(pr["target_id"] or "")
+            if ":" in tid:
+                rid_part, sid_part = tid.split(":", 1)
+                if rid_part in (rev["id"], rev["slug"]):
+                    already_screened.add(sid_part)
 
         if source_ids is None:
             # Default: screen all non-manuscript sources (restricted to rev["scope"] if set) that don't yet have a human or agent decision
-            already_screened = set(human_decided_ids) | {
-                sid
-                for sid, row in existing_inclusions.items()
-                if row["owner"] == "agent" and row["decision"] in ("include", "exclude")
-            }
-            open_prop_rows = self.ws.db.conn.execute(
-                "SELECT target_id FROM proposals WHERE status = 'open' AND kind = 'inclusion'",
-            ).fetchall()
-            for pr in open_prop_rows:
-                tid = str(pr["target_id"] or "")
-                if ":" in tid:
-                    rid_part, sid_part = tid.split(":", 1)
-                    if rid_part in (rev["id"], rev["slug"]):
-                        already_screened.add(sid_part)
             rev_scope = rev.get("scope")
             scoped_ids: set[str] | None = None
             if isinstance(rev_scope, dict) and rev_scope:
@@ -3709,15 +3752,14 @@ class AgentRunner:
                     str(s["id"])
                     for s in sources.list_sources(self.ws, include_manuscripts=False)
                     if (scoped_ids is None or str(s["id"]) in scoped_ids)
-                    and str(s["id"]) not in already_screened
-                    and str(s["slug"]) not in already_screened
+                    and (force or (str(s["id"]) not in already_screened and str(s["slug"]) not in already_screened))
                 ]
         else:
             candidate_refs = list(dict.fromkeys(str(s or "").strip() for s in source_ids if str(s or "").strip()))
 
         settings = self.get_settings()
         eff_model = (
-            (model or "").strip()
+            clean_model
             or (settings.get("small_model") or "").strip()
             or (settings.get("default_model") or "").strip()
             or None
@@ -3731,12 +3773,11 @@ class AgentRunner:
         raw_questions = [str(q).strip() for q in (rev.get("questions") or []) if str(q).strip()]
         questions: list[str] = []
         if raw_questions:
-            qph = ", ".join("?" for _ in raw_questions)
             q_map = {
                 str(r["id"]): str(r["statement"] or "").strip()
                 for r in self.ws.db.conn.execute(
-                    f"SELECT id, statement FROM items WHERE id IN ({qph})",
-                    raw_questions,
+                    "SELECT id, statement FROM items WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(raw_questions),),
                 ).fetchall()
             }
             for q in raw_questions:
@@ -3775,6 +3816,9 @@ class AgentRunner:
                 skipped.append(raw_ref)
                 continue
             if src["kind"] == "manuscript" or src["id"] in human_decided_ids:
+                skipped.append(src["id"])
+                continue
+            if not force and (src["id"] in already_screened or src["slug"] in already_screened):
                 skipped.append(src["id"])
                 continue
 

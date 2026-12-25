@@ -583,6 +583,10 @@ def set_profile_field(
         existing = tx.fetch_one("source_profile_fields", {"source_id": src["id"], "field": field})
         if existing:
             require_write_permission(existing, actor, entity=f"profile {src['slug']}:{field}")
+            if actor == "agent" and existing.get("check_state") == "rejected":
+                raise AuthorityError(
+                    f"profile {src['slug']}:{field} was rejected by you; submit an edit proposal instead"
+                )
             tx.update_row(
                 "source_profile_fields",
                 {"source_id": src["id"], "field": field},
@@ -667,7 +671,7 @@ def delete_profile_field(
     *,
     actor: Actor = "human",
 ) -> dict[str, Any]:
-    """Delete a study profile field from a non-manuscript source (human-only, undoable)."""
+    """Delete a study profile field from a non-manuscript source (human-only; recorded in revisions audit log)."""
     if actor != "human":
         raise AuthorityError("deleting profile fields is human-only")
     if field not in PROFILE_FIELDS:

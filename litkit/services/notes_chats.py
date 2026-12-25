@@ -10,7 +10,7 @@ from typing import Any
 
 from .. import grounding
 from ..db import AuthorityError, delete_search_unit, index_note, promote_record_to_human, require_non_manuscript, require_write_permission, undo_session
-from ..model_spec import parse_thinking_variant
+from ..model_spec import parse_model_spec, parse_thinking_variant
 from ..models import Actor, forbid_user_keys, new_provenance, now_iso, short_id
 from . import knowledge as knowledge_svc
 from . import reviews as reviews_svc
@@ -1018,11 +1018,9 @@ def suggest_references(
                 }))
 
     if _want("review"):
-        for r in ws.db.conn.execute(
-            "SELECT id, slug, title, questions_json FROM reviews WHERE kind = 'review' ORDER BY updated_at DESC"
-        ).fetchall():
+        for r in reviews_svc.list_reviews(ws, kind="review"):
             label = r["title"] or r["slug"]
-            qs = json.loads(r["questions_json"] or "[]")
+            qs = r["questions"]
             sub = f"{r['slug']} · {len(qs)} RQ{'s' if len(qs) != 1 else ''}"
             sc = _score_match(search_q, label, r["slug"], " ".join(str(x) for x in qs))
             if sc > 0:
@@ -1378,7 +1376,7 @@ def update_synth_project(
     if description is not None:
         updates["description"] = description.strip()
     if scope is not None:
-        updates["scope_json"] = dump_json(scope)
+        updates["scope_json"] = dump_json(_clean_chat_scope(scope))
     with ws.db.transaction(actor="human", tool="synth_project_update", summary=f"update project {pid}") as tx:
         tx.update_row("synth_projects", {"id": pid}, updates)
     return get_synth_project(ws, pid)
@@ -1394,6 +1392,20 @@ def delete_synth_project(ws: Workspace, ref: str, *, actor: Actor = "human") -> 
     with ws.db.transaction(actor="human", tool="synth_project_delete", summary=f"delete project {row['slug']}") as tx:
         tx.delete_row("synth_projects", {"id": row["id"]})
     return {"deleted": True, "id": row["id"], "slug": row["slug"]}
+
+
+def _clean_chat_scope(raw_scope: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate and normalize chat scope fields (such as per-chat small_model)."""
+    if raw_scope is None:
+        return None
+    cleaned = dict(raw_scope)
+    if "small_model" in cleaned:
+        parsed_sm = parse_model_spec(cleaned.get("small_model"))
+        if parsed_sm:
+            cleaned["small_model"] = parsed_sm
+        else:
+            cleaned.pop("small_model", None)
+    return cleaned
 
 
 def create_chat(
@@ -1437,7 +1449,7 @@ def create_chat(
             raise ValueError("manuscript chat requires a manuscript source")
         resolved_source_id = srow["id"]
     resolved_project_id: str | None = None
-    eff_scope = dict(scope or {})
+    eff_scope = dict(_clean_chat_scope(scope) or {})
     if project_id is not None and str(project_id).strip():
         if kind in ("manuscript", "reader"):
             raise ValueError(f"{kind} chat cannot be attached to a synthesis project")
@@ -1544,7 +1556,7 @@ def update_chat(
         else:
             updates["project_id"] = None
     if scope is not None:
-        updates["scope_json"] = dump_json(scope)
+        updates["scope_json"] = dump_json(_clean_chat_scope(scope))
     if clear_note:
         updates["note_id"] = None
     elif note_id is not None:

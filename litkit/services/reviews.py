@@ -1,13 +1,14 @@
 """Multi-RQ literature reviews, blind second-reader grids, rubrics, and manuscript evaluations."""
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 from typing import Any
 
 from ..db import AuthorityError, promote_record_to_human, require_non_manuscript, require_write_permission
 from ..models import Actor, PROFILE_FIELDS, canonical_digest, forbid_user_keys, new_provenance, now_iso, short_id
 from . import citations as citations_svc, screening
-from .knowledge import add_objection, list_items, verify_quote_in_source
+from .knowledge import _hydrate_items, add_objection, list_items, verify_quote_in_source
 from .sources import get_source, list_sources
 from .workspace import Workspace, dump_json, refuse_remote, valid_slug
 
@@ -128,7 +129,7 @@ def create_review(
     with ws.db.transaction(actor=actor, session_id=session_id, tool="review_new", summary=f"{kind} {clean_slug}") as tx:
         final_slug = _unique_review_slug(tx.conn, clean_slug)
         rid = short_id("rev", final_slug)
-        return tx.insert_row(
+        tx.insert_row(
             "reviews",
             {
                 "id": rid,
@@ -152,21 +153,61 @@ def create_review(
             },
             {"id": rid},
         )
+    return get_review(ws, rid)
+
+
+def _hydrate_review(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **row,
+        "scope": json.loads(row["scope_json"] or "{}"),
+        "criteria": json.loads(row["criteria_json"] or "{}"),
+        "columns": json.loads(row["columns_json"] or "[]"),
+        "questions": json.loads(row["questions_json"] or "[]"),
+        "appraisal": bool(row["appraisal"]),
+    }
+
+
+def list_reviews(
+    ws: Workspace,
+    *,
+    kind: str | None = None,
+    with_included_counts: bool = False,
+) -> list[dict[str, Any]]:
+    """List reviews/evaluations; enforces manuscript_source_id IS NULL when kind == 'review'."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if kind is not None:
+        if kind not in ("review", "evaluation"):
+            raise ValueError("kind must be review or evaluation")
+        clauses.append("kind = ?")
+        params.append(kind)
+        if kind == "review":
+            clauses.append("manuscript_source_id IS NULL")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    order = "ORDER BY updated_at DESC, id ASC" if with_included_counts else "ORDER BY created_at DESC, id ASC"
+    rows = ws.db.conn.execute(f"SELECT * FROM reviews {where} {order}", params).fetchall()
+    inc_counts: dict[str, int] = {}
+    if with_included_counts:
+        inc_counts = {
+            str(r["review_id"]): int(r["cnt"] or 0)
+            for r in ws.db.conn.execute(
+                "SELECT review_id, COUNT(*) AS cnt FROM review_inclusions WHERE decision = 'include' AND owner = 'human' GROUP BY review_id"
+            ).fetchall()
+        }
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = _hydrate_review(dict(r))
+        if with_included_counts:
+            d["included_count"] = inc_counts.get(str(d["id"]), 0)
+        out.append(d)
+    return out
 
 
 def get_review(ws: Workspace, ref: str) -> dict[str, Any]:
     row = ws.db.conn.execute("SELECT * FROM reviews WHERE id = ? OR slug = ?", (ref, ref)).fetchone()
     if row is None:
         raise LookupError(f"review not found: {ref}")
-    r = dict(row)
-    return {
-        **r,
-        "scope": json.loads(r["scope_json"] or "{}"),
-        "criteria": json.loads(r["criteria_json"] or "{}"),
-        "columns": json.loads(r["columns_json"] or "[]"),
-        "questions": json.loads(r["questions_json"] or "[]"),
-        "appraisal": bool(r["appraisal"]),
-    }
+    return _hydrate_review(dict(row))
 
 
 def update_review(
@@ -403,7 +444,13 @@ def set_inclusion(
         )
 
 
-def review_grid(ws: Workspace, review_ref: str, *, include_abstracts: bool = False) -> dict[str, Any]:
+def review_grid(
+    ws: Workspace,
+    review_ref: str,
+    *,
+    include_abstracts: bool = False,
+    include_critiques: bool = False,
+) -> dict[str, Any]:
     """Assemble multi-RQ review grid over human-included sources only (agent proposals excluded)."""
     rev = get_review(ws, review_ref)
     if rev["kind"] != "review":
@@ -416,27 +463,102 @@ def review_grid(ws: Workspace, review_ref: str, *, include_abstracts: bool = Fal
         ).fetchall()
     ]
     included_ids = [i["source_id"] for i in inclusions if i["decision"] == "include" and i["owner"] == "human"]
-    findings = [it for it in list_items(ws, kind="finding", active_only=True) if it["review_id"] == rev["id"]]
-    q_ids = set(rev["questions"])
-    syntheses = [
-        it
-        for it in list_items(ws, kind="synthesized", active_only=True)
-        if it["review_id"] == rev["id"]
-        or (q_ids & {r["dst_item_id"] for r in it["relations"] if r["rel"] == "answers"})
-    ]
+    findings_by_cell: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    if included_ids:
+        for f in list_items(ws, kind="finding", review_id=rev["id"], active_only=True):
+            if f.get("source_id"):
+                findings_by_cell[(str(f["source_id"]), str(f.get("review_col") or ""))].append(f)
+
+    q_list = [str(q) for q in rev["questions"] if str(q)]
+    q_stmt_map: dict[str, str] = {}
+    if q_list:
+        q_json = json.dumps(q_list)
+        for qr in ws.db.conn.execute(
+            "SELECT id, statement FROM items WHERE id IN (SELECT value FROM json_each(?))",
+            (q_json,),
+        ).fetchall():
+            q_stmt_map[str(qr["id"])] = str(qr["statement"] or "")
+        syn_rows = ws.db.conn.execute(
+            """SELECT DISTINCT i.* FROM items i
+               LEFT JOIN item_relations r ON r.src_item_id = i.id AND r.rel = 'answers'
+               WHERE i.kind = 'synthesized' AND i.retracted = 0 AND i.check_state != 'rejected'
+                 AND (i.review_id = ? OR r.dst_item_id IN (SELECT value FROM json_each(?)))
+               ORDER BY i.created_at DESC, i.id""",
+            (rev["id"], q_json),
+        ).fetchall()
+    else:
+        syn_rows = ws.db.conn.execute(
+            """SELECT * FROM items
+               WHERE kind = 'synthesized' AND retracted = 0 AND check_state != 'rejected' AND review_id = ?
+               ORDER BY created_at DESC, id""",
+            (rev["id"],),
+        ).fetchall()
+    syntheses = _hydrate_items(ws, [dict(r) for r in syn_rows]) if syn_rows else []
+    question_labels = [{"id": q, "statement": q_stmt_map.get(q) or q} for q in q_list]
+
+    src_by_id: dict[str, dict[str, Any]] = {}
+    profile_by_src: dict[str, dict[str, dict[str, Any]]] = {}
+    critiques_by_src: dict[str, list[dict[str, Any]]] = {}
+    if included_ids:
+        inc_json = json.dumps(included_ids)
+        for sr in ws.db.conn.execute(
+            "SELECT id, slug, title, authors_json, year FROM sources WHERE id IN (SELECT value FROM json_each(?))",
+            (inc_json,),
+        ).fetchall():
+            src_by_id[sr["id"]] = dict(sr)
+        for pr in ws.db.conn.execute(
+            "SELECT source_id, field, value, owner, check_state, check_note, quote_id "
+            "FROM source_profile_fields WHERE source_id IN (SELECT value FROM json_each(?))",
+            (inc_json,),
+        ).fetchall():
+            profile_by_src.setdefault(pr["source_id"], {})[pr["field"]] = dict(pr)
+        if include_critiques:
+            for cr in ws.db.conn.execute(
+                """SELECT id, source_id, text, page, lines_json, speaker, locator, note, owner, check_state, created_at
+                   FROM quotes
+                   WHERE source_id IN (SELECT value FROM json_each(?)) AND label = 'critique' AND check_state != 'rejected'
+                   ORDER BY COALESCE(page, 999999), created_at, id""",
+                (inc_json,),
+            ).fetchall():
+                cd = dict(cr)
+                cd["lines"] = json.loads(cd["lines_json"]) if cd.get("lines_json") else None
+                critiques_by_src.setdefault(cr["source_id"], []).append(cd)
+
     rows: list[dict[str, Any]] = []
     for sid in included_ids:
-        src = get_source(ws, sid)
+        src = src_by_id.get(sid)
+        if src is None:
+            continue
+        prof_map = profile_by_src.get(sid, {})
         cells: dict[str, Any] = {}
         for col in rev["columns"]:
             ckey = col["key"]
             if col.get("kind") == "profile":
-                pf = src["profile"].get(ckey)
-                cells[ckey] = {"value": pf["value"], "owner": pf["owner"], "check_state": pf["check_state"], "quote_id": pf.get("quote_id")} if pf else None
+                pf = prof_map.get(ckey)
+                cells[ckey] = (
+                    {
+                        "value": pf["value"],
+                        "owner": pf["owner"],
+                        "check_state": pf["check_state"],
+                        "check_note": pf.get("check_note") or "",
+                        "quote_id": pf.get("quote_id"),
+                    }
+                    if pf
+                    else None
+                )
             else:
-                hits = [f for f in findings if f["source_id"] == sid and f["review_col"] == ckey]
-                cells[ckey] = hits
-        rows.append({"source_id": sid, "slug": src["slug"], "title": src["title"], "authors": src["authors"], "year": src["year"], "cells": cells})
+                cells[ckey] = findings_by_cell.get((sid, ckey), [])
+        row_entry: dict[str, Any] = {
+            "source_id": sid,
+            "slug": src["slug"],
+            "title": src["title"],
+            "authors": json.loads(src["authors_json"] or "[]"),
+            "year": src["year"],
+            "cells": cells,
+        }
+        if include_critiques:
+            row_entry["critiques"] = critiques_by_src.get(sid, [])
+        rows.append(row_entry)
     blind_rows = ws.db.conn.execute(
         "SELECT source_id, stance, cells_json, updated_at FROM blind_extractions WHERE review_id = ? ORDER BY source_id",
         (rev["id"],),
@@ -452,6 +574,7 @@ def review_grid(ws: Workspace, review_ref: str, *, include_abstracts: bool = Fal
     ]
     out: dict[str, Any] = {
         "review": rev,
+        "question_labels": question_labels,
         "inclusions": inclusions,
         "rows": rows,
         "syntheses": syntheses,

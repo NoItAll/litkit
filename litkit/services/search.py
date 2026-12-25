@@ -17,7 +17,7 @@ import numpy as np
 
 from .. import embeddings as emb_client
 from ..db import embed_key, is_indexable_block
-from ..db.search_store import _CJK_RE, _norm_search_text
+from ..db.search_store import _CJK_RE, _filter_sql, _norm_search_text
 from .sources import descendant_collection_ids, get_source
 from .workspace import Workspace
 
@@ -80,36 +80,38 @@ def resolve_scope(ws: Workspace, spec: dict[str, Any] | None) -> list[str] | Non
     if cols:
         expanded_col_ids = descendant_collection_ids(ws, list(cols))
         if expanded_col_ids:
-            ph = ", ".join("?" for _ in expanded_col_ids)
             rows = ws.db.conn.execute(
-                f"""SELECT DISTINCT s.id FROM source_collections sc
-                    JOIN sources s ON s.id = sc.source_id
-                    WHERE sc.collection_id IN ({ph}) AND s.kind != 'manuscript'""",
-                expanded_col_ids,
+                """SELECT DISTINCT s.id FROM source_collections sc
+                   JOIN sources s ON s.id = sc.source_id
+                   WHERE sc.collection_id IN (SELECT value FROM json_each(?)) AND s.kind != 'manuscript'""",
+                (json.dumps(expanded_col_ids),),
             ).fetchall()
             ids.update(r["id"] for r in rows)
     if srcs:
-        ph = ", ".join("?" for _ in srcs)
+        srcs_json = json.dumps(list(srcs))
         rows = ws.db.conn.execute(
-            f"SELECT id FROM sources WHERE (id IN ({ph}) OR slug IN ({ph})) AND kind != 'manuscript'",
-            [*srcs, *srcs],
+            """SELECT id FROM sources
+               WHERE (id IN (SELECT value FROM json_each(?)) OR slug IN (SELECT value FROM json_each(?)))
+                 AND kind != 'manuscript'""",
+            (srcs_json, srcs_json),
         ).fetchall()
         ids.update(r["id"] for r in rows)
     if reviews_list:
-        ph = ", ".join("?" for _ in reviews_list)
+        rev_json = json.dumps(reviews_list)
         rows = ws.db.conn.execute(
-            f"""SELECT DISTINCT ri.source_id FROM review_inclusions ri
+            """SELECT DISTINCT ri.source_id FROM review_inclusions ri
                JOIN reviews r ON r.id = ri.review_id
                JOIN sources s ON s.id = ri.source_id
-               WHERE (r.id IN ({ph}) OR r.slug IN ({ph})) AND ri.decision = 'include' AND ri.owner = 'human' AND s.kind != 'manuscript'""",
-            [*reviews_list, *reviews_list],
+               WHERE (r.id IN (SELECT value FROM json_each(?)) OR r.slug IN (SELECT value FROM json_each(?)))
+                 AND r.kind = 'review' AND ri.decision = 'include' AND ri.owner = 'human' AND s.kind != 'manuscript'""",
+            (rev_json, rev_json),
         ).fetchall()
         ids.update(r["source_id"] for r in rows)
     if clusters:
-        ph = ", ".join("?" for _ in clusters)
+        cl_json = json.dumps(list(clusters))
         crows = ws.db.conn.execute(
-            f"SELECT kind, groups_json FROM clusters WHERE slug IN ({ph}) OR id IN ({ph})",
-            [*clusters, *clusters],
+            "SELECT kind, groups_json FROM clusters WHERE slug IN (SELECT value FROM json_each(?)) OR id IN (SELECT value FROM json_each(?))",
+            (cl_json, cl_json),
         ).fetchall()
         item_ids: set[str] = set()
         quote_ids: set[str] = set()
@@ -124,45 +126,44 @@ def resolve_scope(ws: Workspace, spec: dict[str, Any] | None) -> list[str] | Non
                         else:
                             item_ids.add(sid_str)
         if item_ids:
-            iph = ", ".join("?" for _ in item_ids)
             srows = ws.db.conn.execute(
-                f"""SELECT DISTINCT i.source_id FROM items i
-                    JOIN sources s ON s.id = i.source_id
-                    WHERE i.id IN ({iph}) AND i.source_id IS NOT NULL AND s.kind != 'manuscript'""",
-                list(item_ids),
+                """SELECT DISTINCT i.source_id FROM items i
+                   JOIN sources s ON s.id = i.source_id
+                   WHERE i.id IN (SELECT value FROM json_each(?)) AND i.source_id IS NOT NULL AND s.kind != 'manuscript'""",
+                (json.dumps(sorted(item_ids)),),
             ).fetchall()
             ids.update(r["source_id"] for r in srows)
         if quote_ids:
-            qph = ", ".join("?" for _ in quote_ids)
             qrows = ws.db.conn.execute(
-                f"""SELECT DISTINCT q.source_id FROM quotes q
-                    JOIN sources s ON s.id = q.source_id
-                    WHERE q.id IN ({qph}) AND s.kind != 'manuscript'""",
-                list(quote_ids),
+                """SELECT DISTINCT q.source_id FROM quotes q
+                   JOIN sources s ON s.id = q.source_id
+                   WHERE q.id IN (SELECT value FROM json_each(?)) AND s.kind != 'manuscript'""",
+                (json.dumps(sorted(quote_ids)),),
             ).fetchall()
             ids.update(r["source_id"] for r in qrows)
     if studies:
-        ph = ", ".join("?" for _ in studies)
+        st_json = json.dumps(list(studies))
         rows = ws.db.conn.execute(
-            f"""SELECT s.id FROM sources s
-                JOIN studies st ON st.id = s.study_id
-                WHERE (st.id IN ({ph}) OR st.name IN ({ph})) AND s.kind != 'manuscript'""",
-            [*studies, *studies],
+            """SELECT s.id FROM sources s
+               JOIN studies st ON st.id = s.study_id
+               WHERE (st.id IN (SELECT value FROM json_each(?)) OR st.name IN (SELECT value FROM json_each(?)))
+                 AND s.kind != 'manuscript'""",
+            (st_json, st_json),
         ).fetchall()
         ids.update(r["id"] for r in rows)
     if codebooks:
-        ph = ", ".join("?" for _ in codebooks)
+        cb_json = json.dumps(list(codebooks))
         rows = ws.db.conn.execute(
-            f"""SELECT DISTINCT q.source_id
-                FROM codebooks cb
-                JOIN code_nodes cn ON cn.codebook_id = cb.id
-                JOIN code_assignments ca ON ca.code_id = cn.id
-                JOIN quotes q ON q.id = ca.quote_id
-                JOIN sources s ON s.id = q.source_id
-                WHERE (cb.id IN ({ph}) OR cb.slug IN ({ph}))
-                  AND ca.check_state != 'rejected'
-                  AND s.kind != 'manuscript'""",
-            [*codebooks, *codebooks],
+            """SELECT DISTINCT q.source_id
+               FROM codebooks cb
+               JOIN code_nodes cn ON cn.codebook_id = cb.id
+               JOIN code_assignments ca ON ca.code_id = cn.id
+               JOIN quotes q ON q.id = ca.quote_id
+               JOIN sources s ON s.id = q.source_id
+               WHERE (cb.id IN (SELECT value FROM json_each(?)) OR cb.slug IN (SELECT value FROM json_each(?)))
+                 AND ca.check_state != 'rejected'
+                 AND s.kind != 'manuscript'""",
+            (cb_json, cb_json),
         ).fetchall()
         ids.update(r["source_id"] for r in rows)
     return sorted(ids)
@@ -370,6 +371,8 @@ def search_workspace(
     unit_types: list[str] | None = None,
     unit_kinds: list[str] | None = None,
     scope: dict[str, Any] | None = None,
+    source_ids: list[str] | None = None,
+    include_unlinked: bool = False,
     blind: bool = False,
     active_only: bool = False,
     lexical: bool = False,
@@ -396,7 +399,7 @@ def search_workspace(
     eff_near_margin = float(cfg["search_near_margin"]) if near_margin is None else float(near_margin)
     eff_auto_embed_max = int(cfg["search_auto_embed_max"]) if auto_embed_max is None else int(auto_embed_max)
 
-    source_ids = resolve_scope(ws, scope)
+    eff_source_ids = list(source_ids) if source_ids is not None else resolve_scope(ws, scope)
     s = embedding_settings(ws)
     qvec = query_vec
     if qvec is None and eff_sem_w > 0.0:
@@ -417,7 +420,8 @@ def search_workspace(
             doc_prefix=s.doc,
             unit_types=unit_types,
             unit_kinds=unit_kinds,
-            source_ids=source_ids,
+            source_ids=eff_source_ids,
+            include_unlinked=include_unlinked,
             blind=blind,
             active_only=active_only,
             limit=eff_limit,
@@ -467,7 +471,8 @@ def search_workspace(
                     s.doc,
                     unit_types=unit_types,
                     unit_kinds=unit_kinds,
-                    source_ids=source_ids,
+                    source_ids=eff_source_ids,
+                    include_unlinked=include_unlinked,
                     blind=blind,
                     active_only=active_only,
                     max_items=eff_auto_embed_max,
@@ -905,6 +910,8 @@ def grep_workspace(
     *,
     unit_types: list[str] | None = None,
     scope: dict[str, Any] | None = None,
+    source_ids: list[str] | None = None,
+    include_unlinked: bool = False,
     blind: bool = False,
     active_only: bool = False,
     ignore_case: bool = True,
@@ -914,24 +921,24 @@ def grep_workspace(
     """Run regex grep in a killable subprocess (caps ReDoS; max 4 concurrent workers)."""
     if not pattern:
         raise ValueError("pattern cannot be empty")
-    source_ids = resolve_scope(ws, scope)
-    clauses, params = [], []
-    if unit_types:
-        ph = ", ".join("?" for _ in unit_types)
-        clauses.append(f"unit_type IN ({ph})")
-        params.extend(unit_types)
-    if source_ids is not None:
-        if not source_ids:
-            return []
-        ph = ", ".join("?" for _ in source_ids)
-        clauses.append(f"source_id IN ({ph})")
-        params.extend(source_ids)
-    if blind:
-        clauses.append("is_blind = 1")
-    if active_only:
-        clauses.append("is_active = 1")
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    units = [dict(r) for r in ws.db.conn.execute(f"SELECT unit_id, unit_type, unit_kind, source_id, ref_id, page, section, text FROM search_units {where}", params).fetchall()]
+    eff_source_ids = list(source_ids) if source_ids is not None else resolve_scope(ws, scope)
+    if eff_source_ids is not None and not eff_source_ids and not include_unlinked:
+        return []
+    where, params = _filter_sql(
+        unit_types=unit_types,
+        source_ids=eff_source_ids,
+        include_unlinked=include_unlinked,
+        blind=blind,
+        active_only=active_only,
+        alias="u",
+    )
+    units = [
+        dict(r)
+        for r in ws.db.conn.execute(
+            f"SELECT u.unit_id, u.unit_type, u.unit_kind, u.source_id, u.ref_id, u.page, u.section, u.text FROM search_units u WHERE {where}",
+            params,
+        ).fetchall()
+    ]
     return _run_grep_worker(pattern, units, ignore_case=ignore_case, limit=limit, timeout_sec=timeout_sec)
 
 
