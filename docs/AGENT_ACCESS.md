@@ -102,11 +102,12 @@ Interactive chats use static per-view OpenCode permissions (`litdesk-chat`, `ana
 toggling `Search library`, editing collections/sources, or toggling `Propose`/`Allow annotations` takes effect live in
 `agent_app.py` without resetting the OpenCode session or busting prompt cache. `agent_app.py` binds every chat session 1-to-1 to its `chats` row (`agent <-> kind`), enforces turn-scoped
 `chats.propose_enabled` fail-closed across all `MUTATING_TOOLS` (reset on turn end, `stop_chat`, and startup), pins
-Reader writes (and rejects out-of-scope `review_id`), auto-attaches Synth `project_id` in `k_add`, and applies default
-Synth source scoping (unioning `linked_refs` while keeping workspace tools and `rq-`/`sf-`/`mo-` items visible).
-Paginated list/grid tools (`review_grid`, `blind_claims`, `k_read`, `viz_read`, `workspace_list` incl. `collections`)
-prevent 40 KB mid-JSON truncation. `/query` and sparring jobs stay strictly read-only on `analyst`; `litkit-gate`
-refuses any session creation that widens permissions beyond each agent's ceiling.
+Reader writes (and rejects out-of-scope `review_id`/`project_id`), auto-attaches Synth `project_id` in `k_add`, and
+applies default Synth source scoping (unioning `linked_refs` while keeping workspace tools and `rq-`/`sf-`/`mo-` items
+visible). Paginated list/grid tools (`review_grid` `summary|rows|full`, `blind_claims`, `k_read` with
+`review_id`/`active_only`/`compact`, `viz_read`, `workspace_list` incl. `collections` & `reviews`) and
+`source_id`/`unit_types` search/grep filters prevent 40 KB mid-JSON truncation. `/query` and sparring jobs stay strictly
+read-only on `analyst`; `litkit-gate` refuses any session creation that widens permissions beyond each agent's ceiling.
 
 ## Changing an agent's access
 

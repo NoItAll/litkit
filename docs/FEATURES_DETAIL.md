@@ -19,7 +19,7 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 ## Knowledge
 - 5 item kinds (`cited`, `finding`, `synthesized`, `model` — explanation or process, never an AI model — `question`), 4 relations (`supports`, `contests`, `answers`, `about`), GRADE ratings, impact graphs, and shared scoping.
 - Unified `proposals` (`edit|link|drop|inclusion|refinement|cluster_label`) with provenance and human accept/dismiss.
-- Desk surfaces unchecked AI syntheses and claims your own work rests on; `/check` shows each by its passage.
+- Desk surfaces unchecked AI syntheses and claims your own work rests on; `/check` groups the queue by paper beside each passage (jump popover, rejected-quote warnings).
 
 ## Checks & Undo
 - Single check state (`○ ⚠ ✓ ✗ ↻`) + user-only `retracted`, UTC ISO-8601 timestamps, actor (`human | agent`).
@@ -52,10 +52,10 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 - SQLite highlights (`annotations`) and Markdown notes (`notes` + `note_versions` diffs, CodeMirror 6 Live Preview +
   auto-save, `[[` entity pop-ups, offline Temml MathML + symbol picker, offline Mermaid), opt-in AI highlights/notes
   (`owner = "agent"`), `point-checker` marks, and sparring ([NOTES](NOTES.md)).
-- Synth Projects, per-chat thinking-effort selector, `+ Link` entity context linking, and opt-in live-scoped **Search library** toggle for Reader & Grading chats.
+- Synth Projects, per-chat model/secondary-LLM & thinking selectors, `+ Link` entity context linking, and opt-in live-scoped **Search library** toggle for Reader & Grading chats.
 
 ## Reviews & Grading
-- Multi-RQ reviews with collection-scoped screening (notes, abstract previews, source card), human-gated inclusion, reject vs delete on grid cells, columns, critique, blind diffs, CSV.
+- Multi-RQ reviews: collection-scoped screening (notes, abstracts, source card), human-gated inclusion, reject vs delete on grid cells, columns, critique, blind diffs, batch-run confirmations, Step 3 syntheses (review RQs, GRADE, scoped Synth), CSV.
 - **Grading Mode**: artifact-first dossiers, deterministic citation inventory (`author_year`/`numbered`) with selective sampling, rubrics, `Follows` draft comparison, isolated `manuscript-chat`, reports.
 
 ## Portable Export
