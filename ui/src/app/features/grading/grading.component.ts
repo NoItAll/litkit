@@ -3,6 +3,7 @@ import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { ApiService, UploadError } from '../../core/api.service';
+import { ChatScopePatcher, mergeChatMetadata } from '../../core/chat-scope';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
@@ -3024,6 +3025,16 @@ export class GradingComponent {
   private citationPresetSeq = 0;
   private gradingChatSeq = 0;
   private gradingTurnSeq = 0;
+  private smallModelTouchedChatId = '';
+  private readonly gradingScopePatcher = new ChatScopePatcher({
+    api: this.api,
+    toast: this.toast,
+    getChat: () => this.gradingChat(),
+    setChat: (next) => this.gradingChat.set(next),
+    updateChatList: (chatId, updater) =>
+      this.gradingChats.update((list) => list.map((c) => (String(c['id']) === chatId ? updater(c) : c))),
+    getContextKey: () => this.activeSlug(),
+  });
   private pendingRestorePageSlug = '';
   private shouldRestoreLastDossier = false;
   private readonly ensureChatInFlight = new Map<string, Promise<void>>();
@@ -3212,6 +3223,7 @@ export class GradingComponent {
       this.chatSending.set(false);
       this.chatModel.set('');
       this.chatSmallModel.set('');
+      this.smallModelTouchedChatId = '';
       this.chatThinking.set('');
       this.chatStance.set('discuss');
       this.chatPropose.set(false);
@@ -5302,6 +5314,7 @@ export class GradingComponent {
     this.chatModel.set(String(ch['model'] ?? '').trim());
     this.chatThinking.set(String(ch['thinking'] ?? '').trim());
     if (nextId !== prevId) {
+      this.smallModelTouchedChatId = '';
       this.chatStance.set('discuss');
       this.chatPropose.set(false);
       this.chatFullSource.set(false);
@@ -5357,6 +5370,7 @@ export class GradingComponent {
     const seq = ++this.gradingChatSeq;
     this.creatingGradingChat.set(true);
     try {
+      const sm = this.chatSmallModel().trim();
       const created = await this.api.client.POST('/api/chats', {
         body: {
           kind: 'manuscript',
@@ -5364,6 +5378,7 @@ export class GradingComponent {
           source_id: sid,
           model: this.chatModel() || '',
           thinking: this.chatThinking() || '',
+          ...(sm ? { scope: { small_model: sm } } : {}),
         },
       });
       if (seq !== this.gradingChatSeq || String(this.asRecord(this.dossierData()?.['manuscript'])['id'] ?? '') !== sid) return;
@@ -5466,8 +5481,16 @@ export class GradingComponent {
           this.activateGradingChat(existing);
           return;
         }
+        const sm = this.chatSmallModel().trim();
         const created = await this.api.client.POST('/api/chats', {
-          body: { kind: 'manuscript', title: `Grading: ${String(ms['title'] ?? sid)}`, source_id: sid, model: this.chatModel() || '', thinking: this.chatThinking() || '' },
+          body: {
+            kind: 'manuscript',
+            title: `Grading: ${String(ms['title'] ?? sid)}`,
+            source_id: sid,
+            model: this.chatModel() || '',
+            thinking: this.chatThinking() || '',
+            ...(sm ? { scope: { small_model: sm } } : {}),
+          },
         });
         if (seq !== this.gradingChatSeq || String(this.asRecord(this.dossierData()?.['manuscript'])['id'] ?? '') !== sid) return;
         if (created.data) {
@@ -5487,12 +5510,13 @@ export class GradingComponent {
     if (this.activeSlug() !== slug) return;
     const cur = this.gradingChat();
     const isActive = Boolean(cur && String(cur['id']) === chatId);
-    const merged = isActive && this.chatSending() && cur
-      ? { ...cur, ...updated, messages: cur['messages'] }
-      : updated;
-    this.syncGradingChatInList(merged);
-    if (isActive) {
-      this.gradingChat.set(merged);
+    this.gradingChats.update((list) => {
+      const exists = list.some((c) => String(c['id']) === chatId);
+      if (!exists) return [updated, ...list];
+      return list.map((c) => (String(c['id']) === chatId ? mergeChatMetadata(c, updated) : c));
+    });
+    if (isActive && cur) {
+      this.gradingChat.set(mergeChatMetadata(cur, updated));
     }
   }
 
@@ -5535,167 +5559,101 @@ export class GradingComponent {
   }
 
   async onChatSearchLibraryChange(enabled: boolean): Promise<void> {
-    const ch = this.gradingChat();
     const prev = this.chatSearchLibrary();
     this.chatSearchLibrary.set(enabled);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const sc = { ...this.asRecord(ch['scope']), search_library: enabled };
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: sc },
+    await this.gradingScopePatcher.patchScope({
+      patch: { search_library: enabled },
+      errorMessage: 'Could not update library search setting',
+      rollbackSignals: () => this.chatSearchLibrary.set(prev),
     });
-    if (res.error) {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) this.chatSearchLibrary.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update library search setting'), 'error');
-      return;
-    }
-    if (res.data) this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
   }
 
   async onChatLibraryScopeChange(sel: { collections: string[]; sources: string[] }): Promise<void> {
-    const ch = this.gradingChat();
     const prevCols = this.chatLibraryCollections();
     const prevSrcs = this.chatLibrarySources();
     this.chatLibraryCollections.set(sel.collections);
     this.chatLibrarySources.set(sel.sources);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const sc = {
-      ...this.asRecord(ch['scope']),
-      search_library: this.chatSearchLibrary(),
-      collections: sel.collections,
-      sources: sel.sources,
-    };
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: sc },
-    });
-    if (res.error) {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) {
+    await this.gradingScopePatcher.patchScope({
+      patch: {
+        search_library: this.chatSearchLibrary(),
+        collections: sel.collections,
+        sources: sel.sources,
+      },
+      errorMessage: 'Could not update library scope',
+      rollbackSignals: () => {
         this.chatLibraryCollections.set(prevCols);
         this.chatLibrarySources.set(prevSrcs);
-      }
-      this.toast.show(extractError(res.error, 'Could not update library scope'), 'error');
-      return;
-    }
-    if (res.data) this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
+      },
+    });
   }
 
   async onChatLinkedRefsChange(refs: string[]): Promise<void> {
-    const ch = this.gradingChat();
     const prev = this.chatLinkedRefs();
     this.chatLinkedRefs.set(refs);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const sc = { ...this.asRecord(ch['scope']), linked_refs: refs };
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: sc },
+    await this.gradingScopePatcher.patchScope({
+      patch: { linked_refs: refs },
+      errorMessage: 'Could not update linked references',
+      rollbackSignals: () => this.chatLinkedRefs.set(prev),
     });
-    if (res.error) {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) this.chatLinkedRefs.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update linked references'), 'error');
-      return;
-    }
-    if (res.data) this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-  }
-
-  private buildGradingChatScope(base: Record<string, unknown>): Record<string, unknown> {
-    const next: Record<string, unknown> = {
-      ...base,
-      search_library: this.chatSearchLibrary(),
-      collections: this.chatLibraryCollections(),
-      sources: this.chatLibrarySources(),
-      linked_refs: this.chatLinkedRefs(),
-      include_current_page: this.chatIncludeCurrentPage(),
-      context_pages_by_doc: this.chatContextPagesByDoc(),
-      include_annotations: this.chatIncludeAnnotations(),
-    };
-    const sm = this.chatSmallModel().trim();
-    if (sm) next['small_model'] = sm;
-    else delete next['small_model'];
-    return next;
   }
 
   async onChatSmallModelChange(model: string): Promise<void> {
     const ch = this.gradingChat();
     const prev = this.chatSmallModel();
+    const prevTouched = this.smallModelTouchedChatId;
     const next = model.trim();
     this.chatSmallModel.set(next);
     if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const nextScope = this.buildGradingChatScope(this.asRecord(ch['scope']));
-    this.gradingChat.set({ ...ch, scope: nextScope });
-    try {
-      const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-        body: { scope: nextScope },
-      });
-      if (res.error) {
-        if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) {
-          this.chatSmallModel.set(prev);
-          this.gradingChat.set(ch);
-        }
-        this.toast.show(extractError(res.error, 'Could not save secondary model'), 'error');
-        return;
-      }
-      if (res.data) {
-        this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-      }
-    } catch {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) {
-        this.chatSmallModel.set(prev);
-        this.gradingChat.set(ch);
-      }
-      this.toast.show('Could not save secondary model — network error', 'error');
+    const chatId = String(ch['id'] ?? '');
+    if (!next) {
+      this.smallModelTouchedChatId = chatId;
+    } else if (this.smallModelTouchedChatId === chatId) {
+      this.smallModelTouchedChatId = '';
     }
-  }
-
-  private async patchGradingChatScope(): Promise<void> {
-    const ch = this.gradingChat();
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const sc = this.buildGradingChatScope(this.asRecord(ch['scope']));
-    this.gradingChat.set({ ...ch, scope: sc });
-    try {
-      const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-        body: { scope: sc },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not save chat context'), 'error');
-        return;
-      }
-      if (res.data) {
-        this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-      }
-    } catch {
-      this.toast.show('Could not save chat context — network error', 'error');
+    const ok = await this.gradingScopePatcher.patchScope({
+      patch: { small_model: next || undefined },
+      errorMessage: 'Could not save secondary model',
+      rollbackSignals: () => {
+        this.chatSmallModel.set(prev);
+        this.smallModelTouchedChatId = prevTouched;
+      },
+    });
+    if (!next && ok && this.smallModelTouchedChatId === chatId) {
+      this.smallModelTouchedChatId = '';
     }
   }
 
   onChatIncludeCurrentPageChange(enabled: boolean): void {
+    const prev = this.chatIncludeCurrentPage();
     this.chatIncludeCurrentPage.set(enabled);
-    void this.patchGradingChatScope();
+    void this.gradingScopePatcher.patchScope({
+      patch: { include_current_page: enabled },
+      errorMessage: 'Could not save chat context',
+      rollbackSignals: () => this.chatIncludeCurrentPage.set(prev),
+    });
   }
 
   onChatContextPagesChange(pages: number[]): void {
     const did = String(this.activeDoc()?.['id'] ?? '');
     if (!did) return;
-    const nextMap = { ...this.chatContextPagesByDoc(), [did]: pages };
+    const prevMap = this.chatContextPagesByDoc();
+    const nextMap = { ...prevMap, [did]: pages };
     this.chatContextPagesByDoc.set(nextMap);
-    void this.patchGradingChatScope();
+    void this.gradingScopePatcher.patchScope({
+      patch: { context_pages_by_doc: nextMap },
+      errorMessage: 'Could not save chat context',
+      rollbackSignals: () => this.chatContextPagesByDoc.set(prevMap),
+    });
   }
 
   onChatIncludeAnnotationsChange(enabled: boolean): void {
+    const prev = this.chatIncludeAnnotations();
     this.chatIncludeAnnotations.set(enabled);
-    void this.patchGradingChatScope();
+    void this.gradingScopePatcher.patchScope({
+      patch: { include_annotations: enabled },
+      errorMessage: 'Could not save chat context',
+      rollbackSignals: () => this.chatIncludeAnnotations.set(prev),
+    });
   }
 
   onGradingChatUpdated(updated: Record<string, unknown>): void {
@@ -5722,9 +5680,14 @@ export class GradingComponent {
           return;
         }
         const next = [...cur, ev.page].sort((a, b) => a - b);
-        const nextMap = { ...this.chatContextPagesByDoc(), [ev.sourceId]: next };
+        const prevMap = this.chatContextPagesByDoc();
+        const nextMap = { ...prevMap, [ev.sourceId]: next };
         this.chatContextPagesByDoc.set(nextMap);
-        void this.patchGradingChatScope();
+        void this.gradingScopePatcher.patchScope({
+          patch: { context_pages_by_doc: nextMap },
+          errorMessage: 'Could not save chat context',
+          rollbackSignals: () => this.chatContextPagesByDoc.set(prevMap),
+        });
         const lbl = doc ? formatPageRef(doc, ev.page) : `p. ${ev.page}`;
         this.toast.show(`Added ${lbl} to chat context`, 'info');
       } else {
@@ -5748,6 +5711,8 @@ export class GradingComponent {
     if (ev.selection === undefined && selText) this.chatSelection.set('');
     this.gradingChat.set({ ...ch, messages: [...prevMsgs, { role: 'user', content: ev.content, stance: ev.stance }] });
     this.chatSending.set(true);
+    const trimmedSmall = (ev.smallModel ?? '').trim();
+    const smallModelParam = trimmedSmall ? trimmedSmall : (this.smallModelTouchedChatId === chatId ? '' : null);
     try {
       const doc = this.activeDoc();
       const res = await this.api.client.POST('/api/chats/{chat_id}/turn', {
@@ -5756,7 +5721,7 @@ export class GradingComponent {
           content: ev.content,
           propose: ev.propose,
           model: ev.model || null,
-          small_model: ev.smallModel ?? '',
+          small_model: smallModelParam,
           thinking: ev.thinking,
           linked_refs: ev.searchLibrary && ev.linkedRefs.length > 0 ? ev.linkedRefs : null,
           stance: ev.stance || 'discuss',

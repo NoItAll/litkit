@@ -5,7 +5,7 @@ import { CiteModalService } from '../core/cite-modal.service';
 import { EventsService } from '../core/events.service';
 import { ToastService } from '../core/toast.service';
 import { ChatLiveStream, ChatLiveTool, QueuedChatMessage, WorkspaceStateService } from '../core/workspace-state.service';
-import { citedItems, extractError } from '../core/ui-utils';
+import { citedItems, extractError, shortModelName } from '../core/ui-utils';
 import { formatPageRef, resolvePageLabelInput } from '../core/page-labels';
 import { ChatVizCardComponent, type ChatVizEvent } from './chat-viz-card.component';
 import { EvidenceMapComponent } from './evidence-map.component';
@@ -901,8 +901,8 @@ const COMMAND_ALIASES: Record<string, string> = {
 
             <div class="opt-section">
               <label class="opt-field">
-                <span class="opt-lbl">Model</span>
-                <lk-model-picker [model]="selectedModel()" [disabled]="isRunning()" [syncRev]="syncRev()" (modelChange)="onModelSelected($event)" />
+                <span class="opt-lbl">Primary LLM</span>
+                <lk-model-picker [model]="selectedModel()" ariaLabel="Primary LLM" [disabled]="isRunning()" [syncRev]="syncRev()" (modelChange)="onModelSelected($event)" />
               </label>
               @if (effectiveModelUnavailable()) {
                 <div class="opt-warn"><span class="unavailable-badge">(unavailable)</span> Selected model is not currently available in OpenCode.</div>
@@ -919,7 +919,20 @@ const COMMAND_ALIASES: Record<string, string> = {
                     (modelChange)="onSmallModelSelected($event)"
                   />
                 </label>
-                @if (!fullSource()) {
+                <div class="opt-context-hint muted opt-sec-meta">
+                  @if (smallModel().trim()) {
+                    <span>Override for this chat.</span>
+                    <button type="button" class="link-btn" [disabled]="isRunning()" (click)="onSmallModelSelected('')">Reset to default</button>
+                  } @else if (workspaceSmallModel()) {
+                    <span>Using workspace Secondary LLM ({{ shortModel(workspaceSmallModel()) }}).</span>
+                    @if (effectiveModelId() && effectiveModelId() !== workspaceSmallModel()) {
+                      <button type="button" class="link-btn" [disabled]="isRunning()" (click)="onSmallModelSelected(effectiveModelId())">Use chat model</button>
+                    }
+                  } @else if (!fullSource()) {
+                    <span>Used when Full source brief is enabled in Options.</span>
+                  }
+                </div>
+                @if (!fullSource() && (smallModel().trim() || workspaceSmallModel())) {
                   <div class="opt-context-hint muted">Used when Full source brief is enabled in Options.</div>
                 }
                 @if (effectiveSmallModelUnavailable()) {
@@ -1031,7 +1044,7 @@ const COMMAND_ALIASES: Record<string, string> = {
                   (click)="toggleOptionsMenu($event)"
                   [title]="'Full source brief is active — pre-summarizes full document text with ' + secondaryBriefModelLabel() + ' (slower). Click to view options or × to disable.'"
                 >
-                  ⚠ Full source (slow)
+                  ⚠ Full source (slow)@if (smallModel().trim()) { · {{ shortModel(smallModel()) }}}
                 </button>
                 <button
                   type="button"
@@ -1184,13 +1197,16 @@ const COMMAND_ALIASES: Record<string, string> = {
             <button
               type="button"
               class="pill model-trigger"
-              [class.active]="modelMenuOpen()"
+              [class.active]="modelMenuOpen() || hasSecondaryOverride()"
               [attr.aria-expanded]="modelMenuOpen()"
               [disabled]="isRunning() || !chat()"
               (click)="toggleModelMenu($event)"
-              title="Model & thinking"
+              [title]="modelTriggerTitle()"
             >
               <span class="options-lbl">{{ compactModelLabel() }}</span>
+              @if (hasSecondaryOverride()) {
+                <span class="sec-override-tag" aria-label="Secondary LLM override active">2nd</span>
+              }
               <span class="caret">▾</span>
             </button>
             @if (isRunning()) {
@@ -1435,7 +1451,23 @@ const COMMAND_ALIASES: Record<string, string> = {
     }
     .model-trigger {
       gap: 0.25rem;
-      max-width: 175px;
+      max-width: 205px;
+    }
+    .sec-override-tag {
+      flex: 0 0 auto;
+      padding: 0.02rem 0.3rem;
+      border-radius: 999px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: 0.65rem;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+    .opt-sec-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.35rem;
     }
     .options-lbl {
       overflow: hidden;
@@ -2298,26 +2330,40 @@ export class ChatPanelComponent implements OnDestroy {
     return this.effectiveModelUnavailable() ? `${lbl} (unavailable)` : lbl;
   });
 
+  readonly workspaceSmallModel = computed<string>(() =>
+    String(this.ws.settings()?.['small_model'] ?? '').trim(),
+  );
+
+  readonly hasSecondaryOverride = computed<boolean>(
+    () => this.isDocChat() && Boolean((this.smallModel() || '').trim()),
+  );
+
+  readonly modelTriggerTitle = computed<string>(() => {
+    if (this.hasSecondaryOverride()) {
+      return `Model & thinking · Secondary LLM override: ${shortModelName(this.smallModel())}`;
+    }
+    return 'Model & thinking';
+  });
+
   readonly effectiveSmallModelId = computed<string>(() => {
     const picked = (this.smallModel() || '').trim();
     if (picked) return picked;
-    const wsSmall = String(this.ws.settings()?.['small_model'] ?? '').trim();
-    return wsSmall || this.effectiveModelId();
+    return this.workspaceSmallModel() || this.effectiveModelId();
   });
 
   readonly smallModelPlaceholder = computed<string>(() => {
-    const wsSmall = String(this.ws.settings()?.['small_model'] ?? '').trim();
-    return wsSmall ? `Workspace secondary (${this.shortModel(wsSmall)})` : 'Use chat model';
+    const wsSmall = this.workspaceSmallModel();
+    return wsSmall ? `Default: Secondary (${shortModelName(wsSmall)})` : 'Default: Chat model';
   });
 
   readonly effectiveSmallModelUnavailable = computed<boolean>(() => {
-    const explicit = (this.smallModel() || '').trim() || String(this.ws.settings()?.['small_model'] ?? '').trim();
+    const explicit = (this.smallModel() || '').trim() || this.workspaceSmallModel();
     return Boolean(explicit) && this.ws.isModelUnavailable(explicit);
   });
 
   readonly secondaryBriefModelLabel = computed<string>(() => {
     const m = this.effectiveSmallModelId();
-    return m ? this.shortModel(m) : 'secondary LLM';
+    return m ? shortModelName(m) : 'Secondary LLM';
   });
 
   readonly contextUsage = computed<{
@@ -3254,10 +3300,7 @@ export class ChatPanelComponent implements OnDestroy {
     return String(Math.round(n));
   }
 
-  shortModel(model: string): string {
-    const idx = model.lastIndexOf('/');
-    return idx >= 0 ? model.slice(idx + 1) : model;
-  }
+  readonly shortModel = shortModelName;
 
   onDraftInput(val: string): void {
     this.draft.set(val);

@@ -7,8 +7,9 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { diffWords, WordSegment } from '../../core/text-diff';
 import { ToastService } from '../../core/toast.service';
-import { extractError, kindLabel } from '../../core/ui-utils';
+import { extractError, kindLabel, shortModelName } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
+import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { ModelPickerComponent } from '../../shared/model-picker.component';
 
 const DESK_SSE_TABLES = new Set([
@@ -108,7 +109,7 @@ const FIELD_LABELS: Record<string, string> = {
 @Component({
   selector: 'lk-desk',
   standalone: true,
-  imports: [FormsModule, RouterLink, ModelPickerComponent],
+  imports: [FormsModule, RouterLink, CheckBadgeComponent, ModelPickerComponent],
   template: `
     <div class="page-wrap">
       <header class="page-head row between">
@@ -690,6 +691,10 @@ const FIELD_LABELS: Record<string, string> = {
             <div class="minw0 synth-row-main">
               <div class="row synth-row-head">
                 <span class="chip">{{ synthesisKindLabel(s) }}</span>
+                <lk-check-badge
+                  [state]="String(s['effective_check_state'] || s['check_state'] || 'unchecked')"
+                  [retracted]="Boolean(s['retracted'])"
+                />
                 <button
                   type="button"
                   class="link-btn synth-stmt"
@@ -703,6 +708,18 @@ const FIELD_LABELS: Record<string, string> = {
               }
             </div>
             <button type="button" class="ghost sm" (click)="check.open([String(s['id'])], synthesisKindLabel(s))">Check</button>
+          </div>
+        }
+        @if (recentSynthesesTotal() > 20) {
+          <div class="row between check-row synth-overflow">
+            <span class="muted">Showing {{ recentSyntheses().length }} of {{ recentSynthesesTotal() }} {{ recentSynthesesOverflowLabel() }}</span>
+            <a
+              class="btn ghost sm"
+              [routerLink]="['/knowledge', 'claims']"
+              [queryParams]="recentSynthesesOverflowQuery()"
+            >
+              View all in Knowledge →
+            </a>
           </div>
         }
       </section>
@@ -1090,11 +1107,42 @@ export class DeskComponent {
   readonly checkGroups = signal<Record<string, unknown>[]>([]);
   readonly recent = signal<Record<string, unknown>[]>([]);
   readonly recentSyntheses = signal<Record<string, unknown>[]>([]);
+  readonly recentSynthesesTotal = signal(0);
   readonly recentSynthesisIds = computed(() =>
     this.recentSyntheses()
       .map((s) => String(s['id'] ?? '').trim())
       .filter(Boolean),
   );
+  readonly recentSynthesesOverflowQuery = computed<Record<string, string>>(() => {
+    const items = this.recentSyntheses();
+    const kinds = new Set(items.map((s) => String(s['kind'] ?? '')));
+    const sharedKind =
+      kinds.size === 1 && (kinds.has('synthesized') || kinds.has('model'))
+        ? Array.from(kinds)[0]
+        : null;
+    const allUnchecked =
+      items.length > 0 &&
+      items.every((s) => String(s['effective_check_state'] || s['check_state'] || 'unchecked') === 'unchecked');
+    const query: Record<string, string> = allUnchecked
+      ? { check: 'unchecked' }
+      : { owner: 'agent', sort: 'check', dir: 'asc' };
+    if (sharedKind) query['kind'] = sharedKind;
+    return query;
+  });
+  readonly recentSynthesesOverflowLabel = computed(() => {
+    const items = this.recentSyntheses();
+    const kinds = new Set(items.map((s) => String(s['kind'] ?? '')));
+    const allUnchecked =
+      items.length > 0 &&
+      items.every((s) => String(s['effective_check_state'] || s['check_state'] || 'unchecked') === 'unchecked');
+    if (kinds.size === 1 && kinds.has('synthesized')) {
+      return allUnchecked ? 'unchecked syntheses' : 'syntheses to check';
+    }
+    if (kinds.size === 1 && kinds.has('model')) {
+      return 'models to check';
+    }
+    return 'syntheses & models to check';
+  });
   readonly check = inject(CheckService);
   readonly sources = signal<Record<string, unknown>[]>([]);
   readonly jobs = signal<Record<string, unknown>[]>([]);
@@ -1135,7 +1183,16 @@ export class DeskComponent {
     const openProps = Number(s['open_proposals'] ?? this.proposals().length);
     const toCheck = Number(s['to_check'] ?? 0);
     const reviews = Number(s['reviews'] ?? 0);
-    return `${sourcesCnt} ${sourcesCnt === 1 ? 'source' : 'sources'} · ${claims} ${claims === 1 ? 'claim' : 'claims'} · ${openProps} open ${openProps === 1 ? 'proposal' : 'proposals'} · ${toCheck} to check · ${reviews} ${reviews === 1 ? 'review' : 'reviews'}`;
+    const newSyn = this.recentSynthesesTotal();
+    const parts = [
+      `${sourcesCnt} ${sourcesCnt === 1 ? 'source' : 'sources'}`,
+      `${claims} ${claims === 1 ? 'claim' : 'claims'}`,
+      `${openProps} open ${openProps === 1 ? 'proposal' : 'proposals'}`,
+      `${toCheck} to check`,
+      ...(newSyn > 0 ? [`${newSyn} new ${newSyn === 1 ? 'synthesis' : 'syntheses'}`] : []),
+      `${reviews} ${reviews === 1 ? 'review' : 'reviews'}`,
+    ];
+    return parts.join(' · ');
   });
 
   readonly safeApproveProposals = computed(() =>
@@ -1202,8 +1259,13 @@ export class DeskComponent {
         const q = queue.data as Record<string, unknown>;
         this.checkGroups.set(Array.isArray(q['groups']) ? (q['groups'] as Record<string, unknown>[]) : []);
         this.recent.set(Array.isArray(q['recent']) ? (q['recent'] as Record<string, unknown>[]) : []);
-        this.recentSyntheses.set(
-          Array.isArray(q['recent_syntheses']) ? (q['recent_syntheses'] as Record<string, unknown>[]) : [],
+        const synList = Array.isArray(q['recent_syntheses'])
+          ? (q['recent_syntheses'] as Record<string, unknown>[])
+          : [];
+        this.recentSyntheses.set(synList);
+        const rawTotal = Number(q['recent_syntheses_total']);
+        this.recentSynthesesTotal.set(
+          Number.isFinite(rawTotal) && rawTotal >= synList.length ? rawTotal : synList.length,
         );
       }
       if (srcs.data) this.sources.set(srcs.data as Record<string, unknown>[]);
@@ -1270,7 +1332,7 @@ export class DeskComponent {
 
   async checkSample(): Promise<void> {
     const res = await this.api.client.GET('/api/check/sample');
-    if (res.data?.length) void this.check.open(res.data);
+    if (res.data?.length) void this.check.open(res.data, 'Random spot-check');
     else this.toast.show('No unchecked claims', 'info');
   }
 
@@ -1851,8 +1913,5 @@ export class DeskComponent {
     return this.jobLiveMap()[id] ?? '';
   }
 
-  shortModel(model: string): string {
-    const idx = model.lastIndexOf('/');
-    return idx >= 0 ? model.slice(idx + 1) : model;
-  }
+  readonly shortModel = shortModelName;
 }

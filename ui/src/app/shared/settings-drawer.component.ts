@@ -2,7 +2,7 @@ import { Component, ElementRef, HostListener, afterRenderEffect, computed, effec
 import { ApiService } from '../core/api.service';
 import { EventsService } from '../core/events.service';
 import { ToastService } from '../core/toast.service';
-import { extractError } from '../core/ui-utils';
+import { extractError, shortModelName } from '../core/ui-utils';
 import { EmbeddingModelOption, WorkspaceStateService, firstLine } from '../core/workspace-state.service';
 import { ModelPickerComponent } from './model-picker.component';
 import { SafeMarkdownComponent } from './safe-markdown.component';
@@ -230,6 +230,7 @@ const FOCUSABLE_SELECTOR =
                       <lk-model-picker
                         [model]="String(cfg['default_model'] || '')"
                         [placeholder]="primaryPlaceholder()"
+                        ariaLabel="Primary LLM"
                         [syncRev]="modelSyncRev()"
                         (modelChange)="savePatch({ default_model: $event })"
                       />
@@ -242,10 +243,11 @@ const FOCUSABLE_SELECTOR =
 
                   <div class="field-block">
                     <label class="field-row">
-                      <span>Small / Utility LLM</span>
+                      <span>Secondary LLM</span>
                       <lk-model-picker
                         [model]="String(cfg['small_model'] || '')"
                         placeholder="Use Primary LLM"
+                        ariaLabel="Secondary LLM"
                         [syncRev]="modelSyncRev()"
                         (modelChange)="savePatch({ small_model: $event })"
                       />
@@ -265,6 +267,7 @@ const FOCUSABLE_SELECTOR =
                           <lk-model-picker
                             [model]="String(cfg['verifier_model'] || '')"
                             placeholder="Use Primary LLM"
+                            ariaLabel="Verifier model"
                             [syncRev]="modelSyncRev()"
                             (modelChange)="savePatch({ verifier_model: $event })"
                           />
@@ -279,6 +282,7 @@ const FOCUSABLE_SELECTOR =
                           <lk-model-picker
                             [model]="String(cfg['second_reader_model'] || '')"
                             placeholder="Use Primary LLM"
+                            ariaLabel="Second-reader model"
                             [syncRev]="modelSyncRev()"
                             (modelChange)="savePatch({ second_reader_model: $event })"
                           />
@@ -1144,8 +1148,7 @@ export class SettingsDrawerComponent {
     if (started) parts.push(started);
     const model = String(j['model'] ?? '').trim();
     if (model) {
-      const idx = model.lastIndexOf('/');
-      parts.push(idx >= 0 ? model.slice(idx + 1) : model);
+      parts.push(shortModelName(model));
     }
     return parts.join(' · ');
   }
@@ -1408,9 +1411,7 @@ export class SettingsDrawerComponent {
   readonly primaryPlaceholder = computed(() => {
     const ocDef = this.ws.opencodeDefaultModel();
     if (!ocDef) return 'OpenCode default';
-    const idx = ocDef.lastIndexOf('/');
-    const short = idx >= 0 ? ocDef.slice(idx + 1) : ocDef;
-    return `OpenCode default (${short})`;
+    return `OpenCode default (${shortModelName(ocDef)})`;
   });
 
   async refreshModels(): Promise<void> {

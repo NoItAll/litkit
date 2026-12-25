@@ -1,4 +1,5 @@
 import { Component, ElementRef, afterRenderEffect, computed, inject, input, output, viewChild } from '@angular/core';
+import { shortModelName } from '../core/ui-utils';
 import { WorkspaceModelOption, WorkspaceStateService } from '../core/workspace-state.service';
 
 interface ModelGroup {
@@ -106,10 +107,7 @@ export class ModelPickerComponent {
     return this.groupedModels().length > 1 ? mid : m.id;
   }
 
-  shortName(id: string): string {
-    const idx = id.lastIndexOf('/');
-    return idx >= 0 ? id.slice(idx + 1) : id;
-  }
+  readonly shortName = shortModelName;
 
   hasModel(id: string): boolean {
     return this.ws.models().some((m) => m.id === id);

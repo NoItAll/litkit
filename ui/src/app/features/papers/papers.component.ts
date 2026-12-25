@@ -3,6 +3,7 @@ import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService, UploadError } from '../../core/api.service';
+import { ChatScopePatcher, mergeChatMetadata } from '../../core/chat-scope';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
@@ -15,6 +16,7 @@ import {
 } from '../../core/page-labels';
 import { ToastService } from '../../core/toast.service';
 import {
+  PROFILE_FIELD_OPTIONS,
   READER_SPLIT_MAX_PCT,
   READER_SPLIT_MIN_PCT,
   clampSplitPct,
@@ -22,6 +24,7 @@ import {
   extractError,
   kindLabel,
   readSplitPct,
+  shortModelName,
   writeSplitPct,
 } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
@@ -98,15 +101,6 @@ interface InboxDraft {
   slug: string;
 }
 
-const PICOTS_FIELDS: Array<{ key: string; label: string }> = [
-  { key: 'population', label: 'Population' },
-  { key: 'intervention', label: 'Intervention' },
-  { key: 'comparison', label: 'Comparison' },
-  { key: 'outcome', label: 'Outcome' },
-  { key: 'time', label: 'Time' },
-  { key: 'setting', label: 'Setting' },
-  { key: 'design', label: 'Design' },
-];
 const EXTRACT_TARGETS: Array<{ key: string; label: string; hint: string; transcript?: boolean }> = [
   { key: 'paper_rqs', label: 'Paper’s own aims / RQs', hint: 'The questions this paper states or, failing that, its own aim, quoted (pq-)' },
   { key: 'findings', label: 'Findings', hint: "This source's own empirical or analytical results (fn-)", transcript: true },
@@ -116,7 +110,7 @@ const EXTRACT_TARGETS: Array<{ key: string; label: string; hint: string; transcr
   { key: 'cited', label: 'Cited Claims', hint: 'Claims attributed to other cited works (fa-)' },
   { key: 'profile', label: 'PICOTS Profile', hint: 'Empirical/review study design fields (population, intervention, comparison, outcome, time, setting, design)' },
   { key: 'models', label: 'Explanations and processes', hint: 'How things relate and why, or what to do in which order (mo-). Not AI models.', transcript: true },
-  { key: 'critique', label: 'Critique', hint: 'What an AI reviewer would object to, tied to the passage. Never evidence. Uses the main model.' },
+  { key: 'critique', label: 'Critique', hint: 'What an AI reviewer would object to, tied to the passage. Never evidence. Uses Primary LLM.' },
 ];
 const PASSAGE_GROUPS: Array<{ label: string; match: string }> = [
   { label: 'Limitations', match: 'limitation' },
@@ -1577,10 +1571,10 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
                         }
                         }
                         <div class="extract-model-row">
-                          <span class="muted tiny-hint">Model (optional — defaults to Small/Secondary LLM, or Primary LLM for For a question / Critique)</span>
+                          <span class="muted tiny-hint">Model (optional — defaults to Secondary LLM, or Primary LLM for For a question / Critique)</span>
                           <lk-model-picker
                             [model]="extractModel()"
-                            [placeholder]="extractModelPlaceholder()"
+                            [placeholder]="extractModelPlaceholder(sel)"
                             ariaLabel="Extraction model"
                             [disabled]="!ws.online()"
                             (modelChange)="extractModel.set($event)"
@@ -2709,7 +2703,7 @@ export class PapersComponent {
   readonly Math = Math;
   readonly splitMinPct = READER_SPLIT_MIN_PCT;
   readonly splitMaxPct = READER_SPLIT_MAX_PCT;
-  readonly picotsFields = PICOTS_FIELDS;
+  readonly picotsFields = PROFILE_FIELD_OPTIONS;
   readonly editingStudy = signal('');
   studyDraft: Record<string, string> = {};
 
@@ -2926,6 +2920,16 @@ export class PapersComponent {
   private readerPanelSeq = 0;
   private readerChatSeq = 0;
   private readerTurnSeq = 0;
+  private smallModelTouchedChatId = '';
+  private readonly readerScopePatcher = new ChatScopePatcher({
+    api: this.api,
+    toast: this.toast,
+    getChat: () => this.readerChat(),
+    setChat: (next) => this.readerChat.set(next),
+    updateChatList: (chatId, updater) =>
+      this.readerChats.update((list) => list.map((c) => (String(c['id']) === chatId ? updater(c) : c))),
+    getContextKey: () => this.loadedSourceId,
+  });
   private draftCodebookSeq = 0;
   private deleteModalSeq = 0;
   private deletePlanSeq = 0;
@@ -4451,17 +4455,13 @@ export class PapersComponent {
 
   extractKeys(sel: Record<string, unknown>): string[] { return this.extractTargets(sel).map((t) => t.key).filter((k) => this.extractOnly().has(k)); }
 
-  extractModelPlaceholder(): string {
+  extractModelPlaceholder(sel: Record<string, unknown>): string {
     const cfg = this.ws.settings();
-    const primary = String(cfg?.['default_model'] ?? '').trim();
+    const primary = String(cfg?.['default_model'] ?? '').trim() || this.ws.opencodeDefaultModel();
     const small = String(cfg?.['small_model'] ?? '').trim();
-    const shortName = (id: string) => {
-      const idx = id.lastIndexOf('/');
-      return idx >= 0 ? id.slice(idx + 1) : id;
-    };
-    const needsPrimary = this.extractFor() || this.extractOnly().has('critique');
-    if (!needsPrimary && small) return `Secondary (${shortName(small)})`;
-    return primary ? `Primary (${shortName(primary)})` : 'Primary (OpenCode default)';
+    const needsPrimary = this.extractFor() || this.extractKeys(sel).includes('critique');
+    if (!needsPrimary && small) return `Secondary (${shortModelName(small)})`;
+    return primary ? `Primary (${shortModelName(primary)})` : 'Primary (OpenCode default)';
   }
 
   startExtractFor(): void { this.extractFor.set(true); void this.loadQuestions(); }
@@ -5171,6 +5171,7 @@ export class PapersComponent {
     this.confirmDeleteReaderChatId.set('');
     this.chatModel.set('');
     this.chatSmallModel.set('');
+    this.smallModelTouchedChatId = '';
     this.chatThinking.set('');
     this.chatLinkedRefs.set([]);
     this.chatSearchLibrary.set(false);
@@ -5193,6 +5194,7 @@ export class PapersComponent {
     this.chatModel.set(String(ch['model'] ?? '').trim());
     this.chatThinking.set(String(ch['thinking'] ?? '').trim());
     if (nextId !== prevId) {
+      this.smallModelTouchedChatId = '';
       this.chatStance.set('discuss');
       this.chatPropose.set(false);
       this.chatFullSource.set(false);
@@ -5250,6 +5252,7 @@ export class PapersComponent {
     const seq = ++this.readerChatSeq;
     this.creatingReaderChat.set(true);
     try {
+      const sm = this.chatSmallModel().trim();
       const created = await this.api.client.POST('/api/chats', {
         body: {
           kind: 'reader',
@@ -5257,6 +5260,7 @@ export class PapersComponent {
           source_id: sid,
           model: this.chatModel() || '',
           thinking: this.chatThinking() || '',
+          ...(sm ? { scope: { small_model: sm } } : {}),
         },
       });
       if (seq !== this.readerChatSeq || this.loadedSourceId !== sid) return;
@@ -5373,8 +5377,16 @@ export class PapersComponent {
           }
           return;
         }
+        const sm = this.chatSmallModel().trim();
         const created = await this.api.client.POST('/api/chats', {
-          body: { kind: 'reader', title: `Reader: ${String(sel['title'])}`, source_id: sid, model: this.chatModel() || '', thinking: this.chatThinking() || '' },
+          body: {
+            kind: 'reader',
+            title: `Reader: ${String(sel['title'])}`,
+            source_id: sid,
+            model: this.chatModel() || '',
+            thinking: this.chatThinking() || '',
+            ...(sm ? { scope: { small_model: sm } } : {}),
+          },
         });
         if (seq !== this.readerChatSeq || this.loadedSourceId !== sid) return;
         if (created.data) {
@@ -5397,12 +5409,13 @@ export class PapersComponent {
   private applyReaderChatPatch(chatId: string, updated: Record<string, unknown>): void {
     const cur = this.readerChat();
     const isActive = Boolean(cur && String(cur['id']) === chatId);
-    const merged = isActive && this.chatSending() && cur
-      ? { ...cur, ...updated, messages: cur['messages'] }
-      : updated;
-    this.syncReaderChatInList(merged);
-    if (isActive) {
-      this.readerChat.set(merged);
+    this.readerChats.update((list) => {
+      const exists = list.some((c) => String(c['id']) === chatId);
+      if (!exists) return [updated, ...list];
+      return list.map((c) => (String(c['id']) === chatId ? mergeChatMetadata(c, updated) : c));
+    });
+    if (isActive && cur) {
+      this.readerChat.set(mergeChatMetadata(cur, updated));
     }
   }
 
@@ -5440,157 +5453,98 @@ export class PapersComponent {
   }
 
   async onChatSearchLibraryChange(enabled: boolean): Promise<void> {
-    const ch = this.readerChat();
     const prev = this.chatSearchLibrary();
     this.chatSearchLibrary.set(enabled);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const curScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: { ...curScope, search_library: enabled } },
+    await this.readerScopePatcher.patchScope({
+      patch: { search_library: enabled },
+      errorMessage: 'Could not update library search setting',
+      rollbackSignals: () => this.chatSearchLibrary.set(prev),
     });
-    if (res.error) {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) this.chatSearchLibrary.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update library search setting'), 'error');
-      return;
-    }
-    if (res.data) this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
   }
 
   async onChatLibraryScopeChange(sel: { collections: string[]; sources: string[] }): Promise<void> {
-    const ch = this.readerChat();
     const prevCols = this.chatLibraryCollections();
     const prevSrcs = this.chatLibrarySources();
     this.chatLibraryCollections.set(sel.collections);
     this.chatLibrarySources.set(sel.sources);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const curScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: { ...curScope, search_library: this.chatSearchLibrary(), collections: sel.collections, sources: sel.sources } },
-    });
-    if (res.error) {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) {
+    await this.readerScopePatcher.patchScope({
+      patch: {
+        search_library: this.chatSearchLibrary(),
+        collections: sel.collections,
+        sources: sel.sources,
+      },
+      errorMessage: 'Could not update library scope',
+      rollbackSignals: () => {
         this.chatLibraryCollections.set(prevCols);
         this.chatLibrarySources.set(prevSrcs);
-      }
-      this.toast.show(extractError(res.error, 'Could not update library scope'), 'error');
-      return;
-    }
-    if (res.data) this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
+      },
+    });
   }
 
   async onChatLinkedRefsChange(refs: string[]): Promise<void> {
-    const ch = this.readerChat();
     const prev = this.chatLinkedRefs();
     this.chatLinkedRefs.set(refs);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const curScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: { ...curScope, linked_refs: refs } },
+    await this.readerScopePatcher.patchScope({
+      patch: { linked_refs: refs },
+      errorMessage: 'Could not update linked references',
+      rollbackSignals: () => this.chatLinkedRefs.set(prev),
     });
-    if (res.error) {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) this.chatLinkedRefs.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update linked references'), 'error');
-      return;
-    }
-    if (res.data) this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-  }
-
-  private buildReaderChatScope(base: Record<string, unknown>): Record<string, unknown> {
-    const next: Record<string, unknown> = {
-      ...base,
-      search_library: this.chatSearchLibrary(),
-      collections: this.chatLibraryCollections(),
-      sources: this.chatLibrarySources(),
-      linked_refs: this.chatLinkedRefs(),
-      include_current_page: this.chatIncludeCurrentPage(),
-      context_pages: this.chatContextPages(),
-      include_annotations: this.chatIncludeAnnotations(),
-    };
-    const sm = this.chatSmallModel().trim();
-    if (sm) next['small_model'] = sm;
-    else delete next['small_model'];
-    return next;
   }
 
   async onChatSmallModelChange(model: string): Promise<void> {
     const ch = this.readerChat();
     const prev = this.chatSmallModel();
+    const prevTouched = this.smallModelTouchedChatId;
     const next = model.trim();
     this.chatSmallModel.set(next);
     if (!ch) return;
-    const chatId = String(ch['id']);
-    const prevScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const nextScope = this.buildReaderChatScope(prevScope);
-    this.readerChat.set({ ...ch, scope: nextScope });
-    try {
-      const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-        body: { scope: nextScope },
-      });
-      if (res.error) {
-        if (String(this.readerChat()?.['id'] ?? '') === chatId) {
-          this.chatSmallModel.set(prev);
-          this.readerChat.set(ch);
-        }
-        this.toast.show(extractError(res.error, 'Could not save secondary model'), 'error');
-        return;
-      }
-      if (res.data) {
-        this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-      }
-    } catch {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) {
-        this.chatSmallModel.set(prev);
-        this.readerChat.set(ch);
-      }
-      this.toast.show('Could not save secondary model — network error', 'error');
+    const chatId = String(ch['id'] ?? '');
+    if (!next) {
+      this.smallModelTouchedChatId = chatId;
+    } else if (this.smallModelTouchedChatId === chatId) {
+      this.smallModelTouchedChatId = '';
     }
-  }
-
-  private async patchReaderChatScope(): Promise<void> {
-    const ch = this.readerChat();
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const curScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const nextScope = this.buildReaderChatScope(curScope);
-    // Optimistically update local scope so rapid consecutive toggles never overwrite each other.
-    this.readerChat.set({ ...ch, scope: nextScope });
-    try {
-      const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-        body: { scope: nextScope },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not save chat context'), 'error');
-        return;
-      }
-      if (res.data) {
-        this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-      }
-    } catch {
-      this.toast.show('Could not save chat context — network error', 'error');
+    const ok = await this.readerScopePatcher.patchScope({
+      patch: { small_model: next || undefined },
+      errorMessage: 'Could not save secondary model',
+      rollbackSignals: () => {
+        this.chatSmallModel.set(prev);
+        this.smallModelTouchedChatId = prevTouched;
+      },
+    });
+    if (!next && ok && this.smallModelTouchedChatId === chatId) {
+      this.smallModelTouchedChatId = '';
     }
   }
 
   onChatIncludeCurrentPageChange(enabled: boolean): void {
+    const prev = this.chatIncludeCurrentPage();
     this.chatIncludeCurrentPage.set(enabled);
-    void this.patchReaderChatScope();
+    void this.readerScopePatcher.patchScope({
+      patch: { include_current_page: enabled },
+      errorMessage: 'Could not save chat context',
+      rollbackSignals: () => this.chatIncludeCurrentPage.set(prev),
+    });
   }
 
   onChatContextPagesChange(pages: number[]): void {
+    const prev = this.chatContextPages();
     this.chatContextPages.set(pages);
-    void this.patchReaderChatScope();
+    void this.readerScopePatcher.patchScope({
+      patch: { context_pages: pages },
+      errorMessage: 'Could not save chat context',
+      rollbackSignals: () => this.chatContextPages.set(prev),
+    });
   }
 
   onChatIncludeAnnotationsChange(enabled: boolean): void {
+    const prev = this.chatIncludeAnnotations();
     this.chatIncludeAnnotations.set(enabled);
-    void this.patchReaderChatScope();
+    void this.readerScopePatcher.patchScope({
+      patch: { include_annotations: enabled },
+      errorMessage: 'Could not save chat context',
+      rollbackSignals: () => this.chatIncludeAnnotations.set(prev),
+    });
   }
 
   onReaderChatUpdated(updated: Record<string, unknown>): void {
@@ -5643,6 +5597,8 @@ export class PapersComponent {
       : ev.linkedRefs.filter((r) => /^viz:/i.test(r));
     this.readerChat.set({ ...ch, messages: [...prevMessages, { role: 'user', content: contentWithPassage, stance: ev.stance || 'discuss' }] });
     this.chatSending.set(true);
+    const trimmedSmall = (ev.smallModel ?? '').trim();
+    const smallModelParam = trimmedSmall ? trimmedSmall : (this.smallModelTouchedChatId === chatId ? '' : null);
     try {
       const res = await this.api.client.POST('/api/chats/{chat_id}/turn', {
         params: { path: { chat_id: chatId } },
@@ -5650,7 +5606,7 @@ export class PapersComponent {
           content: contentWithPassage,
           propose: ev.propose,
           model: ev.model || null,
-          small_model: ev.smallModel ?? '',
+          small_model: smallModelParam,
           thinking: ev.thinking,
           linked_refs: effLinked.length > 0 ? effLinked : null,
           stance: ev.stance || 'discuss',
