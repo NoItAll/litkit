@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import grounding
-from ..models import now_iso, short_id
+from ..models import Actor, now_iso, short_id
 from .sources import get_source
 from .workspace import Workspace, dump_json, safe_child
 
@@ -824,7 +824,13 @@ def match_work(
     return hit["id"] if len(words & hit["title_toks"]) * 2 >= max(1, len(words)) else None
 
 
-def link_works(ws: Workspace, *, source_id: str | None = None) -> None:
+def link_works(
+    ws: Workspace,
+    *,
+    source_id: str | None = None,
+    actor: Actor = "human",
+    session_id: str | None = None,
+) -> None:
     """Match cited works to papers that arrived, or got their title or DOI, after they were recorded."""
     if not (rows := ws.db.conn.execute("SELECT * FROM works WHERE matched_source_id IS NULL").fetchall()):
         return
@@ -845,7 +851,7 @@ def link_works(ws: Workspace, *, source_id: str | None = None) -> None:
             matches.append((w["id"], hit))
     if not matches:
         return
-    with ws.db.transaction(actor="human", tool="work_match", summary="match cited works to the library") as tx:
+    with ws.db.transaction(actor=actor, session_id=session_id, tool="work_match", summary="match cited works to the library") as tx:
         for wid, hit in matches:
             if not tx.conn.execute("SELECT 1 FROM items WHERE about_work_id = ? AND source_id = ?", (wid, hit)).fetchone():
                 tx.update_row("works", {"id": wid}, {"matched_source_id": hit})

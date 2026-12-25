@@ -1009,7 +1009,7 @@ class ChatMixin:
                         role="assistant",
                         content="(stopped)",
                         model=effective_model or "",
-                        extra={"tools": pre_tools, "thinking": effective_thinking, "session_id": sid, "stopped": True, "ts": now_iso()},
+                        extra={"tools": pre_tools, "thinking": effective_thinking, "stopped": True, "ts": now_iso()},
                     )
 
                 turn_events: list[dict[str, Any]] = []
@@ -1153,10 +1153,15 @@ class ChatMixin:
                             {"id": chat_id},
                             {"context_state_json": dump_json(next_ctx_state), "session_policy_sig": policy_sig},
                         )
+                turn_end_rev = int(
+                    self.ws.db.conn.execute("SELECT COALESCE(MAX(rev_id), 0) FROM revisions").fetchone()[0]
+                )
                 msg_extra: dict[str, Any] = {
                     "tools": tools,
                     "thinking": effective_thinking,
                     "session_id": sid,
+                    "rev_after": turn_start_rev,
+                    "rev_max": turn_end_rev,
                     "ts": now_iso(),
                 }
                 if kind in ("synth", "reader"):

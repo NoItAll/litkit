@@ -1583,5 +1583,18 @@ def pop_last_user_message(
         return True
 
 
-def undo_sessions(ws: Workspace, session_ids: list[str], *, actor: Actor = "human") -> dict[str, Any]:
-    return undo_session(ws.db, session_ids, actor=actor)
+def undo_sessions(
+    ws: Workspace,
+    session_ids: list[str],
+    *,
+    actor: Actor = "human",
+    after_rev_id: int | None = None,
+    max_rev_id: int | None = None,
+) -> dict[str, Any]:
+    return undo_session(
+        ws.db,
+        session_ids,
+        actor=actor,
+        after_rev_id=after_rev_id,
+        max_rev_id=max_rev_id,
+    )

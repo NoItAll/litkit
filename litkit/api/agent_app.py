@@ -1660,11 +1660,11 @@ def create_agent_app(
         try:
             info = _verify_session(x_opencode_session)
             _check_tool_allowed(info, body.name)
+            if info.parent_id:
+                record_session_parent(ws.db, info.session_id, info.parent_id)
             if body.name in MUTATING_TOOLS:
                 refuse_remote(body.arguments, where=body.name)
                 with write_lock:
-                    if info.parent_id:
-                        record_session_parent(ws.db, info.session_id, info.parent_id)
                     result = _dispatch(body.name, body.arguments, info)
             else:
                 result = _dispatch(body.name, body.arguments, info)

@@ -48,6 +48,8 @@ class SettingsUpdateBody(StrictModel):
 
 class UndoBody(StrictModel):
     session_ids: list[str]
+    after_rev_id: int | None = None
+    max_rev_id: int | None = None
 
 
 def build_router(ctx: HumanAppContext) -> APIRouter:
@@ -166,7 +168,13 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
                     raise UndoConflictError(f"Stop the running /{running_job['cmd']} job first before undoing this session.")
                 if runner.has_active_chat_session(expanded):
                     raise UndoConflictError("Stop the running chat turn first before undoing this session.")
-        return notes_chats.undo_sessions(ws, body.session_ids, actor="human")
+        return notes_chats.undo_sessions(
+            ws,
+            body.session_ids,
+            actor="human",
+            after_rev_id=body.after_rev_id,
+            max_rev_id=body.max_rev_id,
+        )
 
     # --- Exports (all responses carry sandbox FILE_CSP + attachment disposition) ---
     @router.get("/api/export/workspace")

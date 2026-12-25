@@ -175,6 +175,107 @@ class TestUndoDependents(unittest.TestCase):
         self.assertEqual(len(hits_after), len(hits_before))
         self.assertEqual(len(hits_after), len({h["unit_id"] for h in hits_after}))
 
+    def test_undo_update_only_reverts_changed_columns(self) -> None:
+        # Simulate an unlogged column backfill (like page_labels_json) after an agent updated card_json
+        sources.set_card(self.ws, self.src["id"], {"summary": "AI summary"}, actor="agent", session_id="card-ses")
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.update_row("sources", {"id": self.src["id"]}, {"page_labels_json": '["i"]'})
+        undo_session(self.ws.db, ["card-ses"])
+        row = self.ws.db.conn.execute("SELECT card_json, page_labels_json FROM sources WHERE id = ?", (self.src["id"],)).fetchone()
+        self.assertIsNone(row["card_json"])
+        self.assertEqual(row["page_labels_json"], '["i"]')
+
+    def test_undo_scoped_to_turn_revision_range_leaves_earlier_turns_intact(self) -> None:
+        f1 = self._finding("chat-ses", ERRORS)
+        rev_after_t1 = int(self.ws.db.conn.execute("SELECT MAX(rev_id) FROM revisions").fetchone()[0])
+        f2 = self._finding("chat-ses", FATIGUE)
+        rev_after_t2 = int(self.ws.db.conn.execute("SELECT MAX(rev_id) FROM revisions").fetchone()[0])
+
+        # Undoing Turn 2 alone must remove ONLY f2, leaving f1 untouched
+        res = undo_session(self.ws.db, ["chat-ses"], after_rev_id=rev_after_t1, max_rev_id=rev_after_t2)
+        self.assertGreaterEqual(res["reverted_deltas"], 1)
+        self.assertIsNotNone(knowledge.get_item(self.ws, f1["id"]))
+        with self.assertRaises(LookupError):
+            knowledge.get_item(self.ws, f2["id"])
+
+        # Turn 2 depending on Turn 1 blocks undoing Turn 1 alone
+        rev_before_t3 = int(self.ws.db.conn.execute("SELECT MAX(rev_id) FROM revisions").fetchone()[0])
+        knowledge.update_item(self.ws, f1["id"], {"scope_text": "edited in turn 3"}, actor="agent", session_id="chat-ses")
+        with self.assertRaises(UndoConflictError):
+            undo_session(self.ws.db, ["chat-ses"], after_rev_id=0, max_rev_id=rev_after_t1)
+        self.assertEqual(knowledge.get_item(self.ws, f1["id"])["scope_text"], "edited in turn 3")
+
+    def test_undo_older_eval_finding_does_not_clobber_newer_manuscript_citation_link(self) -> None:
+        from litkit.services import reviews
+
+        dossier = ingest.create_manuscript_dossier(self.ws, "Draft Thesis", actor="human")
+        ms_id = dossier["source"]["id"]
+        ev_id = dossier["evaluation_id"]
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.insert_row(
+                "manuscript_citations",
+                {
+                    "id": "cit-1",
+                    "source_id": ms_id,
+                    "entry_type": "occurrence",
+                    "style": "author_year",
+                    "ref_key": "Smith 2025",
+                    "ref_text": "Smith (2025)",
+                    "authors_json": '["Alice Smith"]',
+                    "year": 2025,
+                    "title": "Sleep in Nurses",
+                    "doi": "",
+                    "matched_source_id": self.src["id"],
+                    "page": 1,
+                    "line_no": 1,
+                    "section": "",
+                    "citing_text": "Smith (2025) showed errors fell.",
+                    "quoted_text": "",
+                    "quote_match": "",
+                    "flags_json": "[]",
+                    "ref_freq": 1,
+                    "finding_id": None,
+                    "created_at": "2026-01-01T00:00:00Z",
+                },
+                {"id": "cit-1"},
+            )
+        f1 = reviews.record_eval_finding(
+            self.ws, ev_id, category="cited_claims", verdict_kind="supported",
+            payload={"citation_id": "cit-1"}, ai_comment="v1", actor="agent", session_id="eval-1",
+        )
+        f2 = reviews.record_eval_finding(
+            self.ws, ev_id, category="cited_claims", verdict_kind="overstated",
+            payload={"citation_id": "cit-1"}, ai_comment="v2", actor="agent", session_id="eval-2",
+        )
+        self.assertEqual(f1["id"], f2["id"])  # updates the linked finding
+        # Undoing eval-1 must refuse because eval-2 modified both the finding and manuscript_citations
+        with self.assertRaises(UndoConflictError):
+            undo_session(self.ws.db, ["eval-1"])
+        cit_row = self.ws.db.conn.execute("SELECT finding_id FROM manuscript_citations WHERE id = 'cit-1'").fetchone()
+        self.assertEqual(cit_row["finding_id"], f2["id"])
+
+    def test_undo_inbox_file_reverts_auto_linked_work(self) -> None:
+        # Pre-existing cited work matching a second paper that arrives later via agent inbox_file
+        work = sources.add_work(self.ws, reference_text="Bob Jones (2024). Night Shift Recovery.", title="Night Shift Recovery", authors=["Bob Jones"], year=2024, actor="human")
+        self.assertIsNone(work["matched_source_id"])
+
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), "Night Shift Recovery\nBob Jones\n2024\nRecovery reduced errors.")
+        doc.save(str(self.ws.inbox_dir / "night.pdf"))
+        doc.close()
+        inbox_id = ingest.inbox_list(self.ws)[0]["inbox_id"]
+        src2 = ingest.inbox_file(
+            self.ws, inbox_id, title="Night Shift Recovery", authors=["Bob Jones"], year=2024, actor="agent", session_id="file-night",
+        )
+        linked = self.ws.db.conn.execute("SELECT matched_source_id FROM works WHERE id = ?", (work["id"],)).fetchone()
+        self.assertEqual(linked["matched_source_id"], src2["id"])
+
+        # Undoing file-night must succeed cleanly and restore works.matched_source_id to NULL
+        undo_session(self.ws.db, ["file-night"])
+        unlinked = self.ws.db.conn.execute("SELECT matched_source_id FROM works WHERE id = ?", (work["id"],)).fetchone()
+        self.assertIsNone(unlinked["matched_source_id"])
+        self.assertIsNone(self.ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (src2["id"],)).fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()

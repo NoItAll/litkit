@@ -561,7 +561,7 @@ const COMMAND_ALIASES: Record<string, string> = {
                     </button>
                   }
                   @if (m['session_id']) {
-                    <button type="button" class="ghost sm" (click)="undoChatSession(String(m['session_id']))">Undo changes</button>
+                    <button type="button" class="ghost sm" (click)="undoChatSession(m)">Undo changes</button>
                   }
                   <button type="button" class="ghost sm" (click)="copyMessage(String(m['content'] || ''))">Copy</button>
                 </div>
@@ -2770,11 +2770,19 @@ export class ChatPanelComponent implements OnDestroy {
     }
   }
 
-  async undoChatSession(sessionId: string): Promise<void> {
-    const sid = sessionId.trim();
+  async undoChatSession(msgOrSessionId: Record<string, unknown> | string): Promise<void> {
+    const isObj = typeof msgOrSessionId === 'object' && msgOrSessionId !== null;
+    const sid = (isObj ? String(msgOrSessionId['session_id'] ?? '') : String(msgOrSessionId ?? '')).trim();
     if (!sid) return;
+    const revAfter = isObj && typeof msgOrSessionId['rev_after'] === 'number' ? msgOrSessionId['rev_after'] : undefined;
+    const revMax = isObj && typeof msgOrSessionId['rev_max'] === 'number' ? msgOrSessionId['rev_max'] : undefined;
+    const body: { session_ids: string[]; after_rev_id?: number; max_rev_id?: number } = { session_ids: [sid] };
+    if (revAfter !== undefined && revMax !== undefined) {
+      body.after_rev_id = revAfter;
+      body.max_rev_id = revMax;
+    }
     try {
-      const res = await this.api.client.POST('/api/undo', { body: { session_ids: [sid] } });
+      const res = await this.api.client.POST('/api/undo', { body });
       if (res.error) {
         this.toast.show(extractError(res.error, 'Undo conflict'), 'error');
         return;

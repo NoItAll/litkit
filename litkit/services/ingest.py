@@ -914,7 +914,7 @@ def ingest_pdf(
         for col in collections or []:
             add_to_collection(ws, sid, col, actor=actor, model=model, session_id=session_id)
     if kind == "paper":
-        citations_svc.link_works(ws, source_id=sid)
+        citations_svc.link_works(ws, source_id=sid, actor=actor, session_id=session_id)
     if kind == "paper" and ws.on_source_added:
         ws.on_source_added(sid)
     return get_source(ws, sid)

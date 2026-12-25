@@ -387,7 +387,8 @@ class JobsMixin:
             batches.append(" ".join(cur))
         for idx, batch_text in enumerate(batches):
             job = self.start_job(cmd="verify", text=batch_text, model=None)
-            record_session_parent(self.ws.db, job["session_id"], read_sid)  # Undo of the read includes the warnings
+            if not job.get("already_running"):
+                record_session_parent(self.ws.db, job["session_id"], read_sid)  # Undo of the read includes the warnings
             if idx + 1 < len(batches):
                 while True:
                     jrow = self.ws.db.conn.execute("SELECT status FROM jobs WHERE id = ?", (job["id"],)).fetchone()

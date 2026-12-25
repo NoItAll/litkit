@@ -10,6 +10,7 @@ from collections import OrderedDict, deque
 from typing import Any
 
 from ..agent import AgentDown, AgentHTTPError, OpenCode, require_sandbox
+from ..db.revisions import record_session_parent
 from ..hub import Hub
 from ..models import now_iso
 from ..services.workspace import Workspace
@@ -74,6 +75,7 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
         self.hub.on_connect = self._on_hub_connect
         self.hub.on_disconnect = self._on_hub_disconnect
         self.hub.on_settled = self._on_hub_settled
+        self.hub.on_child = self._on_hub_child
         self._reconcile_zombie_jobs()
 
     def _require_sandbox(self) -> None:
@@ -91,6 +93,11 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
         with self._state_lock:
             self._online_cache = (time.monotonic(), False)
         self.bus.publish({"t": "agent", "online": False})
+
+    def _on_hub_child(self, child_sid: str, parent_sid: str) -> None:
+        if child_sid and parent_sid and child_sid != parent_sid:
+            with contextlib.suppress(Exception):
+                record_session_parent(self.ws.db, child_sid, parent_sid)
 
     def _on_hub_settled(self, kind: str, item_id: str, root_sid: str) -> None:
         self.bus.publish({"t": f"{kind}-done", "id": item_id, "session_id": root_sid})

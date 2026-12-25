@@ -125,16 +125,16 @@ def _foreign_keys(
     outgoing: dict[str, list[tuple[str, tuple[tuple[str, str], ...], str]]] = {}
     pks: dict[str, list[str]] = {}
     nullable_cols: dict[str, set[str]] = {}
-    tables = [
+    all_logged_tables = [
         table
         for (table,) in tx.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-        if table not in _DERIVED_TABLES
+        if table not in _UNLOGGED_TABLES
     ]
-    for table in tables:
+    for table in all_logged_tables:
         cols = tx.conn.execute(f'PRAGMA table_info("{table}")').fetchall()
         pks[table] = [c["name"] for c in sorted(cols, key=lambda c: c["pk"]) if c["pk"]]
         nullable_cols[table] = {c["name"] for c in cols if not c["notnull"]}
-    for table in tables:
+    for table in all_logged_tables:
         grouped: dict[int, list[Any]] = {}
         for fk in tx.conn.execute(f'PRAGMA foreign_key_list("{table}")').fetchall():
             grouped.setdefault(fk["id"], []).append(fk)
@@ -150,7 +150,8 @@ def _foreign_keys(
                 for r in fk_rows
             )
             on_del = str(fk_rows[0]["on_delete"] or "").upper()
-            refs.setdefault(parent, []).append((table, col_pairs, on_del == "CASCADE"))
+            if table not in _DERIVED_TABLES:
+                refs.setdefault(parent, []).append((table, col_pairs, on_del == "CASCADE"))
             outgoing.setdefault(table, []).append((parent, col_pairs, on_del))
     return refs, pks, outgoing, nullable_cols
 
@@ -252,11 +253,17 @@ def undo_session(
     *,
     actor: Actor = "human",
     summary: str = "",
+    after_rev_id: int | None = None,
+    max_rev_id: int | None = None,
 ) -> dict[str, Any]:
     """Atomically revert all non-reverted agent revisions of `session_ids` and their subagents, newest-first.
 
+    When `after_rev_id` / `max_rev_id` are given (e.g. a single chat turn within a multi-turn session),
+    only revisions inside `(after_rev_id, max_rev_id]` are targeted while later revisions (even in the
+    same session) still participate in conflict checking.
+
     Refuses with UndoConflictError (leaving DB unchanged) if anyone else changed a `(table, pk)` after
-    these sessions did, or if a row made outside these sessions still references a row Undo would
+    these revisions did, or if a row made outside these revisions still references a row Undo would
     delete: the foreign key would delete or unlink it without a trace.
     """
     if actor != "human":
@@ -264,6 +271,12 @@ def undo_session(
     clean_sids = [s for s in dict.fromkeys(session_ids) if s]
     if not clean_sids:
         raise ValueError("session_ids must be non-empty")
+    if after_rev_id is not None and (isinstance(after_rev_id, bool) or not isinstance(after_rev_id, int) or after_rev_id < 0):
+        raise ValueError("after_rev_id must be a non-negative integer")
+    if max_rev_id is not None and (isinstance(max_rev_id, bool) or not isinstance(max_rev_id, int) or max_rev_id < 0):
+        raise ValueError("max_rev_id must be a non-negative integer")
+    if after_rev_id is not None and max_rev_id is not None and max_rev_id < after_rev_id:
+        return {"undone_revisions": [], "reverted_deltas": 0}
 
     reverted_count = 0
     skipped_count = 0
@@ -282,10 +295,18 @@ def undo_session(
     ) as tx:
         tree_sids = _session_tree(tx, clean_sids)
         ph_sids = ", ".join("?" for _ in tree_sids)
+        range_clauses = ""
+        range_params: list[Any] = list(tree_sids)
+        if after_rev_id is not None:
+            range_clauses += " AND rev_id > ?"
+            range_params.append(after_rev_id)
+        if max_rev_id is not None:
+            range_clauses += " AND rev_id <= ?"
+            range_params.append(max_rev_id)
         raw_targets = tx.conn.execute(
             f"SELECT * FROM revisions WHERE reverted_by_rev_id IS NULL AND actor = 'agent' "
-            f"AND session_id IN ({ph_sids}) ORDER BY rev_id DESC LIMIT 10000",
-            tree_sids,
+            f"AND session_id IN ({ph_sids}){range_clauses} ORDER BY rev_id DESC",
+            range_params,
         ).fetchall()
         targets = [
             {"rev_id": r["rev_id"], "deltas": _load_deltas(r)}
@@ -350,15 +371,26 @@ def undo_session(
                             raise UndoConflictError(f"Cannot undo: cannot restore {table} {pk} ({exc})") from exc
                 elif op == "update":
                     before = d.get("before")
+                    after = d.get("after")
                     if before is not None and (cur := tx.fetch_one(table, pk)) is not None:
                         if table == "sources" and "id" in pk:
                             before_source_titles.setdefault(str(pk["id"]), str(cur.get("title") or ""))
-                        clean_before, missing = _sanitize_for_restore(tx, table, before, outgoing, nullable_cols)
+                        # Revert ONLY columns that this delta actually changed so unrelated/unlogged columns stay untouched.
+                        if isinstance(after, dict) and after:
+                            changed_keys = {k for k in before if k not in pk and before.get(k) != after.get(k)}
+                        else:
+                            changed_keys = {k for k in before if k not in pk}
+                        if not changed_keys:
+                            continue
+                        merged = {**cur, **{k: before[k] for k in changed_keys}}
+                        clean_before, missing = _sanitize_for_restore(tx, table, merged, outgoing, nullable_cols)
                         if clean_before is None:
                             raise UndoConflictError(
                                 f"Cannot undo: referenced {missing} no longer exists for {table} {pk}"
                             )
-                        updates = {k: v for k, v in clean_before.items() if k not in pk}
+                        updates = {k: clean_before[k] for k in changed_keys if k in clean_before}
+                        if not updates:
+                            continue
                         try:
                             tx.update_row(table, pk, updates)
                             reverted_count += 1
