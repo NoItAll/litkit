@@ -12,6 +12,7 @@ import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BehaviorSubject } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CheckComponent } from '../features/check/check.component';
+import { DeskComponent } from '../features/desk/desk.component';
 import { ChatPanelComponent, parsePageSelectionInput } from '../shared/chat-panel.component';
 import { computeExportMenuPosition } from '../shared/export-menu.component';
 import {
@@ -21,6 +22,7 @@ import {
   toUndoableChatSessions,
 } from '../shared/settings-drawer.component';
 import { ApiService } from './api.service';
+import { CheckService } from './check.service';
 import { CiteModalService } from './cite-modal.service';
 import { EventsService } from './events.service';
 import { ToastService } from './toast.service';
@@ -745,7 +747,10 @@ describe('CheckComponent — dialog guard, expected_sig 409 handling, and proven
     vi.restoreAllMocks();
   });
 
-  function createCheck(fetchImpl: typeof fetch): {
+  function createCheck(
+    fetchImpl: typeof fetch,
+    queryParams: Record<string, string> = { items: 'fn-1,fn-2' },
+  ): {
     comp: CheckComponent;
     toast: ToastService;
     routerNavSpy: ReturnType<typeof vi.fn>;
@@ -759,7 +764,7 @@ describe('CheckComponent — dialog guard, expected_sig 409 handling, and proven
       navigate: routerNavSpy,
       navigateByUrl: vi.fn(async () => true),
     };
-    const paramMap$ = new BehaviorSubject(convertToParamMap({ items: 'fn-1,fn-2' }));
+    const paramMap$ = new BehaviorSubject(convertToParamMap(queryParams));
     const route = { queryParamMap: paramMap$.asObservable() };
     const injector = Injector.create({
       providers: [
@@ -844,6 +849,197 @@ describe('CheckComponent — dialog guard, expected_sig 409 handling, and proven
     expect(comp.sourceByline({ authors: ['Smith, A.', 'Jones, B.', 'Lee, C.'], year: 2022 })).toBe('Smith, A. et al., 2022');
     expect(comp.sourceByline({ authors: [], year: 2021 })).toBe('2021');
     expect(comp.sourceByline(null)).toBe('');
+  });
+
+  it('reads queue title, tracks multi-paper progress, renders queue groups, and jumps cleanly', async () => {
+    (globalThis as Record<string, unknown>)['document'] = {
+      querySelector: vi.fn(() => null),
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/knowledge/items')) {
+        return jsonResponse([
+          { id: 'fn-1', source_id: 'src-a', statement: 'Claim one in A', quotes: [] },
+          { id: 'fn-2', source_id: 'src-a', statement: 'Claim two in A', quotes: [] },
+          { id: 'fn-3', source_id: 'src-b', statement: 'Claim one in B', quotes: [] },
+        ]);
+      }
+      if (url.endsWith('/api/sources')) {
+        return jsonResponse([
+          { id: 'src-a', slug: 'alpha-2024', title: 'Alpha Paper' },
+          { id: 'src-b', slug: 'beta-2025', title: 'Beta Paper' },
+        ]);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { comp, routerNavSpy } = createCheck(fetchMock, {
+      items: 'fn-1,fn-2,fn-3',
+      title: 'Review: AI and Science',
+    });
+
+    expect(comp.queueTitle()).toBe('Review: AI and Science');
+    await comp.loadQueueMeta();
+
+    expect(comp.paperCount()).toBe(2);
+    expect(comp.currentPaperNumber()).toBe(1);
+    expect(comp.paperClaimPos()).toBe('claim 1 of 2 in this paper');
+    expect(comp.queueGroups().map((g) => ({ title: g.sourceTitle, count: g.entries.length }))).toEqual([
+      { title: 'Alpha Paper', count: 2 },
+      { title: 'Beta Paper', count: 1 },
+    ]);
+
+    // Outcome badges reflect current claim and recorded outcomes
+    comp.outcomes.set({ 'fn-2': 'approved' });
+    const entries = comp.queueEntries();
+    expect(comp.entryBadgeSymbol(entries[0])).toBe('●');
+    expect(comp.entryBadgeSymbol(entries[1])).toBe('✓');
+    expect(comp.entryBadgeSymbol(entries[2])).toBe('○');
+
+    // Opening queue popover, closing via Escape, and jumping to paper 2
+    comp.toggleQueue({ stopPropagation: vi.fn() } as unknown as Event);
+    expect(comp.queueOpen()).toBe(true);
+    comp.onKey({
+      key: 'Escape',
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      repeat: false,
+      isComposing: false,
+      keyCode: 27,
+      target: null,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent);
+    expect(comp.queueOpen()).toBe(false);
+
+    comp.toggleQueue({ stopPropagation: vi.fn() } as unknown as Event);
+    comp.goToIndex(2);
+    expect(comp.queueOpen()).toBe(false);
+    expect(comp.index()).toBe(2);
+    expect(comp.currentPaperNumber()).toBe(2);
+    expect(comp.paperClaimPos()).toBe('');
+    expect(routerNavSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({ queryParams: { at: 2 }, queryParamsHandling: 'merge', replaceUrl: true }),
+    );
+  });
+});
+
+describe('CheckService & DeskComponent — queue titles, paper counts, and New from synthesis', () => {
+  const origFetch = globalThis.fetch;
+  const origES = globalThis.EventSource;
+  let destroyRef: FakeDestroyRef;
+
+  beforeEach(() => {
+    installRelativeRequest();
+    destroyRef = new FakeDestroyRef();
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+  });
+
+  afterEach(() => {
+    destroyRef.destroy();
+    restoreRequest();
+    globalThis.fetch = origFetch;
+    (globalThis as Record<string, unknown>)['EventSource'] = origES;
+    vi.restoreAllMocks();
+  });
+
+  it('CheckService.open passes title query param when provided and omits it otherwise', async () => {
+    globalThis.fetch = vi.fn(async () => jsonResponse({})) as typeof fetch;
+    const navSpy = vi.fn(async () => true);
+    const router = { url: '/desk', navigate: navSpy };
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        ApiService,
+        ToastService,
+        { provide: Router, useValue: router },
+        CheckService,
+      ],
+    });
+    const svc = injector.get(CheckService);
+
+    await svc.open(['fn-1', 'fn-2'], 'Review: AI and Science');
+    expect(navSpy).toHaveBeenLastCalledWith(['/check'], {
+      queryParams: { items: 'fn-1,fn-2', back: '/desk', title: 'Review: AI and Science' },
+    });
+
+    await svc.open(['fn-3']);
+    expect(navSpy).toHaveBeenLastCalledWith(['/check'], {
+      queryParams: { items: 'fn-3', back: '/desk' },
+    });
+  });
+
+  it('DeskComponent loads recent_syntheses, formats paper counts on Claims to check, and renders New from synthesis', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const deskSrc = readFileSync(
+      fileURLToPath(new URL('../features/desk/desk.component.ts', import.meta.url)),
+      'utf-8',
+    );
+    expect(deskSrc).toContain('<h2>New from synthesis</h2>');
+    expect(deskSrc).toContain("check.open(recentSynthesisIds(), 'New syntheses')");
+    expect(deskSrc).toContain("check.open([String(s['id'])], synthesisKindLabel(s))");
+    expect(deskSrc).toContain('check.open(groupIds(g), groupCheckTitle(g))');
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/proposals')) return jsonResponse([]);
+      if (url.includes('/api/sources')) return jsonResponse([{ id: 's1', slug: 'alpha-2024', title: 'Alpha' }]);
+      if (url.includes('/api/check/queue')) {
+        return jsonResponse({
+          groups: [
+            {
+              kind: 'review',
+              ref: 'ai-and-science',
+              title: 'Review AI and Science',
+              item_ids: Array.from({ length: 36 }, (_, i) => `fn-${i}`),
+              objections: 0,
+              expired: 0,
+              source_count: 12,
+            },
+          ],
+          recent: [],
+          recent_syntheses: [
+            { id: 'sf-1', kind: 'synthesized', statement: 'LLMs speed up literature triage', support_count: 3 },
+            { id: 'mo-2', kind: 'model', statement: 'Iterative human-in-the-loop verification loop', support_count: 1 },
+          ],
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const router = { url: '/desk', navigate: vi.fn(async () => true) };
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        ApiService,
+        EventsService,
+        ToastService,
+        CiteModalService,
+        WorkspaceStateService,
+        { provide: Router, useValue: router },
+        CheckService,
+      ],
+    });
+    const desk = runInInjectionContext(injector, () => new DeskComponent());
+
+    await desk.loadWorkspaceData();
+
+    expect(desk.recentSyntheses()).toHaveLength(2);
+    expect(desk.recentSynthesisIds()).toEqual(['sf-1', 'mo-2']);
+    expect(desk.synthesisKindLabel(desk.recentSyntheses()[0])).toBe('Synthesis');
+    expect(desk.synthesisKindLabel(desk.recentSyntheses()[1])).toBe('Explanation or process');
+    expect(desk.synthesisSupportText(desk.recentSyntheses()[0])).toBe('based on 3 claims');
+    expect(desk.synthesisSupportText(desk.recentSyntheses()[1])).toBe('based on 1 claim');
+    expect(desk.synthesisSupportText({ id: 'sf-3', support_count: 0 })).toBe('');
+
+    const revGroup = desk.checkGroups()[0];
+    expect(desk.groupWhy(revGroup)).toBe('36 unchecked · 12 papers');
+    expect(desk.groupCheckTitle(revGroup)).toBe('Review: Review AI and Science');
+    expect(desk.groupCheckTitle({ kind: 'changed', ref: '', title: '' })).toBe('Your changed claims');
+    expect(desk.groupCheckTitle({ kind: 'note', ref: 'n1', title: 'Methods memo' })).toBe('Note: Methods memo');
+    expect(desk.groupWhy({ item_ids: ['fn-1'], objections: 0, expired: 0, source_count: 1 })).toBe('1 unchecked');
   });
 });
 

@@ -1,4 +1,7 @@
 import '@angular/compiler';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DestroyRef,
   ElementRef,
@@ -35,17 +38,22 @@ import {
   PROFILE_FIELD_OPTIONS,
   ReviewsComponent,
   extractBlindData,
+  extractReviewScopeCollections,
+  filterCandidatesByCollections,
   getColumnPresetMeta,
+  mergeScopeCollections,
   parseCompareBlindResponse,
   parseReviewQuestions,
   parseStepParam,
   planScreeningAction,
   resolveScreeningReason,
   sortGridRows,
+  statusIconMeta,
   stepToParam,
   summarizeCellBadge,
   syncColumnsWithQuestions,
 } from '../features/reviews/reviews.component';
+import { SourceCardComponent, extractSourceCardView } from '../shared/source-card.component';
 
 describe('Reviews helpers', () => {
   it('never reuses AI inclusion reason when human clicks Exclude (U6-2)', () => {
@@ -506,14 +514,18 @@ describe('Coding helpers', () => {
       await comp.screenReviewAbstracts(gridData);
       expect(screenCalls.map((c) => c.body?.['source_ids'])).toEqual([['s1'], ['s3']]);
 
-      // Annotated abstract preview highlights the verbatim reason inline and toggles full view
+      // Annotated abstract preview highlights the verbatim reason inline and is shown by default
       const prev = comp.candidateAbstractPreview('s1', 'We evaluate AI pair programming across 42 engineering teams.');
       expect(prev.hasAbstract).toBe(true);
       expect(prev.hasMatch).toBe(true);
       expect(prev.snippetSegments.some((seg) => seg.highlight && seg.text.includes('42 engineering teams'))).toBe(true);
-      expect(comp.isAbstractExpanded('s1')).toBe(false);
-      comp.toggleAbstractExpanded('s1');
-      expect(comp.isAbstractExpanded('s1')).toBe(true);
+      expect(comp.showAbstracts()).toBe(true);
+      expect(comp.isAbstractVisible('s1')).toBe(true);
+      comp.toggleAbstractVisible('s1');
+      expect(comp.isAbstractVisible('s1')).toBe(false);
+      expect(comp.collapsedAbstracts().has('s1')).toBe(true);
+      comp.toggleAbstractVisible('s1');
+      expect(comp.isAbstractVisible('s1')).toBe(true);
 
       // Navigating to another review mid-screening does not overwrite the newly opened review's grid
       const gridB = { review: { id: 'rev-2', slug: 'other-rev', title: 'Other Review' }, inclusions: [], rows: [], abstracts: {} };
@@ -526,6 +538,340 @@ describe('Coding helpers', () => {
     } finally {
       globalThis.fetch = origFetch;
       (globalThis as Record<string, unknown>)['Request'] = OrigReq;
+    }
+  });
+});
+
+describe('Literature Reviews UI improvements', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const reviewsSrc = readFileSync(resolve(here, '../features/reviews/reviews.component.ts'), 'utf-8');
+  const sourceCardSrc = readFileSync(resolve(here, '../shared/source-card.component.ts'), 'utf-8');
+
+  function makeReviewsComponent(
+    fetchImpl: (url: string, method: string, body: Record<string, unknown> | null) => Response | Promise<Response>,
+  ): {
+    comp: ReviewsComponent;
+    toastShow: ReturnType<typeof vi.fn>;
+    cleanup: () => void;
+  } {
+    const origFetch = globalThis.fetch;
+    const OrigReq = globalThis.Request;
+    class RelRequest extends OrigReq {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        const resolved = typeof input === 'string' && input.startsWith('/') ? `http://127.0.0.1:8765${input}` : input;
+        super(resolved, init);
+      }
+    }
+    (globalThis as Record<string, unknown>)['Request'] = RelRequest;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      let body: Record<string, unknown> | null = null;
+      if (req && method !== 'GET' && method !== 'DELETE') {
+        try {
+          body = (await req.clone().json()) as Record<string, unknown>;
+        } catch {
+          body = null;
+        }
+      } else if (typeof init?.body === 'string') {
+        try {
+          body = JSON.parse(init.body) as Record<string, unknown>;
+        } catch {
+          body = null;
+        }
+      }
+      return fetchImpl(url, method, body);
+    }) as unknown as typeof fetch;
+
+    const toastShow = vi.fn();
+    const api = new ApiService();
+    const injector = Injector.create({
+      providers: [
+        { provide: ApiService, useValue: api },
+        { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+        { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+        { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+        { provide: ɵAfterRenderManager, useValue: { execute: () => {}, impl: null } },
+        { provide: EventsService, useValue: { revision: () => 0, lastTables: () => [] } },
+        { provide: ActivatedRoute, useValue: { paramMap: of(convertToParamMap({})), queryParamMap: of(convertToParamMap({})) } },
+        { provide: Router, useValue: { navigate: vi.fn() } },
+        { provide: ToastService, useValue: { show: toastShow, copy: vi.fn() } },
+        { provide: CheckService, useValue: {} },
+        { provide: CiteModalService, useValue: { openSource: vi.fn(), state: () => null } },
+        { provide: WorkspaceStateService, useValue: { online: () => true } },
+        { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
+      ],
+    });
+    const comp = runInInjectionContext(injector, () => new ReviewsComponent());
+    return {
+      comp,
+      toastShow,
+      cleanup: () => {
+        globalThis.fetch = origFetch;
+        (globalThis as Record<string, unknown>)['Request'] = OrigReq;
+      },
+    };
+  }
+
+  it('maps screening statuses to accessible icon glyphs, labels, and kinds', () => {
+    expect(statusIconMeta({ decision: '', owner: '', cssClass: 'undecided', label: 'Undecided' })).toEqual({
+      glyph: '○',
+      label: 'Undecided',
+      kind: 'undecided',
+    });
+    expect(statusIconMeta({ decision: 'include', owner: 'human', cssClass: 'included', label: 'Included' })).toEqual({
+      glyph: '✓',
+      label: 'Included',
+      kind: 'included',
+    });
+    expect(statusIconMeta({ decision: 'exclude', owner: 'human', cssClass: 'excluded', label: 'Excluded' })).toEqual({
+      glyph: '✗',
+      label: 'Excluded',
+      kind: 'excluded',
+    });
+    expect(statusIconMeta({ decision: 'include', owner: 'agent', cssClass: 'proposed', label: 'Proposed: include' })).toEqual({
+      glyph: '✓',
+      label: 'Proposed: include (AI)',
+      kind: 'proposed-include',
+    });
+    expect(statusIconMeta({ decision: 'exclude', owner: 'agent', cssClass: 'proposed', label: 'Proposed: exclude' })).toEqual({
+      glyph: '✗',
+      label: 'Proposed: exclude (AI)',
+      kind: 'proposed-exclude',
+    });
+    expect(statusIconMeta({ decision: 'maybe', owner: 'agent', cssClass: 'proposed', label: 'Proposed: maybe' })).toEqual({
+      glyph: '?',
+      label: 'Proposed: maybe (AI)',
+      kind: 'proposed-maybe',
+    });
+  });
+
+  it('renders Step 1 columns in Source | Reason | Status | Decision order with multi-line textarea, default-shown abstract, and Cell Inspector ✕ button', () => {
+    const theadMatch = reviewsSrc.match(
+      /<th>Source<\/th>\s*<th class="reason-col">Reason<\/th>\s*<th class="status-col">Status<\/th>\s*<th class="col-screen">Decision<\/th>/,
+    );
+    expect(theadMatch).not.toBeNull();
+    expect(reviewsSrc).toContain('<textarea\n                            rows="3"\n                            class="inline-reason"');
+    expect(reviewsSrc).toContain('textarea[data-reason-src=');
+    expect(reviewsSrc).toContain('aria-label="Close cell inspector"');
+    expect(reviewsSrc).toContain('class="ghost sm icon-close-btn"');
+    expect(reviewsSrc).toContain('Delete entry from grid');
+    expect(reviewsSrc).toContain('Reject & Delete');
+    expect(reviewsSrc).toContain('<lk-source-card');
+  });
+
+  it('filters candidate papers by collection scope including nested sub-collections and preserves out-of-scope decisions', async () => {
+    const collections = [
+      { id: 'c-root', name: 'Medicine', path: 'Medicine', parent_id: null },
+      { id: 'c-child', name: 'Sleep', path: 'Medicine › Sleep', parent_id: 'c-root' },
+      { id: 'c-grand', name: 'Insomnia', path: 'Medicine › Sleep › Insomnia', parent_id: 'c-child' },
+      { id: 'c-other', name: 'Finance', path: 'Finance', parent_id: null },
+    ];
+    const papers = [
+      { id: 's1', slug: 'p-root', title: 'General Medicine', collections: ['Medicine'] },
+      { id: 's2', slug: 'p-child', title: 'Sleep Architecture', collections: ['Sleep'] },
+      { id: 's3', slug: 'p-grand', title: 'Insomnia CBT', collections: ['Insomnia'] },
+      { id: 's4', slug: 'p-other', title: 'Stock Markets', collections: ['Finance'] },
+    ];
+
+    expect(filterCandidatesByCollections(papers, [], collections).map((p) => p['id'])).toEqual(['s1', 's2', 's3', 's4']);
+    expect(filterCandidatesByCollections(papers, ['Medicine'], collections).map((p) => p['id'])).toEqual(['s1', 's2', 's3']);
+    expect(filterCandidatesByCollections(papers, ['Sleep'], collections).map((p) => p['id'])).toEqual(['s2', 's3']);
+    expect(filterCandidatesByCollections(papers, ['Finance'], collections).map((p) => p['id'])).toEqual(['s4']);
+
+    expect(mergeScopeCollections({ studies: ['cohort-1'] }, ['Medicine'])).toEqual({
+      studies: ['cohort-1'],
+      collections: ['Medicine'],
+    });
+    expect(mergeScopeCollections({ studies: ['cohort-1'], collections: ['Medicine'] }, [])).toEqual({
+      studies: ['cohort-1'],
+    });
+
+    const patchCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    const postCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'PATCH' && url.includes('/api/reviews/rev-1')) {
+        patchCalls.push({ url, body });
+        return new Response(JSON.stringify({ id: 'rev-1', slug: 'r1', title: 'R1', scope: body?.['scope'] ?? {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'POST' && url.endsWith('/api/reviews')) {
+        postCalls.push({ url, body });
+        return new Response(JSON.stringify({ id: 'rev-new', slug: 'scoped-rev', title: 'Scoped Review' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    try {
+      comp.collections.set(collections);
+      comp.papers.set(papers);
+      const gridData = {
+        review: { id: 'rev-1', slug: 'r1', title: 'R1', scope: { studies: ['st-1'], collections: ['Sleep'] } },
+        inclusions: [
+          { source_id: 's4', decision: 'include', owner: 'human', reason: 'Kept from earlier' },
+        ],
+        rows: [],
+        abstracts: {},
+      };
+      comp.grid.set(gridData);
+
+      expect(extractReviewScopeCollections(gridData)).toEqual(['Sleep']);
+      expect(comp.scopedPapers().map((p) => p['id'])).toEqual(['s2', 's3']);
+      expect(comp.screenableCandidates().map((p) => p['id'])).toEqual(['s2', 's3']);
+      expect(comp.screeningStats()).toEqual({ included: 0, excluded: 0, proposed: 0, undecided: 2 });
+      expect(comp.outOfScopeDecidedCount()).toBe(1);
+
+      // Toggling collection persists via PATCH while preserving other scope keys
+      await comp.toggleReviewScopeCollection(gridData, 'Finance');
+      expect(patchCalls).toHaveLength(1);
+      expect(patchCalls[0].body).toEqual({ scope: { studies: ['st-1'], collections: ['Sleep', 'Finance'] } });
+      expect(comp.scopedPapers().map((p) => p['id'])).toEqual(['s2', 's3', 's4']);
+      expect(comp.outOfScopeDecidedCount()).toBe(0);
+
+      // Creating a new review with selected collections sends scope: { collections: [...] }
+      comp.newTitle = 'Scoped Review';
+      comp.newScopeCollections.set(['Medicine']);
+      await comp.createReview();
+      expect(postCalls).toHaveLength(1);
+      expect(postCalls[0].body?.['scope']).toEqual({ collections: ['Medicine'] });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('extracts and renders SourceCardComponent fields cleanly without external anchors or unsafe HTML', () => {
+    const sampleSource: Record<string, unknown> = {
+      id: 'src-1',
+      slug: 'smith-2025-sleep',
+      title: 'Sleep Duration and Executive Control',
+      year: 2025,
+      authors: ['Smith, A.', 'Lee, B.'],
+      venue: 'Nature Neuroscience',
+      doi: '10.1038/s41593-025-0001-x',
+      study_name: 'Cohort Alpha',
+      collections: ['Medicine', 'Sleep'],
+      types: [{ label: 'RCT' }, 'Empirical'],
+      card: {
+        summary: 'Controlled trial measuring working memory after sleep restriction.',
+        main_result: 'Restricted sleep reduced accuracy by 14%.',
+        read_mode: 'full',
+      },
+      card_owner: 'human',
+      paper_questions: [
+        { id: 'pq-1', question: 'Does 5h sleep impair executive control?', check_state: 'checked' },
+        { id: 'pq-2', question: 'Retracted aim', retracted: true },
+      ],
+      profile: {
+        outcome: { value: 'Working memory accuracy', owner: 'human', check_state: 'checked' },
+        population: { value: 'Healthy adults (N=120)', owner: 'agent', check_state: 'unchecked' },
+      },
+    };
+
+    const view = extractSourceCardView(sampleSource);
+    expect(view.slug).toBe('smith-2025-sleep');
+    expect(view.authors).toEqual(['Smith, A.', 'Lee, B.']);
+    expect(view.doi).toBe('10.1038/s41593-025-0001-x');
+    expect(view.studyName).toBe('Cohort Alpha');
+    expect(view.collections).toEqual(['Medicine', 'Sleep']);
+    expect(view.types).toEqual(['RCT', 'Empirical']);
+    expect(view.hasCardSummary).toBe(true);
+    expect(view.cardSummary).toContain('working memory');
+    expect(view.cardMainResult).toContain('14%');
+    expect(view.cardReadMode).toBe('full');
+    expect(view.cardOwner).toBe('human');
+    expect(view.paperQuestions.map((q) => q.question)).toEqual(['Does 5h sleep impair executive control?']);
+    // Canonical PICOTS ordering puts population before outcome
+    expect(view.profileEntries.map((e) => e.key)).toEqual(['population', 'outcome']);
+
+    // Verify template structure and copy-only DOI (no external anchor)
+    expect(sourceCardSrc).toContain('aria-label="Close source card"');
+    expect(sourceCardSrc).toContain('Open in Reader →');
+    expect(sourceCardSrc).toContain('<mark class="abs-hl">');
+    expect(sourceCardSrc).not.toContain('<a ');
+
+    // Instantiate SourceCardComponent in injection context and verify DOI copy helper
+    const copySpy = vi.fn();
+    const injector = Injector.create({
+      providers: [{ provide: ToastService, useValue: { copy: copySpy, show: vi.fn() } }],
+    });
+    const cardComp = runInInjectionContext(injector, () => new SourceCardComponent());
+    cardComp.copyDoi('10.1038/s41593-025-0001-x');
+    expect(copySpy).toHaveBeenCalledWith('10.1038/s41593-025-0001-x', 'DOI copied');
+  });
+
+  it('defaults cell rejection to delete and supports unchecked reject-with-note plus explicit delete', async () => {
+    const requests: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
+    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+      requests.push({ method, url, body });
+      return new Response(JSON.stringify({ deleted: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const gridData = {
+        review: { id: 'rev-1', slug: 'r1', title: 'R1' },
+        inclusions: [],
+        rows: [],
+        abstracts: {},
+      };
+      comp.grid.set(gridData);
+
+      // Opening reject target resets rejectDeleteDefault to true
+      comp.rejectDeleteDefault = false;
+      comp.openRejectTarget('profile:src-1:population');
+      expect(comp.rejectDeleteDefault).toBe(true);
+
+      // Rejecting a profile cell with default checked deletes without requiring rejectNote
+      await comp.rejectProfileCell('src-1', 'population');
+      expect(requests[0]).toMatchObject({ method: 'DELETE' });
+      expect(requests[0].url).toContain('/api/sources/src-1/profile/population');
+
+      // Unchecking delete falls back to /check reject with required note
+      comp.openRejectTarget('profile:src-1:population');
+      comp.rejectDeleteDefault = false;
+      comp.rejectNote = '';
+      const beforeEmpty = requests.length;
+      await comp.rejectProfileCell('src-1', 'population');
+      expect(requests.length).toBe(beforeEmpty); // blocked when note is empty
+
+      comp.rejectNote = 'Wrong cohort';
+      await comp.rejectProfileCell('src-1', 'population');
+      const checkProfileReq = requests.find((r) => r.url.includes('/api/sources/src-1/profile/population/check'));
+      expect(checkProfileReq).toBeDefined();
+      expect(checkProfileReq?.method).toBe('POST');
+      expect(checkProfileReq?.body).toEqual({ verdict: 'reject', note: 'Wrong cohort' });
+
+      // Rejecting a finding cell with default checked deletes item directly
+      comp.openRejectTarget('item:fn-42');
+      expect(comp.rejectDeleteDefault).toBe(true);
+      await comp.rejectFinding('fn-42');
+      const delFindingReq = requests.find((r) => r.method === 'DELETE' && r.url.includes('/api/knowledge/items/fn-42'));
+      expect(delFindingReq).toBeDefined();
+
+      // Unchecking delete for a finding cell posts /check verdict: 'reject'
+      comp.openRejectTarget('item:fn-42');
+      comp.rejectDeleteDefault = false;
+      comp.rejectNote = 'Unsupported claim';
+      await comp.rejectFinding('fn-42');
+      const checkFindingReq = requests.find((r) => r.url.includes('/api/knowledge/items/fn-42/check'));
+      expect(checkFindingReq).toBeDefined();
+      expect(checkFindingReq?.body).toEqual({ verdict: 'reject', note: 'Unsupported claim' });
+
+      // Explicit delete methods work directly
+      await comp.deleteProfileCell('src-2', 'outcome');
+      expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/sources/src-2/profile/outcome'))).toBe(true);
+      await comp.deleteFindingCell('fn-99');
+      expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/knowledge/items/fn-99'))).toBe(true);
+    } finally {
+      cleanup();
     }
   });
 });

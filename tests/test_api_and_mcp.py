@@ -4867,8 +4867,8 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 self.assertEqual(call("s-bld", "k_read", {"item_id": fn1["id"], "kind": "finding"}).status_code, 400)
                 self.assertEqual(call("s-bld", "k_read", {"impact": "yes"}).status_code, 400)
 
-                # 4. workspace_list covers all 5 kinds + rejects bad kind or offset on rq_tracking
-                for wk in ("clusters", "methods", "proposals", "questions", "rq_tracking"):
+                # 4. workspace_list covers all 6 kinds + rejects bad kind or offset on rq_tracking
+                for wk in ("clusters", "methods", "proposals", "questions", "rq_tracking", "reviews"):
                     r_w = call("s-bld", "workspace_list", {"kind": wk})
                     self.assertEqual(r_w.status_code, 200, (wk, r_w.text))
                 self.assertEqual(call("s-bld", "workspace_list", {"kind": "rq_tracking", "limit": 5}).status_code, 400)
@@ -5197,6 +5197,154 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 with mock.patch("litkit.api.agent_runner.require_sandbox"):
                     runner.screen_review_sources(rev["id"], source_ids=[s4["id"]])
                 runner.hub.stop.assert_called_with("ses-rev-to")
+            finally:
+                ws.close()
+
+    def test_literature_review_improvements_api_and_mcp(self) -> None:
+        from unittest import mock
+        import queue as _q
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = Path(tmp) / "p1.pdf"
+                p2 = Path(tmp) / "p2.pdf"
+                ms_p = Path(tmp) / "ms.pdf"
+                _make_pdf(p1, "Abstract:\nRandomized trial of N = 80 clinicians evaluating retrieval augmentation.")
+                _make_pdf(p2, "Abstract:\nObservational study of urban transit scheduling algorithms.")
+                _make_pdf(ms_p, "Draft thesis manuscript.")
+                s1 = ingest.ingest_pdf(ws, p1, title="Clinical Retrieval Trial", actor="human")
+                s2 = ingest.ingest_pdf(ws, p2, title="Urban Transit Study", actor="human")
+                ms = ingest.ingest_pdf(ws, ms_p, title="Thesis Draft", kind="manuscript", actor="human")
+
+                col_clin = sources.upsert_collection(ws, "Clinical", description="Clinical papers", actor="human")
+                col_empty = sources.upsert_collection(ws, "EmptyCol", description="No papers", actor="human")
+                sources.set_source_collections(ws, s1["id"], [col_clin["name"]], actor="human")
+
+                app = create_human_app(ws, token="tok")
+                client = TestClient(app, base_url="http://127.0.0.1:8765")
+                client.get("/?token=tok", follow_redirects=False)
+                hdr = {"X-Litdesk": "1"}
+
+                # 1. Deletable profile cells via DELETE /api/sources/{ref}/profile/{field}
+                r_put = client.put(f"/api/sources/{s1['id']}/profile/population", json={"value": "N = 80 clinicians"}, headers=hdr)
+                self.assertEqual(r_put.status_code, 200, r_put.text)
+                r_del = client.delete(f"/api/sources/{s1['id']}/profile/population", headers=hdr)
+                self.assertEqual(r_del.status_code, 200, r_del.text)
+                self.assertEqual(r_del.json(), {"deleted": True, "source_id": s1["id"], "field": "population"})
+                self.assertNotIn("population", sources.get_source(ws, s1["id"])["profile"])
+                self.assertEqual(client.delete(f"/api/sources/{s1['id']}/profile/population", headers=hdr).status_code, 404)
+                self.assertEqual(client.delete(f"/api/sources/{s1['id']}/profile/badfield", headers=hdr).status_code, 400)
+
+                # 2. Collection-scoped review creation & screening
+                r_rev = client.post(
+                    "/api/reviews",
+                    json={
+                        "slug": "clin-rev",
+                        "title": "Clinical Retrieval Review",
+                        "questions": ["Does retrieval help clinicians?"],
+                        "columns": [{"key": "population", "kind": "profile"}, {"key": "effect", "label": "Clinical Effect", "kind": "effect"}],
+                        "scope": {"collections": [col_clin["name"]]},
+                    },
+                    headers=hdr,
+                )
+                self.assertEqual(r_rev.status_code, 200, r_rev.text)
+                rev = r_rev.json()
+                self.assertEqual(json.loads(rev["scope_json"]), {"collections": ["Clinical"]})
+
+                # Heuristic screening with source_ids=None only screens papers in the review's scope (s1, not s2)
+                app.state.runner.oc = mock.MagicMock()
+                app.state.runner.oc.check.return_value = {"ok": False}
+                r_scr = client.post(f"/api/reviews/{rev['id']}/screen-sources", json={}, headers=hdr)
+                self.assertEqual(r_scr.status_code, 200, r_scr.text)
+                scr = r_scr.json()
+                self.assertEqual(scr["scanned"], 1)
+                self.assertEqual([r["source_id"] for r in scr["results"]], [s1["id"]])
+
+                # Review scoped to an empty collection screens 0 candidates
+                r_empty = client.post(
+                    "/api/reviews",
+                    json={"slug": "empty-rev", "title": "Empty Scope Review", "scope": {"collections": [col_empty["name"]]}},
+                    headers=hdr,
+                )
+                self.assertEqual(r_empty.status_code, 200, r_empty.text)
+                r_scr_empty = client.post(f"/api/reviews/{r_empty.json()['id']}/screen-sources", json={}, headers=hdr)
+                self.assertEqual(r_scr_empty.status_code, 200, r_scr_empty.text)
+                self.assertEqual(r_scr_empty.json()["scanned"], 0)
+                self.assertEqual(r_scr_empty.json()["results"], [])
+
+                # Human includes s1 in clin-rev; also create an evaluation that must NOT appear in workspace_list(kind='reviews')
+                reviews.set_inclusion(ws, rev["id"], s1["id"], "include", reason="in scope", actor="human")
+                reviews.set_inclusion(ws, rev["id"], s2["id"], "include", reason="agent suggestion", actor="agent", model="m/1")
+                reviews.create_review(ws, "ms-eval-hidden", title="Hidden Eval", kind="evaluation", manuscript_source_id=ms["id"], actor="human")
+
+                # 3. workspace_list(kind="reviews") returns non-evaluation reviews with human included_count and supports pagination
+                sessions = {
+                    "s-bld": SessionInfo(session_id="s-bld", agent="build", model="m/1"),
+                    "s-ana": SessionInfo(session_id="s-ana", agent="analyst", model="m/1"),
+                }
+                agent_client = TestClient(create_agent_app(ws, session_lookup=sessions.get))
+                r_wl = agent_client.post(
+                    "/agent-mcp/call",
+                    headers={"X-OpenCode-Session": "s-ana"},
+                    json={"name": "workspace_list", "arguments": {"kind": "reviews"}},
+                )
+                self.assertEqual(r_wl.status_code, 200, r_wl.text)
+                rev_list = r_wl.json()["result"]
+                slugs = [r["slug"] for r in rev_list]
+                self.assertIn("clin-rev", slugs)
+                self.assertIn("empty-rev", slugs)
+                self.assertNotIn("ms-eval-hidden", slugs)
+                clin_entry = next(r for r in rev_list if r["slug"] == "clin-rev")
+                self.assertEqual(clin_entry["included_count"], 1)  # human-only include count
+                self.assertEqual(clin_entry["scope"], {"collections": ["Clinical"]})
+                self.assertEqual(clin_entry["questions"], ["Does retrieval help clinicians?"])
+                self.assertEqual(len(clin_entry["columns"]), 2)
+                # Pagination works
+                r_wl_p = agent_client.post(
+                    "/agent-mcp/call",
+                    headers={"X-OpenCode-Session": "s-bld"},
+                    json={"name": "workspace_list", "arguments": {"kind": "reviews", "offset": 0, "limit": 1}},
+                )
+                self.assertEqual(r_wl_p.status_code, 200, r_wl_p.text)
+                self.assertEqual(r_wl_p.json()["result"]["shown"], 1)
+                self.assertEqual(r_wl_p.json()["result"]["total"], 2)
+
+                # 4. _format_linked_context for review includes columns and litkit_review_grid pointer
+                ctx = app.state.runner._format_linked_context([f"rev:{rev['slug']}"], skip_note_ids=set())
+                self.assertIn("columns: population, effect (Clinical Effect)", ctx)
+                self.assertIn(f'litkit_review_grid(review_ref="{rev["slug"]}")', ctx)
+
+                # 5. Synth chat <ask-scope> surfaces review slug, id, litkit_review_grid hint, and review_id hint
+                chat = notes_chats.create_chat(
+                    ws,
+                    kind="synth",
+                    title="Review Synth",
+                    scope={"review": rev["slug"]},
+                )
+                captured_prompts: list[str] = []
+                fake_oc = mock.MagicMock()
+                fake_oc.url = "http://127.0.0.1:4096"
+                fake_oc.model = "m/1"
+                fake_oc.check.return_value = {"ok": True}
+                fake_oc.create_session.return_value = "ses-synth-rev"
+                fake_oc.prompt.side_effect = lambda sid, text, **kw: captured_prompts.append(text)
+                fake_oc.messages.return_value = [{"type": "assistant", "content": [{"type": "text", "text": "Synthesized."}]}]
+                fake_hub = mock.MagicMock()
+                ev_q: _q.Queue[dict[str, object]] = _q.Queue()
+                ev_q.put({"t": "idle"})
+                fake_hub.listen.return_value = ev_q
+                app.state.runner.oc = fake_oc
+                app.state.runner.hub = fake_hub
+
+                with mock.patch("litkit.api.agent_runner.require_sandbox"):
+                    app.state.runner.chat_turn(chat["id"], content="Summarize the review grid.")
+                self.assertTrue(captured_prompts)
+                prompt_txt = captured_prompts[-1]
+                self.assertIn("<ask-scope>", prompt_txt)
+                self.assertIn(f'review={rev["slug"]} (id={rev["id"]}, title="Clinical Retrieval Review")', prompt_txt)
+                self.assertIn(f'litkit_review_grid(review_ref="{rev["slug"]}")', prompt_txt)
+                self.assertIn(f'review_id="{rev["id"]}"', prompt_txt)
             finally:
                 ws.close()
 

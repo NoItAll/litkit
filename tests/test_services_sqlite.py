@@ -2083,6 +2083,58 @@ class TestPhase2Services(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_delete_profile_field_guards_and_undo(self) -> None:
+        import json
+        from litkit.db import UndoConflictError, undo_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p = Path(tmp) / "p.pdf"
+                _make_pdf(p, "Randomized trial of N = 120 adults showing 15 percent improvement.")
+                src = ingest.ingest_pdf(ws, p, title="Trial Paper", actor="human")
+                ms_p = Path(tmp) / "ms.pdf"
+                _make_pdf(ms_p, "Student draft manuscript.")
+                ms = ingest.ingest_pdf(ws, ms_p, title="Draft MS", kind="manuscript", actor="human")
+
+                q = knowledge.add_quote(ws, src["id"], "Randomized trial of N = 120 adults", page=1, actor="agent", model="m/1", session_id="ses-prof")
+                sources.set_profile_field(ws, src["id"], "population", "N = 120 adults", quote_id=q["id"], actor="agent", model="m/1", session_id="ses-prof")
+
+                # Agent cannot delete profile fields
+                with self.assertRaises(AuthorityError):
+                    sources.delete_profile_field(ws, src["id"], "population", actor="agent")
+                # Invalid field name -> ValueError
+                with self.assertRaises(ValueError):
+                    sources.delete_profile_field(ws, src["id"], "not_a_field", actor="human")
+                # Missing field -> LookupError
+                with self.assertRaises(LookupError):
+                    sources.delete_profile_field(ws, src["id"], "outcome", actor="human")
+                # Manuscript -> ManuscriptError
+                with self.assertRaises(ManuscriptError):
+                    sources.delete_profile_field(ws, ms["id"], "population", actor="human")
+
+                # Human delete succeeds and logs a revision delta in ws.db.transaction
+                res = sources.delete_profile_field(ws, src["id"], "population", actor="human")
+                self.assertEqual(res, {"deleted": True, "source_id": src["id"], "field": "population"})
+                self.assertNotIn("population", sources.get_source(ws, src["id"])["profile"])
+
+                rev = ws.db.conn.execute(
+                    "SELECT actor, tool, deltas_json FROM revisions WHERE tool = 'profile_delete' ORDER BY rev_id DESC LIMIT 1"
+                ).fetchone()
+                self.assertIsNotNone(rev)
+                self.assertEqual(rev["actor"], "human")
+                deltas = json.loads(rev["deltas_json"])
+                self.assertEqual(len(deltas), 1)
+                self.assertEqual(deltas[0]["table"], "source_profile_fields")
+                self.assertEqual(deltas[0]["op"], "delete")
+                self.assertEqual(deltas[0]["before"]["value"], "N = 120 adults")
+
+                # Subsequent agent undo cannot silently clobber the human deletion
+                with self.assertRaises(UndoConflictError):
+                    undo_session(ws.db, ["ses-prof"])
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

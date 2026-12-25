@@ -515,7 +515,8 @@ class TestBrowserE2E(unittest.TestCase):
 
         # Include paper and inspect Extraction Grid
         page.locator("tbody tr button", has_text="Include").click()
-        expect(page.locator("tbody .status-pill")).to_contain_text("Included", timeout=10000)
+        expect(page.locator("tbody .status-icon.included")).to_be_visible(timeout=10000)
+        expect(page.locator("tbody .status-icon.included")).to_have_attribute("aria-label", "Included")
 
         # Seed a review-linked finding + conflicting blind second-reader entry for Compare blind
         rev_row = self.ws.db.conn.execute("SELECT id FROM reviews WHERE kind = 'review' LIMIT 1").fetchone()
@@ -2675,6 +2676,195 @@ class TestBrowserE2E(unittest.TestCase):
             page.locator("table tbody tr td").nth(2).click()
             expect(page.locator("main")).to_contain_text("Second Reader (Blind)", timeout=5000)
             expect(page.locator("main")).to_contain_text("Blind reader agrees: -20% RAM", timeout=5000)
+
+            self._assert_clean_browser(page, *errors)
+        finally:
+            ctx.close()
+
+    def test_review_screening_ux_source_card_collection_scope_and_cell_delete_in_browser(self) -> None:
+        from playwright.sync_api import expect
+
+        p1_pdf = _make_pdf(
+            self.tmp_path / "card-p1.pdf",
+            [
+                "Sleep Focus Study",
+                "Abstract",
+                "Controlled sleep restriction impaired sustained attention by 21 percent in adults.",
+            ],
+        )
+        p2_pdf = _make_pdf(
+            self.tmp_path / "card-p2.pdf",
+            [
+                "Unrelated Optics Note",
+                "Abstract",
+                "Diffraction gratings improve spectrometer resolution in infrared bands.",
+            ],
+        )
+        p1 = ingest.ingest_pdf(self.ws, p1_pdf, title="Sleep Focus Study", authors=["Ada Lovelace"], year=2025, venue="SleepJ", actor="human")
+        p2 = ingest.ingest_pdf(self.ws, p2_pdf, title="Unrelated Optics Note", year=2024, actor="human")
+        sources.upsert_collection(self.ws, "sleep-scope", description="Sleep papers only")
+        sources.set_source_collections(self.ws, p1["id"], ["sleep-scope"])
+        sources.set_card(
+            self.ws,
+            p1["id"],
+            {"summary": "Sleep restriction sharply lowers sustained attention.", "main_result": "-21% attention accuracy", "read_mode": "full"},
+            actor="agent",
+            model="m/1",
+        )
+        q1 = knowledge.add_quote(
+            self.ws, p1["id"], "Controlled sleep restriction impaired sustained attention by 21 percent in adults.", page=1, actor="agent"
+        )
+        sources.set_profile_field(self.ws, p1["id"], "population", "Healthy adults (N=40)", quote_id=q1["id"], actor="agent")
+        rev = reviews.create_review(
+            self.ws,
+            "ux-sleep-rev",
+            title="UX Sleep Review",
+            questions=["How does sleep loss affect attention?"],
+            columns=[
+                {"key": "population", "label": "Population", "kind": "profile"},
+                {"key": "rq_1", "label": "RQ1", "kind": "finding"},
+            ],
+            actor="human",
+        )
+        knowledge.create_item(
+            self.ws,
+            kind="finding",
+            statement="Sustained attention fell 21%.",
+            source_id=p1["id"],
+            quote_ids=[q1["id"]],
+            review_id=rev["id"],
+            review_col="rq_1",
+            actor="agent",
+        )
+
+        ctx, page, *errors = self._open_authenticated_page()
+        try:
+            page.goto(f"{self.base_url}/reviews/{rev['slug']}?step=1", wait_until="domcontentloaded")
+            # Column order: Source | Reason | Status | Decision
+            expect(page.locator("table thead th").first).to_be_visible(timeout=10000)
+            headers = [t.strip().upper() for t in page.locator("table thead th").all_inner_texts()]
+            self.assertEqual(headers, ["SOURCE", "REASON", "STATUS", "DECISION"])
+
+            # Abstracts shown by default & Reason cell is a multi-line textarea
+            expect(page.locator("tbody")).to_contain_text("impaired sustained attention by 21 percent", timeout=10000)
+            expect(page.locator("tbody textarea.inline-reason").first).to_be_visible()
+            expect(page.locator("tbody .status-icon.undecided").first).to_have_attribute("aria-label", "Undecided")
+
+            # Restrict screening to collection "sleep-scope" -> only Sleep Focus Study shown
+            page.locator(".scope-bar button.pill", has_text="sleep-scope").click()
+            expect(page.locator("tbody tr")).to_have_count(1, timeout=10000)
+            expect(page.locator("tbody")).to_contain_text("Sleep Focus Study")
+            expect(page.locator("tbody")).not_to_contain_text("Unrelated Optics Note")
+
+            # Open Source Card drawer and close with top-right ✕
+            page.locator("tbody tr button.card-open-btn").click()
+            drawer = page.locator("aside.source-card-drawer")
+            expect(drawer).to_be_visible(timeout=5000)
+            expect(drawer).to_contain_text("Sleep restriction sharply lowers sustained attention.")
+            expect(drawer).to_contain_text("Ada Lovelace")
+            drawer.locator('button[aria-label="Close source card"]').click()
+            expect(drawer).to_have_count(0, timeout=5000)
+
+            # Include paper -> green tick icon
+            page.locator("tbody tr button", has_text="Include").click()
+            expect(page.locator("tbody .status-icon.included")).to_have_attribute("aria-label", "Included", timeout=10000)
+
+            # Step 2: Cell Inspector close button is ✕; Reject defaults to deleting profile & finding entries
+            page.locator("nav.stepper button.step-btn", has_text="Extraction Grid").click()
+            expect(page.locator("table.grid-table tbody tr")).to_have_count(1, timeout=10000)
+            page.locator("table.grid-table tbody tr td.grid-cell").nth(0).click()
+            insp = page.locator("aside.inspector-drawer")
+            expect(insp).to_be_visible(timeout=5000)
+            insp.locator('button[aria-label="Close cell inspector"]').click()
+            expect(insp).to_have_count(0, timeout=5000)
+
+            # Delete profile cell via Reject (default delete checkbox checked)
+            page.locator("table.grid-table tbody tr td.grid-cell").nth(0).click()
+            expect(insp).to_contain_text("Healthy adults (N=40)", timeout=5000)
+            insp.get_by_role("button", name="✗ Reject").click()
+            del_chk = insp.locator('input[type="checkbox"]')
+            expect(del_chk).to_be_checked()
+            insp.get_by_role("button", name="Reject & Delete").click()
+            expect(insp).to_contain_text("No value extracted", timeout=10000)
+            self.assertNotIn("population", sources.get_source(self.ws, p1["id"])["profile"])
+
+            # Delete finding cell via Reject (default delete checkbox checked)
+            page.locator("table.grid-table tbody tr td.grid-cell").nth(1).click()
+            expect(insp).to_contain_text("Sustained attention fell 21%.", timeout=5000)
+            insp.get_by_role("button", name="✗ Reject").click()
+            expect(insp.locator('input[type="checkbox"]')).to_be_checked()
+            insp.get_by_role("button", name="Reject & Delete").click()
+            expect(insp).to_contain_text("No findings extracted", timeout=10000)
+
+            self._assert_clean_browser(page, *errors)
+        finally:
+            ctx.close()
+
+    def test_desk_syntheses_dedup_and_multpaper_check_walkthrough_in_browser(self) -> None:
+        from playwright.sync_api import expect
+
+        p1_pdf = _make_pdf(self.tmp_path / "mp1.pdf", ["Alpha Trial", "Alpha therapy improved recovery by 10 percent."])
+        p2_pdf = _make_pdf(self.tmp_path / "mp2.pdf", ["Beta Trial", "Beta therapy improved recovery by 14 percent."])
+        p1 = ingest.ingest_pdf(self.ws, p1_pdf, title="Alpha Trial", year=2024, actor="human")
+        p2 = ingest.ingest_pdf(self.ws, p2_pdf, title="Beta Trial", year=2025, actor="human")
+        q1 = knowledge.add_quote(self.ws, p1["id"], "Alpha therapy improved recovery by 10 percent.", page=1, actor="agent")
+        q2 = knowledge.add_quote(self.ws, p2["id"], "Beta therapy improved recovery by 14 percent.", page=1, actor="agent")
+
+        rev = reviews.create_review(
+            self.ws,
+            "mp-review",
+            title="Recovery Review",
+            questions=["Do therapies improve recovery?"],
+            columns=[{"key": "rq_1", "label": "RQ1", "kind": "finding"}],
+            actor="human",
+        )
+        reviews.set_inclusion(self.ws, rev["id"], p1["id"], "include", actor="human")
+        reviews.set_inclusion(self.ws, rev["id"], p2["id"], "include", actor="human")
+        f1 = knowledge.create_item(
+            self.ws, kind="finding", statement="Alpha improved recovery 10%.", source_id=p1["id"], quote_ids=[q1["id"]],
+            review_id=rev["id"], review_col="rq_1", actor="agent",
+        )
+        f2 = knowledge.create_item(
+            self.ws, kind="finding", statement="Beta improved recovery 14%.", source_id=p2["id"], quote_ids=[q2["id"]],
+            review_id=rev["id"], review_col="rq_1", actor="agent",
+        )
+        knowledge.create_item(
+            self.ws, kind="synthesized", statement="Combined therapies consistently boost recovery.",
+            supports=[f1["id"], f2["id"]], actor="agent", model="m/1",
+        )
+
+        ctx, page, *errors = self._open_authenticated_page()
+        try:
+            page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
+            # Desk shows review group with paper count and does NOT duplicate Alpha/Beta in New from reading
+            check_sec = page.locator("section[aria-label='Your work rests on this']")
+            expect(check_sec).to_contain_text("Recovery Review", timeout=10000)
+            expect(check_sec).to_contain_text("2 papers")
+            expect(page.locator("section[aria-label='New from reading']")).to_have_count(0)
+
+            # Desk surfaces unlinked AI synthesis under "New from synthesis"
+            synth_sec = page.locator("section[aria-label='New from synthesis']")
+            expect(synth_sec).to_be_visible(timeout=10000)
+            expect(synth_sec).to_contain_text("Combined therapies consistently boost recovery.")
+
+            # Launch Check 2 -> shows title, Paper 1 of 2, Queue popover, and advances automatically to Paper 2 of 2
+            check_sec.get_by_role("button", name="Check 2").click()
+            expect(page).to_have_url(re.compile(r"/check"), timeout=10000)
+            head = page.locator(".check-head")
+            expect(head).to_contain_text("Recovery Review", timeout=10000)
+            expect(head).to_contain_text("Claim 1 of 2")
+            expect(head).to_contain_text("Paper 1 of 2")
+
+            page.get_by_role("button", name=re.compile(r"Queue \(2\)")).click()
+            expect(page.locator(".queue-popover")).to_contain_text("Alpha Trial", timeout=5000)
+            expect(page.locator(".queue-popover")).to_contain_text("Beta Trial")
+            page.keyboard.press("Escape")
+
+            page.keyboard.press("a")
+            expect(head).to_contain_text("Claim 2 of 2", timeout=10000)
+            expect(head).to_contain_text("Paper 2 of 2")
+            page.keyboard.press("a")
+            expect(page.locator(".done")).to_be_visible(timeout=10000)
 
             self._assert_clean_browser(page, *errors)
         finally:
