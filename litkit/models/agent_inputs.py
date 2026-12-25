@@ -54,6 +54,7 @@ class AgentItemCreateInput(StrictModel):
     study_id: str | None = None
     review_id: str | None = None
     review_col: str = ""
+    project_id: str | None = Field(default=None, description="Optional synthesis project id or slug to attach the item to")
     from_note_id: str | None = None
     from_text: str = ""
     quote_ids: list[str] = Field(default_factory=list)
@@ -386,10 +387,13 @@ class AgentKReadInput(StrictModel):
     impact: StrictBool = Field(default=False, description="When true (requires item_id), return downstream items resting on it")
     kind: str | None = Field(default=None, description="Filter by item kind when listing")
     source_id: str | None = Field(default=None, description="Filter by source id or slug when listing")
+    review_id: str | None = Field(default=None, description="Filter by review id or slug when listing")
+    active_only: StrictBool | None = Field(default=None, description="When true, exclude retracted and rejected items when listing")
+    compact: StrictBool = Field(default=False, description="When true in list mode, omit verbose current_sig and quote body text")
     offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset when listing")
     limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit when listing")
 
-    @field_validator("item_id", "kind", "source_id")
+    @field_validator("item_id", "kind", "source_id", "review_id")
     @classmethod
     def _str_non_blank(cls, v: str | None) -> str | None:
         return _require_non_blank_opt(v)
@@ -397,15 +401,15 @@ class AgentKReadInput(StrictModel):
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentKReadInput":
         if self.item_id is not None:
-            if any(v is not None for v in (self.kind, self.source_id, self.offset, self.limit)):
-                raise ValueError("kind/source_id/offset/limit are only valid when listing items (omit item_id)")
+            if any(v is not None for v in (self.kind, self.source_id, self.review_id, self.active_only, self.offset, self.limit)) or self.compact:
+                raise ValueError("kind/source_id/review_id/active_only/compact/offset/limit are only valid when listing items (omit item_id)")
         elif self.impact:
             raise ValueError("impact=true requires item_id")
         return self
 
 
 class AgentWorkspaceListInput(StrictModel):
-    kind: Literal["clusters", "methods", "proposals", "questions", "rq_tracking", "reviews"]
+    kind: Literal["clusters", "collections", "methods", "proposals", "questions", "rq_tracking", "reviews"]
     offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset (list kinds only)")
     limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit (list kinds only)")
 
@@ -414,6 +418,46 @@ class AgentWorkspaceListInput(StrictModel):
         if self.kind == "rq_tracking" and (self.offset is not None or self.limit is not None):
             raise ValueError("offset/limit are not valid for kind='rq_tracking'")
         return self
+
+
+class AgentReviewGridInput(StrictModel):
+    review_ref: str = Field(min_length=1, description="Literature review id or slug")
+    view: Literal["summary", "rows", "full"] = Field(
+        default="rows",
+        description="summary = review metadata, question_labels, counts & syntheses; rows = compact paginated rows (default); full = full unstripped rows",
+    )
+    offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset for rows")
+    limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit for rows")
+    include_critiques: StrictBool | None = Field(
+        default=None,
+        description="Include paper-level critiques (defaults to true when review.appraisal is enabled and view != 'summary')",
+    )
+
+    @field_validator("review_ref")
+    @classmethod
+    def _ref_non_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be blank")
+        return v
+
+    @model_validator(mode="after")
+    def _check_mode(self) -> "AgentReviewGridInput":
+        if self.view == "summary" and (self.offset is not None or self.limit is not None):
+            raise ValueError("offset/limit are not valid for view='summary'")
+        return self
+
+
+class AgentBlindClaimsInput(StrictModel):
+    source_ref: str | None = Field(default=None, description="Optional source id or slug filter")
+    source_id: str | None = Field(default=None, description="Alias for source_ref (backward compatibility)")
+    item_id: str | None = Field(default=None, description="Optional single knowledge item id filter")
+    offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset")
+    limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit")
+
+    @field_validator("source_ref", "source_id", "item_id")
+    @classmethod
+    def _str_non_blank(cls, v: str | None) -> str | None:
+        return _require_non_blank_opt(v)
 
 
 class AgentEvalReadInput(StrictModel):
@@ -469,11 +513,19 @@ class AgentCodeReadInput(StrictModel):
 
 class AgentVizReadInput(StrictModel):
     slug: str | None = Field(default=None, description="Visualization slug to inspect; omit to list visualizations")
+    offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset when listing visualizations")
+    limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit when listing visualizations")
 
     @field_validator("slug")
     @classmethod
     def _slug_non_blank(cls, v: str | None) -> str | None:
         return _require_non_blank_opt(v)
+
+    @model_validator(mode="after")
+    def _check_mode(self) -> "AgentVizReadInput":
+        if self.slug is not None and (self.offset is not None or self.limit is not None):
+            raise ValueError("offset/limit are only valid when listing visualizations (omit slug)")
+        return self
 
 
 class AgentNoteReadInput(StrictModel):

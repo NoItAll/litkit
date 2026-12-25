@@ -63,6 +63,7 @@ from ..models import (
     AgentWorkInput,
     StrictModel,
 )
+from ..models.agent_inputs import AgentBlindClaimsInput, AgentReviewGridInput
 from ..services import Workspace, citations, coding, comparisons, ingest, knowledge, methods, notes_chats, proposals, reviews, search, sources, synthesis, refuse_remote
 from ..services.workspace import safe_child
 
@@ -277,21 +278,84 @@ def _compact_source_summary(src: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compact_item_for_list(item: dict[str, Any]) -> dict[str, Any]:
+    """Strip verbose digest/quote bodies for compact list and review-grid row views while preserving exact locators."""
+    out = {k: v for k, v in item.items() if k not in ("current_sig", "check_sig", "free_text")}
+    if isinstance(item.get("quotes"), list):
+        out["quotes"] = [
+            {
+                k: q[k]
+                for k in ("id", "source_id", "page", "lines", "speaker", "locator")
+                if q.get(k) is not None and q.get(k) != ""
+            }
+            for q in item["quotes"]
+            if isinstance(q, dict)
+        ]
+    return out
+
+
 def _tool_catalog() -> list[dict[str, Any]]:
     """Build MCP JSON Schema catalog from authority-free Agent*Input models and read tools."""
     schemas: dict[str, tuple[str, dict[str, Any]]] = {
         "inbox_list": ("List waiting PDFs in inbox/ with capped page-1 text", {"type": "object", "properties": {}, "additionalProperties": False}),
         "inbox_file": ("File one inbox PDF with page-1 verified bibliographic metadata", AgentInboxFileInput.model_json_schema()),
         "search": (
-            "Hybrid BM25 + embedding search over non-manuscript units (includes prev_text/next_text context paragraphs by default; pass context=false to omit)",
-            {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}, "lexical": {"type": "boolean"}, "context": {"type": "boolean"}}, "required": ["query"], "additionalProperties": False},
+            "Hybrid BM25 + embedding search over non-manuscript units (optional source_id, unit_types, lexical, limit; includes prev_text/next_text context paragraphs by default; pass context=false to omit)",
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "lexical": {"type": "boolean"},
+                    "context": {"type": "boolean"},
+                    "source_id": {"type": "string"},
+                    "unit_types": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
         ),
         "blind_search": (
-            "Blind search over paper chunks/captions only (no items or AI descriptions; includes prev_text/next_text context paragraphs by default)",
-            {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}, "context": {"type": "boolean"}}, "required": ["query"], "additionalProperties": False},
+            "Blind search over paper chunks/captions only (no items or AI descriptions; optional source_id; includes prev_text/next_text context paragraphs by default)",
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "context": {"type": "boolean"},
+                    "source_id": {"type": "string"},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
         ),
-        "grep": ("Regex search over workspace units (subprocess-isolated)", {"type": "object", "properties": {"pattern": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["pattern"], "additionalProperties": False}),
-        "blind_grep": ("Blind regex search over paper chunks/captions only", {"type": "object", "properties": {"pattern": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["pattern"], "additionalProperties": False}),
+        "grep": (
+            "Regex search over workspace units (subprocess-isolated; optional source_id, unit_types, limit)",
+            {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "source_id": {"type": "string"},
+                    "unit_types": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+        ),
+        "blind_grep": (
+            "Blind regex search over paper chunks/captions only (optional source_id, limit)",
+            {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "source_id": {"type": "string"},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+        ),
         "glob": ("List non-hidden files under sources/papers/", {"type": "object", "properties": {"pattern": {"type": "string"}}, "additionalProperties": False}),
         "source_get": (
             "List non-manuscript sources (omit ref; supports optional offset/limit) or show one source's metadata, card, passages & methods by id or slug (pass ref)",
@@ -302,7 +366,7 @@ def _tool_catalog() -> list[dict[str, Any]]:
             AgentSourceReadInput.model_json_schema(),
         ),
         "k_read": (
-            "Read knowledge items: omit item_id to list (optional kind, source_id, offset, limit); pass item_id to show one item, or item_id with impact=true for downstream items resting on it",
+            "Read knowledge items: omit item_id to list (optional kind, source_id, review_id, active_only, compact, offset, limit); pass item_id to show one item, or item_id with impact=true for downstream items resting on it",
             AgentKReadInput.model_json_schema(),
         ),
         "quote": (
@@ -331,15 +395,21 @@ def _tool_catalog() -> list[dict[str, Any]]:
         "compare_show": ("Show what the explanations, processes and methods for a question can do, and which cells are filled", AgentCompareShowInput.model_json_schema()),
         "compare_set": ("Add a candidate to a question's comparison and fill one cell, with evidence. A cell the user owns is not overwritten: your value becomes a proposal", AgentCompareInput.model_json_schema()),
         "workspace_list": (
-            "Read workspace-wide summaries/lists: kind='clusters' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' | 'reviews' (optional offset/limit for list kinds)",
+            "Read workspace-wide summaries/lists: kind='clusters' | 'collections' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' | 'reviews' (optional offset/limit for list kinds)",
             AgentWorkspaceListInput.model_json_schema(),
         ),
         "describe": ("Record an AI figure/table description (lead only)", AgentFigureDescriptionInput.model_json_schema()),
         "propose": ("Submit a proposal to the unified human review queue", AgentProposalInput.model_json_schema()),
-        "review_grid": ("Read a literature review grid", {"type": "object", "properties": {"review_ref": {"type": "string"}}, "required": ["review_ref"], "additionalProperties": False}),
+        "review_grid": (
+            "Read a literature review grid (view='summary'|'rows'|'full', optional offset/limit pagination on rows, resolved question_labels, optional paper-level critiques)",
+            AgentReviewGridInput.model_json_schema(),
+        ),
         "review_include": ("Propose source inclusion/exclusion for a review", AgentReviewIncludeInput.model_json_schema()),
         "blind_review_check": ("Read blind review setup (questions, columns, included source IDs only — no first-reader cells)", {"type": "object", "properties": {"review_ref": {"type": "string"}}, "required": ["review_ref"], "additionalProperties": False}),
-        "blind_claims": ("List bare claim statements for blind audit (stripped of quotes/attribution)", {"type": "object", "properties": {"source_id": {"type": "string"}}, "additionalProperties": False}),
+        "blind_claims": (
+            "List bare claim statements for blind audit (stripped of quotes/attribution; optional source_ref/source_id, item_id, offset/limit)",
+            AgentBlindClaimsInput.model_json_schema(),
+        ),
         "blind_write": ("Record blind second-reader extraction cells", AgentBlindWriteInput.model_json_schema()),
         "review_compare": ("Compare blind extractions against first-reader findings", AgentReviewRefInput.model_json_schema()),
         "eval_read": (
@@ -354,7 +424,7 @@ def _tool_catalog() -> list[dict[str, Any]]:
         ),
         "code_node_add": ("Propose a new code node (depth 1..3, owner=agent, unchecked ○; never under a coded leaf)", AgentCodeNodeInput.model_json_schema()),
         "code_assign": ("Assign a verbatim-verified quote to a leaf code (owner=agent, unchecked ○; never overwrites human assignments)", AgentCodeAssignInput.model_json_schema()),
-        "viz_read": ("List visualizations (omit slug) or show the spec and layout of one saved visualization (pass slug)", AgentVizReadInput.model_json_schema()),
+        "viz_read": ("List visualizations (omit slug; supports optional offset/limit) or show the spec and layout of one saved visualization (pass slug)", AgentVizReadInput.model_json_schema()),
         "viz_save": ("Save a full visualization spec (pass spec + title) or incrementally patch an existing spec (pass patch); automatically proposes an edit if targeting a human-owned slug", AgentVizSaveInput.model_json_schema()),
         "viz_export": ("Export a visualization into exports/", AgentVizExportInput.model_json_schema()),
         "note_read": ("List research notes (omit note_ref; supports optional offset/limit) or read one research note by id or slug (pass note_ref)", AgentNoteReadInput.model_json_schema()),
@@ -500,9 +570,43 @@ def create_agent_app(
                 if prow is not None:
                     eff_scope = {**json.loads(prow["scope_json"] or "{}"), **{k: v for k, v in eff_scope.items() if v}}
             synth_sids = search.resolve_scope(ws, eff_scope)
+            if synth_sids is not None:
+                linked_sids: set[str] = set()
+                for raw_lr in scope.get("linked_refs") or []:
+                    lr = str(raw_lr or "").strip()
+                    if not lr:
+                        continue
+                    try:
+                        resolved = notes_chats.resolve_reference(ws, lr)
+                    except (LookupError, ValueError):
+                        continue
+                    rk = resolved.get("kind")
+                    data = resolved.get("data") or {}
+                    if rk == "source":
+                        if data.get("id") and data.get("kind") != "manuscript":
+                            linked_sids.add(str(data["id"]))
+                    elif rk == "collection":
+                        for s_entry in data.get("sources") or []:
+                            if isinstance(s_entry, dict) and s_entry.get("id") and s_entry.get("kind") != "manuscript":
+                                linked_sids.add(str(s_entry["id"]))
+                    elif rk == "review":
+                        if data.get("id"):
+                            linked_sids.update(search.resolve_scope(ws, {"review": str(data["id"])}) or [])
+                    elif rk == "item":
+                        if data.get("source_id"):
+                            linked_sids.add(str(data["source_id"]))
+                        for q_entry in data.get("quotes") or []:
+                            if isinstance(q_entry, dict) and q_entry.get("source_id"):
+                                linked_sids.add(str(q_entry["source_id"]))
+                    elif rk == "quote":
+                        if data.get("source_id"):
+                            linked_sids.add(str(data["source_id"]))
+                if linked_sids:
+                    synth_sids = sorted(set(synth_sids) | linked_sids)
             return {
                 "kind": "synth",
                 "own_source_id": own_sid,
+                "project_id": str(row["project_id"]) if row["project_id"] else None,
                 "search_library": True,
                 "propose_enabled": propose_enabled,
                 "allowed_paper_ids": None,
@@ -638,6 +742,13 @@ def create_agent_app(
             "stats": stats,
         }
 
+    def _item_in_synth_scope(item: dict[str, Any], synth_set: set[str]) -> bool:
+        if item.get("kind") in ("question", "synthesized"):
+            return True
+        if item.get("kind") == "model" and not item.get("source_id"):
+            return True
+        return _item_in_allowed_papers(item, synth_set)
+
     def _filter_codebook_list_scope(cbs: list[dict[str, Any]], allowed_set: set[str]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for cb in cbs:
@@ -649,13 +760,11 @@ def create_agent_app(
                 (cb["id"],),
             ).fetchall()
             rej_ids = coding._rejected_subtree_ids(nodes)
-            src_ph = ", ".join("?" for _ in allowed_set)
-            params: list[Any] = [cb["id"], *sorted(allowed_set)]
+            params: list[Any] = [cb["id"], json.dumps(sorted(allowed_set))]
             rej_clause = ""
             if rej_ids:
-                rph = ", ".join("?" for _ in rej_ids)
-                rej_clause = f" AND ca.code_id NOT IN ({rph})"
-                params.extend(sorted(rej_ids))
+                rej_clause = " AND ca.code_id NOT IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted(rej_ids)))
             arow = ws.db.conn.execute(
                 f"""SELECT
                      COUNT(*) AS total,
@@ -664,7 +773,7 @@ def create_agent_app(
                    FROM code_assignments ca
                    JOIN code_nodes cn ON cn.id = ca.code_id
                    JOIN quotes q ON q.id = ca.quote_id
-                   WHERE cn.codebook_id = ? AND q.source_id IN ({src_ph}) AND ca.check_state != 'rejected'{rej_clause}""",
+                   WHERE cn.codebook_id = ? AND q.source_id IN (SELECT value FROM json_each(?)) AND ca.check_state != 'rejected'{rej_clause}""",
                 params,
             ).fetchone()
             out.append({
@@ -679,21 +788,23 @@ def create_agent_app(
         allowed_slugs: set[str] = set()
         scoped_direct: dict[str, int] = {}
         if allowed_set:
-            ph = ", ".join("?" for _ in allowed_set)
-            allowed_list = sorted(allowed_set)
+            allowed_json = json.dumps(sorted(allowed_set))
             allowed_slugs = {
                 str(r["slug"])
-                for r in ws.db.conn.execute(f"SELECT slug FROM sources WHERE id IN ({ph})", allowed_list).fetchall()
+                for r in ws.db.conn.execute(
+                    "SELECT slug FROM sources WHERE id IN (SELECT value FROM json_each(?))",
+                    (allowed_json,),
+                ).fetchall()
             }
             if sg.get("id"):
                 for r in ws.db.conn.execute(
-                    f"""SELECT ca.code_id, COUNT(*) AS cnt
-                        FROM code_assignments ca
-                        JOIN code_nodes cn ON cn.id = ca.code_id
-                        JOIN quotes q ON q.id = ca.quote_id
-                        WHERE cn.codebook_id = ? AND q.source_id IN ({ph}) AND ca.check_state != 'rejected'
-                        GROUP BY ca.code_id""",
-                    [sg["id"], *allowed_list],
+                    """SELECT ca.code_id, COUNT(*) AS cnt
+                       FROM code_assignments ca
+                       JOIN code_nodes cn ON cn.id = ca.code_id
+                       JOIN quotes q ON q.id = ca.quote_id
+                       WHERE cn.codebook_id = ? AND q.source_id IN (SELECT value FROM json_each(?)) AND ca.check_state != 'rejected'
+                       GROUP BY ca.code_id""",
+                    (sg["id"], allowed_json),
                 ).fetchall():
                     scoped_direct[str(r["code_id"])] = int(r["cnt"] or 0)
         children_by_pid: dict[str | None, list[str]] = {}
@@ -733,8 +844,10 @@ def create_agent_app(
         ids = [str(q) for q in quote_ids if q]
         if not ids:
             return
-        ph = ", ".join("?" for _ in ids)
-        rows = ws.db.conn.execute(f"SELECT id, label FROM quotes WHERE id IN ({ph})", ids).fetchall()
+        rows = ws.db.conn.execute(
+            "SELECT id, label FROM quotes WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        ).fetchall()
         for r in rows:
             if (r["label"] or "").strip().lower() == "critique":
                 raise ValueError(f"critique passage {r['id']} cannot be used as supporting evidence")
@@ -746,6 +859,23 @@ def create_agent_app(
                 "SELECT DISTINCT unit_type FROM search_units WHERE unit_type != 'note'"
             ).fetchall()
         ]
+
+    def _resolve_unit_types(raw_utypes: Any, *, can_read_notes: bool) -> list[str] | None:
+        if raw_utypes is None:
+            return None if can_read_notes else _non_note_unit_types()
+        if not isinstance(raw_utypes, list) or not all(isinstance(u, str) and u.strip() for u in raw_utypes):
+            raise ValueError("unit_types must be a list of non-empty strings")
+        cleaned = list(dict.fromkeys(u.strip() for u in raw_utypes))
+        if not can_read_notes:
+            cleaned = [u for u in cleaned if u != "note"]
+        return cleaned
+
+    def _resolve_optional_source_filter(raw_sid: Any) -> str | None:
+        if raw_sid is None:
+            return None
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            raise ValueError("source_id must be a non-empty string")
+        return _resolve_source_id(raw_sid.strip())
 
     def _visualizer_parent_policy(info: SessionInfo) -> dict[str, Any] | None:
         """Resolve parent Research chat scope when `visualizer` is invoked as a chat subagent."""
@@ -852,6 +982,12 @@ def create_agent_app(
                 raise AuthorityError("library search is disabled for this Reader chat")
         allowed_papers: list[str] | None = policy["allowed_paper_ids"] if policy is not None else None
         allowed_set: set[str] | None = set(allowed_papers) if allowed_papers is not None else None
+        synth_papers: list[str] | None = (
+            policy.get("synth_allowed_paper_ids")
+            if (policy is not None and policy["kind"] == "synth")
+            else None
+        )
+        synth_set: set[str] | None = set(synth_papers) if synth_papers is not None else None
         if policy is not None and allowed_set is not None and name in _WORKSPACE_WIDE_TOOLS:
             raise AuthorityError(f"tool {name!r} is disabled when library scope is restricted")
         can_read_notes = "note_read" in AGENT_TOOL_ALLOWLIST.get(info.agent, frozenset())
@@ -869,45 +1005,95 @@ def create_agent_app(
             raw_ctx = args.get("context")
             if raw_ctx is not None and not isinstance(raw_ctx, bool):
                 raise ValueError("context must be a boolean")
-            utypes: list[str] | None = None
-            if not can_read_notes:
-                utypes = _non_note_unit_types()
-                if not utypes:
-                    return {"hits": [], "total": 0, "mode": "empty"}
+            req_sid = _resolve_optional_source_filter(args.get("source_id"))
+            utypes = _resolve_unit_types(args.get("unit_types"), can_read_notes=can_read_notes)
+            if utypes is not None and not utypes:
+                return {"hits": [], "total": 0, "mode": "empty"}
+            eff_sources: list[str] | None
+            include_unlinked = False
             if allowed_papers is not None:
-                if not allowed_papers:
+                if req_sid is not None:
+                    if req_sid not in (allowed_set or set()):
+                        raise AuthorityError("source is outside the allowed scope for this chat")
+                    eff_sources = [req_sid]
+                else:
+                    eff_sources = allowed_papers
+            elif req_sid is not None:
+                eff_sources = [req_sid]
+            elif synth_papers is not None:
+                eff_sources = synth_papers
+                include_unlinked = True
+            else:
+                eff_sources = None
+            if eff_sources is not None:
+                if not eff_sources and not include_unlinked:
                     return {"hits": [], "total": 0, "mode": "scoped_empty"}
-                return search.search_workspace(ws, str(args["query"]), limit=lim, scope={"sources": allowed_papers}, unit_types=utypes, lexical=bool(args.get("lexical", False)), context=raw_ctx)
+                return search.search_workspace(
+                    ws,
+                    str(args["query"]),
+                    limit=lim,
+                    source_ids=eff_sources,
+                    include_unlinked=include_unlinked,
+                    unit_types=utypes,
+                    lexical=bool(args.get("lexical", False)),
+                    context=raw_ctx,
+                )
             return search.search_workspace(ws, str(args["query"]), limit=lim, unit_types=utypes, lexical=bool(args.get("lexical", False)), context=raw_ctx)
         if name == "blind_search":
             lim = _clamp_limit(args.get("limit"), None)
             raw_ctx = args.get("context")
             if raw_ctx is not None and not isinstance(raw_ctx, bool):
                 raise ValueError("context must be a boolean")
-            return search.search_workspace(ws, str(args["query"]), limit=lim, unit_types=["chunk", "figure"], blind=True, context=raw_ctx)
+            req_sid = _resolve_optional_source_filter(args.get("source_id"))
+            bscope = {"sources": [req_sid]} if req_sid is not None else None
+            return search.search_workspace(ws, str(args["query"]), limit=lim, scope=bscope, unit_types=["chunk", "figure"], blind=True, context=raw_ctx)
         if name == "grep":
             lim = _clamp_limit(args.get("limit"), 100)
-            utypes = None
-            if not can_read_notes:
-                utypes = _non_note_unit_types()
-                if not utypes:
-                    return []
+            req_sid = _resolve_optional_source_filter(args.get("source_id"))
+            utypes = _resolve_unit_types(args.get("unit_types"), can_read_notes=can_read_notes)
+            if utypes is not None and not utypes:
+                return []
+            include_unlinked = False
             if allowed_papers is not None:
-                if not allowed_papers:
+                if req_sid is not None:
+                    if req_sid not in (allowed_set or set()):
+                        raise AuthorityError("source is outside the allowed scope for this chat")
+                    eff_sources = [req_sid]
+                else:
+                    eff_sources = allowed_papers
+            elif req_sid is not None:
+                eff_sources = [req_sid]
+            elif synth_papers is not None:
+                eff_sources = synth_papers
+                include_unlinked = True
+            else:
+                eff_sources = None
+            if eff_sources is not None:
+                if not eff_sources and not include_unlinked:
                     return []
-                return search.grep_workspace(ws, str(args["pattern"]), scope={"sources": allowed_papers}, unit_types=utypes, limit=lim)
+                return search.grep_workspace(
+                    ws,
+                    str(args["pattern"]),
+                    source_ids=eff_sources,
+                    include_unlinked=include_unlinked,
+                    unit_types=utypes,
+                    limit=lim,
+                )
             return search.grep_workspace(ws, str(args["pattern"]), unit_types=utypes, limit=lim)
         if name == "blind_grep":
             lim = _clamp_limit(args.get("limit"), 100)
-            return search.grep_workspace(ws, str(args["pattern"]), unit_types=["chunk", "figure"], blind=True, limit=lim)
+            req_sid = _resolve_optional_source_filter(args.get("source_id"))
+            bscope = {"sources": [req_sid]} if req_sid is not None else None
+            return search.grep_workspace(ws, str(args["pattern"]), scope=bscope, unit_types=["chunk", "figure"], blind=True, limit=lim)
         if name == "glob":
             paths = search.glob_sources(ws, str(args.get("pattern", "**/*")))
-            if allowed_set is not None:
+            eff_glob_set = allowed_set if allowed_set is not None else synth_set
+            if eff_glob_set is not None:
                 out_paths: list[str] = []
                 for p in paths:
                     parts = str(p).split("/")
                     pid = parts[2] if len(parts) >= 3 and parts[0] == "sources" and parts[1] == "papers" else (parts[0] if parts else "")
-                    if pid in allowed_set:
+                    if pid in eff_glob_set:
                         out_paths.append(p)
                 return out_paths
             return paths
@@ -931,7 +1117,8 @@ def create_agent_app(
             if policy is not None and policy["kind"] == "manuscript" and not policy["search_library"]:
                 raise AuthorityError("library search is disabled for this manuscript chat")
             all_srcs = sources.list_sources(ws, include_manuscripts=False)
-            filtered = [s for s in all_srcs if s["id"] in allowed_set] if allowed_set is not None else all_srcs
+            eff_src_set = allowed_set if allowed_set is not None else synth_set
+            filtered = [s for s in all_srcs if s["id"] in eff_src_set] if eff_src_set is not None else all_srcs
             entries = [_compact_source_summary(s) for s in filtered]
             return _paginate_list(entries, offset=dto.offset, limit=dto.limit)
         if name == "source_read":
@@ -996,16 +1183,45 @@ def create_agent_app(
                     return _filter_item_quotes_scope(item, allowed_set)
                 return item
             resolved_sid = _resolve_source_id(dto.source_id) if dto.source_id else None
+            resolved_rev_id: str | None = None
+            if dto.review_id is not None:
+                if allowed_set is not None:
+                    raise AuthorityError("review_id is disabled when library scope is restricted")
+                clean_rev = dto.review_id.strip()
+                rrow = ws.db.conn.execute(
+                    "SELECT id, kind, manuscript_source_id FROM reviews WHERE id = ? OR slug = ?",
+                    (clean_rev, clean_rev),
+                ).fetchone()
+                if rrow is None or rrow["kind"] != "review" or rrow["manuscript_source_id"] is not None:
+                    return _paginate_list([], offset=dto.offset, limit=dto.limit)
+                resolved_rev_id = str(rrow["id"])
+            active_only = bool(dto.active_only) if dto.active_only is not None else False
             if allowed_set is not None:
                 if resolved_sid and resolved_sid not in allowed_set:
                     raise AuthorityError("source is outside the allowed scope for this chat")
                 items = [
                     _filter_item_quotes_scope(it, allowed_set)
-                    for it in knowledge.list_items(ws, kind=dto.kind, source_id=resolved_sid)
+                    for it in knowledge.list_items(
+                        ws,
+                        kind=dto.kind,
+                        source_id=resolved_sid,
+                        review_id=resolved_rev_id,
+                        active_only=active_only,
+                    )
                     if _item_in_allowed_papers(it, allowed_set)
                 ]
             else:
-                items = knowledge.list_items(ws, kind=dto.kind, source_id=resolved_sid)
+                items = knowledge.list_items(
+                    ws,
+                    kind=dto.kind,
+                    source_id=resolved_sid,
+                    review_id=resolved_rev_id,
+                    active_only=active_only,
+                )
+                if synth_set is not None and resolved_sid is None:
+                    items = [it for it in items if _item_in_synth_scope(it, synth_set)]
+            if dto.compact:
+                items = [_compact_item_for_list(it) for it in items]
             return _paginate_list(items, offset=dto.offset, limit=dto.limit)
         if name == "quote":
             dto = AgentQuoteInput.model_validate(args)
@@ -1016,6 +1232,10 @@ def create_agent_app(
             return q
         if name == "k_add":
             dto = AgentItemCreateInput.model_validate(args)
+            if policy is not None and policy["kind"] == "reader" and allowed_set is not None and dto.review_id and dto.review_id.strip():
+                raise AuthorityError("review_id is disabled when library scope is restricted")
+            if policy is not None and policy["kind"] == "reader" and allowed_set is not None and dto.project_id and dto.project_id.strip():
+                raise AuthorityError("project_id is disabled when library scope is restricted")
             resolved_sid = _resolve_source_id(dto.source_id) if dto.source_id else None
             resolved_about_sid = _resolve_source_id(dto.about_source_id) if dto.about_source_id else None
             _require_reader_own(policy, resolved_sid, "items")
@@ -1029,7 +1249,19 @@ def create_agent_app(
                     target_item = knowledge.get_item(ws, target_id)
                     if not _item_in_allowed_papers(target_item, allowed_set):
                         raise AuthorityError("target item is outside the allowed scope for this chat")
-            return knowledge.create_item(ws, kind=dto.kind, statement=dto.statement, source_id=resolved_sid, quote_ids=dto.quote_ids, about_work_id=dto.about_work_id, about_source_id=resolved_about_sid, stance=dto.stance, design=dto.design, sample_n=dto.sample_n, scope_text=dto.scope_text, method=dto.method, predicts=dto.predicts, model_type=dto.model_type or "", expected_answer=dto.expected_answer, study_id=dto.study_id, review_id=dto.review_id, review_col=dto.review_col, from_note_id=dto.from_note_id, from_text=dto.from_text, grade=dto.grade.model_dump() if dto.grade else None, supports=dto.supports, contests=dto.contests, answers=dto.answers, paper_rq_ids=dto.paper_rq_ids, actor="agent", model=model, session_id=sid)
+            eff_project_id: str | None = None
+            if dto.project_id is not None and dto.project_id.strip():
+                clean_pid = dto.project_id.strip()
+                prow = ws.db.conn.execute(
+                    "SELECT id FROM synth_projects WHERE id = ? OR slug = ?",
+                    (clean_pid, clean_pid),
+                ).fetchone()
+                if prow is None:
+                    raise LookupError(f"project not found: {clean_pid}")
+                eff_project_id = str(prow["id"])
+            elif policy is not None and policy["kind"] == "synth" and policy.get("project_id"):
+                eff_project_id = str(policy["project_id"])
+            return knowledge.create_item(ws, kind=dto.kind, statement=dto.statement, source_id=resolved_sid, quote_ids=dto.quote_ids, about_work_id=dto.about_work_id, about_source_id=resolved_about_sid, stance=dto.stance, design=dto.design, sample_n=dto.sample_n, scope_text=dto.scope_text, method=dto.method, predicts=dto.predicts, model_type=dto.model_type or "", expected_answer=dto.expected_answer, study_id=dto.study_id, review_id=dto.review_id, review_col=dto.review_col, project_id=eff_project_id, from_note_id=dto.from_note_id, from_text=dto.from_text, grade=dto.grade.model_dump() if dto.grade else None, supports=dto.supports, contests=dto.contests, answers=dto.answers, paper_rq_ids=dto.paper_rq_ids, actor="agent", model=model, session_id=sid)
         if name == "k_set":
             dto = AgentItemUpdateInput.model_validate(args.get("fields") or {})
             if policy is not None and policy["kind"] == "reader" and policy["own_source_id"]:
@@ -1123,6 +1355,18 @@ def create_agent_app(
             if dto.kind == "clusters":
                 rows = [dict(r) for r in ws.db.conn.execute("SELECT * FROM clusters ORDER BY updated_at DESC, id ASC").fetchall()]
                 return _paginate_list(rows, offset=dto.offset, limit=dto.limit)
+            if dto.kind == "collections":
+                cols = [
+                    {
+                        "id": c["id"],
+                        "name": c["name"],
+                        "parent_id": c.get("parent_id"),
+                        "path": c["path"],
+                        "source_count": c["source_count"],
+                    }
+                    for c in sources.list_collections(ws)
+                ]
+                return _paginate_list(cols, offset=dto.offset, limit=dto.limit)
             if dto.kind == "methods":
                 ms_list = [
                     {**{k: m[k] for k in ("id", "name", "aliases", "description")}, "introduced_by": m["source_id"], "sources": sorted({p["source_slug"] for p in m["passages"]})}
@@ -1138,26 +1382,17 @@ def create_agent_app(
             if dto.kind == "questions":
                 return _paginate_list(synthesis.open_questions(ws), offset=dto.offset, limit=dto.limit)
             if dto.kind == "reviews":
-                inc_counts = {
-                    str(r["review_id"]): int(r["cnt"] or 0)
-                    for r in ws.db.conn.execute(
-                        "SELECT review_id, COUNT(*) AS cnt FROM review_inclusions WHERE decision = 'include' AND owner = 'human' GROUP BY review_id"
-                    ).fetchall()
-                }
-                rev_rows = ws.db.conn.execute(
-                    "SELECT id, slug, title, questions_json, columns_json, scope_json FROM reviews WHERE kind = 'review' ORDER BY updated_at DESC, id ASC"
-                ).fetchall()
                 entries = [
                     {
                         "id": r["id"],
                         "slug": r["slug"],
                         "title": r["title"],
-                        "questions": json.loads(r["questions_json"] or "[]"),
-                        "columns": json.loads(r["columns_json"] or "[]"),
-                        "scope": json.loads(r["scope_json"] or "{}"),
-                        "included_count": inc_counts.get(str(r["id"]), 0),
+                        "questions": r["questions"],
+                        "columns": r["columns"],
+                        "scope": r["scope"],
+                        "included_count": r.get("included_count", 0),
                     }
-                    for r in rev_rows
+                    for r in reviews.list_reviews(ws, kind="review", with_included_counts=True)
                 ]
                 return _paginate_list(entries, offset=dto.offset, limit=dto.limit)
             return synthesis.rq_tracking_summary(ws)
@@ -1178,14 +1413,75 @@ def create_agent_app(
                 _check_reader_propose_target(policy, dto, allowed_set)
             return proposals.create_proposal(ws, kind=dto.kind, target_type=dto.target_type, target_id=dto.target_id, after=dto.after, reason=dto.reason, score=dto.score, actor="agent", model=model, session_id=sid)
         if name == "review_grid":
-            return reviews.review_grid(ws, str(args["review_ref"]))
+            dto = AgentReviewGridInput.model_validate(args)
+            if dto.view == "summary":
+                want_critiques = False
+            elif dto.include_critiques is not None:
+                want_critiques = bool(dto.include_critiques)
+            else:
+                want_critiques = bool(reviews.get_review(ws, dto.review_ref).get("appraisal"))
+            grid = reviews.review_grid(ws, dto.review_ref, include_critiques=want_critiques)
+            if dto.view == "summary":
+                incs = grid["inclusions"]
+                return {
+                    "review": grid["review"],
+                    "question_labels": grid["question_labels"],
+                    "included_count": len(grid["rows"]),
+                    "included_source_ids": [r["source_id"] for r in grid["rows"]],
+                    "inclusion_counts": {
+                        "include": sum(1 for i in incs if i["decision"] == "include" and i["owner"] == "human"),
+                        "exclude": sum(1 for i in incs if i["decision"] == "exclude" and i["owner"] == "human"),
+                        "maybe": sum(1 for i in incs if i["decision"] == "maybe" and i["owner"] == "human"),
+                        "pending_ai": sum(1 for i in incs if i["owner"] == "agent"),
+                    },
+                    "syntheses": [_compact_item_for_list(s) for s in grid["syntheses"]],
+                    "blind_count": grid["blind_count"],
+                }
+            if dto.view == "rows":
+                compact_rows: list[dict[str, Any]] = []
+                for r in grid["rows"]:
+                    c_cells: dict[str, Any] = {}
+                    for ck, cv in (r.get("cells") or {}).items():
+                        c_cells[ck] = [_compact_item_for_list(it) for it in cv] if isinstance(cv, list) else cv
+                    entry = {**r, "cells": c_cells}
+                    compact_rows.append(entry)
+                paged_rows = _paginate_list(compact_rows, offset=dto.offset, limit=dto.limit, char_budget=28_000)
+                out_grid: dict[str, Any] = {
+                    "review": grid["review"],
+                    "question_labels": grid["question_labels"],
+                    "inclusions": [
+                        {k: i[k] for k in ("source_id", "decision", "owner", "reason")}
+                        for i in grid["inclusions"]
+                    ],
+                    "rows": paged_rows["items"] if isinstance(paged_rows, dict) else paged_rows,
+                    "syntheses": [_compact_item_for_list(s) for s in grid["syntheses"]],
+                    "blind_count": grid["blind_count"],
+                }
+                if isinstance(paged_rows, dict):
+                    out_grid["rows_pagination"] = {k: v for k, v in paged_rows.items() if k != "items"}
+                return out_grid
+            paged_full = _paginate_list(grid["rows"], offset=dto.offset, limit=dto.limit, char_budget=28_000)
+            out_full: dict[str, Any] = {
+                **grid,
+                "rows": paged_full["items"] if isinstance(paged_full, dict) else paged_full,
+            }
+            if isinstance(paged_full, dict):
+                out_full["rows_pagination"] = {k: v for k, v in paged_full.items() if k != "items"}
+            return out_full
         if name == "review_include":
             dto = AgentReviewIncludeInput.model_validate(args)
             return reviews.set_inclusion(ws, dto.review_ref, dto.source_ref, dto.decision, reason=dto.reason, actor="agent", model=model, session_id=sid)
         if name == "blind_review_check":
             return reviews.blind_review_metadata(ws, str(args["review_ref"]))
         if name == "blind_claims":
-            return knowledge.list_blind_claims(ws, source_id=args.get("source_id"))
+            dto = AgentBlindClaimsInput.model_validate(args)
+            claims = knowledge.list_blind_claims(
+                ws,
+                source_ref=dto.source_ref,
+                source_id=dto.source_id,
+                item_id=dto.item_id,
+            )
+            return _paginate_list(claims, offset=dto.offset, limit=dto.limit)
         if name == "blind_write":
             dto = AgentBlindWriteInput.model_validate(args)
             return reviews.blind_write(ws, dto.review_id, dto.source_id, stance=dto.stance, cells=dto.cells, session_id=sid)
@@ -1268,7 +1564,11 @@ def create_agent_app(
             if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
                 own_sid = viz_parent["own_source_id"]
                 rows = [r for r in rows if r["source_id"] == own_sid]
-            return [synthesis.viz_summary(dict(r)) for r in rows]
+            return _paginate_list(
+                [synthesis.viz_summary(dict(r)) for r in rows],
+                offset=dto.offset,
+                limit=dto.limit,
+            )
         if name == "viz_save":
             dto = AgentVizSaveInput.model_validate(args)
             if dto.patch is not None:
