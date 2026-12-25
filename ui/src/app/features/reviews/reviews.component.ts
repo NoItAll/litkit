@@ -8,6 +8,7 @@ import { ApiService } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
+import { FocusTrapDirective } from '../../core/focus-trap';
 import { ToastService } from '../../core/toast.service';
 import { expandCollectionDescendants, extractError, slugify } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
@@ -20,6 +21,190 @@ export type ReviewStep = 'scope' | 'grid' | 'synthesize';
 type PicotsPreset = 'picots' | 'picot' | 'design' | 'none';
 export type GridSortMode = 'title' | 'year_asc' | 'year_desc' | 'author';
 export type ScreenStatusFilter = 'all' | 'undecided' | 'proposed' | 'included' | 'excluded';
+export type BatchConfirmKind = 'fill_cells' | 'blind_second_reader' | 'screen_abstracts';
+
+export interface BatchConfirmDetails {
+  kind: BatchConfirmKind;
+  title: string;
+  confirmLabel: string;
+  summary: string;
+  modelLabel: string;
+  notes: string[];
+}
+
+export interface ReviewRqOption {
+  value: string;
+  label: string;
+  statement: string;
+  existingId: string | null;
+  fromReview: boolean;
+  reviewIndex?: number;
+}
+
+export function normalizeQuestionText(text: string): string {
+  const clean = text.trim().toLowerCase();
+  return clean.replace(/[^\p{L}\p{N}]+/gu, ' ').trim() || clean;
+}
+
+/** Build grouped dropdown options for Step 3 "Answers Research Question" (review RQs first, then other workspace RQs). */
+export function buildReviewRqOptions(
+  reviewQuestions: readonly string[],
+  vaultQuestions: readonly Record<string, unknown>[],
+): { reviewOptions: ReviewRqOption[]; otherOptions: ReviewRqOption[] } {
+  const activeVault = vaultQuestions.filter(
+    (it) =>
+      String(it['kind'] ?? '') === 'question' &&
+      !Boolean(it['retracted']) &&
+      String(it['check_state'] ?? '') !== 'rejected',
+  );
+  const byId = new Map<string, Record<string, unknown>>();
+  const byNorm = new Map<string, Record<string, unknown>>();
+  for (const it of activeVault) {
+    const id = String(it['id'] ?? '').trim();
+    if (!id) continue;
+    byId.set(id, it);
+    const norm = normalizeQuestionText(String(it['statement'] ?? ''));
+    if (norm && !byNorm.has(norm)) byNorm.set(norm, it);
+  }
+
+  const usedVaultIds = new Set<string>();
+  const seenReviewNorms = new Set<string>();
+  const reviewOptions: ReviewRqOption[] = [];
+  reviewQuestions.forEach((rawQ, idx) => {
+    const clean = String(rawQ ?? '').trim();
+    if (!clean) return;
+    const hit = byId.get(clean) ?? byNorm.get(normalizeQuestionText(clean));
+    if (hit) {
+      const id = String(hit['id'] ?? '').trim();
+      if (!id || usedVaultIds.has(id)) return;
+      usedVaultIds.add(id);
+      const stmt = String(hit['statement'] || clean).trim();
+      const norm = normalizeQuestionText(stmt);
+      if (norm) seenReviewNorms.add(norm);
+      reviewOptions.push({
+        value: id,
+        label: `RQ${idx + 1}: ${stmt} (${id})`,
+        statement: stmt,
+        existingId: id,
+        fromReview: true,
+        reviewIndex: idx,
+      });
+      return;
+    }
+    const norm = normalizeQuestionText(clean);
+    if (norm && seenReviewNorms.has(norm)) return;
+    if (norm) seenReviewNorms.add(norm);
+    reviewOptions.push({
+      value: `review-q:${idx}`,
+      label: `RQ${idx + 1}: ${clean}`,
+      statement: clean,
+      existingId: null,
+      fromReview: true,
+      reviewIndex: idx,
+    });
+  });
+
+  const otherOptions: ReviewRqOption[] = [];
+  for (const it of activeVault) {
+    const id = String(it['id'] ?? '').trim();
+    if (!id || usedVaultIds.has(id)) continue;
+    const stmt = String(it['statement'] || id).trim();
+    otherOptions.push({
+      value: id,
+      label: `${id} — ${stmt}`,
+      statement: stmt,
+      existingId: id,
+      fromReview: false,
+    });
+  }
+
+  return { reviewOptions, otherOptions };
+}
+
+/** Build cost/scope confirmation details before starting a batch AI operation in a literature review. */
+export function buildBatchConfirmDetails(opts: {
+  kind: BatchConfirmKind;
+  paperCount: number;
+  columnCount?: number;
+  emptyCellCount?: number;
+  totalCellCount?: number;
+  appraisal?: boolean;
+  online?: boolean;
+  settings?: Record<string, unknown> | null;
+}): BatchConfirmDetails {
+  const defaultModel = String(opts.settings?.['default_model'] ?? '').trim();
+  const smallModel = String(opts.settings?.['small_model'] ?? '').trim();
+  const secondReaderModel = String(opts.settings?.['second_reader_model'] ?? '').trim();
+  const primaryLabel = defaultModel || 'OpenCode default';
+  const n = Math.max(0, opts.paperCount);
+  const paperWord = n === 1 ? 'paper' : 'papers';
+
+  if (opts.kind === 'fill_cells') {
+    const cols = Math.max(0, opts.columnCount ?? 0);
+    const total = Math.max(0, opts.totalCellCount ?? n * cols);
+    const empty = Math.max(0, opts.emptyCellCount ?? total);
+    const colWord = cols === 1 ? 'column' : 'columns';
+    const notes: string[] = [];
+    if (opts.appraisal) {
+      notes.push('Include critique is enabled — adds an extra Primary LLM critical-appraisal pass per included paper.');
+    }
+    notes.push('Human-owned cells are never overwritten; AI writes start unchecked.');
+    notes.push('This batch job makes multiple LLM calls and may incur significant API cost.');
+    return {
+      kind: 'fill_cells',
+      title: 'Confirm Fill cells (/propose)',
+      confirmLabel: 'Start Fill cells',
+      summary: `Extract grid cells across ${n} included ${paperWord} × ${cols} ${colWord}${total > 0 ? ` (${empty} of ${total} currently empty)` : ''}.`,
+      modelLabel: `Primary LLM (${primaryLabel})`,
+      notes,
+    };
+  }
+
+  if (opts.kind === 'blind_second_reader') {
+    return {
+      kind: 'blind_second_reader',
+      title: 'Confirm Blind second-reader (/verify)',
+      confirmLabel: 'Start Blind second-reader',
+      summary: `Run an independent blind extraction across ${n} included ${paperWord} without seeing existing grid cells.`,
+      modelLabel: secondReaderModel
+        ? `Second-reader override (${secondReaderModel})`
+        : `Primary LLM (${primaryLabel})`,
+      notes: [
+        'Spot-checks and blind verification use the Primary LLM (or your second-reader override).',
+        'This batch job makes multiple LLM calls across all included papers and may incur significant API cost.',
+      ],
+    };
+  }
+
+  const isOnline = opts.online !== false;
+  if (!isOnline) {
+    return {
+      kind: 'screen_abstracts',
+      title: 'Confirm Screen abstracts (offline heuristic)',
+      confirmLabel: 'Start heuristic screening',
+      summary: `Screen ${n} undecided candidate ${paperWord} from title and abstract using the offline keyword heuristic.`,
+      modelLabel: 'Offline keyword heuristic (OpenCode offline — no LLM cost)',
+      notes: [
+        'OpenCode is currently offline, so screening will use local keyword matching instead of an LLM.',
+        'Runs one paper at a time and proposes include/exclude decisions (you can click Stop at any time).',
+      ],
+    };
+  }
+
+  return {
+    kind: 'screen_abstracts',
+    title: 'Confirm Screen abstracts',
+    confirmLabel: 'Start screening',
+    summary: `Screen ${n} undecided candidate ${paperWord} from title and abstract.`,
+    modelLabel: smallModel
+      ? `Small / Secondary LLM (${smallModel})`
+      : `Primary LLM (${primaryLabel})`,
+    notes: [
+      'Runs one paper at a time and proposes include/exclude decisions (you can click Stop at any time).',
+      'Makes one LLM call per undecided paper and may incur API cost.',
+    ],
+  };
+}
 
 export interface ReviewColumn {
   key: string;
@@ -572,7 +757,7 @@ export function parseCompareBlindResponse(
 @Component({
   selector: 'lk-reviews',
   standalone: true,
-  imports: [FormsModule, ExportMenuComponent, OwnerBadgeComponent, CheckBadgeComponent, SourceCardComponent],
+  imports: [FormsModule, FocusTrapDirective, ExportMenuComponent, OwnerBadgeComponent, CheckBadgeComponent, SourceCardComponent],
   template: `
     <div class="page-wrap" [class.wide-wrap]="Boolean(activeSlug()) && (step() === 'grid' || (step() === 'scope' && Boolean(selectedSourceCard())))">
       @if (error()) {
@@ -702,11 +887,17 @@ export function parseCompareBlindResponse(
                 </div>
               }
 
-              <div class="row between">
+              <div class="critique-field">
                 <label class="row check-opt">
                   <input type="checkbox" [(ngModel)]="newAppraisal" name="napp" />
-                  <span title="Fill cells also records critiques of the included papers; they show beside the findings">Include critique</span>
+                  <span>Include critical appraisal (critique)</span>
                 </label>
+                <p class="muted sub-meta critique-explain">
+                  When running <strong>Fill cells</strong>, the AI also critiques each included paper for overclaiming, confounders, methodological flaws, or gaps (distinct from author-stated limitations) and shows critiques beside findings in the Extraction Grid. Uses extra Primary LLM calls; toggle anytime in Config.
+                </p>
+              </div>
+
+              <div class="row end">
                 <button type="submit" class="primary" [disabled]="saving() || !newTitle.trim()">
                   {{ saving() ? 'Creating…' : 'Create Review' }}
                 </button>
@@ -725,7 +916,7 @@ export function parseCompareBlindResponse(
               <thead>
                 <tr>
                   <th>Title</th>
-                  <th>Critique</th>
+                  <th title="Whether Fill cells also runs critical appraisal (critique) on included papers">Critique</th>
                   <th>Scope &amp; Columns</th>
                   <th class="col-actions">Export</th>
                 </tr>
@@ -741,9 +932,9 @@ export function parseCompareBlindResponse(
                     </td>
                     <td>
                       @if (r['appraisal']) {
-                        <span class="chip">Critique</span>
+                        <span class="chip" title="Fill cells also runs critical appraisal and shows critiques beside findings">Critique</span>
                       } @else {
-                        <span class="muted">Standard</span>
+                        <span class="muted" title="Standard extraction without critical appraisal">Standard</span>
                       }
                     </td>
                     <td class="muted">
@@ -950,17 +1141,21 @@ export function parseCompareBlindResponse(
                 </div>
               </div>
 
-              <div class="row between">
+              <div class="critique-field">
                 <label class="row check-opt">
                   <input type="checkbox" [(ngModel)]="cfgAppraisal" name="capp" />
-                  <span title="Fill cells also records critiques of the included papers; they show beside the findings">Include critique</span>
+                  <span>Include critical appraisal (critique)</span>
                 </label>
-                <div class="row">
-                  <button type="button" class="ghost" (click)="configOpen.set(false)">Cancel</button>
-                  <button type="submit" class="primary" [disabled]="saving()">
-                    {{ saving() ? 'Saving…' : 'Save Config' }}
-                  </button>
-                </div>
+                <p class="muted sub-meta critique-explain">
+                  When running <strong>Fill cells</strong>, the AI also critiques each included paper for overclaiming, confounders, methodological flaws, or gaps (distinct from author-stated limitations) and shows critiques beside findings in the Extraction Grid. Uses extra Primary LLM calls.
+                </p>
+              </div>
+
+              <div class="row end">
+                <button type="button" class="ghost" (click)="configOpen.set(false)">Cancel</button>
+                <button type="submit" class="primary" [disabled]="saving()">
+                  {{ saving() ? 'Saving…' : 'Save Config' }}
+                </button>
               </div>
             </form>
           </section>
@@ -995,7 +1190,7 @@ export function parseCompareBlindResponse(
                 <h3>Scope &amp; Criteria</h3>
                 @if (reviewQuestions(g).length > 0) {
                   <ul class="clean-list">
-                    @for (q of reviewQuestions(g); track $index) {
+                    @for (q of reviewQuestionLabels(g); track $index) {
                       <li class="prose-sm">{{ q }}</li>
                     }
                   </ul>
@@ -1021,7 +1216,7 @@ export function parseCompareBlindResponse(
                 } @else {
                   <button
                     type="button"
-                    (click)="screenReviewAbstracts(g)"
+                    (click)="requestBatchConfirm('screen_abstracts', g)"
                     [disabled]="screenableCandidates().length === 0"
                     [title]="screenableCandidates().length === 0
                       ? 'All sources have been screened or decided'
@@ -1395,18 +1590,26 @@ export function parseCompareBlindResponse(
               <button
                 type="button"
                 class="sm"
-                (click)="launchJob('propose', 'cells --review ' + reviewSlug(g), 'Extraction fill job started')"
-                [disabled]="!wsState.online()"
-                [title]="wsState.online() ? 'Ask agent to extract grid cell values' : offlineAgentTooltip"
+                (click)="requestBatchConfirm('fill_cells', g)"
+                [disabled]="!wsState.online() || gridRows(g).length === 0"
+                [title]="!wsState.online()
+                  ? offlineAgentTooltip
+                  : gridRows(g).length === 0
+                    ? 'Include at least one paper in Step 1 first'
+                    : 'Ask Primary LLM to extract grid cell values across included papers'"
               >
                 Fill cells (/propose)
               </button>
               <button
                 type="button"
                 class="sm"
-                (click)="launchJob('verify', '--blind ' + reviewSlug(g), 'Blind second-reader job started')"
-                [disabled]="!wsState.online()"
-                [title]="wsState.online() ? 'Run an independent blind second-reader extraction' : offlineAgentTooltip"
+                (click)="requestBatchConfirm('blind_second_reader', g)"
+                [disabled]="!wsState.online() || gridRows(g).length === 0"
+                [title]="!wsState.online()
+                  ? offlineAgentTooltip
+                  : gridRows(g).length === 0
+                    ? 'Include at least one paper in Step 1 first'
+                    : 'Run an independent blind second-reader extraction (Primary LLM or second-reader override)'"
               >
                 Blind second-reader (/verify)
               </button>
@@ -1929,15 +2132,30 @@ export function parseCompareBlindResponse(
               <div class="form-grid">
                 <label class="field grow">
                   <span class="label">Answers Research Question (optional)</span>
+                  @let rqOpts = synthRqOptions();
                   <select [(ngModel)]="sfAnswerRqId" name="sfrq">
                     <option value="">None</option>
-                    @for (rq of vaultRqs(); track rq['id']) {
-                      <option [value]="String(rq['id'])">{{ rq['id'] }} — {{ rq['statement'] }}</option>
+                    @if (rqOpts.reviewOptions.length > 0) {
+                      <optgroup label="This review's research questions">
+                        @for (opt of rqOpts.reviewOptions; track opt.value) {
+                          <option [value]="opt.value">{{ opt.label }}</option>
+                        }
+                      </optgroup>
+                    }
+                    @if (rqOpts.otherOptions.length > 0) {
+                      <optgroup label="Other workspace questions">
+                        @for (opt of rqOpts.otherOptions; track opt.value) {
+                          <option [value]="opt.value">{{ opt.label }}</option>
+                        }
+                      </optgroup>
                     }
                   </select>
+                  @if (rqOpts.reviewOptions.length === 0 && rqOpts.otherOptions.length === 0) {
+                    <span class="muted sub-meta">Add research questions in <strong>Config</strong> or <strong>Knowledge → Questions</strong>.</span>
+                  }
                 </label>
                 <label class="field">
-                  <span class="label">GRADE Confidence</span>
+                  <span class="label" title="GRADE (Grading of Recommendations, Assessment, Development, and Evaluation) rates certainty in the combined body of evidence from High to Very low">GRADE Confidence (optional)</span>
                   <select [(ngModel)]="sfGradeLevel" name="sfgrade">
                     <option value="">Not rated</option>
                     <option value="high">High</option>
@@ -1948,9 +2166,12 @@ export function parseCompareBlindResponse(
                 </label>
                 <label class="field grow">
                   <span class="label">GRADE Basis (optional)</span>
-                  <input type="text" [(ngModel)]="sfGradeBasis" name="sfbasis" placeholder="e.g. 5 RCTs, low inconsistency" />
+                  <input type="text" [(ngModel)]="sfGradeBasis" name="sfbasis" placeholder="e.g. 5 empirical studies, consistent results, small samples" />
                 </label>
               </div>
+              <p class="muted sub-meta mb-0">
+                <strong>GRADE</strong> rates your overall certainty in the combined evidence (High → Very low) based on study design, consistency, directness, and limitations. <em>Basis</em> is an optional short note explaining your rating.
+              </p>
               <div class="row end">
                 <button type="submit" class="primary" [disabled]="saving() || !sfStatement.trim()">
                   {{ saving() ? 'Saving…' : 'Save Synthesized Finding' }}
@@ -1980,6 +2201,10 @@ export function parseCompareBlindResponse(
                       </div>
                     </div>
                     <div class="muted mono sub-meta">{{ sf['id'] }}</div>
+                    @let ansList = answeredQuestions(sf);
+                    @if (ansList.length > 0) {
+                      <div class="muted sub-meta">Answers: {{ ansList.join(' · ') }}</div>
+                    }
                   </div>
                 }
               </div>
@@ -1993,6 +2218,40 @@ export function parseCompareBlindResponse(
           } @else {
             Review not found. <button type="button" class="link-btn" (click)="backToList()">Return to Reviews</button>
           }
+        </div>
+      }
+      @if (pendingBatchConfirm(); as dlg) {
+        <div class="confirm-backdrop" (click)="cancelBatchConfirm()">
+          <section
+            class="card confirm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="batch-confirm-title"
+            lkFocusTrap
+            [trapEscape]="true"
+            (escapeClose)="cancelBatchConfirm()"
+            tabindex="-1"
+            (click)="$event.stopPropagation()"
+          >
+            <div class="row between mb-xs">
+              <h2 id="batch-confirm-title" class="confirm-title">{{ dlg.title }}</h2>
+              <button type="button" class="ghost sm icon-close-btn" aria-label="Close confirmation dialog" (click)="cancelBatchConfirm()">✕</button>
+            </div>
+            <p class="prose-sm mb-sm">{{ dlg.summary }}</p>
+            <div class="confirm-meta mb-sm">
+              <span class="label">Model</span>
+              <span class="mono">{{ dlg.modelLabel }}</span>
+            </div>
+            <ul class="clean-list muted sub-meta mb-sm">
+              @for (note of dlg.notes; track $index) {
+                <li>{{ note }}</li>
+              }
+            </ul>
+            <div class="row end">
+              <button type="button" class="ghost" (click)="cancelBatchConfirm()">Cancel</button>
+              <button type="button" class="primary" (click)="confirmBatchAction()">{{ dlg.confirmLabel }}</button>
+            </div>
+          </section>
         </div>
       }
     </div>
@@ -2426,6 +2685,39 @@ export function parseCompareBlindResponse(
     .inline-reject { padding: 0.5rem; background: var(--surface-2); border-radius: var(--radius-sm); }
     .synth-row { padding: 0.6rem 0; border-top: 1px solid var(--border); }
     .synth-row:first-child { border-top: 0; padding-top: 0; }
+    .critique-field {
+      padding: 0.5rem 0.65rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+    }
+    .critique-explain { margin: 0.25rem 0 0 1.4rem; line-height: 1.45; }
+    .confirm-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: rgba(16, 16, 20, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+    }
+    .confirm-modal {
+      width: min(480px, 100%);
+      margin: 0;
+      box-shadow: var(--shadow-md);
+    }
+    .confirm-title { margin: 0; font-size: 1.05rem; }
+    .confirm-meta {
+      display: flex;
+      align-items: baseline;
+      gap: 0.5rem;
+      padding: 0.45rem 0.65rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      font-size: 0.82rem;
+    }
   `],
 })
 export class ReviewsComponent {
@@ -2454,6 +2746,7 @@ export class ReviewsComponent {
   readonly createOpen = signal(false);
   readonly configOpen = signal(false);
   readonly confirmDeleteReview = signal(false);
+  readonly pendingBatchConfirm = signal<BatchConfirmDetails | null>(null);
   readonly step = signal<ReviewStep>('scope');
   readonly loading = signal(false);
   readonly saving = signal(false);
@@ -2567,8 +2860,18 @@ export class ReviewsComponent {
   readonly reviewList = computed(() => this.reviews().filter((r) => r['kind'] !== 'evaluation'));
 
   readonly vaultRqs = computed(() =>
-    this.vaultItems().filter((it) => it['kind'] === 'question' && !it['retracted']),
+    this.vaultItems().filter(
+      (it) =>
+        it['kind'] === 'question' &&
+        !it['retracted'] &&
+        String(it['check_state'] ?? '') !== 'rejected',
+    ),
   );
+
+  readonly synthRqOptions = computed(() => {
+    const g = this.grid();
+    return buildReviewRqOptions(g ? this.reviewQuestions(g) : [], this.vaultRqs());
+  });
 
   readonly linkedSyntheses = computed(() => {
     const g = this.grid();
@@ -2721,6 +3024,11 @@ export class ReviewsComponent {
       this.previewCache.clear();
       this.refreshError.set('');
       this.confirmDeleteReview.set(false);
+      this.pendingBatchConfirm.set(null);
+      this.sfStatement = '';
+      this.sfAnswerRqId = '';
+      this.sfGradeLevel = '';
+      this.sfGradeBasis = '';
       this.grid.set(null);
       this.selectedCell.set(null);
       this.configOpen.set(false);
@@ -2853,6 +3161,7 @@ export class ReviewsComponent {
 
   setStep(next: ReviewStep): void {
     this.step.set(next);
+    this.pendingBatchConfirm.set(null);
     const queryParams: Record<string, string | null> = { step: stepToParam(next) };
     if (next !== 'scope') {
       this.selectedSourceCardId.set('');
@@ -3627,6 +3936,13 @@ export class ReviewsComponent {
   onDocumentKeydown(ev: KeyboardEvent): void {
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (this.cite.state()) return;
+    if (this.pendingBatchConfirm()) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        this.cancelBatchConfirm();
+      }
+      return;
+    }
 
     const target = ev.target as HTMLElement | null;
     const tag = target?.tagName?.toLowerCase() ?? '';
@@ -4148,6 +4464,43 @@ export class ReviewsComponent {
     this.saving.set(true);
     this.error.set('');
     try {
+      let answerRqId = this.sfAnswerRqId.trim();
+      if (answerRqId.startsWith('review-q:')) {
+        const parsedIdx = Number(answerRqId.slice('review-q:'.length));
+        const opt = this.synthRqOptions().reviewOptions.find(
+          (o) => o.value === answerRqId || (Number.isInteger(parsedIdx) && o.reviewIndex === parsedIdx),
+        );
+        if (!opt) {
+          answerRqId = '';
+        } else if (opt.existingId) {
+          answerRqId = opt.existingId;
+        } else {
+          const rqRes = await this.api.client.POST('/api/knowledge/items', {
+            body: {
+              kind: 'question',
+              statement: opt.statement,
+              review_id: reviewId,
+              quote_ids: [],
+              supports: [],
+              contests: [],
+              answers: [],
+            },
+          });
+          if (rqRes.data && typeof rqRes.data === 'object' && (rqRes.data as Record<string, unknown>)['id']) {
+            answerRqId = String((rqRes.data as Record<string, unknown>)['id']);
+          } else {
+            const errMsg = extractError(rqRes.error, 'Failed to create research question');
+            const dupMatch = errMsg.match(/\b(rq-[0-9a-f]{6,})\b/i);
+            if (dupMatch) {
+              answerRqId = dupMatch[1];
+            } else {
+              this.error.set(errMsg);
+              this.toast.show(errMsg, 'error');
+              return;
+            }
+          }
+        }
+      }
       const grade = this.sfGradeLevel
         ? { overall: this.sfGradeLevel, basis: this.sfGradeBasis.trim() }
         : null;
@@ -4156,7 +4509,7 @@ export class ReviewsComponent {
           kind: 'synthesized',
           statement: stmt,
           review_id: reviewId,
-          answers: this.sfAnswerRqId ? [this.sfAnswerRqId] : [],
+          answers: answerRqId ? [answerRqId] : [],
           grade,
           quote_ids: [],
           supports: [],
@@ -4180,7 +4533,67 @@ export class ReviewsComponent {
     }
   }
 
-  // --- Agent Jobs ---
+  // --- Batch Cost Confirmation & Agent Jobs ---
+  requestBatchConfirm(kind: BatchConfirmKind, g: Record<string, unknown>): void {
+    const rows = this.gridRows(g);
+    const cols = this.gridColumns(g);
+    if (kind === 'screen_abstracts') {
+      const count = this.screenableCandidates().length;
+      if (count === 0) return;
+      this.pendingBatchConfirm.set(
+        buildBatchConfirmDetails({
+          kind,
+          paperCount: count,
+          online: this.wsState.online(),
+          settings: this.wsState.settings(),
+        }),
+      );
+      return;
+    }
+    if (!this.wsState.online() || rows.length === 0) return;
+    let emptyCellCount = 0;
+    const totalCellCount = rows.length * cols.length;
+    if (kind === 'fill_cells') {
+      for (const row of rows) {
+        const cells = (row['cells'] as Record<string, unknown> | undefined) ?? {};
+        for (const col of cols) {
+          const val = cells[String(col['key'] ?? '')];
+          const isEmpty = !val || (Array.isArray(val) && val.length === 0);
+          if (isEmpty) emptyCellCount += 1;
+        }
+      }
+    }
+    this.pendingBatchConfirm.set(
+      buildBatchConfirmDetails({
+        kind,
+        paperCount: rows.length,
+        columnCount: cols.length,
+        emptyCellCount,
+        totalCellCount,
+        appraisal: this.reviewOption(g, 'appraisal'),
+        settings: this.wsState.settings(),
+      }),
+    );
+  }
+
+  cancelBatchConfirm(): void {
+    this.pendingBatchConfirm.set(null);
+  }
+
+  async confirmBatchAction(): Promise<void> {
+    const dlg = this.pendingBatchConfirm();
+    const g = this.grid();
+    this.pendingBatchConfirm.set(null);
+    if (!dlg || !g) return;
+    if (dlg.kind === 'fill_cells') {
+      await this.launchJob('propose', 'cells --review ' + this.reviewSlug(g), 'Extraction fill job started');
+    } else if (dlg.kind === 'blind_second_reader') {
+      await this.launchJob('verify', '--blind ' + this.reviewSlug(g), 'Blind second-reader job started');
+    } else if (dlg.kind === 'screen_abstracts') {
+      await this.screenReviewAbstracts(g);
+    }
+  }
+
   async launchJob(cmd: 'propose' | 'verify', text: string, successMsg: string): Promise<void> {
     const res = await this.api.client.POST('/api/jobs', {
       body: { cmd, text },
@@ -4222,6 +4635,33 @@ export class ReviewsComponent {
 
   reviewQuestions(g: Record<string, unknown>): string[] {
     return ((g['review'] as Record<string, unknown>)?.['questions'] as string[] | undefined) ?? [];
+  }
+
+  reviewQuestionLabels(g: Record<string, unknown>): string[] {
+    const byId = new Map<string, string>();
+    for (const it of this.vaultItems()) {
+      if (it['kind'] === 'question' && it['id'] && it['statement']) {
+        byId.set(String(it['id']), String(it['statement']));
+      }
+    }
+    return this.reviewQuestions(g).map((q) => byId.get(q) ?? q);
+  }
+
+  answeredQuestions(sf: Record<string, unknown>): string[] {
+    const rels = (sf['relations'] as Record<string, unknown>[] | undefined) ?? [];
+    const byId = new Map<string, string>();
+    for (const it of this.vaultItems()) {
+      if (it['kind'] === 'question' && it['id']) {
+        byId.set(String(it['id']), String(it['statement'] || it['id']));
+      }
+    }
+    const labels: string[] = [];
+    for (const r of rels) {
+      if (r['rel'] !== 'answers') continue;
+      const dst = String(r['dst_item_id'] ?? '').trim();
+      if (dst) labels.push(byId.get(dst) ?? dst);
+    }
+    return labels;
   }
 
   reviewQuestionsCount(r: Record<string, unknown>): number {

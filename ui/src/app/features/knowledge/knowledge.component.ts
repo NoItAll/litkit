@@ -1654,6 +1654,7 @@ const KNOWLEDGE_SSE_TABLES = new Set([
           @if (claim['kind'] === 'synthesized' || claim['kind'] === 'model') {
             <section class="inline-panel stack">
               <h3>GRADE Confidence</h3>
+              <p class="muted tiny-hint mb-0">Optional certainty rating (High → Very low) for how strongly the combined evidence supports this claim.</p>
               @if (claim['check_state'] === 'rejected') {
                 <p class="muted tiny-hint mb-0">Cannot rate GRADE while this claim is rejected. Approve it first to rate confidence.</p>
               } @else {
@@ -1674,7 +1675,7 @@ const KNOWLEDGE_SSE_TABLES = new Set([
                       [(ngModel)]="gradeBasisDraft"
                       name="gbasis"
                       aria-label="GRADE basis"
-                      placeholder="Basis (e.g. 4 RCTs, consistent effects)…"
+                      placeholder="Basis (e.g. 4 empirical studies, consistent results)…"
                       class="grow"
                     />
                     <button type="submit" class="primary sm" [disabled]="mutating()">
