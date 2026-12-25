@@ -4042,15 +4042,16 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                     tx.update_row("chats", {"id": ch_rd["id"]}, {"session_id": "ses-rd-rw", "propose_enabled": 1})
                     tx.update_row("chats", {"id": ch_sy["id"]}, {"session_id": "ses-sy-rw", "propose_enabled": 1})
 
-                # Gate verification: manuscript-chat allows annotate only when propose=True, never eval_record or note_write
+                # Gate verification: manuscript-chat allows annotate & eval_record only when propose=True, never note_write or k_add
                 ms_ro_perms = _chat_permissions(kind="manuscript", propose=False, source_id=ms["id"])
                 ms_rw_perms = _chat_permissions(kind="manuscript", propose=True, source_id=ms["id"])
-                self.assertFalse(any(r["action"] == "litkit_annotate" for r in ms_ro_perms))
+                self.assertFalse(any(r["action"] in ("litkit_annotate", "litkit_eval_record") for r in ms_ro_perms))
                 self.assertTrue(any(r["action"] == "litkit_annotate" for r in ms_rw_perms))
+                self.assertTrue(any(r["action"] == "litkit_eval_record" for r in ms_rw_perms))
                 self.assertTrue(gate._session({"agent": "manuscript-chat", "permissions": ms_ro_perms}))
                 self.assertTrue(gate._session({"agent": "manuscript-chat", "permissions": ms_rw_perms}))
                 self.assertFalse(gate._session({"agent": "manuscript-chat", "permissions": [*ms_rw_perms, {"action": "litkit_note_write", "resource": "*", "effect": "allow"}]}))
-                self.assertFalse(gate._session({"agent": "manuscript-chat", "permissions": [*ms_rw_perms, {"action": "litkit_eval_record", "resource": "*", "effect": "allow"}]}))
+                self.assertFalse(gate._session({"agent": "manuscript-chat", "permissions": [*ms_rw_perms, {"action": "litkit_k_add", "resource": "*", "effect": "allow"}]}))
                 self.assertTrue(gate._session({"agent": "analyst-propose", "permissions": _chat_permissions(kind="synth", propose=True)}))
                 self.assertFalse(gate._session({"agent": "analyst", "permissions": [*_chat_permissions(kind="synth", propose=False), {"action": "litkit_note_write", "resource": "*", "effect": "allow"}]}))
 

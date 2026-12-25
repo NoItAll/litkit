@@ -973,10 +973,17 @@ def _target_exists(ws: Workspace, row: dict[str, Any]) -> bool:
     return True
 
 
-def count_open(ws: Workspace) -> int:
+def count_open(ws: Workspace, *, include_manuscripts: bool = False) -> int:
     rows = ws.db.conn.execute("SELECT kind, target_type, target_id, after_json FROM proposals WHERE status = 'open'").fetchall()
     total = 0
     for r in rows:
+        d = dict(r)
+        if not include_manuscripts:
+            try:
+                if _proposal_targets_manuscript(ws, d):
+                    continue
+            except Exception:
+                continue
         try:
             if _target_exists(ws, r):
                 total += 1
@@ -990,7 +997,7 @@ def list_proposals(
     *,
     status: str | None = "open",
     kind: str | None = None,
-    include_manuscripts: bool = True,
+    include_manuscripts: bool = False,
 ) -> list[dict[str, Any]]:
     clauses, params = [], []
     if status:

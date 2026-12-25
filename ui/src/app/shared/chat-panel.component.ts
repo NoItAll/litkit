@@ -805,10 +805,10 @@ const COMMAND_ALIASES: Record<string, string> = {
                     (change)="onTogglePropose($any($event.target).checked)"
                   />
                   <span class="opt-toggle-body">
-                    <span class="opt-toggle-title">{{ mode() === 'manuscript' ? 'Allow annotations' : 'Allow proposals' }}</span>
+                    <span class="opt-toggle-title">{{ mode() === 'manuscript' ? 'Allow annotations & review notes' : 'Allow proposals' }}</span>
                     <span class="opt-toggle-hint muted">
                       {{ mode() === 'manuscript'
-                        ? 'Insert AI-owned highlights & margin notes on this manuscript and its attachments'
+                        ? 'Insert AI-owned highlights, margin notes & review note suggestions on this manuscript and its attachments'
                         : 'Record quotes, findings, models, highlights/annotations & AI research notes' }}
                     </span>
                   </span>
@@ -2762,7 +2762,7 @@ export class ChatPanelComponent implements OnDestroy {
   onTogglePropose(enabled: boolean): void {
     this.proposeChange.emit(enabled);
     if (this.messages().length > 0) {
-      const lbl = this.mode() === 'manuscript' ? 'AI annotations' : 'Proposals';
+      const lbl = this.mode() === 'manuscript' ? 'AI annotations & review notes' : 'Proposals';
       this.toast.show(
         enabled ? `${lbl} enabled for next turn` : `${lbl} disabled — read-only mode`,
         'info',

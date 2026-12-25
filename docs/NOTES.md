@@ -42,7 +42,8 @@ Your highlights hold working thoughts; notes default to working thoughts and can
 
 ## Discussion & Sparring (`/discuss`)
 - Chat uses one read-only-by-default agent per view (`litdesk-chat`, `analyst-propose`, `manuscript-chat`; live
-  `Propose`/`Allow annotations` and `Search library` gating without session resets). Type `/` for `/discuss`,
+  `Propose`/`Allow annotations & review notes` and `Search library` gating without session resets; Grading review notes
+  stay confined to the active dossier and never land on Desk). Type `/` for `/discuss`,
   `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`, `/viz` (Research chats only — delegates to the `visualizer`
   subagent without needing `Allow proposals`, renders figures inline, and uses 1-click **Apply** proposals for
   human-owned figures), or `/compact` (OpenCode session compaction). Follow-up messages can be enqueued while a turn runs.

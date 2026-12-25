@@ -72,7 +72,7 @@ READ_TOOLS = frozenset(
 )
 CODE_READ_TOOLS = frozenset("code_read".split())
 MANUSCRIPT_READ_TOOLS = frozenset("eval_read manuscript_grep".split())
-MANUSCRIPT_PROPOSE_TOOLS = frozenset("annotate".split())
+MANUSCRIPT_PROPOSE_TOOLS = frozenset("annotate eval_record".split())
 PROPOSAL_TOOLS = frozenset(
     "annotate note_write quote k_add k_link k_set work_add method_add paper_profile paper_card "
     "paper_rq_add paper_rq_coverage paper_summary_set describe propose code_node_add code_assign compare_set".split()

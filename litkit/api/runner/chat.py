@@ -930,7 +930,7 @@ class ChatMixin:
                     next_hashes.pop("linked_ctx", None)
 
                 if prev_propose is None or eff_propose != prev_propose:
-                    opt_name = "Allow annotations" if kind == "manuscript" else "Allow proposals"
+                    opt_name = "Allow annotations & review notes" if kind == "manuscript" else "Allow proposals"
                     if eff_propose:
                         blocks.append(
                             f'<propose-mode enabled="on">{opt_name} is ON: you may record grounded writes when explicitly requested by the user.</propose-mode>'

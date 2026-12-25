@@ -10,7 +10,7 @@ from collections import OrderedDict, deque
 from typing import Any
 
 from ..agent import AgentDown, AgentHTTPError, OpenCode, require_sandbox
-from ..db.revisions import record_session_parent
+from ..db.revisions import record_session_parent, session_tree
 from ..hub import Hub
 from ..models import now_iso
 from ..services.workspace import Workspace
@@ -28,6 +28,8 @@ from .runner import (
     _chat_session_policy,
     _resolve_chat_library_scope,
 )
+
+from .runner.policy import is_grading_verify_job
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +244,20 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
                 questions = self.oc.forms() or []
             except Exception:
                 questions = []
+            if permissions or questions:
+                grading_sids = self._grading_session_ids()
+                permissions = [
+                    {**p, "is_grading": self._is_grading_session(p, grading_sids)}
+                    if isinstance(p, dict)
+                    else p
+                    for p in permissions
+                ]
+                questions = [
+                    {**q, "is_grading": self._is_grading_session(q, grading_sids)}
+                    if isinstance(q, dict)
+                    else q
+                    for q in questions
+                ]
         return {
             "check": chk,
             "hub_connected": bool(getattr(self.hub, "connected", False)),
@@ -251,6 +267,31 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
             "questions": questions,
             "active_chat_ids": self.active_chat_ids(),
         }
+
+    def _grading_session_ids(self) -> set[str]:
+        """Return all root and subagent session IDs belonging to Grading Mode chats or `/verify --manuscript` jobs."""
+        conn = self.ws.db.conn
+        roots: set[str] = set()
+        for r in conn.execute("SELECT session_id FROM chats WHERE kind = 'manuscript' AND session_id IS NOT NULL").fetchall():
+            if r["session_id"]:
+                roots.add(str(r["session_id"]))
+        for r in conn.execute("SELECT session_id, args_text FROM jobs WHERE cmd = 'verify' AND session_id IS NOT NULL").fetchall():
+            if r["session_id"] and is_grading_verify_job("verify", r["args_text"]):
+                roots.add(str(r["session_id"]))
+        return set(session_tree(conn, roots))
+
+    def _is_grading_session(self, item: dict[str, Any], grading_sids: set[str]) -> bool:
+        sid = str(item.get("sessionID") or item.get("session_id") or "").strip()
+        if not sid or not grading_sids:
+            return False
+        if sid in grading_sids:
+            return True
+        if hasattr(self.hub, "root"):
+            with contextlib.suppress(Exception):
+                root_sid = self.hub.root(sid)
+                if root_sid and root_sid in grading_sids:
+                    return True
+        return False
 
     def reply_permission(self, sid: str, pid: str, decision: str, message: str | None = None) -> dict[str, Any]:
         if decision not in ("once", "reject"):

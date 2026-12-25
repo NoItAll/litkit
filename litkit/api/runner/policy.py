@@ -31,7 +31,7 @@ _MANUSCRIPT_LIBRARY_MCP = (
     "search", "grep", "glob", "k_read",
     "review_grid", "workspace_list", "viz_read",
 )
-_MANUSCRIPT_PROPOSE_MCP = ("annotate",)
+_MANUSCRIPT_PROPOSE_MCP = ("annotate", "eval_record")
 _MANUSCRIPT_CHAT_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["manuscript-chat"] - frozenset(_MANUSCRIPT_PROPOSE_MCP)))
 _CHAT_PROPOSE_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["litdesk-chat"] - AGENT_TOOL_ALLOWLIST["analyst"]))
 _SYNTH_PROPOSE_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["analyst-propose"] - AGENT_TOOL_ALLOWLIST["analyst"]))
@@ -53,6 +53,11 @@ _VERIFY_MANUSCRIPT_RE = re.compile(r"(?:^|\s)--manuscript(?:\s|=|\Z)")
 def _read_needs_primary(text: str) -> bool:
     """True when /read flags (--for or --only critique) require the primary model instead of small_model."""
     return bool(_READ_NEEDS_PRIMARY_RE.search(text or ""))
+
+
+def is_grading_verify_job(cmd: str | None, args_text: str | None) -> bool:
+    """True when a job is a Grading Mode `/verify --manuscript ...` run."""
+    return (cmd or "") == "verify" and bool(_VERIFY_MANUSCRIPT_RE.search(str(args_text or "")))
 
 
 @dataclass(frozen=True)
@@ -82,7 +87,7 @@ def _chat_session_policy(kind: str, *, propose: bool) -> _ChatSessionPolicy:
     return _ChatSessionPolicy(
         agent=agent,
         session_propose=session_propose,
-        policy_sig=canonical_digest({"agent": agent, "session_propose": session_propose, "v": 5}),
+        policy_sig=canonical_digest({"agent": agent, "session_propose": session_propose, "v": 6}),
     )
 
 

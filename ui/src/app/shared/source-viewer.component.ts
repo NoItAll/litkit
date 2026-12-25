@@ -48,6 +48,7 @@ export interface SourceSelectionEvent {
   text: string;
   page: number | null;
   line: number | null;
+  visualLine?: number | null;
   endLine?: number | null;
   speaker?: string;
   rects: number[][];
@@ -1228,6 +1229,7 @@ export class SourceViewerComponent implements OnDestroy {
   readonly pageImageRetry = signal<Record<number, number>>({});
   readonly pageAspectRatioCss = signal<string>('8.5 / 11');
   readonly pageWordsMap = signal<Record<number, WordBox[]>>({});
+  readonly pageWordLinesMap = signal<Record<number, number[]>>({});
   readonly rawText = signal('');
   readonly rawOrig = signal('');
   readonly sourceBlocks = signal<Record<string, unknown>[]>([]);
@@ -1718,6 +1720,7 @@ export class SourceViewerComponent implements OnDestroy {
         this.suppressScrollSyncUntil = 0;
         this.wordsRequested.clear();
         this.pageWordsMap.set({});
+        this.pageWordLinesMap.set({});
         this.pageAspectRatioCss.set('8.5 / 11');
         this.clearWordSelection();
         this.searchOpen.set(false);
@@ -1745,6 +1748,7 @@ export class SourceViewerComponent implements OnDestroy {
         this.loadedSourceVersion = nextVer;
         this.wordsRequested.clear();
         this.pageWordsMap.set({});
+        this.pageWordLinesMap.set({});
         this.decodedPages.set(new Set());
         this.failedPageImages.set(new Set());
         this.pageImageRetry.set({});
@@ -1772,6 +1776,7 @@ export class SourceViewerComponent implements OnDestroy {
       if (tick > 0 && sid) {
         this.wordsRequested.clear();
         this.pageWordsMap.set({});
+        this.pageWordLinesMap.set({});
         this.decodedPages.set(new Set());
         this.failedPageImages.set(new Set());
         this.pageImageRetry.set({});
@@ -1868,7 +1873,7 @@ export class SourceViewerComponent implements OnDestroy {
           yFrac = this.findQuoteYOnPage(jt.page, jt.quote);
         }
         this.jumpToPage(jt.page, yFrac, jt.quote);
-      } else if (jt.line) {
+      } else if (jt.line && !(hasPdf && jt.page)) {
         this.viewMode.set('text');
         this.focusedLine.set(jt.line);
         this.pendingLineJump.set(jt.line);
@@ -2318,12 +2323,17 @@ export class SourceViewerComponent implements OnDestroy {
         return;
       }
       const words = (d['words'] as WordBox[] | undefined) ?? [];
+      const rawLines = d['word_lines'];
+      const wordLines = Array.isArray(rawLines) && rawLines.length === words.length
+        ? (rawLines as number[]).map((n) => Number(n) || 1)
+        : this.computeWordLinesFallback(words);
       const w = Number(d['width'] ?? 0);
       const h = Number(d['height'] ?? 0);
       if (w > 0 && h > 0 && this.pageAspectRatioCss() === '8.5 / 11') {
         this.pageAspectRatioCss.set(`${Math.round(w)} / ${Math.round(h)}`);
       }
       this.pageWordsMap.update((m) => ({ ...m, [pageNum]: words }));
+      this.pageWordLinesMap.update((m) => ({ ...m, [pageNum]: wordLines }));
       const pending = this.pendingScrollTarget;
       if (pending && pending.page === pageNum && pending.yFrac === null && pending.quote && Date.now() < pending.expiresAt) {
         const foundY = this.findQuoteYOnPage(pageNum, pending.quote);
@@ -3043,6 +3053,111 @@ export class SourceViewerComponent implements OnDestroy {
     }
     this.selectionText.set(parts.join(' '));
     this.selectedRects.set(this.mergeLineRects(slice));
+    const lines = this.pageWordLinesMap()[this.dragPage];
+    const lineArr = lines && lines.length === words.length ? lines : this.computeWordLinesFallback(words);
+    this.selectionLine.set(lineArr[lo] ?? null);
+    this.selectionEndLine.set(lineArr[hi] ?? null);
+  }
+
+  private computeWordLinesFallback(words: WordBox[]): number[] {
+    if (words.length === 0) return [];
+    const lines: number[] = new Array(words.length).fill(1);
+    const ordered = words
+      .map((w, i) => ({ i, yMid: (w[1] + w[3]) * 0.5, h: Math.max(0.004, w[3] - w[1]), x0: w[0] }))
+      .sort((a, b) => a.yMid - b.yMid || a.x0 - b.x0);
+    let lineNo = 0;
+    let curY: number | null = null;
+    let curH = 0.01;
+    for (const item of ordered) {
+      if (curY === null || Math.abs(item.yMid - curY) > Math.max(curH, item.h) * 0.55) {
+        lineNo += 1;
+        curY = item.yMid;
+        curH = item.h;
+      } else {
+        curY = curY * 0.6 + item.yMid * 0.4;
+        curH = Math.max(curH, item.h);
+      }
+      lines[item.i] = lineNo;
+    }
+    return lines;
+  }
+
+  currentLineHint(): number | null {
+    const selLine = this.selectionLine();
+    if (selLine && selLine >= 1) return selLine;
+    const focused = this.focusedLine();
+    if (focused && focused >= 1) return focused;
+    if (this.viewMode() === 'text') {
+      const container = this.textScrollContainer()?.nativeElement;
+      if (container) {
+        const cTop = container.getBoundingClientRect().top + 24;
+        const rows = container.querySelectorAll<HTMLElement>('.text-line[data-line]');
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i].getBoundingClientRect().bottom >= cTop) {
+            const ln = Number(rows[i].dataset['line'] ?? 0);
+            if (ln >= 1) return ln;
+            break;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  resolveVisualLine(pageNum: number | null, rects?: number[][], text?: string): number | null {
+    if (pageNum && pageNum >= 1) {
+      const words = this.pageWordsMap()[pageNum];
+      if (words && words.length > 0) {
+        const lines = this.pageWordLinesMap()[pageNum];
+        const lineArr = lines && lines.length === words.length ? lines : this.computeWordLinesFallback(words);
+        const firstRect = Array.isArray(rects) ? rects.find((r) => Array.isArray(r) && r.length >= 4) : undefined;
+        if (firstRect) {
+          const [rx0, ry0, rx1, ry1] = firstRect;
+          const rMidY = (ry0 + ry1) * 0.5;
+          let bestIdx = -1;
+          let bestScore = Number.POSITIVE_INFINITY;
+          for (let i = 0; i < words.length; i++) {
+            const [wx0, wy0, wx1, wy1] = words[i];
+            const overlapX = Math.min(rx1, wx1) - Math.max(rx0, wx0);
+            const overlapY = Math.min(ry1, wy1) - Math.max(ry0, wy0);
+            if (overlapX > 0 && overlapY > 0) {
+              return lineArr[i] ?? null;
+            }
+            const dy = Math.abs((wy0 + wy1) * 0.5 - rMidY);
+            const dx = wx0 < rx0 ? rx0 - wx0 : wx0 > rx1 ? wx0 - rx1 : 0;
+            const score = dy * 4 + dx;
+            if (score < bestScore) {
+              bestScore = score;
+              bestIdx = i;
+            }
+          }
+          if (bestIdx >= 0 && bestScore < 0.08) return lineArr[bestIdx] ?? null;
+        }
+        const raw = (text ?? '').trim();
+        if (raw) {
+          const norm = (w: string) => w.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+          const tokens = raw.split(/\s+/).map(norm).filter(Boolean).slice(0, 4);
+          if (tokens.length > 0) {
+            for (let i = 0; i <= words.length - tokens.length; i++) {
+              let ok = true;
+              for (let j = 0; j < tokens.length; j++) {
+                if (!norm(words[i + j][4]).includes(tokens[j])) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) return lineArr[i] ?? null;
+            }
+          }
+        }
+      }
+    }
+    const rawText = (text ?? '').trim();
+    if (!pageNum && rawText) {
+      const m = findQuoteMatchInRows(this.displayLines(), rawText, pageNum);
+      if (m) return m.lineNo;
+    }
+    return null;
   }
 
   private svgNormPoint(ev: MouseEvent): [number, number] | null {
@@ -3220,6 +3335,7 @@ export class SourceViewerComponent implements OnDestroy {
       text: this.selectionText().trim(),
       page: pg,
       line: isPdf ? null : this.selectionLine(),
+      visualLine: this.selectionLine(),
       endLine: isPdf ? null : this.selectionEndLine(),
       speaker: this.selectionSpeaker() || undefined,
       rects: this.selectedRects(),
@@ -3382,7 +3498,7 @@ export class SourceViewerComponent implements OnDestroy {
       section = endLine && endLine > startLine ? `l.${startLine}-${endLine}` : `l.${startLine}`;
     }
     let blockId: string | null = null;
-    if (startLine) {
+    if (!isPdf && startLine) {
       const blk = this.sourceBlocks().find((b) => {
         const ls = Number(b['line_start'] ?? 0);
         const le = Number(b['line_end'] ?? ls);

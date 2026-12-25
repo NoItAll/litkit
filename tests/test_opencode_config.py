@@ -102,7 +102,8 @@ class TestOpenCodeConfig(unittest.TestCase):
         self.assertIsNotNone(mc_fm)
         self.assertRegex(mc_fm.group(1), r"(?m)^hidden:\s*true\s*$")
         mc_rules = _parse_agent_permissions(mc_path)
-        for mut in ("litkit_eval_record", "litkit_k_add", "litkit_propose", "litkit_quote"):
+        self.assertEqual(self._effective(mc_rules, "litkit_eval_record", "*"), "allow")
+        for mut in ("litkit_k_add", "litkit_propose", "litkit_quote", "litkit_note_write"):
             self.assertEqual(self._effective(mc_rules, mut, "*"), "deny", mut)
         self.assertEqual(self._effective(mc_rules, "subagent", "visualizer"), "deny")
 

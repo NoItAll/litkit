@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shlex
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query
@@ -11,7 +12,8 @@ from pydantic import Field, field_validator
 from ...db.revisions import session_tree
 from ...model_spec import parse_model_spec
 from ...models import StrictModel
-from ...services import notes_chats
+from ...services import notes_chats, reviews
+from ..runner.policy import is_grading_verify_job
 from ._shared import HumanAppContext
 
 _JOB_TEXT_BAD_RE = re.compile(r"[`!$@\x00-\x1f\x7f]")
@@ -277,10 +279,59 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         return runner.reply_question(sid, fid, answer=None, message=message)
 
     @router.get("/api/jobs")
-    def api_list_jobs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)) -> list[dict[str, Any]]:
-        jobs_list = runner.list_jobs(limit=limit, offset=offset)
+    def api_list_jobs(
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        scope: Literal["all", "research", "grading"] = Query("all"),
+        dossier_ref: str | None = Query(None),
+    ) -> list[dict[str, Any]]:
+        dossier_tokens: set[str] | None = None
+        if dossier_ref and dossier_ref.strip():
+            scope = "grading"
+            try:
+                ev = reviews.get_evaluation(ws, dossier_ref.strip())
+                ev_obj = ev.get("evaluation") or {}
+                ms_obj = ev.get("manuscript") or {}
+                dossier_tokens = {
+                    str(v)
+                    for v in (ev_obj.get("id"), ev_obj.get("slug"), ms_obj.get("id"), ms_obj.get("slug"))
+                    if v
+                }
+            except LookupError:
+                return []
+
+        def _is_grading_job(j: dict[str, Any]) -> bool:
+            return is_grading_verify_job(j.get("cmd"), j.get("args_text"))
+
+        def _matches_dossier(j: dict[str, Any]) -> bool:
+            if dossier_tokens is None:
+                return True
+            raw_args = str(j.get("args_text") or "")
+            try:
+                args_parts = shlex.split(raw_args)
+            except ValueError:
+                args_parts = raw_args.split()
+            for idx, tok in enumerate(args_parts):
+                if tok == "--manuscript" and idx + 1 < len(args_parts):
+                    return args_parts[idx + 1] in dossier_tokens
+                if tok.startswith("--manuscript="):
+                    return tok.split("=", 1)[1] in dossier_tokens
+            return False
+
+        if scope == "all":
+            jobs_list = runner.list_jobs(limit=limit, offset=offset)
+        else:
+            all_rows = runner.list_jobs(limit=500, offset=0)
+            filtered = [
+                j
+                for j in all_rows
+                if ((_is_grading_job(j) and _matches_dossier(j)) if scope == "grading" else (not _is_grading_job(j)))
+            ]
+            jobs_list = filtered[offset : offset + limit]
+
         conn = ws.db.conn
         for j in jobs_list:
+            j["is_grading"] = _is_grading_job(j)
             sid = str(j.get("session_id") or "").strip()
             if not sid:
                 j["open_revisions"] = 0

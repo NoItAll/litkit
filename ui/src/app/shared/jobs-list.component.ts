@@ -1,0 +1,195 @@
+import { Component, inject, input, output, signal } from '@angular/core';
+import { ApiService } from '../core/api.service';
+import { ToastService } from '../core/toast.service';
+import { extractError } from '../core/ui-utils';
+
+export function formatJobLiveEvent(ev: Record<string, unknown>): { msg: string; clear: boolean } {
+  const t = String(ev['t'] ?? '');
+  if (t === 'tool') return { msg: `${String(ev['tool'] ?? 'tool')} (${String(ev['status'] ?? 'running')})`, clear: false };
+  if (t === 'retry') return { msg: `Retrying… ${String(ev['message'] ?? '')}`.trim(), clear: false };
+  if (t === 'warn') return { msg: `⚠ ${String(ev['message'] ?? '')}`, clear: false };
+  if (t === 'error') return { msg: String(ev['message'] ?? 'Error'), clear: false };
+  if (t === 'delta' || t === 'text') return { msg: 'Writing…', clear: false };
+  if (t === 'done' || t === 'stopped') return { msg: '', clear: true };
+  return { msg: '', clear: false };
+}
+
+export function formatUndoError(raw: string): string {
+  const clean = (raw || '').trim();
+  if (/^Cannot undo:\s*human revision #\d+ modified\s+/i.test(clean)) {
+    return 'You edited or approved work from this job, so it can no longer be undone as a whole.';
+  }
+  return clean || 'Could not undo this job because later changes depend on it.';
+}
+
+@Component({
+  selector: 'lk-jobs-list',
+  standalone: true,
+  template: `
+    @if (undoError()) {
+      <div class="alert warn row between mb-xs" role="alert">
+        <span>{{ undoError() }}</span>
+        <button type="button" class="ghost sm" (click)="undoError.set('')">Dismiss</button>
+      </div>
+    }
+    @if (jobs().length === 0) {
+      <div class="empty" [class.compact-empty]="compact()">{{ emptyText() }}</div>
+    } @else {
+      <div class="job-list" [class.compact]="compact()">
+        @for (j of jobs(); track String(j['id'])) {
+          <div class="job-row row between">
+            <div class="row grow minw0 job-info">
+              <span class="mono job-cmd">/{{ j['cmd'] }}</span>
+              @if (j['args_text']) {
+                <span class="mono muted job-args">{{ j['args_text'] }}</span>
+              }
+              @if (j['status'] === 'running' && liveStatus(String(j['id']))) {
+                <span class="muted job-live">· {{ liveStatus(String(j['id'])) }}</span>
+              }
+            </div>
+            <div class="row nowrap job-actions">
+              <span class="chip" [class.running-chip]="j['status'] === 'running'">{{ j['status'] }}</span>
+              @if (j['status'] === 'running') {
+                <button type="button" class="danger sm" (click)="stopJob(String(j['id']))">Stop</button>
+              } @else if (isJobUndone(j)) {
+                <span class="chip">undone</span>
+              } @else if (canUndoJob(j)) {
+                @if (confirmUndoJobId() === String(j['id'])) {
+                  <span class="muted undo-confirm-text">Undo job changes?</span>
+                  <button
+                    type="button"
+                    class="danger sm"
+                    [disabled]="undoingJobId() === String(j['id'])"
+                    (click)="undoJob(j)"
+                  >
+                    {{ undoingJobId() === String(j['id']) ? 'Undoing…' : 'Confirm undo' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    [disabled]="undoingJobId() === String(j['id'])"
+                    (click)="confirmUndoJobId.set('')"
+                  >
+                    Cancel
+                  </button>
+                } @else {
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    [disabled]="Boolean(undoingJobId())"
+                    (click)="confirmUndoJobId.set(String(j['id']))"
+                  >
+                    Undo
+                  </button>
+                }
+              }
+            </div>
+          </div>
+        }
+      </div>
+    }
+  `,
+  styles: [`
+    .mb-xs { margin-bottom: 0.45rem; }
+    .minw0 { min-width: 0; }
+    .nowrap { flex-wrap: nowrap; }
+    .alert.between { flex-wrap: nowrap; gap: 0.75rem; }
+    .alert.between > span { flex: 1 1 0; min-width: 0; }
+    .alert.between > button { flex-shrink: 0; }
+    .compact-empty { padding: 0.45rem 0; font-size: 0.82rem; }
+    .job-list { display: flex; flex-direction: column; }
+    .job-row {
+      padding: 0.45rem 0;
+      border-top: 1px solid var(--border);
+      gap: 0.4rem 0.65rem;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .job-row:first-child { border-top: 0; padding-top: 0; }
+    .job-list.compact .job-row { padding: 0.35rem 0; font-size: 0.82rem; }
+    .job-info { gap: 0.35rem; align-items: baseline; flex-wrap: wrap; }
+    .job-cmd { font-weight: 600; font-size: 0.84rem; }
+    .job-args { font-size: 0.8rem; word-break: break-word; }
+    .job-live { font-size: 0.78rem; }
+    .job-actions { margin-left: auto; gap: 0.3rem; }
+    .running-chip { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+    .undo-confirm-text { font-size: 0.78rem; }
+  `],
+})
+export class JobsListComponent {
+  private readonly api = inject(ApiService);
+  private readonly toast = inject(ToastService);
+
+  readonly String = String;
+  readonly Boolean = Boolean;
+
+  readonly jobs = input<Record<string, unknown>[]>([]);
+  readonly liveMap = input<Record<string, string>>({});
+  readonly emptyText = input('No background jobs yet.');
+  readonly compact = input(false);
+  readonly changed = output<void>();
+
+  readonly confirmUndoJobId = signal('');
+  readonly undoingJobId = signal('');
+  readonly undoneJobIds = signal<Set<string>>(new Set());
+  readonly undoError = signal('');
+
+  liveStatus(id: string): string {
+    return this.liveMap()[id] ?? '';
+  }
+
+  isJobUndone(j: Record<string, unknown>): boolean {
+    return Boolean(j['undone']) || this.undoneJobIds().has(String(j['id'] ?? ''));
+  }
+
+  canUndoJob(j: Record<string, unknown>): boolean {
+    if (String(j['status'] ?? '') === 'running') return false;
+    if (this.isJobUndone(j)) return false;
+    const sid = String(j['session_id'] ?? '').trim();
+    if (!sid) return false;
+    if (j['open_revisions'] !== undefined && Number(j['open_revisions']) <= 0) return false;
+    return true;
+  }
+
+  async undoJob(j: Record<string, unknown>): Promise<void> {
+    const jid = String(j['id'] ?? '');
+    const sid = String(j['session_id'] ?? '').trim();
+    if (!jid || !sid || this.undoingJobId()) return;
+    this.undoingJobId.set(jid);
+    this.undoError.set('');
+    try {
+      const res = await this.api.client.POST('/api/undo', {
+        body: { session_ids: [sid] },
+      });
+      if (res.error) {
+        const msg = formatUndoError(extractError(res.error, 'Undo refused'));
+        this.undoError.set(msg);
+        this.confirmUndoJobId.set('');
+        this.toast.show(msg, 'error');
+        return;
+      }
+      const undone = (res.data?.['undone_revisions'] as unknown[] | undefined)?.length ?? 0;
+      this.confirmUndoJobId.set('');
+      this.undoneJobIds.update((prev) => new Set([...prev, jid]));
+      this.toast.show(
+        undone > 0 ? `Undid ${undone} recorded ${undone === 1 ? 'change' : 'changes'}` : 'Job changes undone',
+        'success',
+      );
+      this.changed.emit();
+    } finally {
+      this.undoingJobId.set('');
+    }
+  }
+
+  async stopJob(id: string): Promise<void> {
+    const res = await this.api.client.POST('/api/jobs/{job_id}/stop', {
+      params: { path: { job_id: id } },
+    });
+    if (res.error) {
+      this.toast.show(extractError(res.error, 'Stop failed'), 'error');
+      return;
+    }
+    this.toast.show('Job stopped', 'info');
+    this.changed.emit();
+  }
+}

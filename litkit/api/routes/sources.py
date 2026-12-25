@@ -380,7 +380,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
     @router.get("/api/sources/{ref}/words/{page}")
     def api_page_words(ref: str, page: int, request: Request, response: Response) -> dict[str, Any]:
         src = sources.get_source(ws, ref)
-        etag = pdf_cache_etag(src, kind="words", page=page)
+        etag = pdf_cache_etag(src, kind="words-v2", page=page)
         if (not_mod := pdf_not_modified(ws, src, page, request, etag)) is not None:
             return not_mod  # type: ignore[return-value]
         response.headers["ETag"] = etag

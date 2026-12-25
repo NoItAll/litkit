@@ -38,7 +38,7 @@ Access is enforced in **two independent layers**:
 | `lint` | `/lint`: repairs faulty AI items & proposes fixes on human items | `sources/papers/*` | none | none |
 | `verify` | `/verify`: dispatches checkers & runs manuscript evaluations | `sources/papers/*` (manuscripts via `litkit_source_read` on `--manuscript` only) | `verifier`, `point-checker`, `second-reader`, `blind-auditor` | `lit-verify-manuscript` |
 | `verifier` | Judges agent-written claims against their verbatim quotes | `sources/papers/*` | none | `lit-verify-claims` |
-| `manuscript-chat` | Grading Mode chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate` & library scope via `litkit_source_read`) | none (uses `litkit_source_read`) | none | `lit-verify-manuscript` |
+| `manuscript-chat` | Grading Mode chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate`/`litkit_eval_record` & library scope via `litkit_source_read`) | none (uses `litkit_source_read`) | none | `lit-verify-manuscript` |
 | `point-checker` | `/verify --note`: marks note statements (`litkit_note_marks`) | `sources/papers/*` | none | `lit-verify-note` |
 | `second-reader` | `/verify --blind <review>`: blind extraction (`litkit_blind_write`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify-blind-grid` |
 | `blind-auditor` | `/verify --blind`: blind fact audit (`litkit_objection`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify-blind-audit` |
@@ -75,8 +75,8 @@ point-checker (11):
     READ_TOOLS + note_marks note_read
 analyst (11):
     READ_TOOLS + CODE_READ + note_read
-manuscript-chat (12):
-    READ_TOOLS + annotate eval_read manuscript_grep
+manuscript-chat (13):
+    READ_TOOLS + annotate eval_read eval_record manuscript_grep
 lint (13):
     READ_TOOLS + k_drop k_set propose quote
 verify (14):

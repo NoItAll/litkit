@@ -2354,7 +2354,9 @@ def delete_inbox_item(ws: Workspace, inbox_id: str) -> dict[str, Any]:
 
 
 @functools.lru_cache(maxsize=128)
-def _get_page_words_cached(pdf_str: str, mtime_ns: int, size: int, page: int) -> tuple[int, float, float, tuple[tuple[float, float, float, float, str], ...]]:
+def _get_page_words_cached(
+    pdf_str: str, mtime_ns: int, size: int, page: int
+) -> tuple[int, float, float, tuple[tuple[float, float, float, float, str], ...], tuple[int, ...]]:
     import pymupdf
 
     doc = pymupdf.open(pdf_str)
@@ -2371,25 +2373,59 @@ def _get_page_words_cached(pdf_str: str, mtime_ns: int, size: int, page: int) ->
             return round(max(0.0, min(1.0, v)), 5)
 
         word_list: list[tuple[float, float, float, float, str]] = []
-        for x0, y0, x1, y1, word, *_ in pg.get_text("words"):
+        line_nums: list[int] = []
+        cur_line = 0
+        prev_key: tuple[int, int] | None = None
+        prev_y_mid = -1.0
+        prev_h = 0.0
+        for entry in pg.get_text("words"):
+            x0, y0, x1, y1, word = entry[0], entry[1], entry[2], entry[3], entry[4]
             if not str(word).strip():
                 continue
+            blk_no = int(entry[5]) if len(entry) > 5 else 0
+            ln_no = int(entry[6]) if len(entry) > 6 else 0
             rr = pymupdf.Rect(float(x0), float(y0), float(x1), float(y1)) * mat
-            word_list.append((_clamp(rr.x0 / w), _clamp(rr.y0 / h), _clamp(rr.x1 / w), _clamp(rr.y1 / h), str(word)))
-        return total, w, h, tuple(word_list)
+            nx0, ny0, nx1, ny1 = _clamp(rr.x0 / w), _clamp(rr.y0 / h), _clamp(rr.x1 / w), _clamp(rr.y1 / h)
+            y_mid = (ny0 + ny1) * 0.5
+            wh = max(0.004, ny1 - ny0)
+            key = (blk_no, ln_no)
+            if cur_line == 0:
+                cur_line = 1
+                prev_y_mid = y_mid
+                prev_h = wh
+            elif key != prev_key:
+                tol = max(prev_h, wh) * 0.45
+                if abs(y_mid - prev_y_mid) > tol or y_mid < prev_y_mid - tol:
+                    cur_line += 1
+                    prev_y_mid = y_mid
+                    prev_h = wh
+                else:
+                    prev_y_mid = (prev_y_mid + y_mid) * 0.5
+                    prev_h = max(prev_h, wh)
+            prev_key = key
+            word_list.append((nx0, ny0, nx1, ny1, str(word)))
+            line_nums.append(cur_line)
+        return total, w, h, tuple(word_list), tuple(line_nums)
     finally:
         doc.close()
 
 
 def get_page_words(ws: Workspace, ref: str, page: int) -> dict[str, Any]:
-    """Return normalized [x0, y0, x1, y1, word] boxes (0..1 clamped) for a PDF page (LRU cached)."""
+    """Return normalized [x0, y0, x1, y1, word] boxes (0..1 clamped) and parallel 1-based visual line numbers."""
     src = get_source(ws, ref)
     pdf_path = safe_child(ws.source_dir(src["id"], src["kind"]), "source.pdf")
     if not pdf_path.is_file():
         raise FileNotFoundError(f"source.pdf not found for {src['slug']}")
     st = pdf_path.stat()
-    total, w, h, words = _get_page_words_cached(str(pdf_path), st.st_mtime_ns, st.st_size, page)
-    return {"page": page, "pages": total, "width": w, "height": h, "words": [list(t) for t in words]}
+    total, w, h, words, word_lines = _get_page_words_cached(str(pdf_path), st.st_mtime_ns, st.st_size, page)
+    return {
+        "page": page,
+        "pages": total,
+        "width": w,
+        "height": h,
+        "words": [list(t) for t in words],
+        "word_lines": list(word_lines),
+    }
 
 
 @functools.lru_cache(maxsize=32)

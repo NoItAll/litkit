@@ -99,7 +99,7 @@ AGENT_TOOL_ALLOWLIST: dict[str, frozenset[str]] = {
     "point-checker": READ_TOOLS | frozenset({"note_read", "note_marks"}),
     "verifier": READ_TOOLS | frozenset({"objection"}),
     "verify": READ_TOOLS | frozenset({"eval_read", "eval_record", "review_compare", "objection", "manuscript_grep"}),
-    "manuscript-chat": READ_TOOLS | frozenset({"eval_read", "manuscript_grep", "annotate"}),
+    "manuscript-chat": READ_TOOLS | frozenset({"eval_read", "manuscript_grep", "annotate", "eval_record"}),
     "plan": READ_TOOLS | CODE_READ_TOOLS,
     "analyst": READ_TOOLS | CODE_READ_TOOLS | frozenset({"note_read"}),
     "analyst-propose": READ_TOOLS | CODE_READ_TOOLS | frozenset({
@@ -1060,7 +1060,7 @@ def create_agent_app(
         viz_parent = _visualizer_parent_policy(info)
         if policy is not None and name in MUTATING_TOOLS and not policy["propose_enabled"]:
             if policy["kind"] == "manuscript":
-                raise AuthorityError("AI annotations are disabled for this chat — ask the user to enable Allow annotations in chat options")
+                raise AuthorityError("AI annotations and review notes are disabled for this chat — ask the user to enable Allow annotations & review notes in chat options")
             raise AuthorityError("Proposals are disabled for this chat — ask the user to enable Allow proposals in chat options")
         if policy is not None and policy["kind"] == "manuscript" and not policy["search_library"]:
             if name in ("search", "grep", "glob", "k_read") or name in _WORKSPACE_WIDE_TOOLS:
@@ -1429,6 +1429,31 @@ def create_agent_app(
         if name == "eval_record":
             _require_manuscript_session(info)
             dto = AgentEvalFindingInput.model_validate(args)
+            if policy is not None and policy["kind"] == "manuscript":
+                ev_row = reviews._resolve_evaluation_row(ws, dto.review_id)
+                if not ev_row.get("manuscript_source_id") or ev_row["manuscript_source_id"] != policy["own_source_id"]:
+                    raise AuthorityError("manuscript chat can only suggest review notes for its active dossier")
+                pl = dto.payload or {}
+                has_cited_quote = bool(str(pl.get("cited_quote") or pl.get("source_quote") or "").strip())
+                cited_ref = str(pl.get("cited_source_id") or pl.get("source_id") or pl.get("cited_source") or "").strip()
+                cit_id = str(pl.get("citation_id") or "").strip()
+                if not cited_ref and cit_id and has_cited_quote:
+                    crow = ws.db.conn.execute(
+                        "SELECT matched_source_id FROM manuscript_citations WHERE id = ? AND source_id = ?",
+                        (cit_id, policy["own_source_id"]),
+                    ).fetchone()
+                    if crow and crow["matched_source_id"]:
+                        cited_ref = str(crow["matched_source_id"])
+                if cited_ref or has_cited_quote:
+                    if not policy.get("search_library"):
+                        raise AuthorityError("Research library access is off for this chat; enable 'Search library' to cite library papers in review notes")
+                    if cited_ref and allowed_set is not None:
+                        try:
+                            resolved_cited_id = _resolve_source_id(cited_ref)
+                        except LookupError:
+                            raise AuthorityError("cited source is outside the allowed library scope for this chat")
+                        if resolved_cited_id not in allowed_set:
+                            raise AuthorityError("cited source is outside the allowed library scope for this chat")
             return reviews.record_eval_finding(ws, dto.review_id, category=dto.category, verdict_kind=dto.verdict_kind, payload=dto.payload, ai_comment=dto.ai_comment, actor="agent", model=model, session_id=sid)
         if name == "code_read":
             dto = AgentCodeReadInput.model_validate(args)

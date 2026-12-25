@@ -29,9 +29,11 @@ import {
   buildAnnotationJumpTarget,
   hasAnnotationComment,
 } from '../../shared/annotations-overview.component';
+import { AgentPromptsCardComponent } from '../../shared/agent-prompts-card.component';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { DocChatPaneComponent } from '../../shared/doc-chat-pane.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
+import { JobsListComponent, formatJobLiveEvent } from '../../shared/jobs-list.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 import {
   SourceJumpTarget,
@@ -414,8 +416,10 @@ const CATEGORY_LABELS: Record<string, string> = {
   imports: [
     FormsModule,
     FocusTrapDirective,
+    AgentPromptsCardComponent,
     OwnerBadgeComponent,
     CheckBadgeComponent,
+    JobsListComponent,
     ExportMenuComponent,
     DocChatPaneComponent,
     SplitHandleComponent,
@@ -746,6 +750,11 @@ const CATEGORY_LABELS: Record<string, string> = {
             <button type="button" class="ghost sm" (click)="dossierUploadSummary.set(null)" aria-label="Dismiss upload summary">✕</button>
           </div>
         }
+
+        <lk-agent-prompts-card
+          [permissions]="gradingPermissions()"
+          [questions]="gradingQuestions()"
+        />
 
         @if (listError()) {
           <div class="alert row between">
@@ -1192,7 +1201,9 @@ const CATEGORY_LABELS: Record<string, string> = {
                     <button type="button" role="tab" [class.active]="tab() === 'findings'" [attr.aria-selected]="tab() === 'findings'" (click)="setActiveTab('findings')">
                       Review notes @if (findings().length > 0) { ({{ findings().length }}) }
                     </button>
-                    <button type="button" role="tab" [class.active]="tab() === 'overview'" [attr.aria-selected]="tab() === 'overview'" (click)="setActiveTab('overview')">Overview</button>
+                    <button type="button" role="tab" [class.active]="tab() === 'overview'" [attr.aria-selected]="tab() === 'overview'" (click)="setActiveTab('overview')">
+                      Overview @if (runningDossierJobsCount() > 0) { <span class="tab-running-badge" [title]="runningDossierJobsCount() + ' check(s) running'">({{ runningDossierJobsCount() }})</span> }
+                    </button>
                     <button type="button" role="tab" [class.active]="tab() === 'citations'" [attr.aria-selected]="tab() === 'citations'" (click)="openCitationsTab()">
                       Citations @if (citationTotal() > 0) { ({{ citationTotal() }}) }
                     </button>
@@ -1254,6 +1265,15 @@ const CATEGORY_LABELS: Record<string, string> = {
                 </div>
 
                 <div class="panel-body">
+                  @if (gradingPermissions().length > 0 || gradingQuestions().length > 0) {
+                    <div class="grading-prompts-wrap">
+                      <lk-agent-prompts-card
+                        [permissions]="gradingPermissions()"
+                        [questions]="gradingQuestions()"
+                        [compact]="true"
+                      />
+                    </div>
+                  }
                   <!-- TAB 1: OVERVIEW -->
                   @if (tab() === 'overview') {
                     <div class="panel-scroll stack">
@@ -1279,6 +1299,22 @@ const CATEGORY_LABELS: Record<string, string> = {
                             <span class="muted">Rubric graded</span>
                           </div>
                         </div>
+                      </section>
+
+                      <section class="sub-card">
+                        <div class="row between mb-xs">
+                          <h3 class="mb-0">Checks &amp; Jobs</h3>
+                          @if (runningDossierJobsCount() > 0) {
+                            <span class="chip mono">{{ runningDossierJobsCount() }} running</span>
+                          }
+                        </div>
+                        <lk-jobs-list
+                          [jobs]="dossierJobs()"
+                          [liveMap]="jobLiveMap()"
+                          [compact]="true"
+                          emptyText="No checks run on this dossier yet."
+                          (changed)="onDossierJobsChanged()"
+                        />
                       </section>
 
                       <section class="sub-card">
@@ -1765,7 +1801,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                       }
 
                       @if (filteredFindings().length === 0) {
-                        <div class="empty">No review notes yet. Run a check via <strong>Check…</strong> or add a review note above.</div>
+                        <div class="empty">No review notes yet. Run a check via <strong>Check…</strong>, enable <strong>Allow annotations &amp; review notes</strong> in Grading Chat, or add one manually above.</div>
                       } @else {
                         <div class="stack-xs">
                           @for (f of filteredFindings(); track String(f['id'])) {
@@ -1779,7 +1815,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                                   }
                                   @if (findingPage(f) || findingLine(f)) {
                                     <button type="button" class="link-btn mono tiny-link" (click)="jumpToFinding(f)">
-                                      {{ findingPage(f) ? formatFindingPage(f) : 'l. ' + findingLine(f) }}
+                                      {{ formatFindingLocator(f) }}
                                     </button>
                                   } @else if (findingAttachmentTitle(f)) {
                                     <button type="button" class="link-btn tiny-link" (click)="jumpToFinding(f)">Open attachment →</button>
@@ -2065,7 +2101,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                       [totalPages]="activeDoc() ? Number(activeDoc()!['pages'] || 0) : 0"
                       [pageLabels]="activeDocPageLabels()"
                       [annotations]="annotations()"
-                      emptyHint="Ask about this dossier and its attached materials (enable Allow annotations or Search library in chat options)."
+                      emptyHint="Ask about this dossier and its attached materials (enable Allow annotations & review notes or Search library in chat options)."
                     />
                   }
                 </div>
@@ -2091,7 +2127,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                     <span class="chip">{{ categoryLabel(ef['category']) }}</span>
                     <span class="chip mono">{{ ef['verdict_kind'] }}</span>
                     @if (findingPage(ef) || findingLine(ef)) {
-                      <span class="chip mono">{{ findingPage(ef) ? formatFindingPage(ef) : 'l. ' + findingLine(ef) }}</span>
+                      <span class="chip mono">{{ formatFindingLocator(ef) }}</span>
                     }
                   </div>
                   <button type="button" class="ghost sm" (click)="cancelEditFindingNote()" aria-label="Close">✕</button>
@@ -2560,6 +2596,8 @@ const CATEGORY_LABELS: Record<string, string> = {
       gap: 0.5rem;
       padding-top: 0.25rem;
     }
+    .grading-prompts-wrap { padding: 0.6rem 0.75rem 0; flex-shrink: 0; }
+    .tab-running-badge { color: var(--accent); font-weight: 600; }
     .filter-pills { gap: 0.25rem; }
     .rubric-row {
       padding: 0.55rem 0.65rem;
@@ -2603,6 +2641,21 @@ export class GradingComponent {
 
   readonly rubricFormCard = viewChild<ElementRef<HTMLElement>>('rubricFormCard');
   readonly quickRubricSelect = viewChild<ElementRef<HTMLSelectElement>>('quickRubricSelect');
+  readonly sourceViewer = viewChild(SourceViewerComponent);
+
+  readonly gradingPermissions = computed(() =>
+    this.ws.permissions().filter((p) => Boolean(p['is_grading'])),
+  );
+  readonly gradingQuestions = computed(() =>
+    this.ws.questions().filter((q) => Boolean(q['is_grading'])),
+  );
+  readonly dossierJobs = signal<Record<string, unknown>[]>([]);
+  readonly runningDossierJobsCount = computed(
+    () => this.dossierJobs().filter((j) => j['status'] === 'running').length,
+  );
+  readonly jobLiveMap = signal<Record<string, string>>({});
+  private lastJobSeq = 0;
+  private dossierJobsSeq = 0;
 
   // List & Rubric state
   readonly dossiers = signal<Record<string, unknown>[]>([]);
@@ -2951,6 +3004,25 @@ export class GradingComponent {
         if (slug) void this.loadDossier(slug, true);
       }
     });
+    effect(() => {
+      const slug = this.activeSlug();
+      this.events.jobsRevision();
+      if (!slug) {
+        this.dossierJobs.set([]);
+        return;
+      }
+      void this.loadDossierJobs(slug);
+    });
+    effect(() => {
+      const evWrap = this.events.lastJobEvent();
+      if (!evWrap || evWrap.seq === this.lastJobSeq) return;
+      this.lastJobSeq = evWrap.seq;
+      const { msg, clear } = formatJobLiveEvent(evWrap.event);
+      if (msg || clear) {
+        this.jobLiveMap.update((m) => ({ ...m, [evWrap.job_id]: msg }));
+      }
+    });
+
     effect(() => {
       const slug = this.activeSlug();
       ++this.dossierLoadSeq;
@@ -4369,13 +4441,18 @@ export class GradingComponent {
   }
 
   toggleCommentForm(): void {
-    const next = !this.commentFormOpen();
-    if (next) {
-      this.captureActiveAttachmentForComment();
-      if (this.newCommentSourceId) this.newCommentCategory = 'materials';
+    if (this.commentFormOpen()) {
+      this.clearCommentForm();
+      return;
     }
-    this.commentFormOpen.set(next);
-    if (next) queueMicrotask(() => this.reviewNoteTextarea()?.nativeElement.focus());
+    this.captureActiveAttachmentForComment();
+    if (this.newCommentSourceId) this.newCommentCategory = 'materials';
+    else if (this.newCommentCategory === 'materials') this.newCommentCategory = 'quality';
+    const doc = this.activeDoc();
+    this.newCommentPage = doc && Number(doc['pages'] || 0) > 0 ? this.viewerPage() : null;
+    this.newCommentLine = this.sourceViewer()?.currentLineHint() ?? null;
+    this.commentFormOpen.set(true);
+    queueMicrotask(() => this.reviewNoteTextarea()?.nativeElement.focus());
   }
 
   clearCommentTargetAttachment(): void {
@@ -4393,9 +4470,10 @@ export class GradingComponent {
     this.captureActiveAttachmentForComment();
     this.newCommentQuote = sel.text;
     this.newCommentPage = sel.page;
-    this.newCommentLine = sel.line;
+    this.newCommentLine = sel.line ?? sel.visualLine ?? null;
     this.newCommentText = '';
     if (this.newCommentSourceId) this.newCommentCategory = 'materials';
+    else if (this.newCommentCategory === 'materials') this.newCommentCategory = 'quality';
     this.commentFormOpen.set(true);
     this.panelOpen.set(true);
     this.setActiveTab('findings');
@@ -4406,9 +4484,17 @@ export class GradingComponent {
     this.captureActiveAttachmentForComment();
     this.newCommentQuote = String(ann['text'] ?? '');
     this.newCommentPage = ann['page'] ? Number(ann['page']) : null;
-    this.newCommentLine = parseAnnotationLine(ann);
+    this.newCommentLine =
+      parseAnnotationLine(ann) ??
+      this.sourceViewer()?.resolveVisualLine(
+        this.newCommentPage,
+        ann['rects'] as number[][] | undefined,
+        this.newCommentQuote,
+      ) ??
+      null;
     this.newCommentText = String(ann['note'] ?? '');
     if (this.newCommentSourceId) this.newCommentCategory = 'materials';
+    else if (this.newCommentCategory === 'materials') this.newCommentCategory = 'quality';
     this.commentFormOpen.set(true);
     this.panelOpen.set(true);
     this.setActiveTab('findings');
@@ -5032,9 +5118,34 @@ export class GradingComponent {
     this.markMetaDirty();
   }
 
+  async loadDossierJobs(slug: string): Promise<void> {
+    const seq = ++this.dossierJobsSeq;
+    const res = await this.api.client.GET('/api/jobs', {
+      params: { query: { limit: 10, scope: 'grading', dossier_ref: slug } },
+    });
+    if (seq !== this.dossierJobsSeq || this.activeSlug() !== slug) return;
+    if (res.data) this.dossierJobs.set(res.data as Record<string, unknown>[]);
+  }
+
+  onDossierJobsChanged(): void {
+    const slug = this.activeSlug();
+    if (slug) {
+      void Promise.all([this.loadDossierJobs(slug), this.loadDossier(slug, true), this.ws.refresh()]);
+    }
+  }
+
   findingLine(f: Record<string, unknown>): number | null {
     const l = this.asRecord(f['payload'])['line'];
     return l ? Number(l) : null;
+  }
+
+  formatFindingLocator(f: Record<string, unknown>): string {
+    const pg = this.findingPage(f);
+    const ln = this.findingLine(f);
+    const parts: string[] = [];
+    if (pg) parts.push(this.formatFindingPage(f));
+    if (ln) parts.push(`l. ${ln}`);
+    return parts.join(' · ');
   }
 
   findingQuotes(f: Record<string, unknown>): FindingQuoteEntry[] {

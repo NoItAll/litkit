@@ -10662,6 +10662,8 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
+                scope?: "all" | "research" | "grading";
+                dossier_ref?: string | null;
             };
             header?: never;
             path?: never;
