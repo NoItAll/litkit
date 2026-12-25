@@ -42,6 +42,8 @@ import {
   extractBlindData,
   extractReviewScopeCollections,
   filterCandidatesByCollections,
+  formatRqColumnLabel,
+  formatSourceAuthorsShort,
   getColumnPresetMeta,
   mergeScopeCollections,
   parseCompareBlindResponse,
@@ -56,6 +58,9 @@ import {
   syncColumnsWithQuestions,
 } from '../features/reviews/reviews.component';
 import { SourceCardComponent, extractSourceCardView } from '../shared/source-card.component';
+import { Location } from '@angular/common';
+import { SynthComponent } from '../features/synth/synth.component';
+import { UnsavedNotesService } from './unsaved-notes.service';
 
 describe('Reviews helpers', () => {
   it('never reuses AI inclusion reason when human clicks Exclude (U6-2)', () => {
@@ -110,7 +115,7 @@ describe('Reviews helpers', () => {
     ]);
   });
 
-  it('syncs RQ grid column headers when questions are edited while keeping non-RQ columns (U6-11)', () => {
+  it('syncs RQ grid column headers when questions are edited while preserving custom labels, removed columns, and resolved rq- IDs (U6-11 / FE-H1)', () => {
     const existing = [
       { key: 'population', label: 'Population', kind: 'profile' },
       { key: 'rq_1', label: 'RQ1: Old question', kind: 'finding' },
@@ -121,6 +126,28 @@ describe('Reviews helpers', () => {
     expect(updated[1].label).toBe('RQ1: Does diet improve mood?');
     expect(updated[2].label).toBe('RQ2: Does exercise improve mood?');
     expect(updated[3].label).toBe('RQ3: Long-term adherence?');
+
+    // Custom labels are preserved and explicitly removed rq_N columns are not resurrected
+    const withCustom = [
+      { key: 'population', label: 'Population', kind: 'profile' },
+      { key: 'rq_1', label: 'Primary efficacy', kind: 'finding' },
+    ];
+    const synced = syncColumnsWithQuestions(
+      withCustom,
+      ['Updated Q1', 'Q2 removed previously', 'Brand new Q3'],
+      {},
+      {
+        previousQuestions: ['Original Q1', 'Q2 removed previously'],
+        removedKeys: new Set(['rq_2']),
+      },
+    );
+    expect(synced.map((c) => c.key)).toEqual(['population', 'rq_1', 'rq_3']);
+    expect(synced[1].label).toBe('Primary efficacy');
+    expect(synced[2].label).toBe('RQ3: Brand new Q3');
+
+    // Workspace rq- IDs resolve to their statement text instead of raw IDs
+    const rqMap = new Map([['rq-a1b2c3d4', 'Does sleep restriction impair memory?']]);
+    expect(formatRqColumnLabel('rq-a1b2c3d4', 0, rqMap)).toBe('RQ1: Does sleep restriction impair mem…');
   });
 
   it('syncs step query params bidirectionally (U6-14)', () => {
@@ -649,18 +676,25 @@ describe('Literature Reviews UI improvements', () => {
     });
   });
 
-  it('renders Step 1 columns in Source | Reason | Status | Decision order with multi-line textarea, default-shown abstract, and Cell Inspector ✕ button', () => {
+  it('renders Step 1 columns in Source | Reason | Status | Decision order with multi-line textarea, accessible controls, and honest Delete copy', () => {
     const theadMatch = reviewsSrc.match(
       /<th>Source<\/th>\s*<th class="reason-col">Reason<\/th>\s*<th class="status-col">Status<\/th>\s*<th class="col-screen">Decision<\/th>/,
     );
     expect(theadMatch).not.toBeNull();
-    expect(reviewsSrc).toContain('<textarea\n                            rows="3"\n                            class="inline-reason"');
+    expect(reviewsSrc).toMatch(/<textarea\b[^>]*\brows="3"[^>]*\bclass="inline-reason"/s);
     expect(reviewsSrc).toContain('textarea[data-reason-src=');
     expect(reviewsSrc).toContain('aria-label="Close cell inspector"');
     expect(reviewsSrc).toContain('class="ghost sm icon-close-btn"');
-    expect(reviewsSrc).toContain('Delete entry from grid');
-    expect(reviewsSrc).toContain('Reject & Delete');
+    expect(reviewsSrc).not.toContain('Delete entry from grid');
+    expect(reviewsSrc).not.toContain('Reject & Delete');
+    expect(reviewsSrc).toContain('Delete profile field from this paper (affects all reviews)?');
+    expect(reviewsSrc).toContain('Delete finding everywhere?');
+    expect(reviewsSrc).toContain("pcell['check_note']");
+    expect(reviewsSrc).toContain("pcell['check_state'] === 'rejected' ? 'Rejection note:' : 'Note:'");
     expect(reviewsSrc).toContain('<lk-source-card');
+    expect(reviewsSrc).toContain('background: var(--backdrop)');
+    expect(reviewsSrc).toMatch(/<button\b[^>]*\bdata-autofocus\b[^>]*\(click\)="cancelBatchConfirm\(\)"/);
+    expect(reviewsSrc).toContain('aria-live="polite"');
   });
 
   it('filters candidate papers by collection scope including nested sub-collections and preserves out-of-scope decisions', async () => {
@@ -747,7 +781,7 @@ describe('Literature Reviews UI improvements', () => {
     }
   });
 
-  it('extracts and renders SourceCardComponent fields cleanly without external anchors or unsafe HTML', () => {
+  it('extracts and renders SourceCardComponent fields cleanly, filtering rejected items and without external anchors or unsafe HTML', () => {
     const sampleSource: Record<string, unknown> = {
       id: 'src-1',
       slug: 'smith-2025-sleep',
@@ -757,8 +791,14 @@ describe('Literature Reviews UI improvements', () => {
       venue: 'Nature Neuroscience',
       doi: '10.1038/s41593-025-0001-x',
       study_name: 'Cohort Alpha',
-      collections: ['Medicine', 'Sleep'],
-      types: [{ label: 'RCT' }, 'Empirical'],
+      collections: ['Medicine', 'Sleep', 'Medicine'],
+      types: [
+        { label: 'RCT', check_state: 'checked' },
+        { label: 'BadType', check_state: 'rejected' },
+        { label: 'RetractedType', retracted: true },
+        'Empirical',
+        'RCT',
+      ],
       card: {
         summary: 'Controlled trial measuring working memory after sleep restriction.',
         main_result: 'Restricted sleep reduced accuracy by 14%.',
@@ -766,12 +806,15 @@ describe('Literature Reviews UI improvements', () => {
       },
       card_owner: 'human',
       paper_questions: [
-        { id: 'pq-1', question: 'Does 5h sleep impair executive control?', check_state: 'checked' },
+        { id: 'pq-1', question: 'Does 5h sleep impair executive control?', owner: 'human', check_state: 'checked' },
         { id: 'pq-2', question: 'Retracted aim', retracted: true },
+        { id: 'pq-3', question: 'Rejected aim', owner: 'agent', check_state: 'rejected' },
       ],
       profile: {
         outcome: { value: 'Working memory accuracy', owner: 'human', check_state: 'checked' },
         population: { value: 'Healthy adults (N=120)', owner: 'agent', check_state: 'unchecked' },
+        setting: { value: 'Rejected setting', owner: 'agent', check_state: 'rejected' },
+        time: { value: 'Retracted time', owner: 'agent', retracted: true },
       },
     };
 
@@ -788,14 +831,55 @@ describe('Literature Reviews UI improvements', () => {
     expect(view.cardReadMode).toBe('full');
     expect(view.cardOwner).toBe('human');
     expect(view.paperQuestions.map((q) => q.question)).toEqual(['Does 5h sleep impair executive control?']);
-    // Canonical PICOTS ordering puts population before outcome
+    // Canonical PICOTS ordering puts population before outcome and excludes rejected/retracted entries
     expect(view.profileEntries.map((e) => e.key)).toEqual(['population', 'outcome']);
 
-    // Verify template structure and copy-only DOI (no external anchor)
+    // Whitespace-only title falls back to slug then 'Untitled source'
+    expect(extractSourceCardView({ slug: 'fallback-slug', title: '   ' }).title).toBe('fallback-slug');
+    expect(extractSourceCardView({ title: '   ' }).title).toBe('Untitled source');
+
+    // Edge inputs: null/undefined, string authors (; and newlines), custom non-PICOTS sorting, main_result-only card
+    const emptyView = extractSourceCardView(null);
+    expect(emptyView.title).toBe('Untitled source');
+    expect(emptyView.authors).toEqual([]);
+    expect(emptyView.hasCardSummary).toBe(false);
+    expect(emptyView.profileEntries).toEqual([]);
+
+    const edgeView = extractSourceCardView({
+      title: 'Edge Paper',
+      authors: 'Ada Lovelace; Alan Turing\nGrace Hopper',
+      card: { summary: '   ', main_result: 'Accuracy improved by 9%.' },
+      profile: {
+        zeta_metric: { value: 'Zeta', owner: 'agent', check_state: 'unchecked' },
+        alpha_metric: 'Alpha plain string',
+        design: { value: 'Cohort', owner: 'human', check_state: 'checked' },
+        population: { value: 'Adults', owner: 'human', check_state: 'checked' },
+        rejected_custom: { value: 'Bad', owner: 'agent', check_state: 'rejected' },
+      },
+      types: [
+        { label: 'Cohort', check_state: 'checked' },
+        { name: 'RejectedKind', check_state: 'rejected' },
+      ],
+      paper_questions: [
+        { id: 'pq-ok', statement: 'Fallback statement text', owner: 'agent', check_state: 'unchecked' },
+        { id: 'pq-rej', question: 'Should be hidden', owner: 'agent', check_state: 'rejected' },
+      ],
+    });
+    expect(edgeView.authors).toEqual(['Ada Lovelace', 'Alan Turing', 'Grace Hopper']);
+    expect(edgeView.hasCardSummary).toBe(true);
+    expect(edgeView.cardSummary).toBe('');
+    expect(edgeView.cardMainResult).toBe('Accuracy improved by 9%.');
+    // Canonical PICOTS keys (population, design) precede custom keys sorted alphabetically (alpha_metric, zeta_metric)
+    expect(edgeView.profileEntries.map((e) => e.key)).toEqual(['population', 'design', 'alpha_metric', 'zeta_metric']);
+    expect(edgeView.types).toEqual(['Cohort']);
+    expect(edgeView.paperQuestions.map((q) => q.question)).toEqual(['Fallback statement text']);
+
+    // Verify template structure and copy-only DOI (no external anchors, href, or window.open)
     expect(sourceCardSrc).toContain('aria-label="Close source card"');
     expect(sourceCardSrc).toContain('Open in Reader →');
+    expect(sourceCardSrc).toContain('openLabel');
     expect(sourceCardSrc).toContain('<mark class="abs-hl">');
-    expect(sourceCardSrc).not.toContain('<a ');
+    expect(sourceCardSrc).not.toMatch(/<a[\s>]|href\s*=|window\.open/i);
 
     // Instantiate SourceCardComponent in injection context and verify DOI copy helper
     const copySpy = vi.fn();
@@ -805,13 +889,16 @@ describe('Literature Reviews UI improvements', () => {
     const cardComp = runInInjectionContext(injector, () => new SourceCardComponent());
     cardComp.copyDoi('10.1038/s41593-025-0001-x');
     expect(copySpy).toHaveBeenCalledWith('10.1038/s41593-025-0001-x', 'DOI copied');
+    expect(cardComp.showStatusTag('agent', 'unchecked')).toBe(true);
+    expect(cardComp.showStatusTag('human', 'checked')).toBe(false);
+    expect(cardComp.statusTagText('agent', 'unchecked')).toBe('○ AI');
   });
 
-  it('defaults cell rejection to delete and supports unchecked reject-with-note plus explicit delete', async () => {
+  it('strictly separates ✗ Reject (verdict + required check_note) from explicit Delete (FE-H2)', async () => {
     const requests: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
     const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
       requests.push({ method, url, body });
-      return new Response(JSON.stringify({ deleted: true }), {
+      return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -826,54 +913,301 @@ describe('Literature Reviews UI improvements', () => {
       };
       comp.grid.set(gridData);
 
-      // Opening reject target resets rejectDeleteDefault to true
-      comp.rejectDeleteDefault = false;
+      // Profile cell: reject requires a non-empty note and NEVER calls DELETE
       comp.openRejectTarget('profile:src-1:population');
-      expect(comp.rejectDeleteDefault).toBe(true);
-
-      // Rejecting a profile cell with default checked deletes without requiring rejectNote
-      await comp.rejectProfileCell('src-1', 'population');
-      expect(requests[0]).toMatchObject({ method: 'DELETE' });
-      expect(requests[0].url).toContain('/api/sources/src-1/profile/population');
-
-      // Unchecking delete falls back to /check reject with required note
-      comp.openRejectTarget('profile:src-1:population');
-      comp.rejectDeleteDefault = false;
       comp.rejectNote = '';
-      const beforeEmpty = requests.length;
       await comp.rejectProfileCell('src-1', 'population');
-      expect(requests.length).toBe(beforeEmpty); // blocked when note is empty
+      expect(requests).toHaveLength(0);
 
       comp.rejectNote = 'Wrong cohort';
       await comp.rejectProfileCell('src-1', 'population');
+      expect(requests.some((r) => r.method === 'DELETE')).toBe(false);
       const checkProfileReq = requests.find((r) => r.url.includes('/api/sources/src-1/profile/population/check'));
       expect(checkProfileReq).toBeDefined();
       expect(checkProfileReq?.method).toBe('POST');
       expect(checkProfileReq?.body).toEqual({ verdict: 'reject', note: 'Wrong cohort' });
 
-      // Rejecting a finding cell with default checked deletes item directly
+      // Finding cell: reject requires a non-empty note and NEVER calls DELETE
       comp.openRejectTarget('item:fn-42');
-      expect(comp.rejectDeleteDefault).toBe(true);
+      comp.rejectNote = '   ';
+      const beforeFindingRej = requests.length;
       await comp.rejectFinding('fn-42');
-      const delFindingReq = requests.find((r) => r.method === 'DELETE' && r.url.includes('/api/knowledge/items/fn-42'));
-      expect(delFindingReq).toBeDefined();
+      expect(requests.length).toBe(beforeFindingRej);
 
-      // Unchecking delete for a finding cell posts /check verdict: 'reject'
-      comp.openRejectTarget('item:fn-42');
-      comp.rejectDeleteDefault = false;
       comp.rejectNote = 'Unsupported claim';
       await comp.rejectFinding('fn-42');
+      expect(requests.some((r) => r.method === 'DELETE')).toBe(false);
       const checkFindingReq = requests.find((r) => r.url.includes('/api/knowledge/items/fn-42/check'));
       expect(checkFindingReq).toBeDefined();
       expect(checkFindingReq?.body).toEqual({ verdict: 'reject', note: 'Unsupported claim' });
 
-      // Explicit delete methods work directly
+      // Explicit delete methods perform hard DELETE separately
       await comp.deleteProfileCell('src-2', 'outcome');
       expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/sources/src-2/profile/outcome'))).toBe(true);
       await comp.deleteFindingCell('fn-99');
       expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/knowledge/items/fn-99'))).toBe(true);
     } finally {
       cleanup();
+    }
+  });
+
+  it('preserves custom column labels and removed rq_N columns on saveConfig and resolves workspace rq- IDs (FE-H1)', async () => {
+    const patchBodies: Array<Record<string, unknown> | null> = [];
+    const { comp, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'PATCH' && url.includes('/api/reviews/rev-1')) {
+        patchBodies.push(body);
+      }
+      return new Response(JSON.stringify({ id: 'rev-1', slug: 'r1', title: 'R1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      comp.vaultItems.set([
+        { id: 'rq-111111', kind: 'question', statement: 'Does caffeine improve reaction time?', retracted: false, check_state: 'checked' },
+      ]);
+      const gridData = {
+        review: {
+          id: 'rev-1',
+          slug: 'r1',
+          title: 'Caffeine Review',
+          questions: ['rq-111111', 'What are side effects?'],
+          columns: [
+            { key: 'population', label: 'Population', kind: 'profile' },
+            { key: 'rq_1', label: 'RQ1: Does caffeine improve reaction…', kind: 'finding' },
+            { key: 'rq_2', label: 'RQ2: What are side effects?', kind: 'finding' },
+          ],
+        },
+        inclusions: [],
+        rows: [],
+      };
+      comp.grid.set(gridData);
+
+      comp.toggleConfig(gridData);
+      // Config textarea displays resolved statement text rather than raw rq- ID
+      expect(comp.cfgQuestionsText).toBe('Does caffeine improve reaction time?\nWhat are side effects?');
+
+      // User renames rq_1 and removes rq_2
+      comp.updateCfgColLabel(1, 'Reaction Time Delta');
+      comp.confirmRemoveCfgCol('rq_2');
+      await comp.saveConfig('rev-1');
+
+      expect(patchBodies).toHaveLength(1);
+      expect(patchBodies[0]?.['columns']).toEqual([
+        { key: 'population', label: 'Population', kind: 'profile' },
+        { key: 'rq_1', label: 'Reaction Time Delta', kind: 'finding' },
+      ]);
+      // Unchanged resolved rq- question keeps its canonical rq- ID
+      expect(patchBodies[0]?.['questions']).toEqual(['rq-111111', 'What are side effects?']);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('guards openAddFindingForm against stale quote responses, checks proposal dismiss errors, and splits string authors (FE-H3 / FE-M4)', async () => {
+    expect(formatSourceAuthorsShort({ authors: 'Smith, A.; Lee, B.; Kim, C.' })).toBe('Smith, A. et al.');
+    expect(formatSourceAuthorsShort({ authors: 'Smith, A.\nLee, B.' })).toBe('Smith, A., Lee, B.');
+
+    let resolveFirstQuotes!: (res: Response) => void;
+    let resolveSecondQuotes!: (res: Response) => void;
+    const { comp, toastShow, cleanup } = makeReviewsComponent((url, method) => {
+      if (method === 'GET' && url.includes('/api/quotes') && url.includes('source_id=s1')) {
+        return new Promise<Response>((r) => {
+          resolveFirstQuotes = r;
+        });
+      }
+      if (method === 'GET' && url.includes('/api/quotes') && url.includes('source_id=s2')) {
+        return new Promise<Response>((r) => {
+          resolveSecondQuotes = r;
+        });
+      }
+      if (method === 'POST' && url.includes('/api/proposals/prop-err/dismiss')) {
+        return new Response(JSON.stringify({ detail: 'Dismiss failed' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const gridData = {
+        review: {
+          id: 'rev-1',
+          slug: 'r1',
+          title: 'R1',
+          columns: [{ key: 'rq_1', label: 'RQ1', kind: 'finding' }],
+        },
+        inclusions: [],
+        rows: [
+          { source_id: 's1', slug: 'p1', title: 'Paper 1', cells: {} },
+          { source_id: 's2', slug: 'p2', title: 'Paper 2', cells: {} },
+        ],
+      };
+      comp.grid.set(gridData);
+      comp.inclusionProposals.set([
+        { id: 'prop-err', target_id: 'rev-1:s1', after: { decision: 'include', reason: 'AI' } },
+      ]);
+
+      // Proposal dismiss error is surfaced rather than silently ignored
+      await comp.decideSource('rev-1', 's1', 'p1', 'exclude', 'prop-err');
+      expect(toastShow).toHaveBeenCalledWith('Dismiss failed', 'error');
+      expect(comp.rowErrors()['s1']).toBe('Dismiss failed');
+
+      // Stale quote response from Paper 1 cannot overwrite Paper 2's add-finding dropdown
+      comp.selectCell(gridData.rows[0], gridData.review.columns[0]);
+      const p1Req = comp.openAddFindingForm(comp.selectedCell()!);
+      comp.selectCell(gridData.rows[1], gridData.review.columns[0]);
+      const p2Req = comp.openAddFindingForm(comp.selectedCell()!);
+
+      resolveSecondQuotes(
+        new Response(JSON.stringify([{ id: 'q-p2', text: 'Quote from Paper 2' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await p2Req;
+      expect(comp.cellSourceQuotes().map((q) => q['id'])).toEqual(['q-p2']);
+      expect(comp.addFindingQuoteId).toBe('q-p2');
+
+      resolveFirstQuotes(
+        new Response(JSON.stringify([{ id: 'q-p1', text: 'Stale quote from Paper 1' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await p1Req;
+      expect(comp.cellSourceQuotes().map((q) => q['id'])).toEqual(['q-p2']);
+      expect(comp.addFindingQuoteId).toBe('q-p2');
+
+      // Escape cancels active inspector subform first, then closes inspector on second press
+      comp.step.set('grid');
+      expect(comp.addingFindingOpen()).toBe(true);
+      const fakeTextarea = { tagName: 'TEXTAREA', isContentEditable: false } as unknown as HTMLElement;
+      comp.onDocumentKeydown({ key: 'Escape', target: fakeTextarea, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(comp.addingFindingOpen()).toBe(false);
+      expect(comp.selectedCell()).not.toBeNull();
+      comp.onDocumentKeydown({ key: 'Escape', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(comp.selectedCell()).toBeNull();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('resolves review_id, GRADE basis, and plain-text review RQs in SynthComponent.submitSynthesis (FE-M3)', async () => {
+    const postedItems: Array<Record<string, unknown>> = [];
+    let fetchedReviews = false;
+    const origFetch = globalThis.fetch;
+    const OrigReq = globalThis.Request;
+    class RelRequest extends OrigReq {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        const resolved = typeof input === 'string' && input.startsWith('/') ? `http://127.0.0.1:8765${input}` : input;
+        super(resolved, init);
+      }
+    }
+    (globalThis as Record<string, unknown>)['Request'] = RelRequest;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      let body: Record<string, unknown> | null = null;
+      if (req && method !== 'GET') {
+        try { body = (await req.clone().json()) as Record<string, unknown>; } catch { body = null; }
+      }
+      if (method === 'GET' && url.includes('/api/reviews')) {
+        fetchedReviews = true;
+        return new Response(
+          JSON.stringify([
+            { id: 'rev-42', slug: 'sleep-rev', title: 'Sleep Review', questions: ['Does sleep aid memory?'] },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (method === 'POST' && url.includes('/api/knowledge/items') && body) {
+        postedItems.push(body);
+        const id = body['kind'] === 'question' ? 'rq-synth1' : 'sf-synth1';
+        return new Response(JSON.stringify({ id, ...body }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    try {
+      const api = new ApiService();
+      const injector = Injector.create({
+        providers: [
+          { provide: ApiService, useValue: api },
+          { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+          { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+          { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+          { provide: ɵAfterRenderManager, useValue: { execute: () => {}, impl: null } },
+          { provide: EventsService, useValue: { revision: () => 0, lastTables: () => [] } },
+          { provide: ToastService, useValue: { show: vi.fn(), copy: vi.fn() } },
+          { provide: WorkspaceStateService, useValue: { online: () => true, settings: () => ({}), queuedChatMessages: () => [], activeChatStream: () => null } },
+          { provide: UnsavedNotesService, useValue: { lastSavedNote: () => null, has: () => false } },
+          { provide: CiteModalService, useValue: { openItem: vi.fn(), openSource: vi.fn() } },
+          {
+            provide: ActivatedRoute,
+            useValue: {
+              snapshot: { data: {}, paramMap: convertToParamMap({}) },
+              paramMap: of(convertToParamMap({})),
+              queryParamMap: of(convertToParamMap({})),
+            },
+          },
+          { provide: Router, useValue: { navigate: vi.fn() } },
+          { provide: Location, useValue: { replaceState: vi.fn(), go: vi.fn() } },
+          { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
+        ],
+      });
+      const synth = runInInjectionContext(injector, () => new SynthComponent());
+      synth.chats.set([{ id: 'ch-1', title: 'Review: sleep-rev', scope: { review: 'sleep-rev' } }]);
+      synth.activeChatId.set('ch-1');
+      // reviews() is empty initially — submitSynthesis must fetch /api/reviews rather than silently dropping review_id
+      synth.reviews.set([]);
+      synth.synthStatement = 'Sleep consolidates declarative memory.';
+      synth.synthGrade = 'moderate';
+      synth.synthGradeBasis = '4 empirical studies';
+      synth.synthRqId = 'review-q:0';
+
+      await synth.submitSynthesis();
+      expect(fetchedReviews).toBe(true);
+      expect(postedItems).toHaveLength(2);
+      expect(postedItems[0]).toMatchObject({
+        kind: 'question',
+        statement: 'Does sleep aid memory?',
+        review_id: 'rev-42',
+      });
+      expect(postedItems[1]).toMatchObject({
+        kind: 'synthesized',
+        statement: 'Sleep consolidates declarative memory.',
+        review_id: 'rev-42',
+        answers: ['rq-synth1'],
+        grade: { overall: 'moderate', basis: '4 empirical studies' },
+      });
+
+      // Scoped review RQs surface in synthRqOptions() once reviews() is hydrated
+      expect(synth.synthRqOptions().reviewOptions.map((o) => o.statement)).toEqual(['Does sleep aid memory?']);
+      expect(synth.synthRqOptions().reviewOptions[0].existingId).toBe('rq-synth1');
+
+      // Unresolvable scoped review slug aborts cleanly with an error toast and posts no item
+      const toastMock = injector.get(ToastService) as unknown as { show: ReturnType<typeof vi.fn> };
+      postedItems.length = 0;
+      synth.chats.set([{ id: 'ch-missing', title: 'Review: gone-rev', scope: { review: 'gone-rev' } }]);
+      synth.activeChatId.set('ch-missing');
+      synth.synthStatement = 'Should not be saved without review';
+      synth.synthRqId = '';
+      await synth.submitSynthesis();
+      expect(postedItems).toHaveLength(0);
+      expect(toastMock.show).toHaveBeenCalledWith(expect.stringContaining('gone-rev'), 'error');
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as Record<string, unknown>)['Request'] = OrigReq;
     }
   });
 
@@ -959,6 +1293,108 @@ describe('Literature Reviews UI improvements', () => {
         statement: 'Second synthesized finding.',
         answers: ['rq-synced'],
       });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('recovers cleanly in Step 3 saveSynthFinding when rq- creation succeeds but synthesized POST fails, or when rq- POST returns duplicate/error (TEST-M2)', async () => {
+    const createdBodies: Array<Record<string, unknown>> = [];
+    let failFirstSynth = true;
+    let rqPostMode: 'ok' | 'dup' | 'err' = 'ok';
+    const { comp, toastShow, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'POST' && url.includes('/api/knowledge/items') && body) {
+        createdBodies.push(body);
+        if (body['kind'] === 'question') {
+          if (rqPostMode === 'dup') {
+            return new Response(JSON.stringify({ detail: 'Duplicate question exists: rq-deadbeef' }), {
+              status: 409,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (rqPostMode === 'err') {
+            return new Response(JSON.stringify({ detail: 'Database busy' }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ id: 'rq-persisted1', ...body }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (failFirstSynth) {
+          failFirstSynth = false;
+          return new Response(JSON.stringify({ detail: 'Synthesis save failed' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ id: 'sf-saved1', ...body }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'GET' && url.includes('/grid')) {
+        return new Response(JSON.stringify({ review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['Q1?', 'Q2?', 'Q3?'], columns: [] }, inclusions: [], rows: [], syntheses: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      comp.grid.set({
+        review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['Q1?', 'Q2?', 'Q3?'], columns: [] },
+        inclusions: [],
+        rows: [],
+        syntheses: [],
+      });
+      comp.vaultItems.set([]);
+
+      // 1. rq- POST succeeds, synthesized POST fails -> rq- ID is stored optimistically in sfAnswerRqId & vaultItems
+      comp.sfStatement = 'Retried synthesis claim.';
+      comp.sfAnswerRqId = 'review-q:0';
+      await comp.saveSynthFinding('rev-1');
+      expect(comp.sfAnswerRqId).toBe('rq-persisted1');
+      expect(comp.vaultItems().some((it) => it['id'] === 'rq-persisted1')).toBe(true);
+      expect(toastShow).toHaveBeenCalledWith('Synthesis save failed', 'error');
+
+      // Retrying skips re-creating rq- and posts synthesized finding directly with answers: ['rq-persisted1']
+      createdBodies.length = 0;
+      await comp.saveSynthFinding('rev-1');
+      expect(createdBodies).toHaveLength(1);
+      expect(createdBodies[0]).toMatchObject({
+        kind: 'synthesized',
+        statement: 'Retried synthesis claim.',
+        answers: ['rq-persisted1'],
+      });
+
+      // 2. Duplicate rq- error regex recovery reuses existing rq-deadbeef
+      createdBodies.length = 0;
+      rqPostMode = 'dup';
+      comp.sfStatement = 'Finding linked via dup recovery.';
+      comp.sfAnswerRqId = 'review-q:1';
+      await comp.saveSynthFinding('rev-1');
+      expect(createdBodies).toHaveLength(2);
+      expect(createdBodies[1]).toMatchObject({
+        kind: 'synthesized',
+        answers: ['rq-deadbeef'],
+      });
+
+      // 3. Non-duplicate rq- error aborts before posting synthesized finding
+      createdBodies.length = 0;
+      rqPostMode = 'err';
+      comp.sfStatement = 'Should abort on rq error.';
+      comp.sfAnswerRqId = 'review-q:2';
+      await comp.saveSynthFinding('rev-1');
+      expect(createdBodies).toHaveLength(1);
+      expect(createdBodies[0]['kind']).toBe('question');
+      expect(toastShow).toHaveBeenCalledWith('Database busy', 'error');
     } finally {
       cleanup();
     }
@@ -1063,7 +1499,102 @@ describe('Literature Reviews UI improvements', () => {
       expect(comp.pendingBatchConfirm()?.kind).toBe('screen_abstracts');
       await comp.confirmBatchAction();
       expect(screenCalls).toEqual([{ source_ids: ['s2'] }]);
+
+      // Empty/offline guards in requestBatchConfirm and confirmBatchAction (TEST-M2)
+      comp.papers.set([]);
+      comp.requestBatchConfirm('screen_abstracts', gridData);
+      expect(comp.pendingBatchConfirm()).toBeNull();
+
+      const emptyRowsGrid = { ...gridData, rows: [] };
+      comp.grid.set(emptyRowsGrid);
+      comp.requestBatchConfirm('fill_cells', emptyRowsGrid);
+      expect(comp.pendingBatchConfirm()).toBeNull();
+      comp.requestBatchConfirm('blind_second_reader', emptyRowsGrid);
+      expect(comp.pendingBatchConfirm()).toBeNull();
+
+      // Offline guard blocks fill_cells & blind_second_reader both at request and confirm time
+      comp.grid.set(gridData);
+      const wsAny = (comp as unknown as { wsState: { online: () => boolean } }).wsState;
+      wsAny.online = () => false;
+      comp.requestBatchConfirm('fill_cells', gridData);
+      expect(comp.pendingBatchConfirm()).toBeNull();
+      comp.requestBatchConfirm('blind_second_reader', gridData);
+      expect(comp.pendingBatchConfirm()).toBeNull();
+
+      // If agent goes offline after modal opened, confirmBatchAction aborts without launching jobs
+      wsAny.online = () => true;
+      comp.requestBatchConfirm('fill_cells', gridData);
+      expect(comp.pendingBatchConfirm()?.kind).toBe('fill_cells');
+      wsAny.online = () => false;
+      const jobsBeforeOffline = jobs.length;
+      await comp.confirmBatchAction();
+      expect(jobs.length).toBe(jobsBeforeOffline);
     } finally {
+      cleanup();
+    }
+  });
+
+  it('guards onDocumentKeydown against open modal dialogs and keeps 2-step Escape intact when grid cells bubble (UX-2)', () => {
+    const origDoc = globalThis.document;
+    let modalOpen = false;
+    (globalThis as Record<string, unknown>)['document'] = {
+      querySelector: vi.fn((sel: string) => (modalOpen && sel === '[role="dialog"][aria-modal="true"]' ? { role: 'dialog' } : null)),
+    };
+    const { comp, cleanup } = makeReviewsComponent(() => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    try {
+      const gridData = {
+        review: {
+          id: 'rev-1',
+          slug: 'r1',
+          title: 'R1',
+          columns: [{ key: 'population', label: 'Population', kind: 'profile' }],
+        },
+        inclusions: [],
+        rows: [{ source_id: 's1', slug: 'p1', title: 'Paper 1', cells: { population: { value: 'Adults', check_state: 'rejected', check_note: 'Wrong cohort' } } }],
+      };
+      comp.grid.set(gridData);
+      comp.papers.set([{ id: 's1', slug: 'p1', title: 'Paper 1' }]);
+      comp.step.set('grid');
+      comp.selectCell(gridData.rows[0], gridData.review.columns[0], 0, 0);
+      comp.editingProfileCell.set(true);
+
+      // 1. When a global modal dialog (Settings / Search) is open, Escape and Step 1 hotkeys are ignored
+      modalOpen = true;
+      const tdTarget = { tagName: 'TD', isContentEditable: false } as unknown as HTMLElement;
+      comp.onDocumentKeydown({ key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(comp.editingProfileCell()).toBe(true);
+      expect(comp.selectedCell()).not.toBeNull();
+
+      comp.step.set('scope');
+      comp.focusedSourceId.set('');
+      comp.onDocumentKeydown({ key: 'j', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(comp.focusedSourceId()).toBe('');
+
+      // Batch confirmation dialog Escape still works because pendingBatchConfirm is checked before the generic dialog guard
+      comp.requestBatchConfirm('fill_cells', gridData);
+      expect(comp.pendingBatchConfirm()).not.toBeNull();
+      comp.onDocumentKeydown({ key: 'Escape', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(comp.pendingBatchConfirm()).toBeNull();
+
+      // 2. With no modal open and focus on a .grid-cell, Escape bubbling through onGridCellKeydown -> onDocumentKeydown
+      // cancels ONLY the subform on first press and closes the Cell Inspector on second press
+      modalOpen = false;
+      comp.step.set('grid');
+      expect(comp.editingProfileCell()).toBe(true);
+      expect(comp.selectedCell()).not.toBeNull();
+
+      const escEv1 = { key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent;
+      comp.onGridCellKeydown(escEv1, gridData, 0, 0, gridData.rows[0], gridData.review.columns[0]);
+      comp.onDocumentKeydown(escEv1);
+      expect(comp.editingProfileCell()).toBe(false);
+      expect(comp.selectedCell()).not.toBeNull();
+
+      const escEv2 = { key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent;
+      comp.onGridCellKeydown(escEv2, gridData, 0, 0, gridData.rows[0], gridData.review.columns[0]);
+      comp.onDocumentKeydown(escEv2);
+      expect(comp.selectedCell()).toBeNull();
+    } finally {
+      (globalThis as Record<string, unknown>)['document'] = origDoc;
       cleanup();
     }
   });

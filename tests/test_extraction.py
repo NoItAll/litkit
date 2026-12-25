@@ -151,7 +151,9 @@ class TestPaperAims(unittest.TestCase):
             return r.status_code, r.json().get("result") or {}
 
         self.assertEqual(call("paper_rq_add", source_id=self.p1["id"], question="Why?")[0], 400)
-        self.assertEqual(client.post("/agent-mcp/call", headers={"X-OpenCode-Session": "ses-x"}, json={"name": "review_grid", "arguments": {}}).json()["error"], "missing argument: review_ref")
+        r_missing = client.post("/agent-mcp/call", headers={"X-OpenCode-Session": "ses-x"}, json={"name": "review_grid", "arguments": {}})
+        self.assertEqual(r_missing.status_code, 400)
+        self.assertIn("review_ref", r_missing.json()["error"])
         qid = self._quote(self.p1, RESULT)
         finding = {"kind": "finding", "statement": RESULT, "source_id": self.p1["id"], "quote_ids": [qid]}
         self.assertEqual(call("k_add", **finding, paper_rq_ids=[self.other_aim])[0], 400)

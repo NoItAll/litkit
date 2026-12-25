@@ -412,7 +412,7 @@ class TestBrowserE2E(unittest.TestCase):
         model_pop = page.locator('lk-chat-panel div.model-popover[aria-label="Model & thinking"]')
         expect(model_pop).to_be_visible(timeout=10000)
         expect(model_pop.locator("label", has_text="Full source brief")).to_have_count(0)
-        model_select = model_pop.locator('select.model-select[aria-label="Select model"]')
+        model_select = model_pop.locator('select.model-select[aria-label="Primary LLM"]')
         expect(model_select.locator('option[value="anthropic/claude-sonnet"]')).to_have_count(1, timeout=15000)
         model_pop.locator('button[aria-label="Close"]').click()
 
@@ -439,7 +439,7 @@ class TestBrowserE2E(unittest.TestCase):
         self.oc.answer = "Counter-argument under devil stance with Claude Sonnet."
         page.locator("lk-chat-panel button.model-trigger").click()
         expect(model_pop).to_be_visible(timeout=10000)
-        model_pop.locator('select.model-select[aria-label="Select model"]').select_option("anthropic/claude-sonnet")
+        model_pop.locator('select.model-select[aria-label="Primary LLM"]').select_option("anthropic/claude-sonnet")
         model_pop.locator('button[aria-label="Close"]').click()
         composer.fill("/devil Challenge the generalizability of this sample.")
         page.locator("lk-chat-panel button", has_text="Send").click()
@@ -817,8 +817,8 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator("button", has_text="Project").click()
         expect(page.locator("lk-paper-map-canvas svg")).to_be_visible(timeout=10000)
 
-        # 6. Visualizations Studio: both overviews, then an evidence map with zero errors
-        page.locator("nav.subnav button.subnav-tab", has_text="Visualizations").click()
+        # 6. Evidence Map & Overviews: both overviews, then an evidence map with zero errors
+        page.locator("nav.subnav button.subnav-tab", has_text="Evidence Map").click()
         for preset in ("Timeline", "Matrix"):
             page.locator("div.preset-grid button", has_text=preset).click()
             shape = "table" if preset == "Matrix" else "svg"
@@ -926,7 +926,7 @@ class TestBrowserE2E(unittest.TestCase):
 
         page.goto(f"{self.base_url}/knowledge/viz?viz=flow", wait_until="domcontentloaded")
         expect(page).to_have_url(f"{self.base_url}/synth?viz=flow", timeout=10000)
-        page.get_by_role("button", name="Rename").click(timeout=10000)
+        page.get_by_role("button", name="Rename", exact=True).click(timeout=10000)
         page.get_by_label("New figure title").fill("Renamed graph")
         page.get_by_role("button", name="Save", exact=True).click()
         expect(page.get_by_role("heading", name="Renamed graph")).to_be_visible(timeout=10000)
@@ -2006,6 +2006,10 @@ class TestBrowserE2E(unittest.TestCase):
         expect(answers.nth(0)).to_contain_text("Paper’s aim: Does spacing improve retention?")
         expect(answers.nth(1)).to_contain_text("No stated aim linked")
         expect(page.locator(".answer-row", has_text=aim_text)).to_have_count(1)
+
+        # Before checking, Desk's "New from reading" summarizes unchecked AI aim & findings
+        page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
+        expect(page.get_by_role("region", name="New from reading")).to_contain_text("1 aim, 2 findings", timeout=10000)
         page.goto(f"{self.base_url}/sources/spacing", wait_until="domcontentloaded")
 
         # "Check 2" walks both claims: passage on its page, objection shown, approving over it is explicit
@@ -2030,11 +2034,12 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator(".done button").click()
         expect(page).to_have_url(f"{self.base_url}/sources/spacing", timeout=10000)
 
-        # Approving an objected claim from a list opens the check view instead of settling it
+        # Approving an objected claim from a list opens the check view instead of settling it;
+        # after checking/objecting, the paper is in "Your work rests on this" and no longer duplicated in "New from reading" (BE-H1).
         knowledge.add_objection(self.ws, extra, "critic", "Not in the abstract", actor="agent")
         knowledge.update_item(self.ws, extra, {"scope_text": "adults"}, actor="human")
         page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
-        expect(page.get_by_role("region", name="New from reading")).to_contain_text("1 aim, 2 findings", timeout=10000)
+        expect(page.get_by_role("region", name="New from reading")).to_have_count(0, timeout=10000)
         page.get_by_role("region", name="Your work rests on this").get_by_role("button", name="Check 1").click()
         expect(view.locator(".objection").first).to_contain_text("Not in the abstract", timeout=10000)
         self._assert_clean_browser(page, *errors)
@@ -2726,7 +2731,7 @@ class TestBrowserE2E(unittest.TestCase):
             ],
             actor="human",
         )
-        knowledge.create_item(
+        f1 = knowledge.create_item(
             self.ws,
             kind="finding",
             statement="Sustained attention fell 21%.",
@@ -2736,69 +2741,114 @@ class TestBrowserE2E(unittest.TestCase):
             review_col="rq_1",
             actor="agent",
         )
+        f2 = knowledge.create_item(
+            self.ws,
+            kind="finding",
+            statement="Reaction time slowed by 18%.",
+            source_id=p1["id"],
+            quote_ids=[q1["id"]],
+            review_id=rev["id"],
+            review_col="rq_1",
+            actor="agent",
+        )
 
-        ctx, page, *errors = self._open_authenticated_page()
-        try:
-            page.goto(f"{self.base_url}/reviews/{rev['slug']}?step=1", wait_until="domcontentloaded")
-            # Column order: Source | Reason | Status | Decision
-            expect(page.locator("table thead th").first).to_be_visible(timeout=10000)
-            headers = [t.strip().upper() for t in page.locator("table thead th").all_inner_texts()]
-            self.assertEqual(headers, ["SOURCE", "REASON", "STATUS", "DECISION"])
+        _ctx, page, *errors = self._open_authenticated_page()
+        page.goto(f"{self.base_url}/reviews/{rev['slug']}?step=1", wait_until="domcontentloaded")
+        # Column order: Source | Reason | Status | Decision
+        expect(page.locator("table thead th").first).to_be_visible(timeout=10000)
+        headers = [t.strip().upper() for t in page.locator("table thead th").all_inner_texts()]
+        self.assertEqual(headers, ["SOURCE", "REASON", "STATUS", "DECISION"])
 
-            # Abstracts shown by default & Reason cell is a multi-line textarea
-            expect(page.locator("tbody")).to_contain_text("impaired sustained attention by 21 percent", timeout=10000)
-            expect(page.locator("tbody textarea.inline-reason").first).to_be_visible()
-            expect(page.locator("tbody .status-icon.undecided").first).to_have_attribute("aria-label", "Undecided")
+        # Abstracts shown by default & Reason cell is a multi-line textarea
+        expect(page.locator("tbody")).to_contain_text("impaired sustained attention by 21 percent", timeout=10000)
+        expect(page.locator("tbody textarea.inline-reason").first).to_be_visible()
+        expect(page.locator("tbody .status-icon.undecided").first).to_have_attribute("aria-label", "Undecided")
 
-            # Restrict screening to collection "sleep-scope" -> only Sleep Focus Study shown
-            page.locator(".scope-bar button.pill", has_text="sleep-scope").click()
-            expect(page.locator("tbody tr")).to_have_count(1, timeout=10000)
-            expect(page.locator("tbody")).to_contain_text("Sleep Focus Study")
-            expect(page.locator("tbody")).not_to_contain_text("Unrelated Optics Note")
+        # Restrict screening to collection "sleep-scope" -> only Sleep Focus Study shown
+        page.locator(".scope-bar button.pill", has_text="sleep-scope").click()
+        expect(page.locator("tbody tr")).to_have_count(1, timeout=10000)
+        expect(page.locator("tbody")).to_contain_text("Sleep Focus Study")
+        expect(page.locator("tbody")).not_to_contain_text("Unrelated Optics Note")
 
-            # Open Source Card drawer and close with top-right ✕
-            page.locator("tbody tr button.card-open-btn").click()
-            drawer = page.locator("aside.source-card-drawer")
-            expect(drawer).to_be_visible(timeout=5000)
-            expect(drawer).to_contain_text("Sleep restriction sharply lowers sustained attention.")
-            expect(drawer).to_contain_text("Ada Lovelace")
-            drawer.locator('button[aria-label="Close source card"]').click()
-            expect(drawer).to_have_count(0, timeout=5000)
+        # Open Source Card drawer, verify Preview source label, and close with top-right ✕
+        page.locator("tbody tr button.card-open-btn").click()
+        drawer = page.locator("aside.source-card-drawer")
+        expect(drawer).to_be_visible(timeout=5000)
+        expect(drawer).to_contain_text("Sleep restriction sharply lowers sustained attention.")
+        expect(drawer).to_contain_text("Ada Lovelace")
+        expect(drawer.get_by_role("button", name="Preview source →")).to_be_visible()
+        drawer.locator('button[aria-label="Close source card"]').click()
+        expect(drawer).to_have_count(0, timeout=5000)
 
-            # Include paper -> green tick icon
-            page.locator("tbody tr button", has_text="Include").click()
-            expect(page.locator("tbody .status-icon.included")).to_have_attribute("aria-label", "Included", timeout=10000)
+        # Include paper -> green tick icon
+        page.locator("tbody tr button", has_text="Include").click()
+        expect(page.locator("tbody .status-icon.included")).to_have_attribute("aria-label", "Included", timeout=10000)
 
-            # Step 2: Cell Inspector close button is ✕; Reject defaults to deleting profile & finding entries
-            page.locator("nav.stepper button.step-btn", has_text="Extraction Grid").click()
-            expect(page.locator("table.grid-table tbody tr")).to_have_count(1, timeout=10000)
-            page.locator("table.grid-table tbody tr td.grid-cell").nth(0).click()
-            insp = page.locator("aside.inspector-drawer")
-            expect(insp).to_be_visible(timeout=5000)
-            insp.locator('button[aria-label="Close cell inspector"]').click()
-            expect(insp).to_have_count(0, timeout=5000)
+        # Step 2: Cell Inspector close button is ✕; ✗ Reject records rejection without deleting, Delete removes row
+        page.locator("nav.stepper button.step-btn", has_text="Extraction Grid").click()
+        expect(page.locator("table.grid-table tbody tr")).to_have_count(1, timeout=10000)
+        page.locator("table.grid-table tbody tr td.grid-cell").nth(0).click()
+        insp = page.locator("aside.inspector-drawer")
+        expect(insp).to_be_visible(timeout=5000)
+        insp.locator('button[aria-label="Close cell inspector"]').click()
+        expect(insp).to_have_count(0, timeout=5000)
 
-            # Delete profile cell via Reject (default delete checkbox checked)
-            page.locator("table.grid-table tbody tr td.grid-cell").nth(0).click()
-            expect(insp).to_contain_text("Healthy adults (N=40)", timeout=5000)
-            insp.get_by_role("button", name="✗ Reject").click()
-            del_chk = insp.locator('input[type="checkbox"]')
-            expect(del_chk).to_be_checked()
-            insp.get_by_role("button", name="Reject & Delete").click()
-            expect(insp).to_contain_text("No value extracted", timeout=10000)
-            self.assertNotIn("population", sources.get_source(self.ws, p1["id"])["profile"])
+        # Profile cell: ✗ Reject records check_state='rejected' + check_note WITHOUT deleting (no delete checkbox)
+        page.locator("table.grid-table tbody tr td.grid-cell").nth(0).click()
+        expect(insp).to_contain_text("Healthy adults (N=40)", timeout=5000)
+        insp.get_by_role("button", name="✗ Reject").click()
+        expect(insp.locator('input[type="checkbox"]')).to_have_count(0)
+        insp.locator('input[name="pnote"]').fill("Wrong cohort age range")
+        with page.expect_response(lambda r: "/profile/population/check" in r.url and r.request.method == "POST" and r.status == 200):
+            insp.get_by_role("button", name="Confirm Reject").click()
+        expect(insp).to_contain_text("rejected", timeout=10000)
+        prof_after_reject = sources.get_source(self.ws, p1["id"])["profile"]["population"]
+        self.assertEqual(prof_after_reject["check_state"], "rejected")
+        self.assertEqual(prof_after_reject["check_note"], "Wrong cohort age range")
 
-            # Delete finding cell via Reject (default delete checkbox checked)
-            page.locator("table.grid-table tbody tr td.grid-cell").nth(1).click()
-            expect(insp).to_contain_text("Sustained attention fell 21%.", timeout=5000)
-            insp.get_by_role("button", name="✗ Reject").click()
-            expect(insp.locator('input[type="checkbox"]')).to_be_checked()
-            insp.get_by_role("button", name="Reject & Delete").click()
-            expect(insp).to_contain_text("No findings extracted", timeout=10000)
+        # Profile cell: standalone Delete -> Confirm delete actually deletes row from SQLite
+        insp.get_by_role("button", name="Delete", exact=True).click()
+        expect(insp).to_contain_text("Delete profile field from this paper (affects all reviews)?", timeout=5000)
+        with page.expect_response(lambda r: "/profile/population" in r.url and r.request.method == "DELETE" and r.status == 200):
+            insp.get_by_role("button", name="Confirm delete").click()
+        expect(insp).to_contain_text("No value extracted", timeout=10000)
+        self.assertNotIn("population", sources.get_source(self.ws, p1["id"])["profile"])
+        prof_row = self.ws.db.conn.execute(
+            "SELECT field FROM source_profile_fields WHERE source_id = ? AND field = 'population'",
+            (p1["id"],),
+        ).fetchone()
+        self.assertIsNone(prof_row)
 
-            self._assert_clean_browser(page, *errors)
-        finally:
-            ctx.close()
+        # Finding cell: ✗ Reject on f1 records check_state='rejected' + check_note WITHOUT deleting
+        page.locator("table.grid-table tbody tr td.grid-cell").nth(1).click()
+        expect(insp).to_contain_text("Sustained attention fell 21%.", timeout=5000)
+        expect(insp).to_contain_text("Reaction time slowed by 18%.", timeout=5000)
+        f1_box = insp.locator(".finding-box", has_text="Sustained attention fell 21%.")
+        f1_box.get_by_role("button", name="✗ Reject").click()
+        expect(insp.locator('input[type="checkbox"]')).to_have_count(0)
+        f1_box.locator('input[type="text"]').fill("Effect size misquoted")
+        with page.expect_response(lambda r: f"/api/knowledge/items/{f1['id']}/check" in r.url and r.request.method == "POST" and r.status == 200):
+            f1_box.get_by_role("button", name="Confirm Reject").click()
+        expect(insp).not_to_contain_text("Sustained attention fell 21%.", timeout=10000)
+        f1_row = self.ws.db.conn.execute(
+            "SELECT check_state, check_note FROM items WHERE id = ?",
+            (f1["id"],),
+        ).fetchone()
+        self.assertIsNotNone(f1_row)
+        self.assertEqual(f1_row["check_state"], "rejected")
+        self.assertEqual(f1_row["check_note"], "Effect size misquoted")
+
+        # Finding cell: standalone Delete -> Confirm delete on f2 removes the item from SQLite
+        f2_box = insp.locator(".finding-box", has_text="Reaction time slowed by 18%.")
+        f2_box.get_by_role("button", name="Delete", exact=True).click()
+        expect(f2_box).to_contain_text("Delete finding everywhere?", timeout=5000)
+        with page.expect_response(lambda r: f"/api/knowledge/items/{f2['id']}" in r.url and r.request.method == "DELETE" and r.status == 200):
+            f2_box.get_by_role("button", name="Confirm delete").click()
+        expect(insp).to_contain_text("No findings extracted", timeout=10000)
+        f2_row = self.ws.db.conn.execute("SELECT id FROM items WHERE id = ?", (f2["id"],)).fetchone()
+        self.assertIsNone(f2_row)
+
+        self._assert_clean_browser(page, *errors)
 
     def test_desk_syntheses_dedup_and_multpaper_check_walkthrough_in_browser(self) -> None:
         from playwright.sync_api import expect
@@ -2833,42 +2883,69 @@ class TestBrowserE2E(unittest.TestCase):
             supports=[f1["id"], f2["id"]], actor="agent", model="m/1",
         )
 
-        ctx, page, *errors = self._open_authenticated_page()
-        try:
-            page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
-            # Desk shows review group with paper count and does NOT duplicate Alpha/Beta in New from reading
-            check_sec = page.locator("section[aria-label='Your work rests on this']")
-            expect(check_sec).to_contain_text("Recovery Review", timeout=10000)
-            expect(check_sec).to_contain_text("2 papers")
-            expect(page.locator("section[aria-label='New from reading']")).to_have_count(0)
+        _ctx, page, *errors = self._open_authenticated_page()
+        page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
+        # Desk shows review group with paper count and does NOT duplicate Alpha/Beta in New from reading
+        check_sec = page.locator("section[aria-label='Your work rests on this']")
+        expect(check_sec).to_contain_text("Recovery Review", timeout=10000)
+        expect(check_sec).to_contain_text("2 papers")
+        expect(page.locator("section[aria-label='New from reading']")).to_have_count(0)
 
-            # Desk surfaces unlinked AI synthesis under "New from synthesis"
-            synth_sec = page.locator("section[aria-label='New from synthesis']")
-            expect(synth_sec).to_be_visible(timeout=10000)
-            expect(synth_sec).to_contain_text("Combined therapies consistently boost recovery.")
+        # Desk surfaces unlinked AI synthesis under "New from synthesis" and clicking Check navigates to it
+        synth_sec = page.locator("section[aria-label='New from synthesis']")
+        expect(synth_sec).to_be_visible(timeout=10000)
+        expect(synth_sec).to_contain_text("Combined therapies consistently boost recovery.")
+        synth_sec.get_by_role("button", name=re.compile(r"^Check")).first.click()
+        expect(page).to_have_url(re.compile(r"/check"), timeout=10000)
+        expect(page.locator(".check-right")).to_contain_text("Combined therapies consistently boost recovery.", timeout=10000)
 
-            # Launch Check 2 -> shows title, Paper 1 of 2, Queue popover, and advances automatically to Paper 2 of 2
-            check_sec.get_by_role("button", name="Check 2").click()
-            expect(page).to_have_url(re.compile(r"/check"), timeout=10000)
-            head = page.locator(".check-head")
-            expect(head).to_contain_text("Recovery Review", timeout=10000)
-            expect(head).to_contain_text("Claim 1 of 2")
-            expect(head).to_contain_text("Paper 1 of 2")
+        # Return to Desk and launch Check 2 -> shows title, Paper 1 of 2, Queue popover navigation, and advances to Paper 2 of 2
+        page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
+        expect(check_sec).to_contain_text("Recovery Review", timeout=10000)
+        check_sec.get_by_role("button", name="Check 2").click()
+        expect(page).to_have_url(re.compile(r"/check"), timeout=10000)
+        head = page.locator(".check-head")
+        right = page.locator(".check-right")
+        ordered_claims = sorted(
+            [(p1["id"], "Alpha improved recovery 10%."), (p2["id"], "Beta improved recovery 14%.")],
+            key=lambda pair: pair[0],
+        )
+        first_stmt, second_stmt = ordered_claims[0][1], ordered_claims[1][1]
 
-            page.get_by_role("button", name=re.compile(r"Queue \(2\)")).click()
-            expect(page.locator(".queue-popover")).to_contain_text("Alpha Trial", timeout=5000)
-            expect(page.locator(".queue-popover")).to_contain_text("Beta Trial")
-            page.keyboard.press("Escape")
+        expect(head).to_contain_text("Recovery Review", timeout=10000)
+        expect(head).to_contain_text("Claim 1 of 2")
+        expect(head).to_contain_text("Paper 1 of 2")
+        expect(right).to_contain_text(first_stmt, timeout=10000)
 
-            page.keyboard.press("a")
-            expect(head).to_contain_text("Claim 2 of 2", timeout=10000)
-            expect(head).to_contain_text("Paper 2 of 2")
-            page.keyboard.press("a")
-            expect(page.locator(".done")).to_be_visible(timeout=10000)
+        page.get_by_role("button", name=re.compile(r"Queue \(2\)")).click()
+        expect(page.locator(".queue-popover")).to_contain_text("Alpha Trial", timeout=5000)
+        expect(page.locator(".queue-popover")).to_contain_text("Beta Trial")
+        page.keyboard.press("Escape")
+        expect(page.locator(".queue-popover")).to_have_count(0, timeout=5000)
 
-            self._assert_clean_browser(page, *errors)
-        finally:
-            ctx.close()
+        # Re-open Queue popover and click the second paper's entry to verify end-to-end jump navigation
+        page.get_by_role("button", name=re.compile(r"Queue \(2\)")).click()
+        page.locator(".queue-popover button", has_text=second_stmt).click()
+        expect(page.locator(".queue-popover")).to_have_count(0, timeout=5000)
+        expect(head).to_contain_text("Claim 2 of 2", timeout=10000)
+        expect(head).to_contain_text("Paper 2 of 2")
+        expect(right).to_contain_text(second_stmt, timeout=10000)
+
+        # Jump back to first claim via Queue popover, wait for claim text before every 'a' shortcut
+        page.get_by_role("button", name=re.compile(r"Queue \(2\)")).click()
+        page.locator(".queue-popover button", has_text=first_stmt).click()
+        expect(page.locator(".queue-popover")).to_have_count(0, timeout=5000)
+        expect(head).to_contain_text("Claim 1 of 2", timeout=10000)
+        expect(right).to_contain_text(first_stmt, timeout=10000)
+
+        page.keyboard.press("a")
+        expect(head).to_contain_text("Claim 2 of 2", timeout=10000)
+        expect(head).to_contain_text("Paper 2 of 2")
+        expect(right).to_contain_text(second_stmt, timeout=10000)
+        page.keyboard.press("a")
+        expect(page.locator(".done")).to_be_visible(timeout=10000)
+
+        self._assert_clean_browser(page, *errors)
 
     def test_review_critique_copy_batch_confirm_and_step3_rqs_in_browser(self) -> None:
         from playwright.sync_api import expect
@@ -2899,95 +2976,104 @@ class TestBrowserE2E(unittest.TestCase):
         )
         reviews.set_inclusion(self.ws, rev["id"], p1["id"], "include", actor="human")
 
-        ctx, page, *errors = self._open_authenticated_page()
-        try:
-            # 1. Create Review form shows clear always-visible Critique explanation
-            page.goto(f"{self.base_url}/reviews", wait_until="domcontentloaded")
-            page.get_by_role("button", name="+ New Review").click()
-            expect(page.locator(".critique-explain")).to_contain_text("critiques each included paper", timeout=5000)
+        _ctx, page, *errors = self._open_authenticated_page()
+        # 1. Create Review form shows clear always-visible Critique explanation
+        page.goto(f"{self.base_url}/reviews", wait_until="domcontentloaded")
+        page.get_by_role("button", name="+ New Review").click()
+        expect(page.locator(".critique-explain")).to_contain_text("critiques each included paper", timeout=5000)
 
-            # 2. Step 1: Config shows Critique explanation; Screen abstracts opens cost confirmation dialog
-            page.goto(f"{self.base_url}/reviews/{rev['slug']}?step=1", wait_until="domcontentloaded")
-            page.get_by_role("button", name="Config").click()
-            expect(page.locator(".config-card .critique-explain")).to_contain_text("critiques each included paper", timeout=5000)
-            page.locator(".config-card").get_by_role("button", name="Close").click()
+        # 2. Step 1: Config shows Critique explanation; Screen abstracts opens cost confirmation dialog
+        page.goto(f"{self.base_url}/reviews/{rev['slug']}?step=1", wait_until="domcontentloaded")
+        page.get_by_role("button", name="Config").click()
+        expect(page.locator(".config-card .critique-explain")).to_contain_text("critiques each included paper", timeout=5000)
+        page.locator(".config-card").get_by_role("button", name="Close").click()
 
-            page.get_by_role("button", name="Screen abstracts (1)").click()
-            dlg = page.locator('[role="dialog"].confirm-modal')
-            expect(dlg).to_be_visible(timeout=5000)
-            expect(dlg).to_contain_text("1 undecided candidate paper")
-            expect(dlg).to_contain_text("litellm/mock-fast")
-            dlg.get_by_role("button", name="Cancel").click()
-            expect(dlg).to_have_count(0, timeout=5000)
+        page.get_by_role("button", name="Screen abstracts (1)").click()
+        dlg = page.locator('[role="dialog"].confirm-modal')
+        expect(dlg).to_be_visible(timeout=5000)
+        expect(dlg).to_contain_text("1 undecided candidate paper")
+        expect(dlg).to_contain_text("litellm/mock-fast")
+        dlg.get_by_role("button", name="Cancel").click()
+        expect(dlg).to_have_count(0, timeout=5000)
 
-            # Confirming Screen abstracts dispatches screening for the undecided paper
-            page.get_by_role("button", name="Screen abstracts (1)").click()
-            with page.expect_response(lambda r: "/screen-sources" in r.url and r.request.method == "POST" and r.status == 200):
-                dlg.get_by_role("button", name="Start screening").click()
-            expect(dlg).to_have_count(0, timeout=5000)
+        # Confirming Screen abstracts dispatches screening for the undecided paper
+        page.get_by_role("button", name="Screen abstracts (1)").click()
+        with page.expect_response(lambda r: "/screen-sources" in r.url and r.request.method == "POST" and r.status == 200):
+            dlg.get_by_role("button", name="Start screening").click()
+        expect(dlg).to_have_count(0, timeout=5000)
 
-            # 3. Step 2: Fill cells & Blind second-reader require confirmation; Cancel launches no job, Confirm launches job
-            page.locator("nav.stepper button.step-btn", has_text="Extraction Grid").click()
-            self.assertEqual(len(self.app.state.runner.list_jobs()), 0)
+        # 3. Step 2: Fill cells & Blind second-reader require confirmation; Cancel launches no job, Confirm launches job
+        page.locator("nav.stepper button.step-btn", has_text="Extraction Grid").click()
+        self.assertEqual(len(self.app.state.runner.list_jobs()), 0)
 
-            page.get_by_role("button", name="Fill cells (/propose)").click()
-            expect(dlg).to_be_visible(timeout=5000)
-            expect(dlg).to_contain_text("1 included paper × 2 columns")
-            expect(dlg).to_contain_text("litellm/mock-strong")
-            expect(dlg).to_contain_text("Include critique is enabled")
-            dlg.get_by_role("button", name="Cancel").click()
-            expect(dlg).to_have_count(0, timeout=5000)
-            self.assertEqual(len(self.app.state.runner.list_jobs()), 0)
+        page.get_by_role("button", name="Fill cells (/propose)").click()
+        expect(dlg).to_be_visible(timeout=5000)
+        expect(dlg).to_contain_text("1 included paper × 2 columns")
+        expect(dlg).to_contain_text("litellm/mock-strong")
+        expect(dlg).to_contain_text("Include critique is enabled")
+        dlg.get_by_role("button", name="Cancel").click()
+        expect(dlg).to_have_count(0, timeout=5000)
+        self.assertEqual(len(self.app.state.runner.list_jobs()), 0)
 
-            page.get_by_role("button", name="Fill cells (/propose)").click()
-            with page.expect_response(lambda r: r.url.endswith("/api/jobs") and r.request.method == "POST" and r.status == 200):
-                dlg.get_by_role("button", name="Start Fill cells").click()
-            expect(dlg).to_have_count(0, timeout=5000)
-            jobs_after_fill = self.app.state.runner.list_jobs()
-            self.assertTrue(any(j["cmd"] == "propose" and "cells --review ai-science-ux" in j["args_text"] for j in jobs_after_fill))
+        page.get_by_role("button", name="Fill cells (/propose)").click()
+        with page.expect_response(lambda r: r.url.endswith("/api/jobs") and r.request.method == "POST" and r.status == 200):
+            dlg.get_by_role("button", name="Start Fill cells").click()
+        expect(dlg).to_have_count(0, timeout=5000)
+        jobs_after_fill = self.app.state.runner.list_jobs()
+        self.assertTrue(any(j["cmd"] == "propose" and "cells --review ai-science-ux" in j["args_text"] for j in jobs_after_fill))
 
-            page.get_by_role("button", name="Blind second-reader (/verify)").click()
-            expect(dlg).to_be_visible(timeout=5000)
-            expect(dlg).to_contain_text("litellm/mock-strong")
-            with page.expect_response(lambda r: r.url.endswith("/api/jobs") and r.request.method == "POST" and r.status == 200):
-                dlg.get_by_role("button", name="Start Blind second-reader").click()
-            expect(dlg).to_have_count(0, timeout=5000)
-            jobs_after_blind = self.app.state.runner.list_jobs()
-            self.assertTrue(any(j["cmd"] == "verify" and "--blind ai-science-ux" in j["args_text"] for j in jobs_after_blind))
+        page.get_by_role("button", name="Blind second-reader (/verify)").click()
+        expect(dlg).to_be_visible(timeout=5000)
+        expect(dlg).to_contain_text("litellm/mock-strong")
+        with page.expect_response(lambda r: r.url.endswith("/api/jobs") and r.request.method == "POST" and r.status == 200):
+            dlg.get_by_role("button", name="Start Blind second-reader").click()
+        expect(dlg).to_have_count(0, timeout=5000)
+        jobs_after_blind = self.app.state.runner.list_jobs()
+        self.assertTrue(any(j["cmd"] == "verify" and "--blind ai-science-ux" in j["args_text"] for j in jobs_after_blind))
 
-            # 4. Step 3: Answers Research Question lists review's own RQs, GRADE uses domain-neutral guidance, saving links rq-
-            page.locator("nav.stepper button.step-btn", has_text="Synthesize & Export").click()
-            rq_select = page.locator('select[name="sfrq"]')
-            expect(rq_select).to_be_visible(timeout=5000)
-            opt_texts = rq_select.locator("option").all_inner_texts()
-            self.assertTrue(any("How does AI accelerate discovery?" in t for t in opt_texts), opt_texts)
-            self.assertTrue(any("What are the main failure modes?" in t for t in opt_texts), opt_texts)
+        # 4. Step 3: Answers Research Question lists review's own RQs, GRADE uses domain-neutral guidance, saving links rq-
+        page.locator("nav.stepper button.step-btn", has_text="Synthesize & Export").click()
+        rq_select = page.locator('select[name="sfrq"]')
+        expect(rq_select).to_be_visible(timeout=5000)
+        opt_texts = rq_select.locator("option").all_inner_texts()
+        self.assertTrue(any("How does AI accelerate discovery?" in t for t in opt_texts), opt_texts)
+        self.assertTrue(any("What are the main failure modes?" in t for t in opt_texts), opt_texts)
 
-            basis_input = page.locator('input[name="sfbasis"]')
-            expect(basis_input).to_have_attribute("placeholder", re.compile(r"empirical studies", re.I))
-            expect(page.locator("section.card", has_text="Save Synthesized Finding")).to_contain_text("GRADE rates your overall certainty")
+        basis_input = page.locator('input[name="sfbasis"]')
+        expect(basis_input).to_have_attribute("placeholder", re.compile(r"empirical studies", re.I))
+        expect(page.locator("section.card", has_text="Save Synthesized Finding")).to_contain_text("GRADE rates your overall certainty")
 
-            page.locator('textarea[name="sfstmt"]').fill("AI tools speed up hypothesis screening across labs.")
-            rq_select.select_option("review-q:0")
-            page.locator('select[name="sfgrade"]').select_option("moderate")
-            basis_input.fill("2 empirical studies, consistent direction")
-            page.get_by_role("button", name="Save Synthesized Finding").click()
+        page.locator('textarea[name="sfstmt"]').fill("AI tools speed up hypothesis screening across labs.")
+        rq_select.select_option("review-q:0")
+        page.locator('select[name="sfgrade"]').select_option("moderate")
+        basis_input.fill("2 empirical studies, consistent direction")
+        page.get_by_role("button", name="Save Synthesized Finding").click()
 
-            linked_card = page.locator("section.card", has_text="Linked Synthesized Findings")
-            expect(linked_card).to_contain_text("AI tools speed up hypothesis screening across labs.", timeout=10000)
-            expect(linked_card).to_contain_text("Answers: How does AI accelerate discovery?", timeout=10000)
-            expect(linked_card).to_contain_text("GRADE: moderate")
+        linked_card = page.locator("section.card", has_text="Linked Synthesized Findings")
+        expect(linked_card).to_contain_text("AI tools speed up hypothesis screening across labs.", timeout=10000)
+        expect(linked_card).to_contain_text("Answers: How does AI accelerate discovery?", timeout=10000)
+        expect(linked_card).to_contain_text("GRADE: moderate")
 
-            # Verify persisted workspace rq- item + answers relation in SQLite
-            rqs = knowledge.list_items(self.ws, kind="question", active_only=True)
-            self.assertTrue(any(q["statement"] == "How does AI accelerate discovery?" for q in rqs))
-            sfs = knowledge.list_items(self.ws, kind="synthesized", active_only=True)
-            sf_hit = next(s for s in sfs if s["statement"] == "AI tools speed up hypothesis screening across labs.")
-            self.assertTrue(any(r["rel"] == "answers" for r in sf_hit["relations"]))
+        # Verify persisted workspace rq- item + answers relation in SQLite
+        rqs = knowledge.list_items(self.ws, kind="question", active_only=True)
+        self.assertTrue(any(q["statement"] == "How does AI accelerate discovery?" for q in rqs))
+        sfs = knowledge.list_items(self.ws, kind="synthesized", active_only=True)
+        sf_hit = next(s for s in sfs if s["statement"] == "AI tools speed up hypothesis screening across labs.")
+        self.assertTrue(any(r["rel"] == "answers" for r in sf_hit["relations"]))
 
-            self._assert_clean_browser(page, *errors)
-        finally:
-            ctx.close()
+        # Wait for background propose/verify jobs to settle before tearDown closes self.ws (TEST-M1)
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            cur_jobs = self.app.state.runner.list_jobs()
+            if cur_jobs and all(j.get("status") != "running" for j in cur_jobs):
+                break
+            time.sleep(0.05)
+        self.assertTrue(
+            all(j.get("status") != "running" for j in self.app.state.runner.list_jobs()),
+            f"Background jobs still running at teardown: {self.app.state.runner.list_jobs()}",
+        )
+
+        self._assert_clean_browser(page, *errors)
 
     def test_chat_secondary_llm_configurable_in_browser(self) -> None:
         from playwright.sync_api import expect
@@ -2999,51 +3085,48 @@ class TestBrowserE2E(unittest.TestCase):
         src = ingest.ingest_pdf(self.ws, p_pdf, title="Neural Scaling Paper", year=2025, actor="human")
         self.app.state.runner.update_settings({"default_model": "litellm/mock-strong", "small_model": "litellm/mock-fast"})
 
-        ctx, page, *errors = self._open_authenticated_page()
-        try:
-            page.goto(f"{self.base_url}/sources/{src['slug']}", wait_until="domcontentloaded")
-            page.get_by_role("tab", name="Chat").click()
-            expect(page.locator("lk-chat-panel")).to_be_visible(timeout=10000)
+        _ctx, page, *errors = self._open_authenticated_page()
+        page.goto(f"{self.base_url}/sources/{src['slug']}", wait_until="domcontentloaded")
+        page.get_by_role("tab", name="Chat").click()
+        expect(page.locator("lk-chat-panel")).to_be_visible(timeout=10000)
 
-            # Open Model & thinking popover and select a per-chat Secondary LLM
-            page.locator("lk-chat-panel button.model-trigger").click()
-            popover = page.locator("lk-chat-panel .model-popover")
-            expect(popover).to_be_visible(timeout=5000)
-            expect(popover).to_contain_text("Secondary LLM (full-source brief)")
+        # Open Model & thinking popover and select a per-chat Secondary LLM
+        page.locator("lk-chat-panel button.model-trigger").click()
+        popover = page.locator("lk-chat-panel .model-popover")
+        expect(popover).to_be_visible(timeout=5000)
+        expect(popover).to_contain_text("Secondary LLM (full-source brief)")
 
-            secondary_select = popover.locator("lk-model-picker").nth(1).locator("select")
-            expect(secondary_select).to_have_attribute("aria-label", "Secondary LLM (full-source brief)")
-            with page.expect_response(lambda r: "/api/chats/" in r.url and r.request.method == "PATCH" and r.status == 200):
-                secondary_select.select_option("anthropic/claude-sonnet")
+        secondary_select = popover.locator("lk-model-picker").nth(1).locator("select")
+        expect(secondary_select).to_have_attribute("aria-label", "Secondary LLM (full-source brief)")
+        with page.expect_response(lambda r: "/api/chats/" in r.url and r.request.method == "PATCH" and r.status == 200):
+            secondary_select.select_option("anthropic/claude-sonnet")
 
-            # Verify persisted on chat.scope.small_model
-            import json as _json
-            row = self.ws.db.conn.execute(
-                "SELECT scope_json FROM chats WHERE kind = 'reader' AND source_id = ? ORDER BY updated_at DESC LIMIT 1",
-                (src["id"],),
-            ).fetchone()
-            self.assertIsNotNone(row)
-            self.assertEqual(_json.loads(row["scope_json"] or "{}").get("small_model"), "anthropic/claude-sonnet")
+        # Verify persisted on chat.scope.small_model
+        import json as _json
+        row = self.ws.db.conn.execute(
+            "SELECT scope_json FROM chats WHERE kind = 'reader' AND source_id = ? ORDER BY updated_at DESC LIMIT 1",
+            (src["id"],),
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(_json.loads(row["scope_json"] or "{}").get("small_model"), "anthropic/claude-sonnet")
 
-            # Close model popover and open Chat options -> Full source brief hint shows the configured secondary LLM
-            page.locator("lk-chat-panel button.model-trigger").click()
-            page.locator("lk-chat-panel button.options-trigger").click()
-            opts_pop = page.locator("lk-chat-panel .options-popover")
-            expect(opts_pop).to_be_visible(timeout=5000)
-            expect(opts_pop).to_contain_text("claude-sonnet")
+        # Close model popover and open Chat options -> Full source brief hint shows the configured secondary LLM
+        page.locator("lk-chat-panel button.model-trigger").click()
+        page.locator("lk-chat-panel button.options-trigger").click()
+        opts_pop = page.locator("lk-chat-panel .options-popover")
+        expect(opts_pop).to_be_visible(timeout=5000)
+        expect(opts_pop).to_contain_text("claude-sonnet")
 
-            # Reload page and verify Secondary LLM picker rehydrates persisted selection
-            page.reload(wait_until="domcontentloaded")
-            page.get_by_role("tab", name="Chat").click()
-            expect(page.locator("lk-chat-panel")).to_be_visible(timeout=10000)
-            page.locator("lk-chat-panel button.model-trigger").click()
-            expect(page.locator("lk-chat-panel .model-popover lk-model-picker").nth(1).locator("select")).to_have_value(
-                "anthropic/claude-sonnet", timeout=5000
-            )
+        # Reload page and verify Secondary LLM picker rehydrates persisted selection
+        page.reload(wait_until="domcontentloaded")
+        page.get_by_role("tab", name="Chat").click()
+        expect(page.locator("lk-chat-panel")).to_be_visible(timeout=10000)
+        page.locator("lk-chat-panel button.model-trigger").click()
+        expect(page.locator("lk-chat-panel .model-popover lk-model-picker").nth(1).locator("select")).to_have_value(
+            "anthropic/claude-sonnet", timeout=5000
+        )
 
-            self._assert_clean_browser(page, *errors)
-        finally:
-            ctx.close()
+        self._assert_clean_browser(page, *errors)
 
 
 if __name__ == "__main__":

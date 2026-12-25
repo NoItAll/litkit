@@ -143,9 +143,14 @@ class TestOpenCodeConfig(unittest.TestCase):
         for forbidden in ("litkit_quote", "litkit_k_drop", "litkit_eval_record", "litkit_code_assign"):
             self.assertEqual(self._effective(ap_rules, forbidden, "*"), "deny", forbidden)
 
-        # extractor explicitly allows external_directory for skills in its own rules
-        ext_rules = _parse_agent_permissions(OC / "agents" / "extractor.md")
-        self.assertEqual(_eval_rules(ext_rules, "external_directory", "{env:LITKIT_CONFIG}/skills/lit-read/SKILL.md"), "allow")
+        # extractor and verification subagents explicitly allow external_directory for skills in their own rules
+        for ag in ("extractor", "verifier", "point-checker", "second-reader", "blind-auditor"):
+            ag_rules = _parse_agent_permissions(OC / "agents" / f"{ag}.md")
+            self.assertEqual(
+                _eval_rules(ag_rules, "external_directory", "{env:LITKIT_CONFIG}/skills/lit-read/SKILL.md"),
+                "allow",
+                ag,
+            )
 
     def test_visualizer_and_inbox_strict_isolation(self) -> None:
         viz_path = OC / "agents" / "visualizer.md"
@@ -219,11 +224,71 @@ class TestOpenCodeConfig(unittest.TestCase):
         m = re.match(r"^---\n(.*?)\n---\n", code_cmd, re.S)
         self.assertIsNotNone(m)
         self.assertRegex(m.group(1), r"(?m)^agent:\s*coder\s*$")
-        for skill in ("lit-ask", "lit-read", "lit-verify"):
+        for skill in ("lit-ask", "lit-read", "lit-verify-manuscript"):
             txt = (OC / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("litkit_source_read", txt, skill)
         lit_code = (OC / "skills" / "lit-code" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("<code_id>:<quote_id>", lit_code)
+
+    def test_progressive_flat_skills_and_zero_forbidden_tool_bleed(self) -> None:
+        expected_skills = {
+            "lit-ask",
+            "lit-code",
+            "lit-read",
+            "lit-critique",
+            "lit-propose",
+            "lit-propose-review",
+            "lit-verify-claims",
+            "lit-verify-blind-grid",
+            "lit-verify-blind-audit",
+            "lit-verify-note",
+            "lit-verify-manuscript",
+            "lit-viz",
+        }
+        actual_skills = {p.parent.name for p in (OC / "skills").glob("*/SKILL.md")}
+        self.assertEqual(actual_skills, expected_skills)
+        self.assertFalse((OC / "skills" / "lit-verify").exists())
+
+        agent_skill_map = {
+            "extractor": {"lit-read", "lit-critique"},
+            "coder": {"lit-code"},
+            "verifier": {"lit-verify-claims"},
+            "second-reader": {"lit-verify-blind-grid"},
+            "blind-auditor": {"lit-verify-blind-audit"},
+            "point-checker": {"lit-verify-note"},
+            "verify": {"lit-verify-manuscript"},
+            "manuscript-chat": {"lit-verify-manuscript"},
+            "analyst": {"lit-ask"},
+            "analyst-propose": {"lit-ask", "lit-propose"},
+            "visualizer": {"lit-viz"},
+        }
+        for ag, allowed_sk in agent_skill_map.items():
+            rules = _parse_agent_permissions(OC / "agents" / f"{ag}.md")
+            for sk in expected_skills:
+                want = "allow" if sk in allowed_sk else "deny"
+                self.assertEqual(self._effective(rules, "skill", sk), want, f"{ag} skill {sk}")
+
+        # Blind skills must never mention forbidden non-blind tools
+        forbidden_blind = (
+            "litkit_k_read",
+            "litkit_review_grid",
+            "litkit_eval_read",
+            "litkit_note_marks",
+            "litkit_source_get",
+            "litkit_source_read",
+        )
+        for sk in ("lit-verify-blind-grid", "lit-verify-blind-audit"):
+            txt = (OC / "skills" / sk / "SKILL.md").read_text(encoding="utf-8")
+            for bad in forbidden_blind:
+                self.assertNotIn(bad, txt, f"{sk} mentions forbidden tool {bad}")
+        self.assertNotIn("litkit_blind_claims", (OC / "skills" / "lit-verify-blind-grid" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertNotIn("litkit_blind_write", (OC / "skills" / "lit-verify-blind-audit" / "SKILL.md").read_text(encoding="utf-8"))
+
+        # lit-propose must not reference tools denied to analyst-propose or tell build to invoke verifier directly
+        lp = (OC / "skills" / "lit-propose" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("litkit_review_include", lp)
+        self.assertNotIn("or invoke `verifier`", lp)
+        self.assertIn("Suggest `/verify` on the new `mo-` ID", lp)
 
 
 if __name__ == "__main__":

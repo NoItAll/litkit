@@ -5186,7 +5186,7 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 self.assertTrue(h_by_src[s4["id"]]["abstract_spans"])
                 self.assertNotIn("https://evil.example", h_by_src[s_evil["id"]]["reason"])
 
-                # Timeout stops session cleanly in screen_review_sources
+                # Without force=True, already-screened explicit source_ids=[s4["id"]] is skipped cleanly (BE-M5)
                 fake_oc.check.return_value = {"ok": True}
                 q_timeout = mock.MagicMock()
                 q_timeout.get.side_effect = _q.Empty()
@@ -5195,7 +5195,14 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 fake_oc.create_session.side_effect = None
                 fake_oc.create_session.return_value = "ses-rev-to"
                 with mock.patch("litkit.api.agent_runner.require_sandbox"):
-                    runner.screen_review_sources(rev["id"], source_ids=[s4["id"]])
+                    skip_res = runner.screen_review_sources(rev["id"], source_ids=[s4["id"]])
+                self.assertEqual(skip_res["scanned"], 0)
+                self.assertIn(s4["id"], skip_res["skipped"])
+                runner.hub.stop.assert_not_called()
+
+                # With force=True, timeout stops session cleanly in screen_review_sources
+                with mock.patch("litkit.api.agent_runner.require_sandbox"):
+                    runner.screen_review_sources(rev["id"], source_ids=[s4["id"]], force=True)
                 runner.hub.stop.assert_called_with("ses-rev-to")
             finally:
                 ws.close()
@@ -5345,6 +5352,705 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 self.assertIn(f'review={rev["slug"]} (id={rev["id"]}, title="Clinical Retrieval Review")', prompt_txt)
                 self.assertIn(f'litkit_review_grid(review_ref="{rev["slug"]}")', prompt_txt)
                 self.assertIn(f'review_id="{rev["id"]}"', prompt_txt)
+            finally:
+                ws.close()
+
+    def test_security_negative_mcp_and_http_validation_guards(self) -> None:
+        """TEST-H3 + BE-M2 + BE-M3: negative authz, manuscript/eval isolation, model validation, and ScopeSpec 422."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = Path(tmp) / "p1.pdf"
+                p2 = Path(tmp) / "p2.pdf"
+                ms_p = Path(tmp) / "ms.pdf"
+                _make_pdf(p1, "Randomized trial of N = 60 clinicians on clinical retrieval.")
+                _make_pdf(p2, "Secondary cohort evaluating memory retention.")
+                _make_pdf(ms_p, "Confidential manuscript draft.")
+                s1 = ingest.ingest_pdf(ws, p1, title="Paper One", actor="human")
+                s2 = ingest.ingest_pdf(ws, p2, title="Paper Two", actor="human")
+                ms = ingest.ingest_pdf(ws, ms_p, title="Draft MS", kind="manuscript", actor="human")
+                q1 = knowledge.add_quote(ws, s1["id"], "Randomized trial of N = 60 clinicians", page=1, actor="human")
+
+                rev = reviews.create_review(ws, "sec-rev", title="Security Review", questions=["Q1?"])
+                ev = reviews.create_review(
+                    ws, "ms-eval-hidden", title="Hidden Eval", kind="evaluation", manuscript_source_id=ms["id"]
+                )
+
+                # Create chats for scoped litdesk-chat (s-sc-local, s-sc-restr) and manuscript-chat (search_library=False)
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    for cid, ckind, csid, csrc, cscope in (
+                        ("chat-sec-local", "reader", "s-sc-local", s1["id"], {"search_library": False}),
+                        ("chat-sec-restr", "reader", "s-sc-restr", s1["id"], {"search_library": True, "sources": [s2["id"]]}),
+                        ("chat-sec-ms", "manuscript", "s-ms-nolib", ms["id"], {"search_library": False}),
+                    ):
+                        tx.insert_row(
+                            "chats",
+                            {
+                                "id": cid, "kind": ckind, "source_id": csrc, "project_id": None,
+                                "title": cid, "scope_json": json.dumps(cscope), "note_id": None,
+                                "session_id": csid, "model": "", "thinking": "", "propose_enabled": 1,
+                                "saved_items_json": "[]", "messages_json": "[]",
+                                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                            {"id": cid},
+                        )
+
+                sessions = {
+                    "s-sr": SessionInfo(session_id="s-sr", agent="second-reader", model="m/1"),
+                    "s-ba": SessionInfo(session_id="s-ba", agent="blind-auditor", model="m/1"),
+                    "s-hlp": SessionInfo(session_id="s-hlp", agent="helper", model="m/1"),
+                    "s-sc-local": SessionInfo(session_id="s-sc-local", agent="litdesk-chat", model="m/1"),
+                    "s-sc-restr": SessionInfo(session_id="s-sc-restr", agent="litdesk-chat", model="m/1"),
+                    "s-ms-nolib": SessionInfo(session_id="s-ms-nolib", agent="manuscript-chat", model="m/1"),
+                    "s-bld": SessionInfo(session_id="s-bld", agent="build", model="m/1"),
+                }
+                aclient = TestClient(create_agent_app(ws, session_lookup=sessions.get))
+
+                # 1. 403 for workspace_list(kind="reviews"|"collections") and review_grid across restricted agents & chats
+                for sid in ("s-sr", "s-ba", "s-hlp", "s-sc-local", "s-sc-restr", "s-ms-nolib"):
+                    for tool_name, tool_args in (
+                        ("workspace_list", {"kind": "reviews"}),
+                        ("workspace_list", {"kind": "collections"}),
+                        ("review_grid", {"review_ref": rev["slug"]}),
+                    ):
+                        r = aclient.post(
+                            "/agent-mcp/call",
+                            headers={"X-OpenCode-Session": sid},
+                            json={"name": tool_name, "arguments": tool_args},
+                        )
+                        self.assertEqual(r.status_code, 403, f"expected 403 for {sid} calling {tool_name}({tool_args}), got {r.status_code}: {r.text}")
+
+                # 2. 400 for MCP review_grid(eval_slug) and MCP k_add(review_id=eval_id); 404 for unknown review_id; slug resolves for real review
+                r_rg_ev = aclient.post(
+                    "/agent-mcp/call",
+                    headers={"X-OpenCode-Session": "s-bld"},
+                    json={"name": "review_grid", "arguments": {"review_ref": ev["slug"]}},
+                )
+                self.assertEqual(r_rg_ev.status_code, 400, r_rg_ev.text)
+
+                r_ka_ev = aclient.post(
+                    "/agent-mcp/call",
+                    headers={"X-OpenCode-Session": "s-bld"},
+                    json={
+                        "name": "k_add",
+                        "arguments": {
+                            "kind": "finding",
+                            "statement": "Attempt eval link.",
+                            "source_id": s1["id"],
+                            "quote_ids": [q1["id"]],
+                            "review_id": ev["id"],
+                        },
+                    },
+                )
+                self.assertEqual(r_ka_ev.status_code, 400, r_ka_ev.text)
+
+                r_ka_unk = aclient.post(
+                    "/agent-mcp/call",
+                    headers={"X-OpenCode-Session": "s-bld"},
+                    json={
+                        "name": "k_add",
+                        "arguments": {
+                            "kind": "finding",
+                            "statement": "Attempt unknown review link.",
+                            "source_id": s1["id"],
+                            "quote_ids": [q1["id"]],
+                            "review_id": "rev-doesnotexist",
+                        },
+                    },
+                )
+                self.assertEqual(r_ka_unk.status_code, 404, r_ka_unk.text)
+
+                # Review slug resolves cleanly to canonical review_id
+                r_ka_slug = aclient.post(
+                    "/agent-mcp/call",
+                    headers={"X-OpenCode-Session": "s-bld"},
+                    json={
+                        "name": "k_add",
+                        "arguments": {
+                            "kind": "finding",
+                            "statement": "Slug-linked finding.",
+                            "source_id": s1["id"],
+                            "quote_ids": [q1["id"]],
+                            "review_id": rev["slug"],
+                        },
+                    },
+                )
+                self.assertEqual(r_ka_slug.status_code, 200, r_ka_slug.text)
+                self.assertEqual(r_ka_slug.json()["result"]["review_id"], rev["id"])
+
+                # 3. 403 for scoped Reader chat calling k_add with review_id or project_id, and k_read with review_id;
+                #    unscoped k_read(review_id=eval) returns 200 empty (identical to unknown review_id — no 400 oracle)
+                proj = notes_chats.create_synth_project(ws, title="Valid Proj", actor="human")
+                for bad_rev_ref in (ev["slug"], ev["id"], "rev-doesnotexist"):
+                    r_kr_bare = aclient.post(
+                        "/agent-mcp/call",
+                        headers={"X-OpenCode-Session": "s-bld"},
+                        json={"name": "k_read", "arguments": {"review_id": bad_rev_ref}},
+                    )
+                    self.assertEqual(r_kr_bare.status_code, 200, f"expected 200 for k_read(review_id={bad_rev_ref!r}), got {r_kr_bare.status_code}: {r_kr_bare.text}")
+                    self.assertEqual(r_kr_bare.json()["result"], [])
+                    r_kr_pg = aclient.post(
+                        "/agent-mcp/call",
+                        headers={"X-OpenCode-Session": "s-bld"},
+                        json={"name": "k_read", "arguments": {"review_id": bad_rev_ref, "offset": 0, "limit": 5}},
+                    )
+                    self.assertEqual(r_kr_pg.status_code, 200, r_kr_pg.text)
+                    self.assertEqual(r_kr_pg.json()["result"]["items"], [])
+                    self.assertEqual(r_kr_pg.json()["result"]["total"], 0)
+
+                for sid in ("s-sc-local", "s-sc-restr"):
+                    for k_rev_ref in (rev["id"], ev["slug"]):
+                        r_kr_rdr = aclient.post(
+                            "/agent-mcp/call",
+                            headers={"X-OpenCode-Session": sid},
+                            json={"name": "k_read", "arguments": {"review_id": k_rev_ref}},
+                        )
+                        self.assertEqual(r_kr_rdr.status_code, 403, f"expected 403 for {sid} k_read(review_id={k_rev_ref!r}), got {r_kr_rdr.status_code}: {r_kr_rdr.text}")
+                    r_ka_rdr = aclient.post(
+                        "/agent-mcp/call",
+                        headers={"X-OpenCode-Session": sid},
+                        json={
+                            "name": "k_add",
+                            "arguments": {
+                                "kind": "finding",
+                                "statement": "Reader review leak.",
+                                "source_id": s1["id"],
+                                "quote_ids": [q1["id"]],
+                                "review_id": rev["id"],
+                            },
+                        },
+                    )
+                    self.assertEqual(r_ka_rdr.status_code, 403, f"expected 403 for {sid}, got {r_ka_rdr.status_code}: {r_ka_rdr.text}")
+                    for proj_ref in (proj["id"], proj["slug"]):
+                        r_ka_proj = aclient.post(
+                            "/agent-mcp/call",
+                            headers={"X-OpenCode-Session": sid},
+                            json={
+                                "name": "k_add",
+                                "arguments": {
+                                    "kind": "finding",
+                                    "statement": "Reader project leak.",
+                                    "source_id": s1["id"],
+                                    "quote_ids": [q1["id"]],
+                                    "project_id": proj_ref,
+                                },
+                            },
+                        )
+                        self.assertEqual(r_ka_proj.status_code, 403, f"expected 403 for {sid} k_add(project_id={proj_ref!r}), got {r_ka_proj.status_code}: {r_ka_proj.text}")
+
+                # 4. HTTP profile DELETE guards (400 on manuscript, 404 on unknown source)
+                app = create_human_app(ws, token="tok-sec")
+                client = TestClient(app, base_url="http://127.0.0.1:8765")
+                client.get("/?token=tok-sec", follow_redirects=False)
+                hdr = {"X-Litdesk": "1"}
+
+                self.assertEqual(client.delete(f"/api/sources/{ms['id']}/profile/population", headers=hdr).status_code, 400)
+                self.assertEqual(client.delete("/api/sources/no-such-source/profile/population", headers=hdr).status_code, 404)
+
+                # 5. BE-M2: 400 for POST /api/reviews/{ref}/screen-sources with invalid / remote-cloud Ollama model
+                app.state.runner.oc = mock.MagicMock()
+                app.state.runner.oc.check.return_value = {"ok": False}
+                for bad_model in ("bad model!", "ollama/llama3:cloud", "ollama/hf.co/org/model"):
+                    r_bm = client.post(
+                        f"/api/reviews/{rev['id']}/screen-sources",
+                        json={"model": bad_model},
+                        headers=hdr,
+                    )
+                    self.assertEqual(r_bm.status_code, 400, f"expected 400 for model={bad_model!r}, got {r_bm.status_code}: {r_bm.text}")
+
+                # 6. BE-M3: 422 for ScopeSpec invalid types (string instead of list) across review/cluster/map/synth-project endpoints
+                bad_scope = {"collections": "Clinical"}
+                for method, path, payload in (
+                    ("POST", "/api/reviews", {"slug": "bad-scope-rev", "title": "Bad", "scope": bad_scope}),
+                    ("PATCH", f"/api/reviews/{rev['id']}", {"scope": bad_scope}),
+                    ("POST", "/api/synthesis/clusters", {"slug": "bad-cl", "title": "Bad", "scope": bad_scope}),
+                    (
+                        "POST",
+                        "/api/synthesis/paper-maps",
+                        {"slug": "bad-pm", "title": "Bad", "x_neg": "a", "x_pos": "b", "y_neg": "c", "y_pos": "d", "scope": bad_scope},
+                    ),
+                    ("POST", "/api/synth/projects", {"title": "Bad Proj", "scope": bad_scope}),
+                    ("PATCH", f"/api/synth/projects/{proj['id']}", {"scope": bad_scope}),
+                ):
+                    r_422 = client.request(method, path, json=payload, headers=hdr)
+                    self.assertEqual(r_422.status_code, 422, f"expected 422 for {method} {path}, got {r_422.status_code}: {r_422.text}")
+            finally:
+                ws.close()
+
+    def test_priority2_mcp_tools_collections_grid_project_blind_synth_scope_and_pagination(self) -> None:
+        """AG-H1..AG-H4 + AG-M1..AG-M2: collections list, review_grid views/critiques/pagination, project_id auto-attach, blind_claims, synth scope & filters, k_read/viz_read pagination."""
+        from litkit.services import synthesis
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = Path(tmp) / "p1.pdf"
+                p2 = Path(tmp) / "p2.pdf"
+                p3 = Path(tmp) / "p3.pdf"
+                ms_p = Path(tmp) / "ms.pdf"
+                _make_pdf(p1, "Clinical alpha study reports 40 percent reduction in diagnostic latency.")
+                _make_pdf(p2, "Linked beta study reports 25 percent improvement in triage accuracy.")
+                _make_pdf(p3, "Unrelated gamma study on ocean salinity dynamics.")
+                _make_pdf(ms_p, "Manuscript secret text.")
+                s1 = ingest.ingest_pdf(ws, p1, title="Alpha Clinical", actor="human")
+                s2 = ingest.ingest_pdf(ws, p2, title="Beta Triage", actor="human")
+                s3 = ingest.ingest_pdf(ws, p3, title="Gamma Ocean", actor="human")
+                ms = ingest.ingest_pdf(ws, ms_p, title="Secret MS", kind="manuscript", actor="human")
+
+                # AG-H1: nested collections with path and source_count
+                col_parent = sources.upsert_collection(ws, "Clinical", description="Parent", actor="human")
+                col_child = sources.upsert_collection(ws, "Triage", description="Child", parent_id=col_parent["id"], actor="human")
+                sources.set_source_collections(ws, s1["id"], [col_child["name"]], actor="human")
+
+                # Seed quotes, critiques, findings, questions, syntheses, models, notes, viz
+                q1 = knowledge.add_quote(ws, s1["id"], "40 percent reduction in diagnostic latency", page=1, actor="human")
+                q1_crit = knowledge.add_quote(ws, s1["id"], "Clinical alpha study reports", page=1, label="critique", note="small N", actor="agent", model="m/1")
+                q1_crit_rej = knowledge.add_quote(ws, s1["id"], "diagnostic latency", page=1, label="critique", note="wrong", actor="agent", model="m/1")
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    tx.update_row("quotes", {"id": q1_crit_rej["id"]}, {"check_state": "rejected"})
+                q2 = knowledge.add_quote(ws, s2["id"], "25 percent improvement in triage accuracy", page=1, actor="human")
+                q3 = knowledge.add_quote(ws, s3["id"], "ocean salinity dynamics", page=1, actor="human")
+
+                rq = knowledge.create_item(ws, kind="question", statement="Does AI reduce clinical latency?", actor="human")
+                rev = reviews.create_review(
+                    ws,
+                    "ag-rev",
+                    title="Agent Grid Review",
+                    questions=[rq["id"], "Plain text RQ"],
+                    columns=[{"key": "population", "kind": "profile"}, {"key": "effect", "kind": "effect"}],
+                    appraisal=True,
+                )
+                reviews.set_inclusion(ws, rev["id"], s1["id"], "include", reason="ok", actor="human")
+                reviews.set_inclusion(ws, rev["id"], s2["id"], "include", reason="ok", actor="human")
+                reviews.set_inclusion(ws, rev["id"], s3["id"], "exclude", reason="off-topic", actor="agent", model="m/1")
+
+                f1 = knowledge.create_item(
+                    ws, kind="finding", statement="Diagnostic latency fell 40%.", source_id=s1["id"], quote_ids=[q1["id"]],
+                    review_id=rev["id"], review_col="effect", actor="agent", model="m/1",
+                )
+                f2 = knowledge.create_item(
+                    ws, kind="finding", statement="Triage accuracy rose 25%.", source_id=s2["id"], quote_ids=[q2["id"]],
+                    review_id=rev["id"], review_col="effect", actor="agent", model="m/1",
+                )
+                f3 = knowledge.create_item(
+                    ws, kind="finding", statement="Ocean salinity varied.", source_id=s3["id"], quote_ids=[q3["id"]],
+                    actor="agent", model="m/1",
+                )
+                f_rej = knowledge.create_item(
+                    ws, kind="finding", statement="Rejected diagnostic claim.", source_id=s1["id"], quote_ids=[q1["id"]],
+                    review_id=rev["id"], review_col="effect", actor="agent", model="m/1",
+                )
+                knowledge.check_item(ws, f_rej["id"], "reject", note="bad", actor="human")
+                knowledge.add_objection(ws, f1["id"], "verifier", "check CI", actor="agent")
+
+                sf_ws = knowledge.create_item(
+                    ws, kind="synthesized", statement="Cross-study latency improvement.", supports=[f1["id"], f2["id"]],
+                    review_id=rev["id"], answers=[rq["id"]], actor="agent", model="m/1",
+                )
+                mo_ws = knowledge.create_item(
+                    ws, kind="model", model_type="explanation", statement="Cross-paper clinical workflow model.",
+                    supports=[f1["id"]], actor="agent", model="m/1",
+                )
+                note = notes_chats.upsert_note(ws, "clinical-note", title="Clinical Note", body_md="Note mentions diagnostic latency and triage.", actor="human")
+                col_empty = sources.upsert_collection(ws, "EmptyCol", description="Empty collection", actor="human")
+
+                # Seed 3 visualizations for viz_read pagination
+                for idx in range(3):
+                    synthesis.save_viz(
+                        ws,
+                        f"viz-{idx}",
+                        title=f"Viz {idx}",
+                        spec={"kind": "hierarchy", "title": f"Viz {idx}", "nodes": [{"id": "root", "label": f"Root {idx}"}]},
+                        actor="human",
+                    )
+
+                # Synth project + Synth chat scoped to Clinical (contains s1) + linked_refs=[s2],
+                # plus an empty-collection Synth chat and hard-scoped Reader/Manuscript chats
+                proj = notes_chats.create_synth_project(ws, title="Clinical Synth Project", scope={"collections": ["Clinical"]}, actor="human")
+                proj2 = notes_chats.create_synth_project(ws, title="Other Synth Project", actor="human")
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    for cid, ckind, csrc, cproj, csid, cscope in (
+                        ("chat-synth-ag", "synth", None, proj["id"], "s-synth-ag", {"linked_refs": [s2["slug"]]}),
+                        ("chat-synth-empty", "synth", None, None, "s-synth-empty", {"collections": [col_empty["name"]]}),
+                        ("chat-rdr-hard", "reader", s1["id"], None, "s-rdr-hard", {"search_library": False}),
+                        ("chat-ms-hard", "manuscript", ms["id"], None, "s-ms-hard", {"search_library": True, "sources": [s1["id"]]}),
+                    ):
+                        tx.insert_row(
+                            "chats",
+                            {
+                                "id": cid, "kind": ckind, "source_id": csrc, "project_id": cproj,
+                                "title": cid, "scope_json": json.dumps(cscope),
+                                "note_id": None, "session_id": csid, "model": "", "thinking": "",
+                                "propose_enabled": 1, "saved_items_json": "[]", "messages_json": "[]",
+                                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                            {"id": cid},
+                        )
+
+                sessions = {
+                    "s-bld": SessionInfo(session_id="s-bld", agent="build", model="m/1"),
+                    "s-ext": SessionInfo(session_id="s-ext", agent="extractor", model="m/1"),
+                    "s-ba": SessionInfo(session_id="s-ba", agent="blind-auditor", model="m/1"),
+                    "s-synth-ag": SessionInfo(session_id="s-synth-ag", agent="analyst-propose", model="m/1"),
+                    "s-synth-empty": SessionInfo(session_id="s-synth-empty", agent="analyst-propose", model="m/1"),
+                    "s-rdr-hard": SessionInfo(session_id="s-rdr-hard", agent="litdesk-chat", model="m/1"),
+                    "s-ms-hard": SessionInfo(session_id="s-ms-hard", agent="manuscript-chat", model="m/1"),
+                }
+                aclient = TestClient(create_agent_app(ws, session_lookup=sessions.get))
+
+                def _call(sid: str, name: str, arguments: dict) -> tuple[int, dict]:
+                    r = aclient.post("/agent-mcp/call", headers={"X-OpenCode-Session": sid}, json={"name": name, "arguments": arguments})
+                    return r.status_code, r.json()
+
+                # --- AG-H1: workspace_list(kind="collections") ---
+                st, body = _call("s-bld", "workspace_list", {"kind": "collections"})
+                self.assertEqual(st, 200, body)
+                cols_by_name = {c["name"]: c for c in body["result"]}
+                self.assertEqual(cols_by_name["Clinical"]["path"], "Clinical")
+                self.assertEqual(cols_by_name["Triage"]["path"], "Clinical / Triage")
+                self.assertEqual(cols_by_name["Triage"]["parent_id"], col_parent["id"])
+                self.assertEqual(cols_by_name["Triage"]["source_count"], 1)
+                self.assertEqual(cols_by_name["Clinical"]["source_count"], 1)
+                st_p, body_p = _call("s-bld", "workspace_list", {"kind": "collections", "offset": 0, "limit": 1})
+                self.assertEqual(st_p, 200, body_p)
+                self.assertEqual(body_p["result"]["shown"], 1)
+                self.assertEqual(body_p["result"]["total"], 3)
+
+                # --- AG-H2: review_grid view="summary"|"rows"|"full", pagination, question_labels, compact, include_critiques ---
+                st_sum, b_sum = _call("s-bld", "review_grid", {"review_ref": rev["slug"], "view": "summary"})
+                self.assertEqual(st_sum, 200, b_sum)
+                g_sum = b_sum["result"]
+                self.assertEqual(g_sum["included_count"], 2)
+                self.assertEqual(sorted(g_sum["included_source_ids"]), sorted([s1["id"], s2["id"]]))
+                self.assertEqual(g_sum["inclusion_counts"], {"include": 2, "exclude": 0, "maybe": 0, "pending_ai": 1})
+                self.assertEqual(
+                    g_sum["question_labels"],
+                    [{"id": rq["id"], "statement": "Does AI reduce clinical latency?"}, {"id": "Plain text RQ", "statement": "Plain text RQ"}],
+                )
+                self.assertNotIn("rows", g_sum)
+                # summary rejects offset/limit
+                st_sum_bad, _ = _call("s-bld", "review_grid", {"review_ref": rev["slug"], "view": "summary", "limit": 1})
+                self.assertEqual(st_sum_bad, 400)
+
+                # rows view (default): compact items (no current_sig / quote text), paginated, critiques included by default since appraisal=True
+                st_rows, b_rows = _call("s-bld", "review_grid", {"review_ref": rev["slug"], "view": "rows", "offset": 0, "limit": 1})
+                self.assertEqual(st_rows, 200, b_rows)
+                g_rows = b_rows["result"]
+                self.assertEqual(len(g_rows["rows"]), 1)
+                self.assertEqual(g_rows["rows_pagination"]["total"], 2)
+                self.assertEqual(g_rows["rows_pagination"]["shown"], 1)
+                self.assertTrue(g_rows["rows_pagination"]["truncated"])
+                self.assertEqual(g_rows["rows_pagination"]["next_offset"], 1)
+                first_cell_item = g_rows["rows"][0]["cells"]["effect"][0]
+                self.assertNotIn("current_sig", first_cell_item)
+                self.assertNotIn("text", first_cell_item["quotes"][0])
+
+                # include_critiques=True surfaces non-rejected critiques; include_critiques=False omits critiques key
+                st_crit, b_crit = _call("s-bld", "review_grid", {"review_ref": rev["slug"], "view": "rows", "include_critiques": True})
+                self.assertEqual(st_crit, 200, b_crit)
+                row_s1 = next(r for r in b_crit["result"]["rows"] if r["source_id"] == s1["id"])
+                self.assertEqual([c["id"] for c in row_s1["critiques"]], [q1_crit["id"]])
+                st_nocrit, b_nocrit = _call("s-bld", "review_grid", {"review_ref": rev["slug"], "view": "rows", "include_critiques": False})
+                self.assertEqual(st_nocrit, 200, b_nocrit)
+                self.assertNotIn("critiques", b_nocrit["result"]["rows"][0])
+
+                # full view preserves full quote body & current_sig and supports pagination
+                st_full, b_full = _call("s-bld", "review_grid", {"review_ref": rev["slug"], "view": "full", "offset": 1, "limit": 1})
+                self.assertEqual(st_full, 200, b_full)
+                self.assertEqual(len(b_full["result"]["rows"]), 1)
+                self.assertEqual(b_full["result"]["rows_pagination"]["offset"], 1)
+                full_item = b_full["result"]["rows"][0]["cells"]["effect"][0]
+                self.assertIn("text", full_item["quotes"][0])
+
+                # --- AG-H3: k_add auto-attaches chats.project_id in Synth chat + validates explicit project_id ---
+                st_ka1, b_ka1 = _call(
+                    "s-synth-ag",
+                    "k_add",
+                    {"kind": "synthesized", "statement": "Auto-attached synth finding.", "supports": [f1["id"], f2["id"]]},
+                )
+                self.assertEqual(st_ka1, 200, b_ka1)
+                self.assertEqual(b_ka1["result"]["project_id"], proj["id"])
+
+                st_ka2, b_ka2 = _call(
+                    "s-synth-ag",
+                    "k_add",
+                    {"kind": "synthesized", "statement": "Explicit project synth finding.", "supports": [f1["id"], f2["id"]], "project_id": proj2["slug"]},
+                )
+                self.assertEqual(st_ka2, 200, b_ka2)
+                self.assertEqual(b_ka2["result"]["project_id"], proj2["id"])
+
+                st_ka_bad, _ = _call(
+                    "s-synth-ag",
+                    "k_add",
+                    {"kind": "synthesized", "statement": "Unknown project.", "supports": [f1["id"], f2["id"]], "project_id": "proj-nonexistent"},
+                )
+                self.assertEqual(st_ka_bad, 404)
+
+                # --- AG-H4: blind_claims with source_ref (slug & ID), item_id, pagination, strict blind stripping ---
+                st_bc_slug, b_bc_slug = _call("s-ba", "blind_claims", {"source_ref": s1["slug"]})
+                self.assertEqual(st_bc_slug, 200, b_bc_slug)
+                self.assertEqual([c["id"] for c in b_bc_slug["result"]], [f1["id"]])  # f_rej excluded!
+                self.assertEqual(set(b_bc_slug["result"][0].keys()), {"id", "kind", "statement", "source_id"})
+
+                st_bc_id, b_bc_id = _call("s-ba", "blind_claims", {"source_ref": s1["id"]})
+                self.assertEqual(st_bc_id, 200, b_bc_id)
+                self.assertEqual([c["id"] for c in b_bc_id["result"]], [f1["id"]])
+
+                st_bc_item, b_bc_item = _call("s-ba", "blind_claims", {"item_id": f2["id"]})
+                self.assertEqual(st_bc_item, 200, b_bc_item)
+                self.assertEqual([c["id"] for c in b_bc_item["result"]], [f2["id"]])
+
+                st_bc_ms, b_bc_ms = _call("s-ba", "blind_claims", {"source_ref": ms["id"]})
+                self.assertEqual(st_bc_ms, 200, b_bc_ms)
+                self.assertEqual(b_bc_ms["result"], [])
+
+                st_bc_pg, b_bc_pg = _call("s-ba", "blind_claims", {"offset": 0, "limit": 2})
+                self.assertEqual(st_bc_pg, 200, b_bc_pg)
+                self.assertEqual(b_bc_pg["result"]["shown"], 2)
+                self.assertGreaterEqual(b_bc_pg["result"]["total"], 3)
+                for row in b_bc_pg["result"]["items"]:
+                    self.assertEqual(set(row.keys()), {"id", "kind", "statement", "source_id"})
+
+                # --- AG-M1: Synth chat scoping keeps _WORKSPACE_WIDE_TOOLS, unions linked_refs, keeps rq-/sf-/mo- in k_read, supports source_id/unit_types ---
+                for wt, wa in (
+                    ("workspace_list", {"kind": "reviews"}),
+                    ("workspace_list", {"kind": "collections"}),
+                    ("review_grid", {"review_ref": rev["slug"], "view": "summary"}),
+                    ("viz_read", {}),
+                ):
+                    st_w, b_w = _call("s-synth-ag", wt, wa)
+                    self.assertEqual(st_w, 200, f"Synth chat must allow {wt}: {b_w}")
+
+                # search & grep in Synth chat see s1 (collection) + s2 (linked_refs) + unlinked notes & rq-/sf-/mo- items, NOT s3 (out of scope)
+                st_sg, b_sg = _call("s-synth-ag", "grep", {"pattern": "salinity|triage|latency|workflow"})
+                self.assertEqual(st_sg, 200, b_sg)
+                grep_sids = {h.get("source_id") for h in b_sg["result"] if h.get("source_id")}
+                grep_uids = {h.get("unit_id") for h in b_sg["result"]}
+                self.assertIn(s1["id"], grep_sids)
+                self.assertIn(s2["id"], grep_sids)
+                self.assertNotIn(s3["id"], grep_sids)
+                self.assertIn(f"note:{note['id']}", grep_uids)
+                self.assertIn(f"item:{rq['id']}", grep_uids)
+                self.assertIn(f"item:{sf_ws['id']}", grep_uids)
+                self.assertIn(f"item:{mo_ws['id']}", grep_uids)
+                self.assertNotIn(f"item:{f3['id']}", grep_uids)
+
+                st_ss, b_ss = _call("s-synth-ag", "search", {"query": "latency workflow salinity", "lexical": True, "limit": 50})
+                self.assertEqual(st_ss, 200, b_ss)
+                search_sids = {h.get("source_id") for h in b_ss["result"]["hits"] if h.get("source_id")}
+                search_uids = {h.get("unit_id") for h in b_ss["result"]["hits"]}
+                self.assertIn(s1["id"], search_sids)
+                self.assertNotIn(s3["id"], search_sids)
+                self.assertIn(f"note:{note['id']}", search_uids)
+                self.assertIn(f"item:{rq['id']}", search_uids)
+                self.assertIn(f"item:{sf_ws['id']}", search_uids)
+                self.assertIn(f"item:{mo_ws['id']}", search_uids)
+                self.assertNotIn(f"item:{f3['id']}", search_uids)
+
+                # unit_types=["note"] in scoped Synth chat returns notes for both search and grep
+                st_sn, b_sn = _call("s-synth-ag", "search", {"query": "diagnostic latency", "lexical": True, "unit_types": ["note"]})
+                self.assertEqual(st_sn, 200, b_sn)
+                self.assertEqual([h["unit_id"] for h in b_sn["result"]["hits"]], [f"note:{note['id']}"])
+                st_gn, b_gn = _call("s-synth-ag", "grep", {"pattern": "diagnostic latency", "unit_types": ["note"]})
+                self.assertEqual(st_gn, 200, b_gn)
+                self.assertEqual([h["unit_id"] for h in b_gn["result"]], [f"note:{note['id']}"])
+
+                # Explicit source_id in scoped Synth chat pins strictly to that paper (excludes unlinked notes/items)
+                st_sp, b_sp = _call("s-synth-ag", "search", {"query": "diagnostic latency workflow", "lexical": True, "source_id": s1["id"]})
+                self.assertEqual(st_sp, 200, b_sp)
+                self.assertTrue(b_sp["result"]["hits"])
+                self.assertTrue(all(h.get("source_id") == s1["id"] for h in b_sp["result"]["hits"]))
+                st_gp, b_gp = _call("s-synth-ag", "grep", {"pattern": "diagnostic latency|workflow", "source_id": s1["id"]})
+                self.assertEqual(st_gp, 200, b_gp)
+                self.assertTrue(b_gp["result"])
+                self.assertTrue(all(h.get("source_id") == s1["id"] for h in b_gp["result"]))
+
+                # Empty-collection Synth chat (synth_papers == []) still returns notes & cross-paper rq-/sf-/mo- items, zero papers
+                st_es, b_es = _call("s-synth-empty", "search", {"query": "latency workflow triage salinity", "lexical": True, "limit": 50})
+                self.assertEqual(st_es, 200, b_es)
+                es_uids = {h["unit_id"] for h in b_es["result"]["hits"]}
+                self.assertTrue(all(h.get("source_id") is None for h in b_es["result"]["hits"]))
+                self.assertIn(f"note:{note['id']}", es_uids)
+                self.assertIn(f"item:{rq['id']}", es_uids)
+                self.assertIn(f"item:{sf_ws['id']}", es_uids)
+                self.assertIn(f"item:{mo_ws['id']}", es_uids)
+                st_esn, b_esn = _call("s-synth-empty", "search", {"query": "diagnostic latency", "lexical": True, "unit_types": ["note"]})
+                self.assertEqual(st_esn, 200, b_esn)
+                self.assertEqual([h["unit_id"] for h in b_esn["result"]["hits"]], [f"note:{note['id']}"])
+                st_eg, b_eg = _call("s-synth-empty", "grep", {"pattern": "latency|workflow|triage|salinity"})
+                self.assertEqual(st_eg, 200, b_eg)
+                eg_uids = {h["unit_id"] for h in b_eg["result"]}
+                self.assertTrue(all(h.get("source_id") is None for h in b_eg["result"]))
+                self.assertIn(f"note:{note['id']}", eg_uids)
+                self.assertIn(f"item:{rq['id']}", eg_uids)
+                self.assertIn(f"item:{sf_ws['id']}", eg_uids)
+                self.assertIn(f"item:{mo_ws['id']}", eg_uids)
+                st_egn, b_egn = _call("s-synth-empty", "grep", {"pattern": "diagnostic latency", "unit_types": ["note"]})
+                self.assertEqual(st_egn, 200, b_egn)
+                self.assertEqual([h["unit_id"] for h in b_egn["result"]], [f"note:{note['id']}"])
+
+                # Reader and Manuscript hard scopes still strictly exclude unlinked notes and cross-paper rq-/sf-/mo- items
+                for hard_sid in ("s-rdr-hard", "s-ms-hard"):
+                    st_hs, b_hs = _call(hard_sid, "search", {"query": "latency workflow triage", "lexical": True, "limit": 50})
+                    self.assertEqual(st_hs, 200, b_hs)
+                    self.assertTrue(b_hs["result"]["hits"])
+                    self.assertTrue(all(h.get("source_id") == s1["id"] for h in b_hs["result"]["hits"]))
+                    st_hg, b_hg = _call(hard_sid, "grep", {"pattern": "latency|workflow|triage"})
+                    self.assertEqual(st_hg, 200, b_hg)
+                    self.assertTrue(b_hg["result"])
+                    self.assertTrue(all(h.get("source_id") == s1["id"] for h in b_hg["result"]))
+
+                # k_read in Synth chat keeps rq-/sf-/mo- visible while filtering single-paper findings to {s1, s2}
+                st_kr_syn, b_kr_syn = _call("s-synth-ag", "k_read", {})
+                self.assertEqual(st_kr_syn, 200, b_kr_syn)
+                kr_ids = {it["id"] for it in b_kr_syn["result"]}
+                self.assertIn(rq["id"], kr_ids)
+                self.assertIn(sf_ws["id"], kr_ids)
+                self.assertIn(mo_ws["id"], kr_ids)
+                self.assertIn(f1["id"], kr_ids)
+                self.assertIn(f2["id"], kr_ids)
+                self.assertNotIn(f3["id"], kr_ids)
+
+                # source_id & unit_types filters on search/grep; extractor (!can_read_notes) strips "note"
+                st_flt_s, b_flt_s = _call("s-bld", "search", {"query": "diagnostic latency", "lexical": True, "source_id": s1["slug"], "unit_types": ["chunk"]})
+                self.assertEqual(st_flt_s, 200, b_flt_s)
+                self.assertTrue(b_flt_s["result"]["hits"])
+                self.assertTrue(all(h.get("source_id") == s1["id"] and h.get("unit_type") == "chunk" for h in b_flt_s["result"]["hits"]))
+
+                st_ext_note, b_ext_note = _call("s-ext", "search", {"query": "diagnostic latency", "lexical": True, "unit_types": ["note"]})
+                self.assertEqual(st_ext_note, 200, b_ext_note)
+                self.assertEqual(b_ext_note["result"]["hits"], [])
+
+                st_ext_mix, b_ext_mix = _call("s-ext", "grep", {"pattern": "diagnostic latency", "unit_types": ["chunk", "note"]})
+                self.assertEqual(st_ext_mix, 200, b_ext_mix)
+                self.assertTrue(b_ext_mix["result"])
+                self.assertTrue(all(h.get("unit_type") != "note" for h in b_ext_mix["result"]))
+
+                # --- AG-M2: k_read review_id/active_only/compact filters & viz_read pagination ---
+                st_kr_rev, b_kr_rev = _call("s-bld", "k_read", {"review_id": rev["slug"], "active_only": True, "compact": True})
+                self.assertEqual(st_kr_rev, 200, b_kr_rev)
+                kr_rev_ids = {it["id"] for it in b_kr_rev["result"]}
+                self.assertIn(f1["id"], kr_rev_ids)
+                self.assertNotIn(f_rej["id"], kr_rev_ids)
+                self.assertNotIn(f3["id"], kr_rev_ids)
+                f1_compact = next(it for it in b_kr_rev["result"] if it["id"] == f1["id"])
+                self.assertNotIn("current_sig", f1_compact)
+                self.assertNotIn("text", f1_compact["quotes"][0])
+
+                st_kr_all, b_kr_all = _call("s-bld", "k_read", {"review_id": rev["id"], "active_only": False})
+                self.assertEqual(st_kr_all, 200, b_kr_all)
+                self.assertIn(f_rej["id"], {it["id"] for it in b_kr_all["result"]})
+
+                st_vz, b_vz = _call("s-synth-ag", "viz_read", {"offset": 1, "limit": 1})
+                self.assertEqual(st_vz, 200, b_vz)
+                self.assertEqual(b_vz["result"]["total"], 3)
+                self.assertEqual(b_vz["result"]["shown"], 1)
+                self.assertEqual(b_vz["result"]["offset"], 1)
+                self.assertTrue(b_vz["result"]["truncated"])
+                self.assertEqual(b_vz["result"]["next_offset"], 2)
+            finally:
+                ws.close()
+
+    def test_screening_nested_subcollections_human_skip_manuscript_and_multireview_ask_scope(self) -> None:
+        """TEST-M2: nested sub-collection screening, skipping human decisions & manuscripts, and multi-review <ask-scope> XML escaping."""
+        import queue as _q
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p_child = Path(tmp) / "p_child.pdf"
+                p_hum = Path(tmp) / "p_hum.pdf"
+                p_out = Path(tmp) / "p_out.pdf"
+                ms_p = Path(tmp) / "ms.pdf"
+                _make_pdf(p_child, "Abstract:\nPediatric sleep retrieval study showing 30 percent retention gain.")
+                _make_pdf(p_hum, "Abstract:\nAdult sleep retrieval study already decided by human reviewer.")
+                _make_pdf(p_out, "Abstract:\nOut-of-collection geology paper.")
+                _make_pdf(ms_p, "Draft thesis manuscript.")
+                s_child = ingest.ingest_pdf(ws, p_child, title="Child Col Paper", actor="human")
+                s_hum = ingest.ingest_pdf(ws, p_hum, title="Human Decided Paper", actor="human")
+                s_out = ingest.ingest_pdf(ws, p_out, title="Outside Paper", actor="human")
+                ms = ingest.ingest_pdf(ws, ms_p, title="Draft MS", kind="manuscript", actor="human")
+
+                col_parent = sources.upsert_collection(ws, "Sleep", description="Parent", actor="human")
+                col_child = sources.upsert_collection(ws, "Pediatric", description="Child", parent_id=col_parent["id"], actor="human")
+                sources.set_source_collections(ws, s_child["id"], [col_child["name"]], actor="human")
+                sources.set_source_collections(ws, s_hum["id"], [col_parent["name"]], actor="human")
+
+                rev1 = reviews.create_review(
+                    ws,
+                    "sleep-rev-1",
+                    title='Sleep & "Memory" <Trial> Review',
+                    questions=["Does sleep improve retrieval?"],
+                    scope={"collections": ["Sleep"]},
+                )
+                rev2 = reviews.create_review(ws, "sleep-rev-2", title="Secondary Sleep Review", questions=["Q2?"])
+                ev = reviews.create_review(
+                    ws, "ms-eval-skip", title="Hidden <Eval>", kind="evaluation", manuscript_source_id=ms["id"]
+                )
+                reviews.set_inclusion(ws, rev1["id"], s_hum["id"], "include", reason="human confirmed", actor="human")
+
+                app = create_human_app(ws, token="tok-scr2")
+                client = TestClient(app, base_url="http://127.0.0.1:8765")
+                client.get("/?token=tok-scr2", follow_redirects=False)
+                hdr = {"X-Litdesk": "1"}
+                app.state.runner.oc = mock.MagicMock()
+                app.state.runner.oc.check.return_value = {"ok": False}
+
+                # 1. Nested sub-collection included in parent scope; existing human decision skipped; out-of-scope paper excluded
+                r_nested = client.post(f"/api/reviews/{rev1['id']}/screen-sources", json={}, headers=hdr)
+                self.assertEqual(r_nested.status_code, 200, r_nested.text)
+                d_nested = r_nested.json()
+                self.assertEqual([r["source_id"] for r in d_nested["results"]], [s_child["id"]])
+                self.assertNotIn(s_out["id"], [r["source_id"] for r in d_nested["results"]])
+
+                # 2. Explicit source_ids=[s_hum, ms] skips both human-decided paper (even with force=True) and manuscript
+                r_skip = client.post(
+                    f"/api/reviews/{rev1['id']}/screen-sources",
+                    json={"source_ids": [s_hum["id"], ms["id"]], "force": True},
+                    headers=hdr,
+                )
+                self.assertEqual(r_skip.status_code, 200, r_skip.text)
+                d_skip = r_skip.json()
+                self.assertEqual(d_skip["scanned"], 0)
+                self.assertEqual(set(d_skip["skipped"]), {s_hum["id"], ms["id"]})
+
+                # 3. Multi-review <ask-scope> lists rev1 & rev2, skips evaluation, and XML-escapes special chars
+                chat = notes_chats.create_chat(
+                    ws,
+                    kind="synth",
+                    title="Multi Review Synth",
+                    scope={"reviews": [rev1["slug"], rev2["slug"], ev["slug"]]},
+                )
+                captured_prompts: list[str] = []
+                fake_oc = mock.MagicMock()
+                fake_oc.url = "http://127.0.0.1:4096"
+                fake_oc.model = "m/1"
+                fake_oc.check.return_value = {"ok": True}
+                fake_oc.create_session.return_value = "ses-multi-rev"
+                fake_oc.prompt.side_effect = lambda sid, text, **kw: captured_prompts.append(text)
+                fake_oc.messages.return_value = [{"type": "assistant", "content": [{"type": "text", "text": "Done."}]}]
+                fake_hub = mock.MagicMock()
+                ev_q: _q.Queue[dict[str, object]] = _q.Queue()
+                ev_q.put({"t": "idle"})
+                fake_hub.listen.return_value = ev_q
+                app.state.runner.oc = fake_oc
+                app.state.runner.hub = fake_hub
+
+                with mock.patch("litkit.api.agent_runner.require_sandbox"):
+                    app.state.runner.chat_turn(chat["id"], content="Compare both reviews.")
+                self.assertTrue(captured_prompts)
+                prompt_txt = captured_prompts[-1]
+                self.assertIn("sleep-rev-1", prompt_txt)
+                self.assertIn("sleep-rev-2", prompt_txt)
+                self.assertNotIn("ms-eval-skip", prompt_txt)
+                self.assertNotIn("Hidden <Eval>", prompt_txt)
+                self.assertNotIn('title="Sleep & "Memory" <Trial> Review"', prompt_txt)
+                self.assertIn("&amp;", prompt_txt)
+                self.assertIn("&quot;Memory&quot;", prompt_txt)
+                self.assertIn("&lt;Trial&gt;", prompt_txt)
             finally:
                 ws.close()
 

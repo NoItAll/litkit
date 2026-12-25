@@ -1282,7 +1282,7 @@ class TestFullStackBackendE2E(unittest.TestCase):
                 )
                 self.assertEqual(st, 200, raw)
 
-            # 2. Delete PICOTS profile field via HTTP API and confirm reversible revision delta was logged
+            # 2. Delete PICOTS profile field via HTTP API and confirm audit-log / conflict-blocking revision delta was logged
             st, raw = self._api("DELETE", f"/api/sources/{s1['id']}/profile/population")
             self.assertEqual(st, 200, raw)
             self.assertTrue(json.loads(raw)["deleted"])
@@ -1326,8 +1326,12 @@ class TestFullStackBackendE2E(unittest.TestCase):
             self.assertEqual(st, 200, raw)
             chat = json.loads(raw)
 
+            prev_oc_synth = self.oc.answer
             self.oc.answer = "Both included sleep studies show cognitive decline."
-            st, raw = self._api("POST", f"/api/chats/{chat['id']}/turn", body={"content": "Summarize the review grid.", "propose": True})
+            try:
+                st, raw = self._api("POST", f"/api/chats/{chat['id']}/turn", body={"content": "Summarize the review grid.", "propose": True})
+            finally:
+                self.oc.answer = prev_oc_synth
             self.assertEqual(st, 200, raw)
             chat_row = self.ws.db.conn.execute("SELECT session_id FROM chats WHERE id = ?", (chat["id"],)).fetchone()
             synth_sid = str(chat_row["session_id"])
