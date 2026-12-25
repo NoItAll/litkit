@@ -254,6 +254,7 @@ class LinkReverseBody(StrictModel):
     dst_item_id: str
 
 
+# Keep class name `ScopeSpec` (all-optional `| None = None` HTTP body semantics vs models.common.ScopeSpec) for exact OpenAPI parity.
 class ScopeSpec(StrictModel):
     collections: list[str] | None = None
     sources: list[str] | None = None
@@ -788,13 +789,25 @@ def create_human_app(
     app.state.bus = bus
     app.state.runner = runner
 
-    @app.exception_handler(NotSandboxed)
-    async def _not_sandboxed(_: Request, exc: NotSandboxed) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=403)
+    def _register_simple_error_handler(exc_type: type[Exception], status_code: int) -> None:
+        @app.exception_handler(exc_type)
+        async def _handler(_: Request, exc: Exception) -> JSONResponse:
+            return JSONResponse({"error": str(exc)}, status_code=status_code)
 
-    @app.exception_handler(AgentDown)
-    async def _agent_down(_: Request, exc: AgentDown) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=503)
+    for _exc_type, _status in (
+        (NotSandboxed, 403),
+        (AgentDown, 503),
+        (LookupError, 404),
+        (FileNotFoundError, 404),
+        (PayloadTooLargeError, 413),
+        (ValueError, 400),
+        (sqlite3.IntegrityError, 400),
+        (AuthorityError, 403),
+        (ManuscriptError, 400),
+        (knowledge.OpenObjectionError, 409),
+        (TimeoutError, 504),
+    ):
+        _register_simple_error_handler(_exc_type, _status)
 
     @app.exception_handler(AgentHTTPError)
     async def _agent_http(_: Request, exc: AgentHTTPError) -> JSONResponse:
@@ -806,37 +819,9 @@ def create_human_app(
     async def _bad_key(_: Request, exc: KeyError) -> JSONResponse:
         return JSONResponse({"error": f"missing key: {exc}"}, status_code=400)
 
-    @app.exception_handler(LookupError)
-    async def _not_found(_: Request, exc: LookupError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=404)
-
-    @app.exception_handler(FileNotFoundError)
-    async def _file_not_found(_: Request, exc: FileNotFoundError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=404)
-
     @app.exception_handler(ingest.DuplicateSourceError)
     async def _duplicate_source(_: Request, exc: ingest.DuplicateSourceError) -> JSONResponse:
         return JSONResponse({"error": str(exc), "duplicate": True, "existing": exc.existing}, status_code=409)
-
-    @app.exception_handler(PayloadTooLargeError)
-    async def _too_large(_: Request, exc: PayloadTooLargeError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=413)
-
-    @app.exception_handler(ValueError)
-    async def _bad_value(_: Request, exc: ValueError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-    @app.exception_handler(sqlite3.IntegrityError)
-    async def _integrity_error(_: Request, exc: sqlite3.IntegrityError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-    @app.exception_handler(AuthorityError)
-    async def _forbidden(_: Request, exc: AuthorityError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=403)
-
-    @app.exception_handler(ManuscriptError)
-    async def _manuscript(_: Request, exc: ManuscriptError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=400)
 
     def _humanize_undo_error(raw: str) -> str:
         m = re.match(r"^Cannot undo:\s*human revision #\d+ modified ([a-z_]+)\s+(\{.*\})$", raw.strip())
@@ -873,10 +858,6 @@ def create_human_app(
     async def _undo_conflict(_: Request, exc: UndoConflictError) -> JSONResponse:
         return JSONResponse({"error": _humanize_undo_error(str(exc))}, status_code=409)
 
-    @app.exception_handler(knowledge.OpenObjectionError)
-    async def _open_objection(_: Request, exc: knowledge.OpenObjectionError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=409)
-
     @app.exception_handler(knowledge.StaleCheckError)
     async def _stale_check(_: Request, exc: knowledge.StaleCheckError) -> JSONResponse:
         return JSONResponse({"error": str(exc), "stale": True}, status_code=409)
@@ -884,10 +865,6 @@ def create_human_app(
     @app.exception_handler(notes_chats.NoteConflictError)
     async def _note_conflict(_: Request, exc: notes_chats.NoteConflictError) -> JSONResponse:
         return JSONResponse({"error": str(exc), "conflict": True}, status_code=409)
-
-    @app.exception_handler(TimeoutError)
-    async def _timeout(_: Request, exc: TimeoutError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=504)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -1108,17 +1085,41 @@ def create_human_app(
         ).fetchall()
         return [(str(r["id"]), r["session_id"]) for r in rows]
 
+    def _require_dossier_manuscript(ref: str, *, msg: str = "dossier manuscript not found") -> dict[str, Any]:
+        ms = reviews.get_evaluation(ws, ref).get("manuscript")
+        if not ms:
+            raise LookupError(f"{msg}: {ref}")
+        return ms
+
     @app.delete("/api/dossiers/{ref}")
     def api_delete_dossier(ref: str) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if ms:
-            tied_chats = _chats_for_source_tree(ms["id"])
-            res = sources.delete_source(ws, ms["id"], actor="human")
-            for cid, sid in tied_chats:
-                runner.forget_chat(cid, session_id=sid, stop_session=True)
-            return res
-        raise LookupError(f"dossier not found: {ref}")
+        ms = _require_dossier_manuscript(ref, msg="dossier not found")
+        tied_chats = _chats_for_source_tree(ms["id"])
+        res = sources.delete_source(ws, ms["id"], actor="human")
+        for cid, sid in tied_chats:
+            runner.forget_chat(cid, session_id=sid, stop_session=True)
+        return res
+
+    async def _run_dossier_upload(
+        ref: str,
+        request: Request,
+        filename: str,
+        default_name: str,
+        action: Any,
+    ) -> dict[str, Any]:
+        limit = MAX_PDF_UPLOAD_BYTES if Path(filename).suffix.lower() == ".pdf" else MAX_TEXT_UPLOAD_BYTES
+        async with upload_sem:
+            data = await read_limited_body(request, limit)
+            safe_name = safe_download_filename(filename, default_name)
+
+            def _do_attach() -> dict[str, Any]:
+                ms = _require_dossier_manuscript(ref)
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = Path(tmp) / safe_name
+                    p.write_bytes(data)
+                    return action(ms["id"], p, safe_name)
+
+            return await asyncio.to_thread(_do_attach)
 
     @app.post("/api/dossiers/{ref}/body")
     async def api_upload_dossier_body(
@@ -1126,23 +1127,10 @@ def create_human_app(
         request: Request,
         filename: str = Query("manuscript.pdf"),
     ) -> dict[str, Any]:
-        ext = Path(filename).suffix.lower()
-        limit = MAX_PDF_UPLOAD_BYTES if ext == ".pdf" else MAX_TEXT_UPLOAD_BYTES
-        async with upload_sem:
-            data = await read_limited_body(request, limit)
-            safe_name = safe_download_filename(filename, "manuscript.pdf")
-
-            def _do_attach() -> dict[str, Any]:
-                ev = reviews.get_evaluation(ws, ref)
-                ms = ev.get("manuscript")
-                if not ms:
-                    raise LookupError(f"dossier manuscript not found: {ref}")
-                with tempfile.TemporaryDirectory() as tmp:
-                    p = Path(tmp) / safe_name
-                    p.write_bytes(data)
-                    return ingest.attach_manuscript_body(ws, ms["id"], p, filename=safe_name, actor="human")
-
-            return await asyncio.to_thread(_do_attach)
+        return await _run_dossier_upload(
+            ref, request, filename, "manuscript.pdf",
+            lambda ms_id, p, safe_name: ingest.attach_manuscript_body(ws, ms_id, p, filename=safe_name, actor="human"),
+        )
 
     @app.post("/api/dossiers/{ref}/attachments")
     async def api_upload_dossier_attachment(
@@ -1152,65 +1140,30 @@ def create_human_app(
         title: str = Query(""),
         resource_kind: Literal["transcript", "code", "table", "appendix", "data", "other"] = Query("transcript"),
     ) -> dict[str, Any]:
-        ext = Path(filename).suffix.lower()
-        limit = MAX_PDF_UPLOAD_BYTES if ext == ".pdf" else MAX_TEXT_UPLOAD_BYTES
-        async with upload_sem:
-            data = await read_limited_body(request, limit)
-            safe_name = safe_download_filename(filename, "attachment.txt")
-
-            def _do_attach() -> dict[str, Any]:
-                ev = reviews.get_evaluation(ws, ref)
-                ms = ev.get("manuscript")
-                if not ms:
-                    raise LookupError(f"dossier manuscript not found: {ref}")
-                with tempfile.TemporaryDirectory() as tmp:
-                    p = Path(tmp) / safe_name
-                    p.write_bytes(data)
-                    return ingest.ingest_manuscript_attachment(
-                        ws,
-                        ms["id"],
-                        p,
-                        title=title,
-                        resource_kind=resource_kind,
-                        filename=safe_name,
-                        actor="human",
-                    )
-
-            return await asyncio.to_thread(_do_attach)
+        return await _run_dossier_upload(
+            ref, request, filename, "attachment.txt",
+            lambda ms_id, p, safe_name: ingest.ingest_manuscript_attachment(
+                ws, ms_id, p, title=title, resource_kind=resource_kind, filename=safe_name, actor="human"
+            ),
+        )
 
     @app.get("/api/dossiers/{ref}/citations")
     def api_dossier_citations(ref: str) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if not ms:
-            raise LookupError(f"dossier manuscript not found: {ref}")
-        return citations.list_manuscript_citations(ws, ms["id"])
+        return citations.list_manuscript_citations(ws, _require_dossier_manuscript(ref)["id"])
 
     @app.post("/api/dossiers/{ref}/citations/scan")
     def api_scan_dossier_citations(ref: str) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if not ms:
-            raise LookupError(f"dossier manuscript not found: {ref}")
-        return citations.scan_manuscript_citations(ws, ms["id"])
+        return citations.scan_manuscript_citations(ws, _require_dossier_manuscript(ref)["id"])
 
     @app.post("/api/dossiers/{ref}/citations/rematch")
     def api_rematch_dossier_citations(ref: str) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if not ms:
-            raise LookupError(f"dossier manuscript not found: {ref}")
-        return citations.rematch_manuscript_citations(ws, ms["id"])
+        return citations.rematch_manuscript_citations(ws, _require_dossier_manuscript(ref)["id"])
 
     @app.post("/api/dossiers/{ref}/citations/select")
     def api_select_dossier_citations(ref: str, body: CitationSelectBody) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if not ms:
-            raise LookupError(f"dossier manuscript not found: {ref}")
         return citations.select_citation_preset(
             ws,
-            ms["id"],
+            _require_dossier_manuscript(ref)["id"],
             body.preset,
             count=body.count,
             section=body.section,
@@ -1329,10 +1282,14 @@ def create_human_app(
             runner.forget_chat(cid, session_id=sid, stop_session=True)
         return res
 
-    @app.get("/api/sources/{ref}/page/{page}.png")
-    def api_page_png(ref: str, page: int, request: Request, q: str | None = None, dpi: int = 150) -> Response:
-        src = sources.get_source(ws, ref)
-        etag = _pdf_cache_etag(src, kind="png", page=page, dpi=dpi, quote=q)
+    def _pdf_not_modified(
+        src: dict[str, Any],
+        page: int,
+        request: Request,
+        etag: str,
+        *,
+        include_csp: bool = False,
+    ) -> Response | None:
         total_pages = int(src.get("pages") or 0)
         if (
             _etag_matches(request, etag)
@@ -1340,14 +1297,18 @@ def create_human_app(
             and 1 <= page <= total_pages
             and safe_child(ws.source_dir(src["id"], src["kind"]), "source.pdf").is_file()
         ):
-            return Response(
-                status_code=304,
-                headers={
-                    "ETag": etag,
-                    "Cache-Control": "private, no-cache",
-                    "Content-Security-Policy": PDF_CSP,
-                },
-            )
+            headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+            if include_csp:
+                headers["Content-Security-Policy"] = PDF_CSP
+            return Response(status_code=304, headers=headers)
+        return None
+
+    @app.get("/api/sources/{ref}/page/{page}.png")
+    def api_page_png(ref: str, page: int, request: Request, q: str | None = None, dpi: int = 150) -> Response:
+        src = sources.get_source(ws, ref)
+        etag = _pdf_cache_etag(src, kind="png", page=page, dpi=dpi, quote=q)
+        if (not_mod := _pdf_not_modified(src, page, request, etag, include_csp=True)) is not None:
+            return not_mod
         png, total, hits = ingest.render_page_png(ws, ref, page, quote=q, dpi=dpi)
         return Response(
             content=png,
@@ -1373,20 +1334,8 @@ def create_human_app(
     def api_page_words(ref: str, page: int, request: Request, response: Response) -> dict[str, Any]:
         src = sources.get_source(ws, ref)
         etag = _pdf_cache_etag(src, kind="words", page=page)
-        total_pages = int(src.get("pages") or 0)
-        if (
-            _etag_matches(request, etag)
-            and total_pages > 0
-            and 1 <= page <= total_pages
-            and safe_child(ws.source_dir(src["id"], src["kind"]), "source.pdf").is_file()
-        ):
-            return Response(
-                status_code=304,
-                headers={
-                    "ETag": etag,
-                    "Cache-Control": "private, no-cache",
-                },
-            )  # type: ignore[return-value]
+        if (not_mod := _pdf_not_modified(src, page, request, etag)) is not None:
+            return not_mod  # type: ignore[return-value]
         response.headers["ETag"] = etag
         response.headers["Cache-Control"] = "private, no-cache"
         return ingest.get_page_words(ws, ref, page)
@@ -1523,26 +1472,23 @@ def create_human_app(
         d["page_ref"] = sources.format_page_ref(d.get("page"), eff_labels) if d.get("page") else ""
         return d
 
+    _QUOTE_SELECT_SQL = (
+        "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
+        "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "
+        "FROM quotes q JOIN sources s ON s.id = q.source_id"
+    )
+
     @app.get("/api/quotes")
     def api_list_quotes(source_id: str | None = None) -> list[dict[str, Any]]:
         if source_id:
             ingest.ensure_source_page_labels(ws, source_id)
             rows = ws.db.conn.execute(
-                "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
-                "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "
-                "FROM quotes q JOIN sources s ON s.id = q.source_id "
-                "WHERE q.source_id = ? "
-                "ORDER BY q.page, q.created_at",
+                f"{_QUOTE_SELECT_SQL} WHERE q.source_id = ? ORDER BY q.page, q.created_at",
                 (source_id,),
             ).fetchall()
         else:
             ingest.ensure_workspace_pdf_page_labels(ws)
-            rows = ws.db.conn.execute(
-                "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
-                "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "
-                "FROM quotes q JOIN sources s ON s.id = q.source_id "
-                "ORDER BY q.page, q.created_at",
-            ).fetchall()
+            rows = ws.db.conn.execute(f"{_QUOTE_SELECT_SQL} ORDER BY q.page, q.created_at").fetchall()
         return [_hydrate_quote(r) for r in rows]
 
     @app.get("/api/quotes/{quote_id}")
@@ -1550,13 +1496,7 @@ def create_human_app(
         qmeta = ws.db.conn.execute("SELECT source_id FROM quotes WHERE id = ?", (quote_id,)).fetchone()
         if qmeta is not None and qmeta["source_id"]:
             ingest.ensure_source_page_labels(ws, qmeta["source_id"])
-        row = ws.db.conn.execute(
-            "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
-            "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "
-            "FROM quotes q JOIN sources s ON s.id = q.source_id "
-            "WHERE q.id = ?",
-            (quote_id,),
-        ).fetchone()
+        row = ws.db.conn.execute(f"{_QUOTE_SELECT_SQL} WHERE q.id = ?", (quote_id,)).fetchone()
         if row is None:
             raise LookupError(f"quote not found: {quote_id}")
         return _hydrate_quote(row)
