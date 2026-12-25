@@ -23,6 +23,7 @@ import { extractError, kindLabel, slugify } from '../../core/ui-utils';
 import { type VizPanel, toPanels } from '../../core/viz-model';
 import { UnsavedNotesService } from '../../core/unsaved-notes.service';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
+import { buildReviewRqOptions } from '../reviews/review-helpers';
 import { ChatPanelComponent, ChatSendEvent } from '../../shared/chat-panel.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
 import { VizViewComponent } from '../../shared/viz-view.component';
@@ -1027,9 +1028,12 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                       ></textarea>
                       <div class="save-synth-fields">
                         <label class="field-col">
-                          <span class="muted">GRADE rating (optional)</span>
+                          <span
+                            class="muted"
+                            title="GRADE (Grading of Recommendations, Assessment, Development, and Evaluation) rates certainty in the combined body of evidence from High to Very low"
+                          >GRADE confidence (optional)</span>
                           <select [(ngModel)]="synthGrade" name="synthGrade">
-                            <option value="">None</option>
+                            <option value="">Not rated</option>
                             <option value="high">High</option>
                             <option value="moderate">Moderate</option>
                             <option value="low">Low</option>
@@ -1038,11 +1042,39 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                         </label>
 
                         <label class="field-col grow">
+                          <span class="muted">GRADE basis (optional)</span>
+                          <input
+                            type="text"
+                            [(ngModel)]="synthGradeBasis"
+                            name="synthGradeBasis"
+                            placeholder="e.g. 5 empirical studies, consistent results, small samples"
+                          />
+                        </label>
+
+                        <label class="field-col grow">
                           <span class="muted">Answers Research Question (optional)</span>
+                          @let rqOpts = synthRqOptions();
                           <select [(ngModel)]="synthRqId" name="synthRqId">
                             <option value="">None</option>
-                            @for (rq of researchQuestions(); track rq['id']) {
-                              <option [value]="String(rq['id'])">{{ rq['id'] }} · {{ snippetText(String(rq['statement'] || ''), 75) }}</option>
+                            @if (rqOpts.reviewOptions.length > 0) {
+                              <optgroup label="This review's research questions">
+                                @for (opt of rqOpts.reviewOptions; track opt.value) {
+                                  <option [value]="opt.value">{{ opt.label }}</option>
+                                }
+                              </optgroup>
+                            }
+                            @if (rqOpts.otherOptions.length > 0) {
+                              @if (rqOpts.reviewOptions.length > 0) {
+                                <optgroup label="Other workspace questions">
+                                  @for (opt of rqOpts.otherOptions; track opt.value) {
+                                    <option [value]="opt.value">{{ opt.label }}</option>
+                                  }
+                                </optgroup>
+                              } @else {
+                                @for (opt of rqOpts.otherOptions; track opt.value) {
+                                  <option [value]="opt.value">{{ opt.label }}</option>
+                                }
+                              }
                             }
                           </select>
                         </label>
@@ -1051,6 +1083,9 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                           {{ savingSynth() ? 'Saving…' : 'Save sf- ✓' }}
                         </button>
                       </div>
+                      <p class="muted save-synth-help">
+                        <strong>GRADE</strong> rates your overall certainty in the combined evidence (High → Very low) based on study design, consistency, directness, and limitations. <em>Basis</em> is an optional short note explaining your rating.
+                      </p>
                     </form>
                   </section>
                 }
@@ -1738,8 +1773,9 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
     .save-synth-form { display: flex; flex-direction: column; gap: 0.5rem; }
     .save-synth-fields { display: flex; align-items: flex-end; gap: 0.6rem; flex-wrap: wrap; }
     .field-col { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.78rem; min-width: 140px; }
-    .field-col select { min-height: 30px; font-size: 0.82rem; }
+    .field-col select, .field-col input { min-height: 30px; font-size: 0.82rem; }
     .save-synth-btn { min-height: 30px; }
+    .save-synth-help { margin: 0; font-size: 0.76rem; line-height: 1.4; }
 
     .chat-host {
       flex: 1 1 auto;
@@ -1920,6 +1956,7 @@ export class SynthComponent implements OnDestroy {
   readonly saveSynthOpen = signal(false);
   synthStatement = '';
   synthGrade = '';
+  synthGradeBasis = '';
   synthRqId = '';
   readonly savingSynth = signal(false);
 
@@ -1951,6 +1988,21 @@ export class SynthComponent implements OnDestroy {
   });
 
   readonly activeScope = computed<ScopeState>(() => parseScope(this.activeChat()?.['scope']));
+
+  readonly scopedReview = computed<Record<string, unknown> | null>(() => {
+    const ref = this.activeScope().review.trim();
+    if (!ref) return null;
+    return (
+      this.reviews().find((r) => String(r['slug'] ?? '') === ref || String(r['id'] ?? '') === ref) ??
+      null
+    );
+  });
+
+  readonly synthRqOptions = computed(() => {
+    const rev = this.scopedReview();
+    const revQs = ((rev?.['questions'] as string[] | undefined) ?? []);
+    return buildReviewRqOptions(revQs, this.researchQuestions());
+  });
 
   readonly hasPaperScope = computed(() => {
     const s = this.activeScope();
@@ -2166,7 +2218,7 @@ export class SynthComponent implements OnDestroy {
 
   constructor() {
     const routeDataView = this.route.snapshot.data['initialView'] as StageView | undefined;
-    const navState = (history.state ?? {}) as Record<string, unknown>;
+    const navState = ((typeof history !== 'undefined' ? history.state : null) ?? {}) as Record<string, unknown>;
     if (navState['stageView'] === 'split' || navState['stageView'] === 'note' || navState['stageView'] === 'chat') {
       this.stageView.set(navState['stageView'] as StageView);
     } else if (routeDataView) {
@@ -2284,6 +2336,17 @@ export class SynthComponent implements OnDestroy {
       if (prefill && panel && this.activeChat()) {
         panel.setDraft(prefill);
         this.pendingPrefill.set('');
+      }
+    });
+
+    effect(() => {
+      const opts = this.synthRqOptions();
+      if (!this.synthRqId.startsWith('review-q:')) return;
+      const idx = Number(this.synthRqId.slice('review-q:'.length));
+      if (!Number.isInteger(idx)) return;
+      const matched = opts.reviewOptions.find((o) => o.reviewIndex === idx);
+      if (matched?.existingId && matched.value !== this.synthRqId) {
+        this.synthRqId = matched.value;
       }
     });
 
@@ -3966,6 +4029,7 @@ export class SynthComponent implements OnDestroy {
   openSaveSynthesis(text: string): void {
     this.synthStatement = text.trim();
     this.synthGrade = '';
+    this.synthGradeBasis = '';
     this.synthRqId = '';
     this.saveSynthOpen.set(true);
   }
@@ -3974,7 +4038,26 @@ export class SynthComponent implements OnDestroy {
     this.saveSynthOpen.set(false);
     this.synthStatement = '';
     this.synthGrade = '';
+    this.synthGradeBasis = '';
     this.synthRqId = '';
+  }
+
+  private async resolveScopedReviewId(scopeReview: string): Promise<string | null> {
+    const ref = scopeReview.trim();
+    if (!ref) return null;
+    const findMatch = (list: Record<string, unknown>[]) =>
+      list.find((r) => String(r['slug'] ?? '') === ref || String(r['id'] ?? '') === ref);
+    let matched = findMatch(this.reviews());
+    if (!matched) {
+      const revRes = await this.api.client.GET('/api/reviews', { params: { query: { kind: 'review' } } });
+      if (revRes.data) {
+        const list = revRes.data as Record<string, unknown>[];
+        this.reviews.set(list);
+        matched = findMatch(list);
+      }
+    }
+    if (matched?.['id']) return String(matched['id']);
+    return ref.startsWith('rev-') ? ref : null;
   }
 
   async submitSynthesis(): Promise<void> {
@@ -3982,25 +4065,76 @@ export class SynthComponent implements OnDestroy {
     if (!stmt || this.savingSynth()) return;
     this.savingSynth.set(true);
     try {
-      const body: Record<string, unknown> = {
-        kind: 'synthesized',
-        statement: stmt,
-        quote_ids: [],
-      };
-      if (this.activeProjectId()) body['project_id'] = this.activeProjectId();
       const scopeReview = this.activeScope().review.trim();
-      if (scopeReview) {
-        const matched = this.reviews().find(
-          (r) => String(r['slug'] ?? '') === scopeReview || String(r['id'] ?? '') === scopeReview,
+      const reviewId = scopeReview ? await this.resolveScopedReviewId(scopeReview) : null;
+      if (scopeReview && !reviewId) {
+        this.toast.show(`Could not resolve scoped review "${scopeReview}"`, 'error');
+        return;
+      }
+
+      let answerRqId = this.synthRqId.trim();
+      if (answerRqId.startsWith('review-q:')) {
+        const parsedIdx = Number(answerRqId.slice('review-q:'.length));
+        const opt = this.synthRqOptions().reviewOptions.find(
+          (o) => o.value === answerRqId || (Number.isInteger(parsedIdx) && o.reviewIndex === parsedIdx),
         );
-        if (matched && matched['id']) {
-          body['review_id'] = String(matched['id']);
+        if (!opt) {
+          answerRqId = '';
+        } else if (opt.existingId) {
+          answerRqId = opt.existingId;
+          this.synthRqId = answerRqId;
+        } else {
+          const rqRes = await this.api.client.POST('/api/knowledge/items', {
+            body: {
+              kind: 'question',
+              statement: opt.statement,
+              ...(reviewId ? { review_id: reviewId } : {}),
+              quote_ids: [],
+              supports: [],
+              contests: [],
+              answers: [],
+            },
+          });
+          if (rqRes.data && typeof rqRes.data === 'object' && (rqRes.data as Record<string, unknown>)['id']) {
+            const createdRq = rqRes.data as Record<string, unknown>;
+            answerRqId = String(createdRq['id']);
+            this.synthRqId = answerRqId;
+            this.researchQuestions.update((list) =>
+              list.some((it) => String(it['id']) === answerRqId) ? list : [...list, createdRq],
+            );
+          } else {
+            const errMsg = extractError(rqRes.error, 'Failed to create research question');
+            const dupMatch = errMsg.match(/\b(rq-[0-9a-f]{6,})\b/i);
+            if (dupMatch) {
+              answerRqId = dupMatch[1];
+              this.synthRqId = answerRqId;
+            } else {
+              this.toast.show(errMsg, 'error');
+              return;
+            }
+          }
         }
       }
-      if (this.synthGrade) body['grade'] = { overall: this.synthGrade };
-      if (this.synthRqId) body['answers'] = [this.synthRqId];
+
+      const grade = this.synthGrade
+        ? {
+            overall: this.synthGrade,
+            ...(this.synthGradeBasis.trim() ? { basis: this.synthGradeBasis.trim() } : {}),
+          }
+        : null;
+
       const res = await this.api.client.POST('/api/knowledge/items', {
-        body: body as never,
+        body: {
+          kind: 'synthesized',
+          statement: stmt,
+          quote_ids: [],
+          supports: [],
+          contests: [],
+          ...(this.activeProjectId() ? { project_id: this.activeProjectId() } : {}),
+          ...(reviewId ? { review_id: reviewId } : {}),
+          ...(grade ? { grade } : {}),
+          answers: answerRqId ? [answerRqId] : [],
+        },
       });
       if (res.error || !res.data) {
         this.toast.show(extractError(res.error, 'Could not save finding'), 'error');
@@ -4010,6 +4144,8 @@ export class SynthComponent implements OnDestroy {
       this.toast.show(id ? `Saved synthesized finding ${id} ✓` : 'Saved synthesized finding ✓', 'success');
       if (this.activeProjectId()) void this.loadProjectDetail(this.activeProjectId());
       this.closeSaveSynthesis();
+    } catch (e) {
+      this.toast.show(extractError(e, 'Could not save finding'), 'error');
     } finally {
       this.savingSynth.set(false);
     }

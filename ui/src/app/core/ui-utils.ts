@@ -89,6 +89,32 @@ export function kindLabel(item: Record<string, unknown>): string {
   return { cited: 'cited claim', synthesized: 'synthesis' }[kind] ?? kind;
 }
 
+export function shortModelName(id: string): string {
+  const s = (id || '').trim();
+  const idx = s.lastIndexOf('/');
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+export const PROFILE_FIELD_OPTIONS: readonly { key: string; label: string }[] = [
+  { key: 'population', label: 'Population' },
+  { key: 'intervention', label: 'Intervention' },
+  { key: 'comparison', label: 'Comparison' },
+  { key: 'outcome', label: 'Outcome' },
+  { key: 'time', label: 'Time' },
+  { key: 'setting', label: 'Setting' },
+  { key: 'design', label: 'Design' },
+];
+
+export const PROFILE_FIELD_ORDER: readonly string[] = PROFILE_FIELD_OPTIONS.map((f) => f.key);
+
+export const PROFILE_FIELD_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
+  PROFILE_FIELD_OPTIONS.map((f) => [f.key, f.label]),
+);
+
+export function labelProfileField(key: string): string {
+  return PROFILE_FIELD_LABELS[key] ?? (key ? key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, ' ') : key);
+}
+
 export const READER_SPLIT_MIN_PCT = 25;
 export const READER_SPLIT_MAX_PCT = 85;
 

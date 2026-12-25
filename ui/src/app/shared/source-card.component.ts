@@ -1,6 +1,7 @@
 import { Component, computed, inject, input, output } from '@angular/core';
 import { AbstractSegment } from '../core/abstract-preview';
 import { ToastService } from '../core/toast.service';
+import { PROFILE_FIELD_ORDER, labelProfileField } from '../core/ui-utils';
 import { OwnerBadgeComponent } from './owner-badge.component';
 
 export interface SourceCardProfileEntry {
@@ -14,6 +15,7 @@ export interface SourceCardProfileEntry {
 export interface SourceCardPaperQuestion {
   id: string;
   question: string;
+  owner: string;
   checkState: string;
 }
 
@@ -40,36 +42,20 @@ export interface SourceCardView {
   profileEntries: SourceCardProfileEntry[];
 }
 
-const PROFILE_ORDER = [
-  'population',
-  'intervention',
-  'comparison',
-  'outcome',
-  'time',
-  'setting',
-  'design',
-] as const;
-
-const PROFILE_LABELS: Record<string, string> = {
-  population: 'Population',
-  intervention: 'Intervention',
-  comparison: 'Comparison',
-  outcome: 'Outcome',
-  time: 'Time',
-  setting: 'Setting',
-  design: 'Design',
+const CHECK_GLYPHS: Record<string, string> = {
+  unchecked: '○',
+  objection: '⚠',
+  checked: '✓',
+  rejected: '✗',
+  expired: '↻',
 };
-
-function labelProfileField(key: string): string {
-  return PROFILE_LABELS[key] ?? (key ? key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, ' ') : key);
-}
 
 /** Extract normalized, display-ready fields from a `/api/sources` record. */
 export function extractSourceCardView(src: Record<string, unknown> | null | undefined): SourceCardView {
   const s = src ?? {};
   const id = String(s['id'] ?? '').trim();
   const slug = String(s['slug'] ?? '').trim();
-  const title = String(s['title'] || slug || 'Untitled source').trim();
+  const title = String(s['title'] ?? '').trim() || slug || 'Untitled source';
   const rawYear = s['year'];
   const year = rawYear !== null && rawYear !== undefined && String(rawYear).trim() !== '' ? String(rawYear).trim() : '';
 
@@ -86,19 +72,28 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
 
   const rawCols = s['collections'];
   const collections = Array.isArray(rawCols)
-    ? rawCols.map((c) => String(c ?? '').trim()).filter(Boolean)
+    ? Array.from(new Set(rawCols.map((c) => String(c ?? '').trim()).filter(Boolean)))
     : [];
 
   const rawTypes = s['types'];
   const types: string[] = [];
+  const seenTypes = new Set<string>();
   if (Array.isArray(rawTypes)) {
     for (const t of rawTypes) {
-      if (typeof t === 'string' && t.trim()) {
-        types.push(t.trim());
+      if (typeof t === 'string') {
+        const lbl = t.trim();
+        if (lbl && !seenTypes.has(lbl)) {
+          seenTypes.add(lbl);
+          types.push(lbl);
+        }
       } else if (t && typeof t === 'object') {
         const obj = t as Record<string, unknown>;
+        if (Boolean(obj['retracted']) || String(obj['check_state'] ?? '') === 'rejected') continue;
         const lbl = String(obj['label'] ?? obj['name'] ?? '').trim();
-        if (lbl) types.push(lbl);
+        if (lbl && !seenTypes.has(lbl)) {
+          seenTypes.add(lbl);
+          types.push(lbl);
+        }
       }
     }
   }
@@ -119,13 +114,15 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
       const q = rawPaperQs[i];
       if (!q || typeof q !== 'object') continue;
       const obj = q as Record<string, unknown>;
-      if (obj['retracted']) continue;
+      const checkState = String(obj['check_state'] ?? 'unchecked');
+      if (Boolean(obj['retracted']) || checkState === 'rejected') continue;
       const text = String(obj['question'] ?? obj['statement'] ?? '').trim();
       if (!text) continue;
       paperQuestions.push({
         id: String(obj['id'] ?? `pq-${i}`),
         question: text,
-        checkState: String(obj['check_state'] ?? 'unchecked'),
+        owner: String(obj['owner'] ?? 'agent'),
+        checkState,
       });
     }
   }
@@ -135,9 +132,9 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
   if (rawProfile && typeof rawProfile === 'object' && !Array.isArray(rawProfile)) {
     const profObj = rawProfile as Record<string, unknown>;
     const orderedKeys = [
-      ...PROFILE_ORDER.filter((k) => Object.prototype.hasOwnProperty.call(profObj, k)),
+      ...PROFILE_FIELD_ORDER.filter((k) => Object.prototype.hasOwnProperty.call(profObj, k)),
       ...Object.keys(profObj)
-        .filter((k) => !(PROFILE_ORDER as readonly string[]).includes(k))
+        .filter((k) => !PROFILE_FIELD_ORDER.includes(k))
         .sort((a, b) => a.localeCompare(b)),
     ];
     for (const key of orderedKeys) {
@@ -150,6 +147,8 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
         }
       } else if (typeof rawVal === 'object') {
         const obj = rawVal as Record<string, unknown>;
+        const checkState = String(obj['check_state'] ?? 'unchecked');
+        if (Boolean(obj['retracted']) || checkState === 'rejected') continue;
         const val = String(obj['value'] ?? '').trim();
         if (val) {
           profileEntries.push({
@@ -157,7 +156,7 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
             label: labelProfileField(key),
             value: val,
             owner: String(obj['owner'] ?? 'agent'),
-            checkState: String(obj['check_state'] ?? 'unchecked'),
+            checkState,
           });
         }
       }
@@ -223,7 +222,7 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
           [disabled]="!v.slug"
           (click)="openReader.emit(v.slug)"
         >
-          Open in Reader →
+          {{ openLabel() }}
         </button>
       </div>
 
@@ -308,7 +307,16 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
           <h4 class="sc-sec-title">Paper Aims / RQs</h4>
           <ul class="sc-rq-list">
             @for (pq of v.paperQuestions; track pq.id) {
-              <li class="prose-sm">{{ pq.question }}</li>
+              <li class="prose-sm">
+                <span>{{ pq.question }}</span>
+                @if (showStatusTag(pq.owner, pq.checkState)) {
+                  <span
+                    class="sc-status-tag"
+                    [attr.data-state]="pq.checkState"
+                    [title]="statusTitle(pq.owner, pq.checkState)"
+                  >{{ statusTagText(pq.owner, pq.checkState) }}</span>
+                }
+              </li>
             }
           </ul>
         </section>
@@ -321,7 +329,16 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
             @for (entry of v.profileEntries; track entry.key) {
               <div class="sc-profile-row">
                 <dt class="sc-profile-dt">{{ entry.label }}</dt>
-                <dd class="sc-profile-dd">{{ entry.value }}</dd>
+                <dd class="sc-profile-dd">
+                  <span>{{ entry.value }}</span>
+                  @if (showStatusTag(entry.owner, entry.checkState)) {
+                    <span
+                      class="sc-status-tag"
+                      [attr.data-state]="entry.checkState"
+                      [title]="statusTitle(entry.owner, entry.checkState)"
+                    >{{ statusTagText(entry.owner, entry.checkState) }}</span>
+                  }
+                </dd>
               </div>
             }
           </dl>
@@ -522,6 +539,32 @@ export function extractSourceCardView(src: Record<string, unknown> | null | unde
       color: var(--text);
       overflow-wrap: break-word;
     }
+    .sc-status-tag {
+      display: inline-flex;
+      align-items: center;
+      margin-left: 0.35rem;
+      padding: 0.02rem 0.34rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-family: var(--font-ui);
+      font-size: 0.68rem;
+      font-weight: 600;
+      line-height: 1.3;
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+    .sc-status-tag[data-state='objection'] {
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+      border-color: transparent;
+    }
+    .sc-status-tag[data-state='expired'] {
+      background: var(--stale-bg);
+      color: var(--stale-fg);
+      border-color: transparent;
+    }
     .sc-abstract {
       margin: 0;
       color: var(--text);
@@ -543,6 +586,7 @@ export class SourceCardComponent {
   readonly abstractSegments = input<AbstractSegment[] | null>(null);
   readonly abstractText = input<string>('');
   readonly showClose = input<boolean>(true);
+  readonly openLabel = input<string>('Open in Reader →');
 
   readonly closeCard = output<void>();
   readonly openReader = output<string>();
@@ -570,13 +614,27 @@ export class SourceCardComponent {
     return this.hasHighlightedSegments() || Boolean(this.abstractText().trim());
   });
 
+  showStatusTag(owner: string, checkState: string): boolean {
+    return owner !== 'human' || checkState !== 'checked';
+  }
+
+  statusTagText(owner: string, checkState: string): string {
+    const glyph = CHECK_GLYPHS[checkState] ?? '○';
+    return owner === 'human' ? glyph : `${glyph} AI`;
+  }
+
+  statusTitle(owner: string, checkState: string): string {
+    const who = owner === 'human' ? 'Yours' : 'AI';
+    return `${who} · ${checkState || 'unchecked'}`;
+  }
+
   copyDoi(doi: string): void {
     const clean = doi.trim();
     if (!clean) return;
     if (this.toast) {
       void this.toast.copy(clean, 'DOI copied');
     } else if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(clean);
+      void navigator.clipboard.writeText(clean).catch(() => {});
     }
   }
 }

@@ -10,749 +10,103 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
 import { ToastService } from '../../core/toast.service';
-import { expandCollectionDescendants, extractError, slugify } from '../../core/ui-utils';
+import { PROFILE_FIELD_OPTIONS, extractError, slugify } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 import { SourceCardComponent } from '../../shared/source-card.component';
+import {
+  BatchConfirmDetails,
+  BatchConfirmKind,
+  BlindCellInfo,
+  BlindDiff,
+  BlindSourceEntry,
+  COLUMN_PRESETS,
+  ColumnPresetMeta,
+  GridSortMode,
+  OFFLINE_AGENT_TOOLTIP,
+  PRESET_COLUMNS,
+  PendingBatchConfirm,
+  PicotsPreset,
+  REVIEWS_SSE_TABLES,
+  ReviewColumn,
+  ReviewRqOption,
+  ReviewStep,
+  ScreenStatusFilter,
+  ScreeningStatus,
+  SelectedCell,
+  StatusIconKind,
+  StatusIconMeta,
+  SyncColumnsOptions,
+  buildBatchConfirmDetails,
+  buildReviewRqOptions,
+  extractBlindData,
+  extractReviewScopeCollections,
+  filterCandidatesByCollections,
+  formatRqColumnLabel,
+  formatSourceAuthorsShort,
+  getColumnPresetMeta,
+  mergeScopeCollections,
+  normalizeQuestionText,
+  parseCompareBlindResponse,
+  parseReviewQuestions,
+  parseStepParam,
+  planScreeningAction,
+  resolveQuestionLabel,
+  resolveScreeningReason,
+  sortGridRows,
+  statusIconMeta,
+  stepToParam,
+  summarizeCellBadge,
+  syncColumnsWithQuestions,
+} from './review-helpers';
 
-export type ReviewStep = 'scope' | 'grid' | 'synthesize';
-type PicotsPreset = 'picots' | 'picot' | 'design' | 'none';
-export type GridSortMode = 'title' | 'year_asc' | 'year_desc' | 'author';
-export type ScreenStatusFilter = 'all' | 'undecided' | 'proposed' | 'included' | 'excluded';
-export type BatchConfirmKind = 'fill_cells' | 'blind_second_reader' | 'screen_abstracts';
-
-export interface BatchConfirmDetails {
-  kind: BatchConfirmKind;
-  title: string;
-  confirmLabel: string;
-  summary: string;
-  modelLabel: string;
-  notes: string[];
-}
-
-export interface ReviewRqOption {
-  value: string;
-  label: string;
-  statement: string;
-  existingId: string | null;
-  fromReview: boolean;
-  reviewIndex?: number;
-}
-
-export function normalizeQuestionText(text: string): string {
-  const clean = text.trim().toLowerCase();
-  return clean.replace(/[^\p{L}\p{N}]+/gu, ' ').trim() || clean;
-}
-
-/** Build grouped dropdown options for Step 3 "Answers Research Question" (review RQs first, then other workspace RQs). */
-export function buildReviewRqOptions(
-  reviewQuestions: readonly string[],
-  vaultQuestions: readonly Record<string, unknown>[],
-): { reviewOptions: ReviewRqOption[]; otherOptions: ReviewRqOption[] } {
-  const activeVault = vaultQuestions.filter(
-    (it) =>
-      String(it['kind'] ?? '') === 'question' &&
-      !Boolean(it['retracted']) &&
-      String(it['check_state'] ?? '') !== 'rejected',
-  );
-  const byId = new Map<string, Record<string, unknown>>();
-  const byNorm = new Map<string, Record<string, unknown>>();
-  for (const it of activeVault) {
-    const id = String(it['id'] ?? '').trim();
-    if (!id) continue;
-    byId.set(id, it);
-    const norm = normalizeQuestionText(String(it['statement'] ?? ''));
-    if (norm && !byNorm.has(norm)) byNorm.set(norm, it);
-  }
-
-  const usedVaultIds = new Set<string>();
-  const seenReviewNorms = new Set<string>();
-  const reviewOptions: ReviewRqOption[] = [];
-  reviewQuestions.forEach((rawQ, idx) => {
-    const clean = String(rawQ ?? '').trim();
-    if (!clean) return;
-    const hit = byId.get(clean) ?? byNorm.get(normalizeQuestionText(clean));
-    if (hit) {
-      const id = String(hit['id'] ?? '').trim();
-      if (!id || usedVaultIds.has(id)) return;
-      usedVaultIds.add(id);
-      const stmt = String(hit['statement'] || clean).trim();
-      const norm = normalizeQuestionText(stmt);
-      if (norm) seenReviewNorms.add(norm);
-      reviewOptions.push({
-        value: id,
-        label: `RQ${idx + 1}: ${stmt} (${id})`,
-        statement: stmt,
-        existingId: id,
-        fromReview: true,
-        reviewIndex: idx,
-      });
-      return;
-    }
-    const norm = normalizeQuestionText(clean);
-    if (norm && seenReviewNorms.has(norm)) return;
-    if (norm) seenReviewNorms.add(norm);
-    reviewOptions.push({
-      value: `review-q:${idx}`,
-      label: `RQ${idx + 1}: ${clean}`,
-      statement: clean,
-      existingId: null,
-      fromReview: true,
-      reviewIndex: idx,
-    });
-  });
-
-  const otherOptions: ReviewRqOption[] = [];
-  for (const it of activeVault) {
-    const id = String(it['id'] ?? '').trim();
-    if (!id || usedVaultIds.has(id)) continue;
-    const stmt = String(it['statement'] || id).trim();
-    otherOptions.push({
-      value: id,
-      label: `${id} — ${stmt}`,
-      statement: stmt,
-      existingId: id,
-      fromReview: false,
-    });
-  }
-
-  return { reviewOptions, otherOptions };
-}
-
-/** Build cost/scope confirmation details before starting a batch AI operation in a literature review. */
-export function buildBatchConfirmDetails(opts: {
-  kind: BatchConfirmKind;
-  paperCount: number;
-  columnCount?: number;
-  emptyCellCount?: number;
-  totalCellCount?: number;
-  appraisal?: boolean;
-  online?: boolean;
-  settings?: Record<string, unknown> | null;
-}): BatchConfirmDetails {
-  const defaultModel = String(opts.settings?.['default_model'] ?? '').trim();
-  const smallModel = String(opts.settings?.['small_model'] ?? '').trim();
-  const secondReaderModel = String(opts.settings?.['second_reader_model'] ?? '').trim();
-  const primaryLabel = defaultModel || 'OpenCode default';
-  const n = Math.max(0, opts.paperCount);
-  const paperWord = n === 1 ? 'paper' : 'papers';
-
-  if (opts.kind === 'fill_cells') {
-    const cols = Math.max(0, opts.columnCount ?? 0);
-    const total = Math.max(0, opts.totalCellCount ?? n * cols);
-    const empty = Math.max(0, opts.emptyCellCount ?? total);
-    const colWord = cols === 1 ? 'column' : 'columns';
-    const notes: string[] = [];
-    if (opts.appraisal) {
-      notes.push('Include critique is enabled — adds an extra Primary LLM critical-appraisal pass per included paper.');
-    }
-    notes.push('Human-owned cells are never overwritten; AI writes start unchecked.');
-    notes.push('This batch job makes multiple LLM calls and may incur significant API cost.');
-    return {
-      kind: 'fill_cells',
-      title: 'Confirm Fill cells (/propose)',
-      confirmLabel: 'Start Fill cells',
-      summary: `Extract grid cells across ${n} included ${paperWord} × ${cols} ${colWord}${total > 0 ? ` (${empty} of ${total} currently empty)` : ''}.`,
-      modelLabel: `Primary LLM (${primaryLabel})`,
-      notes,
-    };
-  }
-
-  if (opts.kind === 'blind_second_reader') {
-    return {
-      kind: 'blind_second_reader',
-      title: 'Confirm Blind second-reader (/verify)',
-      confirmLabel: 'Start Blind second-reader',
-      summary: `Run an independent blind extraction across ${n} included ${paperWord} without seeing existing grid cells.`,
-      modelLabel: secondReaderModel
-        ? `Second-reader override (${secondReaderModel})`
-        : `Primary LLM (${primaryLabel})`,
-      notes: [
-        'Spot-checks and blind verification use the Primary LLM (or your second-reader override).',
-        'This batch job makes multiple LLM calls across all included papers and may incur significant API cost.',
-      ],
-    };
-  }
-
-  const isOnline = opts.online !== false;
-  if (!isOnline) {
-    return {
-      kind: 'screen_abstracts',
-      title: 'Confirm Screen abstracts (offline heuristic)',
-      confirmLabel: 'Start heuristic screening',
-      summary: `Screen ${n} undecided candidate ${paperWord} from title and abstract using the offline keyword heuristic.`,
-      modelLabel: 'Offline keyword heuristic (OpenCode offline — no LLM cost)',
-      notes: [
-        'OpenCode is currently offline, so screening will use local keyword matching instead of an LLM.',
-        'Runs one paper at a time and proposes include/exclude decisions (you can click Stop at any time).',
-      ],
-    };
-  }
-
-  return {
-    kind: 'screen_abstracts',
-    title: 'Confirm Screen abstracts',
-    confirmLabel: 'Start screening',
-    summary: `Screen ${n} undecided candidate ${paperWord} from title and abstract.`,
-    modelLabel: smallModel
-      ? `Small / Secondary LLM (${smallModel})`
-      : `Primary LLM (${primaryLabel})`,
-    notes: [
-      'Runs one paper at a time and proposes include/exclude decisions (you can click Stop at any time).',
-      'Makes one LLM call per undecided paper and may incur API cost.',
-    ],
-  };
-}
-
-export interface ReviewColumn {
-  key: string;
-  label: string;
-  kind: string;
-}
-
-export interface ScreeningStatus {
-  decision: string;
-  owner: string;
-  reason: string;
-  label: string;
-  cssClass: string;
-  proposalId: string;
-}
-
-export type StatusIconKind =
-  | 'undecided'
-  | 'included'
-  | 'excluded'
-  | 'proposed-include'
-  | 'proposed-exclude'
-  | 'proposed-maybe';
-
-export interface StatusIconMeta {
-  glyph: string;
-  label: string;
-  kind: StatusIconKind;
-}
-
-/** Map a candidate screening status to a compact icon glyph, tooltip/aria label, and visual kind. */
-export function statusIconMeta(
-  st: Pick<ScreeningStatus, 'decision' | 'owner' | 'cssClass' | 'label'>,
-): StatusIconMeta {
-  if (st.cssClass === 'included') {
-    return { glyph: '✓', label: 'Included', kind: 'included' };
-  }
-  if (st.cssClass === 'excluded') {
-    return { glyph: '✗', label: 'Excluded', kind: 'excluded' };
-  }
-  if (st.cssClass === 'proposed') {
-    if (st.decision === 'include') {
-      return { glyph: '✓', label: 'Proposed: include (AI)', kind: 'proposed-include' };
-    }
-    if (st.decision === 'exclude') {
-      return { glyph: '✗', label: 'Proposed: exclude (AI)', kind: 'proposed-exclude' };
-    }
-    return { glyph: '?', label: 'Proposed: maybe (AI)', kind: 'proposed-maybe' };
-  }
-  return { glyph: '○', label: 'Undecided', kind: 'undecided' };
-}
-
-/** Filter candidate sources to those belonging to any selected collection (or its sub-collections). */
-export function filterCandidatesByCollections(
-  papers: Record<string, unknown>[],
-  selectedCollections: readonly string[],
-  allCollections: Record<string, unknown>[],
-): Record<string, unknown>[] {
-  const wanted = selectedCollections.map((s) => s.trim()).filter(Boolean);
-  if (wanted.length === 0) return papers;
-  const descendantsMap = expandCollectionDescendants(allCollections);
-  const allowed = new Set<string>();
-  for (const name of wanted) {
-    allowed.add(name);
-    const desc = descendantsMap.get(name);
-    if (desc) {
-      for (const d of desc) allowed.add(d);
-    }
-  }
-  return papers.filter((p) => {
-    const pCols = Array.isArray(p['collections']) ? (p['collections'] as unknown[]).map(String) : [];
-    return pCols.some((c) => allowed.has(c));
-  });
-}
-
-/** Extract collection names from a review or review-grid object's `scope.collections`. */
-export function extractReviewScopeCollections(reviewOrGrid: Record<string, unknown> | null | undefined): string[] {
-  if (!reviewOrGrid) return [];
-  const rev =
-    reviewOrGrid['review'] && typeof reviewOrGrid['review'] === 'object'
-      ? (reviewOrGrid['review'] as Record<string, unknown>)
-      : reviewOrGrid;
-  const scope = (rev['scope'] as Record<string, unknown> | undefined) ?? {};
-  const cols = scope['collections'];
-  return Array.isArray(cols) ? cols.map((c) => String(c ?? '').trim()).filter(Boolean) : [];
-}
-
-/** Return a new scope object with updated `collections` while preserving all other scope keys. */
-export function mergeScopeCollections(
-  existingScope: Record<string, unknown> | null | undefined,
-  collections: readonly string[],
-): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...(existingScope ?? {}) };
-  const cleaned = Array.from(new Set(collections.map((c) => c.trim()).filter(Boolean)));
-  if (cleaned.length > 0) {
-    next['collections'] = cleaned;
-  } else {
-    delete next['collections'];
-  }
-  return next;
-}
-
-interface SelectedCell {
-  sourceId: string;
-  sourceSlug: string;
-  sourceTitle: string;
-  colKey: string;
-  colLabel: string;
-  colKind: string;
-}
-
-export interface BlindDiff {
-  item_id: string;
-  source_id: string;
-  column: string;
-  first: string;
-  blind: string;
-  first_value?: string;
-  blind_value?: string;
-  blind_quote?: string;
-  first_statement?: string;
-}
-
-export interface BlindCellInfo {
-  value: string;
-  stance: string;
-  quote: string;
-}
-
-export interface BlindSourceEntry {
-  sourceId: string;
-  stance: string;
-  cells: Record<string, BlindCellInfo>;
-}
-
-export const OFFLINE_AGENT_TOOLTIP = 'Agent server is offline — start it via bin/litkit-sbx serve';
-
-export const PROFILE_FIELD_OPTIONS: readonly { key: string; label: string }[] = [
-  { key: 'population', label: 'Population' },
-  { key: 'intervention', label: 'Intervention' },
-  { key: 'comparison', label: 'Comparison' },
-  { key: 'outcome', label: 'Outcome' },
-  { key: 'time', label: 'Time' },
-  { key: 'setting', label: 'Setting' },
-  { key: 'design', label: 'Design' },
-];
-
-const REVIEWS_SSE_TABLES = new Set([
-  'reviews',
-  'review_inclusions',
-  'sources',
-  'collections',
-  'source_collections',
-  'source_profile_fields',
-  'items',
-  'item_quotes',
-  'item_objections',
-  'item_relations',
-  'quotes',
-  'proposals',
-  'blind_extractions',
-]);
-
-export interface ColumnPresetMeta {
-  key: PicotsPreset;
-  label: string;
-  optionLabel: string;
-  summary: string;
-  columns: ReviewColumn[];
-}
-
-export const COLUMN_PRESETS: readonly ColumnPresetMeta[] = [
-  {
-    key: 'picots',
-    label: 'PICOTS',
-    optionLabel: 'PICOTS — Population, Intervention, Comparison, Outcome, Time, Setting',
-    summary: 'Full clinical or intervention profile (6 profile columns): extracts Population, Intervention, Comparison, Outcome, Time, and Setting for each included paper.',
-    columns: [
-      { key: 'population', label: 'Population', kind: 'profile' },
-      { key: 'intervention', label: 'Intervention', kind: 'profile' },
-      { key: 'comparison', label: 'Comparison', kind: 'profile' },
-      { key: 'outcome', label: 'Outcome', kind: 'profile' },
-      { key: 'time', label: 'Time', kind: 'profile' },
-      { key: 'setting', label: 'Setting', kind: 'profile' },
-    ],
-  },
-  {
-    key: 'picot',
-    label: 'PICOT',
-    optionLabel: 'PICOT — Population, Intervention, Comparison, Outcome, Time',
-    summary: 'Standard intervention profile without setting (5 profile columns): extracts Population, Intervention, Comparison, Outcome, and Time for each included paper.',
-    columns: [
-      { key: 'population', label: 'Population', kind: 'profile' },
-      { key: 'intervention', label: 'Intervention', kind: 'profile' },
-      { key: 'comparison', label: 'Comparison', kind: 'profile' },
-      { key: 'outcome', label: 'Outcome', kind: 'profile' },
-      { key: 'time', label: 'Time', kind: 'profile' },
-    ],
-  },
-  {
-    key: 'design',
-    label: 'Design + P/O',
-    optionLabel: 'Design + P/O — Design, Population, Outcome',
-    summary: 'Lightweight empirical profile (3 profile columns): extracts Study Design, Population, and Outcome for each included paper.',
-    columns: [
-      { key: 'design', label: 'Design', kind: 'profile' },
-      { key: 'population', label: 'Population', kind: 'profile' },
-      { key: 'outcome', label: 'Outcome', kind: 'profile' },
-    ],
-  },
-  {
-    key: 'none',
-    label: 'Findings only',
-    optionLabel: 'Findings only — No study-profile columns',
-    summary: 'No study-profile columns: creates only finding columns from your research questions (or a single Key Finding column if none are entered).',
-    columns: [],
-  },
-];
-
-const PRESET_COLUMNS: Record<PicotsPreset, ReviewColumn[]> = Object.fromEntries(
-  COLUMN_PRESETS.map((p) => [p.key, p.columns]),
-) as Record<PicotsPreset, ReviewColumn[]>;
-
-export function getColumnPresetMeta(preset: PicotsPreset): ColumnPresetMeta {
-  return COLUMN_PRESETS.find((p) => p.key === preset) ?? COLUMN_PRESETS[0];
-}
-
-const CELL_STATE_GLYPHS: Record<string, string> = {
-  unchecked: '○',
-  objection: '⚠',
-  checked: '✓',
-  rejected: '✗',
-  expired: '↻',
+export {
+  COLUMN_PRESETS,
+  OFFLINE_AGENT_TOOLTIP,
+  PROFILE_FIELD_OPTIONS,
+  buildBatchConfirmDetails,
+  buildReviewRqOptions,
+  extractBlindData,
+  extractReviewScopeCollections,
+  filterCandidatesByCollections,
+  formatRqColumnLabel,
+  formatSourceAuthorsShort,
+  getColumnPresetMeta,
+  mergeScopeCollections,
+  normalizeQuestionText,
+  parseCompareBlindResponse,
+  parseReviewQuestions,
+  parseStepParam,
+  planScreeningAction,
+  resolveQuestionLabel,
+  resolveScreeningReason,
+  sortGridRows,
+  statusIconMeta,
+  stepToParam,
+  summarizeCellBadge,
+  syncColumnsWithQuestions,
 };
-
-const CELL_STATE_URGENCY: Record<string, number> = {
-  objection: 0,
-  expired: 1,
-  unchecked: 2,
-  checked: 3,
-  rejected: 4,
+export type {
+  BatchConfirmDetails,
+  BatchConfirmKind,
+  BlindCellInfo,
+  BlindDiff,
+  BlindSourceEntry,
+  ColumnPresetMeta,
+  GridSortMode,
+  PendingBatchConfirm,
+  ReviewColumn,
+  ReviewRqOption,
+  ReviewStep,
+  ScreenStatusFilter,
+  ScreeningStatus,
+  SelectedCell,
+  StatusIconKind,
+  StatusIconMeta,
+  SyncColumnsOptions,
 };
-
-/** Parse research questions one per line without splitting commas inside a question (U6-12). */
-export function parseReviewQuestions(raw: string): string[] {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return Array.from(new Set(lines));
-}
-
-export function formatRqColumnLabel(question: string, index: number): string {
-  const clean = question.trim();
-  if (/^rq\d+\s*:/i.test(clean)) {
-    return clean.length > 42 ? `${clean.slice(0, 39)}…` : clean;
-  }
-  return clean.length > 36 ? `RQ${index + 1}: ${clean.slice(0, 33)}…` : `RQ${index + 1}: ${clean}`;
-}
-
-/** Sync rq_N column labels/entries with edited research questions while preserving non-RQ columns (U6-11). */
-export function syncColumnsWithQuestions(
-  existingColumns: ReviewColumn[],
-  newQuestions: string[],
-  columnFindingCounts: Record<string, number> = {},
-): ReviewColumn[] {
-  const nonRqCols: ReviewColumn[] = [];
-  const existingRqByKey = new Map<string, ReviewColumn>();
-  for (const col of existingColumns) {
-    if (/^rq_\d+$/.test(col.key)) {
-      existingRqByKey.set(col.key, { ...col });
-    } else {
-      nonRqCols.push({ ...col });
-    }
-  }
-
-  if (newQuestions.length === 0) {
-    // Keep existing columns if user cleared questions but still has findings or custom columns.
-    return existingColumns.length > 0
-      ? existingColumns.map((c) => ({ ...c }))
-      : [{ key: 'finding', label: 'Key Finding', kind: 'finding' }];
-  }
-
-  // Drop empty default 'finding' placeholder once explicit RQ columns exist.
-  const keptNonRq = nonRqCols.filter(
-    (c) => !(c.key === 'finding' && c.kind !== 'profile' && (columnFindingCounts['finding'] ?? 0) === 0),
-  );
-
-  const rqCols: ReviewColumn[] = newQuestions.map((q, idx) => {
-    const key = `rq_${idx + 1}`;
-    const existing = existingRqByKey.get(key);
-    return {
-      key,
-      label: formatRqColumnLabel(q, idx),
-      kind: existing?.kind || 'finding',
-    };
-  });
-
-  // Preserve any extra rq_N columns beyond newQuestions.length only if they already contain findings.
-  for (const [key, col] of existingRqByKey.entries()) {
-    const idx = Number(key.slice(3));
-    if (idx > newQuestions.length && (columnFindingCounts[key] ?? 0) > 0) {
-      rqCols.push(col);
-    }
-  }
-
-  return [...keptNonRq, ...rqCols];
-}
-
-export function parseStepParam(raw: string | null | undefined): ReviewStep {
-  const v = (raw ?? '').trim().toLowerCase();
-  if (v === '2' || v === 'grid') return 'grid';
-  if (v === '3' || v === 'synthesize') return 'synthesize';
-  return 'scope';
-}
-
-export function stepToParam(step: ReviewStep): '1' | '2' | '3' {
-  if (step === 'grid') return '2';
-  if (step === 'synthesize') return '3';
-  return '1';
-}
-
-/**
- * Only reuse stored/proposed reason when decision matches status.decision (U6-2).
- * Never save an AI inclusion reason as a human exclusion reason.
- */
-export function resolveScreeningReason(
-  drafts: Record<string, string>,
-  sourceId: string,
-  decision: 'include' | 'exclude' | 'maybe',
-  status: Pick<ScreeningStatus, 'decision' | 'reason'>,
-): string {
-  if (Object.prototype.hasOwnProperty.call(drafts, sourceId)) {
-    return (drafts[sourceId] ?? '').trim();
-  }
-  if (decision === status.decision) {
-    return (status.reason ?? '').trim();
-  }
-  return '';
-}
-
-/**
- * Decide whether to accept an open AI inclusion proposal directly (preserving origin/telemetry)
- * or write a new human inclusion decision and dismiss any conflicting proposal (U6-24).
- */
-export function planScreeningAction(
-  decision: 'include' | 'exclude' | 'maybe',
-  status: Pick<ScreeningStatus, 'decision' | 'owner' | 'reason' | 'proposalId'>,
-  resolvedReason: string,
-): { mode: 'accept_proposal' | 'set_inclusion'; updateReasonAfterAccept: boolean; dismissProposal: boolean } {
-  const hasProposal = Boolean(status.proposalId);
-  if (hasProposal && status.owner === 'agent' && decision === status.decision) {
-    return {
-      mode: 'accept_proposal',
-      updateReasonAfterAccept: resolvedReason.trim() !== (status.reason ?? '').trim(),
-      dismissProposal: false,
-    };
-  }
-  return {
-    mode: 'set_inclusion',
-    updateReasonAfterAccept: false,
-    dismissProposal: hasProposal,
-  };
-}
-
-/** Aggregate worst check state across all findings in a cell; owner is 'human' only if all are human (U6-18). */
-export function summarizeCellBadge(
-  val: unknown,
-): { state: string; glyph: string; owner: 'human' | 'agent'; count: number } | null {
-  if (!val) return null;
-  if (Array.isArray(val)) {
-    const items = (val as Record<string, unknown>[]).filter((f) => f && !f['retracted']);
-    if (items.length === 0) return null;
-    const states = items.map((f) => String(f['effective_check_state'] || f['check_state'] || 'unchecked'));
-    // Among active findings, pick worst urgency; only show 'rejected' if every finding in the cell is rejected.
-    const nonRejected = states.filter((s) => s !== 'rejected');
-    const pool = nonRejected.length > 0 ? nonRejected : states;
-    pool.sort((a, b) => (CELL_STATE_URGENCY[a] ?? 2) - (CELL_STATE_URGENCY[b] ?? 2));
-    const worstState = pool[0] ?? 'unchecked';
-    const allHuman = items.every((f) => String(f['owner'] || 'agent') === 'human');
-    return {
-      state: worstState,
-      glyph: CELL_STATE_GLYPHS[worstState] ?? '○',
-      owner: allHuman ? 'human' : 'agent',
-      count: items.length,
-    };
-  }
-  if (typeof val === 'object') {
-    const obj = val as Record<string, unknown>;
-    const state = String(obj['check_state'] || 'unchecked');
-    const owner = String(obj['owner'] || 'agent') === 'human' ? 'human' : 'agent';
-    return { state, glyph: CELL_STATE_GLYPHS[state] ?? '○', owner, count: 1 };
-  }
-  return null;
-}
-
-function firstAuthorKey(row: Record<string, unknown>): string {
-  const a = row['authors'];
-  if (Array.isArray(a) && a.length > 0) return String(a[0] ?? '').trim();
-  if (typeof a === 'string') return a.trim();
-  return String(row['title'] ?? row['slug'] ?? '').trim();
-}
-
-/** Deterministic natural sort for extraction grid rows (U6-20). */
-export function sortGridRows(rows: Record<string, unknown>[], mode: GridSortMode = 'title'): Record<string, unknown>[] {
-  const copy = [...rows];
-  const cmpStr = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
-  const yearNum = (r: Record<string, unknown>) => {
-    const n = Number(r['year']);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  };
-  copy.sort((a, b) => {
-    if (mode === 'year_asc' || mode === 'year_desc') {
-      const ya = yearNum(a);
-      const yb = yearNum(b);
-      if (ya !== yb) {
-        if (ya === null) return 1;
-        if (yb === null) return -1;
-        return mode === 'year_asc' ? ya - yb : yb - ya;
-      }
-    } else if (mode === 'author') {
-      const ca = cmpStr(firstAuthorKey(a), firstAuthorKey(b));
-      if (ca !== 0) return ca;
-    }
-    const ct = cmpStr(String(a['title'] ?? a['slug'] ?? ''), String(b['title'] ?? b['slug'] ?? ''));
-    if (ct !== 0) return ct;
-    const ya = yearNum(a) ?? Number.MAX_SAFE_INTEGER;
-    const yb = yearNum(b) ?? Number.MAX_SAFE_INTEGER;
-    if (ya !== yb) return ya - yb;
-    return cmpStr(String(a['slug'] ?? a['source_id'] ?? ''), String(b['slug'] ?? b['source_id'] ?? ''));
-  });
-  return copy;
-}
-
-function normalizeBlindCell(raw: unknown): BlindCellInfo {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
-    const val = obj['value'] ?? obj['statement'] ?? obj['text'] ?? '';
-    return {
-      value: val ? String(val) : '',
-      stance: obj['stance'] ? String(obj['stance']) : '',
-      quote: obj['quote'] ? String(obj['quote']) : '',
-    };
-  }
-  return { value: raw == null ? '' : String(raw), stance: '', quote: '' };
-}
-
-function parseBlindRecord(rec: Record<string, unknown>): BlindSourceEntry | null {
-  const sourceId = String(rec['source_id'] ?? rec['sourceId'] ?? '').trim();
-  if (!sourceId) return null;
-  const stance = rec['stance'] ? String(rec['stance']) : '';
-  let rawCells: unknown = rec['cells'];
-  if (!rawCells && typeof rec['cells_json'] === 'string') {
-    try {
-      rawCells = JSON.parse(rec['cells_json']);
-    } catch {
-      rawCells = {};
-    }
-  }
-  const cells: Record<string, BlindCellInfo> = {};
-  if (rawCells && typeof rawCells === 'object' && !Array.isArray(rawCells)) {
-    for (const [k, v] of Object.entries(rawCells as Record<string, unknown>)) {
-      cells[k] = normalizeBlindCell(v);
-    }
-  }
-  return { sourceId, stance, cells };
-}
-
-/** Extract any blind second-reader records attached to grid or compare-blind payloads (U6-9). */
-export function extractBlindData(
-  grid: Record<string, unknown> | null,
-  extraData?: unknown,
-): { count: number; bySource: Map<string, BlindSourceEntry> } {
-  const bySource = new Map<string, BlindSourceEntry>();
-  const ingestCollection = (collection: unknown) => {
-    if (Array.isArray(collection)) {
-      for (const item of collection) {
-        if (item && typeof item === 'object') {
-          const parsed = parseBlindRecord(item as Record<string, unknown>);
-          if (parsed) bySource.set(parsed.sourceId, parsed);
-        }
-      }
-    } else if (collection && typeof collection === 'object') {
-      for (const [sid, item] of Object.entries(collection as Record<string, unknown>)) {
-        if (item && typeof item === 'object') {
-          const parsed = parseBlindRecord({ source_id: sid, ...(item as Record<string, unknown>) });
-          if (parsed) bySource.set(parsed.sourceId, parsed);
-        }
-      }
-    }
-  };
-
-  if (grid) {
-    ingestCollection(grid['blind_extractions']);
-    ingestCollection(grid['blinds']);
-    const rows = (grid['rows'] as Record<string, unknown>[] | undefined) ?? [];
-    for (const row of rows) {
-      const sid = String(row['source_id'] ?? '');
-      if (!sid) continue;
-      if (row['blind'] && typeof row['blind'] === 'object') {
-        const b = row['blind'] as Record<string, unknown>;
-        const parsed = parseBlindRecord({ source_id: sid, ...b });
-        if (parsed) bySource.set(sid, parsed);
-      } else if (row['blind_cells'] && typeof row['blind_cells'] === 'object') {
-        const parsed = parseBlindRecord({
-          source_id: sid,
-          stance: row['blind_stance'] ?? '',
-          cells: row['blind_cells'],
-        });
-        if (parsed) bySource.set(sid, parsed);
-      }
-    }
-  }
-
-  let explicitCount = 0;
-  if (grid && typeof grid['blind_count'] === 'number') {
-    explicitCount = Math.max(explicitCount, grid['blind_count']);
-  }
-  if (extraData && typeof extraData === 'object' && !Array.isArray(extraData)) {
-    const obj = extraData as Record<string, unknown>;
-    ingestCollection(obj['blinds']);
-    ingestCollection(obj['blind_extractions']);
-    if (typeof obj['blind_count'] === 'number') {
-      explicitCount = Math.max(explicitCount, obj['blind_count']);
-    }
-  }
-
-  return { count: Math.max(bySource.size, explicitCount), bySource };
-}
-
-/** Parse POST /api/reviews/{ref}/compare-blind response (supports array or wrapped object) (U6-9). */
-export function parseCompareBlindResponse(
-  data: unknown,
-  grid: Record<string, unknown> | null,
-): { diffs: BlindDiff[]; blindCount: number; hasBlindData: boolean } {
-  let diffs: BlindDiff[] = [];
-  if (Array.isArray(data)) {
-    diffs = data as BlindDiff[];
-  } else if (data && typeof data === 'object') {
-    const obj = data as Record<string, unknown>;
-    if (Array.isArray(obj['diffs'])) diffs = obj['diffs'] as BlindDiff[];
-  }
-  const blindInfo = extractBlindData(grid, data);
-  const diffSourceCount = new Set(diffs.map((d) => d.source_id).filter(Boolean)).size;
-  const blindCount = Math.max(blindInfo.count, diffSourceCount);
-  const hasBlindData = blindCount > 0 || diffs.length > 0;
-  return { diffs, blindCount, hasBlindData };
-}
 
 @Component({
   selector: 'lk-reviews',
@@ -1200,7 +554,7 @@ export function parseCompareBlindResponse(
               </div>
               <div class="row nowrap">
                 @if (screeningReview() && screeningReviewId() === reviewId(g)) {
-                  <span class="muted tiny-txt">
+                  <span class="muted tiny-txt" aria-live="polite">
                     @if (screenProgress(); as sp) {
                       Screening {{ sp.current }} of {{ sp.total }} ({{ sp.included }} incl. / {{ sp.excluded }} excl.)…
                     } @else {
@@ -1209,7 +563,7 @@ export function parseCompareBlindResponse(
                   </span>
                   <button type="button" class="ghost sm danger-text" (click)="stopReviewScreen()">Stop</button>
                 } @else if (screeningReview()) {
-                  <span class="muted tiny-txt">
+                  <span class="muted tiny-txt" aria-live="polite">
                     Screening another review@if (screenProgress(); as sp) { ({{ sp.current }}/{{ sp.total }})}…
                   </span>
                   <button type="button" class="ghost sm danger-text" (click)="stopReviewScreen()">Stop</button>
@@ -1217,7 +571,7 @@ export function parseCompareBlindResponse(
                   <button
                     type="button"
                     (click)="requestBatchConfirm('screen_abstracts', g)"
-                    [disabled]="screenableCandidates().length === 0"
+                    [disabled]="screenableCandidates().length === 0 || launchingJob()"
                     [title]="screenableCandidates().length === 0
                       ? 'All sources have been screened or decided'
                       : 'Screen ' + screenableCandidates().length + ' undecided source(s) from title and abstract (when in doubt, includes)'"
@@ -1355,6 +709,26 @@ export function parseCompareBlindResponse(
             </span>
           </div>
 
+          <div class="status-legend muted" aria-label="Screening status legend">
+            <span class="legend-item">
+              <span class="status-icon legend-dot included" aria-hidden="true">✓</span>
+              <span>Included (yours)</span>
+            </span>
+            <span class="legend-item">
+              <span class="status-icon legend-dot excluded" aria-hidden="true">✗</span>
+              <span>Excluded (yours)</span>
+            </span>
+            <span class="legend-item">
+              <span class="status-icon legend-dot proposed-include" aria-hidden="true">✓</span>
+              <span>Dashed amber = AI proposal</span>
+            </span>
+            <span class="legend-item">
+              <span class="status-icon legend-dot undecided" aria-hidden="true">○</span>
+              <span>Undecided</span>
+            </span>
+          </div>
+          <div class="sr-only" aria-live="polite">{{ focusedRowAnnouncement() }}</div>
+
           @if (filteredCandidates().length === 0) {
             @if (papers().length === 0) {
               <div class="empty">No candidate sources in the workspace yet.</div>
@@ -1391,6 +765,7 @@ export function parseCompareBlindResponse(
                       <tr
                         [class.focused-row]="focusedSourceId() === sid"
                         [attr.data-screen-row]="sid"
+                        tabindex="-1"
                         (click)="focusedSourceId.set(sid)"
                       >
                         <td>
@@ -1441,9 +816,10 @@ export function parseCompareBlindResponse(
                           @if (absPrev.hasAbstract) {
                             @let absShown = isAbstractVisible(sid);
                             @if (absShown) {
+                              @let absFull = isAbstractFullExpanded(sid);
                               <div class="abs-preview" (click)="$event.stopPropagation()">
                                 <p class="abs-preview-text">
-                                  @for (seg of absPrev.fullSegments; track $index) {
+                                  @for (seg of (absFull ? absPrev.fullSegments : absPrev.snippetSegments); track $index) {
                                     @if (seg.highlight) {
                                       <mark class="abs-hl">{{ seg.text }}</mark>
                                     } @else {
@@ -1451,13 +827,25 @@ export function parseCompareBlindResponse(
                                     }
                                   }
                                 </p>
-                                <button
-                                  type="button"
-                                  class="link-btn abs-toggle muted"
-                                  (click)="toggleAbstractVisible(sid)"
-                                >
-                                  Hide abstract
-                                </button>
+                                <div class="row abs-actions">
+                                  @if (absPrev.truncated) {
+                                    <button
+                                      type="button"
+                                      class="link-btn abs-toggle muted"
+                                      (click)="toggleAbstractFullExpanded(sid)"
+                                    >
+                                      {{ absFull ? 'Show snippet' : 'Show full abstract' }}
+                                    </button>
+                                    <span class="muted abs-sep" aria-hidden="true">·</span>
+                                  }
+                                  <button
+                                    type="button"
+                                    class="link-btn abs-toggle muted"
+                                    (click)="toggleAbstractVisible(sid)"
+                                  >
+                                    Hide abstract
+                                  </button>
+                                </div>
                               </div>
                             } @else {
                               <button
@@ -1489,13 +877,15 @@ export function parseCompareBlindResponse(
                             [name]="'r_' + sid"
                             placeholder="Add reason… (Enter saves, Shift+Enter newline)"
                           ></textarea>
-                          @if (reasonStatus(sid) === 'saved') {
-                            <div class="reason-hint ok-text">Saved</div>
-                          } @else if (reasonStatus(sid) === 'saving') {
-                            <div class="reason-hint muted">Saving…</div>
-                          } @else if (hasUndecidedDraft(sid, st)) {
-                            <div class="reason-hint muted">Saved with your decision</div>
-                          }
+                          <div aria-live="polite">
+                            @if (reasonStatus(sid) === 'saved') {
+                              <div class="reason-hint ok-text">Saved</div>
+                            } @else if (reasonStatus(sid) === 'saving') {
+                              <div class="reason-hint muted">Saving…</div>
+                            } @else if (hasUndecidedDraft(sid, st)) {
+                              <div class="reason-hint muted">Saved with your decision</div>
+                            }
+                          </div>
                         </td>
                         <td class="status-col">
                           @let icon = statusIcon(st);
@@ -1555,6 +945,7 @@ export function parseCompareBlindResponse(
                     [source]="cardSrc"
                     [abstractSegments]="cabs.hasAbstract ? cabs.fullSegments : null"
                     [abstractText]="candidateAbstractText(csid)"
+                    [openLabel]="'Preview source →'"
                     (closeCard)="closeSourceCard()"
                     (openReader)="cite.openSource($event)"
                   />
@@ -1591,7 +982,7 @@ export function parseCompareBlindResponse(
                 type="button"
                 class="sm"
                 (click)="requestBatchConfirm('fill_cells', g)"
-                [disabled]="!wsState.online() || gridRows(g).length === 0"
+                [disabled]="!wsState.online() || gridRows(g).length === 0 || launchingJob()"
                 [title]="!wsState.online()
                   ? offlineAgentTooltip
                   : gridRows(g).length === 0
@@ -1604,7 +995,7 @@ export function parseCompareBlindResponse(
                 type="button"
                 class="sm"
                 (click)="requestBatchConfirm('blind_second_reader', g)"
-                [disabled]="!wsState.online() || gridRows(g).length === 0"
+                [disabled]="!wsState.online() || gridRows(g).length === 0 || launchingJob()"
                 [title]="!wsState.online()
                   ? offlineAgentTooltip
                   : gridRows(g).length === 0
@@ -1613,8 +1004,8 @@ export function parseCompareBlindResponse(
               >
                 Blind second-reader (/verify)
               </button>
-              <button type="button" class="sm" (click)="compareBlind(reviewId(g))">
-                Compare blind
+              <button type="button" class="sm" [disabled]="comparingBlind()" (click)="compareBlind(reviewId(g))">
+                {{ comparingBlind() ? 'Comparing…' : 'Compare blind' }}
               </button>
             </div>
           </div>
@@ -1697,11 +1088,12 @@ export function parseCompareBlindResponse(
                           <td
                             class="grid-cell"
                             role="gridcell"
-                            tabindex="0"
+                            [attr.tabindex]="isGridCellTabbable(rIdx, cIdx, row, col) ? 0 : -1"
+                            [attr.aria-label]="cellAriaLabel(row, col)"
                             [attr.data-cell-pos]="rIdx + ':' + cIdx"
                             [attr.aria-selected]="isCellSelected(String(row['source_id']), String(col['key']))"
                             [class.selected-cell]="isCellSelected(String(row['source_id']), String(col['key']))"
-                            (click)="selectCell(row, col)"
+                            (click)="selectCell(row, col, rIdx, cIdx)"
                             (keydown)="onGridCellKeydown($event, g, rIdx, cIdx, row, col)"
                           >
                             <div class="cell-preview">{{ formatCell(row, String(col['key'])) }}</div>
@@ -1786,6 +1178,11 @@ export function parseCompareBlindResponse(
                             </button>
                           }
                         </div>
+                        @if (pcell['check_note']) {
+                          <div class="muted sub-meta">
+                            {{ pcell['check_state'] === 'rejected' ? 'Rejection note:' : 'Note:' }} {{ pcell['check_note'] }}
+                          </div>
+                        }
                         <div class="row">
                           @if (pcell['owner'] !== 'human' || pcell['check_state'] !== 'checked') {
                             <button type="button" class="primary sm" [disabled]="mutating()" (click)="approveProfileCell(sc.sourceId, sc.colKey)">
@@ -1801,6 +1198,7 @@ export function parseCompareBlindResponse(
                             </button>
                           }
                           @if (confirmDeleteCellKey() === pKey) {
+                            <span class="danger-text sub-meta">Delete profile field from this paper (affects all reviews)?</span>
                             <button type="button" class="danger sm" [disabled]="mutating()" (click)="deleteProfileCell(sc.sourceId, sc.colKey)">
                               Confirm delete
                             </button>
@@ -1815,26 +1213,20 @@ export function parseCompareBlindResponse(
                         </div>
                         @if (rejectTarget() === pKey) {
                           <form class="stack inline-reject" (ngSubmit)="rejectProfileCell(sc.sourceId, sc.colKey)">
-                            <label class="row check-opt">
-                              <input type="checkbox" [(ngModel)]="rejectDeleteDefault" name="pdel" />
-                              <span>Delete entry from grid</span>
-                            </label>
-                            @if (!rejectDeleteDefault) {
-                              <input
-                                type="text"
-                                [(ngModel)]="rejectNote"
-                                name="pnote"
-                                placeholder="Rejection reason (required)…"
-                                required
-                              />
-                            }
+                            <input
+                              type="text"
+                              [(ngModel)]="rejectNote"
+                              name="pnote"
+                              placeholder="Rejection reason (required)…"
+                              required
+                            />
                             <div class="row">
                               <button
                                 type="submit"
                                 class="danger sm"
-                                [disabled]="(!rejectDeleteDefault && !rejectNote.trim()) || mutating()"
+                                [disabled]="!rejectNote.trim() || mutating()"
                               >
-                                {{ rejectDeleteDefault ? 'Reject & Delete' : 'Confirm Reject' }}
+                                Confirm Reject
                               </button>
                               <button type="button" class="ghost sm" (click)="cancelReject()">Cancel</button>
                             </div>
@@ -1945,6 +1337,7 @@ export function parseCompareBlindResponse(
                                   </button>
                                 }
                                 @if (confirmDeleteCellKey() === 'item:' + fid) {
+                                  <span class="danger-text sub-meta">Delete finding everywhere?</span>
                                   <button type="button" class="danger sm" [disabled]="mutating()" (click)="deleteFindingCell(fid)">
                                     Confirm delete
                                   </button>
@@ -1960,26 +1353,20 @@ export function parseCompareBlindResponse(
 
                               @if (rejectTarget() === 'item:' + fid) {
                                 <form class="stack inline-reject mt-xs" (ngSubmit)="rejectFinding(fid)">
-                                  <label class="row check-opt">
-                                    <input type="checkbox" [(ngModel)]="rejectDeleteDefault" [name]="'fdel_' + fid" />
-                                    <span>Delete finding everywhere (default)</span>
-                                  </label>
-                                  @if (!rejectDeleteDefault) {
-                                    <input
-                                      type="text"
-                                      [(ngModel)]="rejectNote"
-                                      [name]="'fnote_' + fid"
-                                      placeholder="Rejection reason (required)…"
-                                      required
-                                    />
-                                  }
+                                  <input
+                                    type="text"
+                                    [(ngModel)]="rejectNote"
+                                    [name]="'fnote_' + fid"
+                                    placeholder="Rejection reason (required)…"
+                                    required
+                                  />
                                   <div class="row">
                                     <button
                                       type="submit"
                                       class="danger sm"
-                                      [disabled]="(!rejectDeleteDefault && !rejectNote.trim()) || mutating()"
+                                      [disabled]="!rejectNote.trim() || mutating()"
                                     >
-                                      {{ rejectDeleteDefault ? 'Reject & Delete' : 'Confirm Reject' }}
+                                      Confirm Reject
                                     </button>
                                     <button type="button" class="ghost sm" (click)="cancelReject()">Cancel</button>
                                   </div>
@@ -2108,13 +1495,9 @@ export function parseCompareBlindResponse(
                 <button type="button" class="primary" (click)="openInSynth(reviewSlug(g))">
                   Open in Synth (scoped to {{ gridRows(g).length }} included)
                 </button>
-                <a
-                  class="btn"
-                  [href]="'/api/export/review/' + encodeURIComponent(reviewId(g)) + '?fmt=csv'"
-                  [attr.download]="'review-' + reviewSlug(g) + '.csv'"
-                >
-                  Export CSV
-                </a>
+                <button type="button" [disabled]="exportingCsv()" (click)="exportReviewCsv(g)">
+                  {{ exportingCsv() ? 'Exporting…' : 'Export CSV' }}
+                </button>
               </div>
             </div>
           </section>
@@ -2248,8 +1631,15 @@ export function parseCompareBlindResponse(
               }
             </ul>
             <div class="row end">
-              <button type="button" class="ghost" (click)="cancelBatchConfirm()">Cancel</button>
-              <button type="button" class="primary" (click)="confirmBatchAction()">{{ dlg.confirmLabel }}</button>
+              <button type="button" class="ghost" data-autofocus (click)="cancelBatchConfirm()">Cancel</button>
+              <button
+                type="button"
+                class="primary"
+                [disabled]="launchingJob() || (dlg.kind === 'screen_abstracts' && screeningReview())"
+                (click)="confirmBatchAction()"
+              >
+                {{ dlg.confirmLabel }}
+              </button>
             </div>
           </section>
         </div>
@@ -2548,11 +1938,41 @@ export function parseCompareBlindResponse(
       border-radius: 3px;
       font-weight: 500;
     }
+    .status-legend {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem;
+      margin-bottom: 0.5rem;
+      font-size: 0.74rem;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+    }
+    .legend-dot {
+      width: 18px;
+      height: 18px;
+      font-size: 0.7rem;
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    .abs-actions { gap: 0.35rem; margin-top: 0.2rem; }
+    .abs-sep { font-size: 0.74rem; }
     .abs-toggle {
       font-size: 0.74rem;
       padding: 0;
       min-height: 0;
-      margin-top: 0.2rem;
     }
     .tiny-txt { font-size: 0.78rem; }
 
@@ -2696,7 +2116,7 @@ export function parseCompareBlindResponse(
       position: fixed;
       inset: 0;
       z-index: 90;
-      background: rgba(16, 16, 20, 0.45);
+      background: var(--backdrop);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -2746,11 +2166,14 @@ export class ReviewsComponent {
   readonly createOpen = signal(false);
   readonly configOpen = signal(false);
   readonly confirmDeleteReview = signal(false);
-  readonly pendingBatchConfirm = signal<BatchConfirmDetails | null>(null);
+  readonly pendingBatchConfirm = signal<PendingBatchConfirm | null>(null);
   readonly step = signal<ReviewStep>('scope');
   readonly loading = signal(false);
   readonly saving = signal(false);
   readonly mutating = signal(false);
+  readonly comparingBlind = signal(false);
+  readonly launchingJob = signal(false);
+  readonly exportingCsv = signal(false);
   readonly error = signal('');
   readonly refreshError = signal('');
 
@@ -2761,7 +2184,7 @@ export class ReviewsComponent {
   readonly vaultItems = signal<Record<string, unknown>[]>([]);
 
   readonly grid = signal<Record<string, unknown> | null>(null);
-  readonly selectedCell = signal<SelectedCell | null>(null);
+  private readonly rawSelectedCellKey = signal<{ sourceId: string; colKey: string } | null>(null);
   readonly rejectTarget = signal('');
   readonly confirmDeleteCellKey = signal('');
   readonly blindDiffs = signal<BlindDiff[]>([]);
@@ -2813,10 +2236,12 @@ export class ReviewsComponent {
   readonly undecidedOnly = signal(false);
   readonly screenStatusFilter = signal<ScreenStatusFilter>('all');
   readonly focusedSourceId = signal('');
+  readonly focusedRowAnnouncement = signal('');
   readonly selectedSourceCardId = signal('');
   readonly showAbstracts = signal(true);
   readonly collapsedAbstracts = signal<Set<string>>(new Set());
   private readonly expandedWhenHidden = signal<Set<string>>(new Set());
+  private readonly expandedFullAbstracts = signal<Set<string>>(new Set());
   private readonly reasonDrafts = signal<Record<string, string>>({});
   private readonly reasonStatuses = signal<Record<string, 'saving' | 'saved'>>({});
   private readonly busySources = signal<Record<string, boolean>>({});
@@ -2826,8 +2251,9 @@ export class ReviewsComponent {
   readonly screenProgress = signal<{ current: number; total: number; included: number; excluded: number } | null>(null);
   private cancelReviewScreen = false;
 
-  // Grid sorting
+  // Grid sorting & roving focus
   readonly gridSort = signal<GridSortMode>('title');
+  readonly activeGridCellPos = signal('0:0');
 
   // Cell inspector inline edit / add state (U6-8)
   readonly editingProfileCell = signal(false);
@@ -2842,9 +2268,8 @@ export class ReviewsComponent {
   addFindingQuoteText = '';
   readonly cellSourceQuotes = signal<Record<string, unknown>[]>([]);
 
-  // Reject form state (defaults to deleting cell entry from grid)
+  // Reject form state (strictly records rejection verdict + required check_note)
   rejectNote = '';
-  rejectDeleteDefault = true;
 
   // Step 3 Synthesized Finding form
   sfStatement = '';
@@ -2854,6 +2279,12 @@ export class ReviewsComponent {
 
   private baseLoadSeq = 0;
   private detailLoadSeq = 0;
+  private addFindingQuotesSeq = 0;
+  private sseReloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingSseReloadAfterScreen = false;
+  private cfgPrevQuestions: string[] = [];
+  private cfgRemovedColKeys = new Set<string>();
+  private cfgResolvedRqIdByLine = new Map<string, string>();
   private reasonStatusTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private previewCache = new Map<string, { abs: string; reason: string; preview: AbstractPreview }>();
 
@@ -2867,6 +2298,86 @@ export class ReviewsComponent {
         String(it['check_state'] ?? '') !== 'rejected',
     ),
   );
+
+  readonly rqLabelById = computed<Map<string, string>>(() => {
+    const byId = new Map<string, string>();
+    for (const it of this.vaultItems()) {
+      if (it['kind'] === 'question' && it['id'] && it['statement']) {
+        byId.set(String(it['id']), String(it['statement']));
+      }
+    }
+    return byId;
+  });
+
+  readonly sortedGridRows = computed<Record<string, unknown>[]>(() => {
+    const g = this.grid();
+    if (!g) return [];
+    const raw = (g['rows'] as Record<string, unknown>[] | undefined) ?? [];
+    return sortGridRows(raw, this.gridSort());
+  });
+
+  readonly gridColumnsList = computed<Record<string, unknown>[]>(() => {
+    const g = this.grid();
+    return ((g?.['review'] as Record<string, unknown> | undefined)?.['columns'] as Record<string, unknown>[] | undefined) ?? [];
+  });
+
+  readonly gridRowsById = computed<Map<string, Record<string, unknown>>>(() => {
+    const map = new Map<string, Record<string, unknown>>();
+    for (const row of this.sortedGridRows()) {
+      const sid = String(row['source_id'] ?? '');
+      if (sid) map.set(sid, row);
+    }
+    return map;
+  });
+
+  readonly blindDataMemo = computed(() => extractBlindData(this.grid(), this.extraBlindPayload()));
+
+  readonly inclusionsBySource = computed<Map<string, Record<string, unknown>>>(() => {
+    const map = new Map<string, Record<string, unknown>>();
+    const g = this.grid();
+    const inclusions = (g?.['inclusions'] as Record<string, unknown>[] | undefined) ?? [];
+    for (const inc of inclusions) {
+      const sid = String(inc['source_id'] ?? '');
+      if (sid) map.set(sid, inc);
+    }
+    return map;
+  });
+
+  readonly proposalsBySource = computed<Map<string, Record<string, unknown>>>(() => {
+    const map = new Map<string, Record<string, unknown>>();
+    const g = this.grid();
+    if (!g) return map;
+    const revId = this.reviewId(g);
+    const revSlug = this.reviewSlug(g);
+    for (const p of this.inclusionProposals()) {
+      const tid = String(p['target_id'] ?? '');
+      const sep = tid.indexOf(':');
+      if (sep <= 0) continue;
+      const prefix = tid.slice(0, sep);
+      const suffix = tid.slice(sep + 1);
+      if (!suffix) continue;
+      if ((revId && prefix === revId) || (revSlug && prefix === revSlug)) {
+        if (!map.has(suffix)) map.set(suffix, p);
+      }
+    }
+    return map;
+  });
+
+  readonly selectedCell = computed<SelectedCell | null>(() => {
+    const key = this.rawSelectedCellKey();
+    if (!key) return null;
+    const row = this.gridRowsById().get(key.sourceId);
+    const col = this.gridColumnsList().find((c) => String(c['key'] ?? '') === key.colKey);
+    if (!row || !col) return null;
+    return {
+      sourceId: String(row['source_id']),
+      sourceSlug: String(row['slug']),
+      sourceTitle: String(row['title']),
+      colKey: String(col['key']),
+      colLabel: String(col['label'] || col['key']),
+      colKind: String(col['kind'] || 'finding'),
+    };
+  });
 
   readonly synthRqOptions = computed(() => {
     const g = this.grid();
@@ -2925,7 +2436,7 @@ export class ReviewsComponent {
   readonly selectedSourceCard = computed(() => {
     const id = this.selectedSourceCardId();
     if (!id) return null;
-    return this.scopedPapers().find((p) => String(p['id']) === id) ?? null;
+    return this.filteredCandidates().find((p) => String(p['id']) === id) ?? null;
   });
 
   readonly filteredCandidates = computed(() => {
@@ -2991,9 +2502,36 @@ export class ReviewsComponent {
     return out;
   }
 
+  private clearReasonStatusTimers(): void {
+    for (const timer of this.reasonStatusTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reasonStatusTimers.clear();
+  }
+
+  private clearSseReloadTimer(): void {
+    if (this.sseReloadTimer !== null) {
+      clearTimeout(this.sseReloadTimer);
+      this.sseReloadTimer = null;
+    }
+  }
+
+  private resetInspectorSubforms(): void {
+    ++this.addFindingQuotesSeq;
+    this.rejectTarget.set('');
+    this.rejectNote = '';
+    this.confirmDeleteCellKey.set('');
+    this.editingProfileCell.set(false);
+    this.editingFindingId.set('');
+    this.addingFindingOpen.set(false);
+    this.cellSourceQuotes.set([]);
+  }
+
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.cancelReviewScreen = true;
+      this.clearReasonStatusTimers();
+      this.clearSseReloadTimer();
     });
     // Changes made before this page opened never skip its first load.
     const openedAt = this.events.revision();
@@ -3002,11 +2540,21 @@ export class ReviewsComponent {
       const tables = untracked(() => this.events.lastTables());
       if (rev > openedAt && tables.length > 0 && !tables.some((t) => REVIEWS_SSE_TABLES.has(t))) return;
       untracked(() => {
-        void this.loadBase();
-        if (rev > 0) {
+        if (rev === openedAt) {
+          void this.loadBase();
+          return;
+        }
+        if (this.screeningReview()) {
+          this.pendingSseReloadAfterScreen = true;
+          return;
+        }
+        this.clearSseReloadTimer();
+        this.sseReloadTimer = setTimeout(() => {
+          this.sseReloadTimer = null;
+          void this.loadBase();
           const slug = this.activeSlug();
           if (slug) void this.loadDetail(slug);
-        }
+        }, 250);
       });
     });
 
@@ -3014,13 +2562,17 @@ export class ReviewsComponent {
     effect(() => {
       const slug = this.activeSlug();
       ++this.detailLoadSeq;
+      this.clearReasonStatusTimers();
       this.reasonDrafts.set({});
       this.reasonStatuses.set({});
       this.rowErrors.set({});
       this.collapsedAbstracts.set(new Set());
       this.expandedWhenHidden.set(new Set());
+      this.expandedFullAbstracts.set(new Set());
       this.selectedSourceCardId.set('');
-      this.confirmDeleteCellKey.set('');
+      this.focusedSourceId.set('');
+      this.focusedRowAnnouncement.set('');
+      this.activeGridCellPos.set('0:0');
       this.previewCache.clear();
       this.refreshError.set('');
       this.confirmDeleteReview.set(false);
@@ -3030,7 +2582,8 @@ export class ReviewsComponent {
       this.sfGradeLevel = '';
       this.sfGradeBasis = '';
       this.grid.set(null);
-      this.selectedCell.set(null);
+      this.rawSelectedCellKey.set(null);
+      this.resetInspectorSubforms();
       this.configOpen.set(false);
       this.blindChecked.set(false);
       this.blindDiffs.set([]);
@@ -3042,6 +2595,41 @@ export class ReviewsComponent {
         return;
       }
       untracked(() => void this.loadDetail(slug));
+    });
+
+    // Clear stale cell selection / inspector forms if Config removes the column or SSE removes the row
+    effect(() => {
+      const raw = this.rawSelectedCellKey();
+      const g = this.grid();
+      const resolved = this.selectedCell();
+      if (raw && g && !resolved) {
+        untracked(() => {
+          this.rawSelectedCellKey.set(null);
+          this.resetInspectorSubforms();
+        });
+      }
+    });
+
+    // Clear selectedSourceCardId if filters or scope hide the selected source
+    effect(() => {
+      const id = this.selectedSourceCardId();
+      const visible = this.selectedSourceCard();
+      const hasPapers = this.papers().length > 0;
+      if (id && hasPapers && !visible) {
+        untracked(() => this.selectedSourceCardId.set(''));
+      }
+    });
+
+    // Keep Step 3 sfAnswerRqId stable when SSE adds a matching workspace rq- item
+    effect(() => {
+      const opts = this.synthRqOptions();
+      if (!this.sfAnswerRqId.startsWith('review-q:')) return;
+      const idx = Number(this.sfAnswerRqId.slice('review-q:'.length));
+      if (!Number.isInteger(idx)) return;
+      const matched = opts.reviewOptions.find((o) => o.reviewIndex === idx);
+      if (matched?.existingId && matched.value !== this.sfAnswerRqId) {
+        this.sfAnswerRqId = matched.value;
+      }
     });
 
     // Sync active step and selected cell from URL query params (U6-14)
@@ -3069,8 +2657,9 @@ export class ReviewsComponent {
             }
           }
         }
-      } else if (!cellParam && untracked(() => this.selectedCell())) {
-        this.selectedCell.set(null);
+      } else if (!cellParam && untracked(() => this.rawSelectedCellKey())) {
+        this.rawSelectedCellKey.set(null);
+        this.resetInspectorSubforms();
       }
     });
   }
@@ -3151,7 +2740,8 @@ export class ReviewsComponent {
 
   openReview(slug: string): void {
     this.step.set('scope');
-    this.selectedCell.set(null);
+    this.rawSelectedCellKey.set(null);
+    this.resetInspectorSubforms();
     void this.router.navigate(['/reviews', slug], { queryParams: { step: '1' } });
   }
 
@@ -3167,7 +2757,8 @@ export class ReviewsComponent {
       this.selectedSourceCardId.set('');
     }
     if (next !== 'grid') {
-      this.selectedCell.set(null);
+      this.rawSelectedCellKey.set(null);
+      this.resetInspectorSubforms();
       queryParams['cell'] = null;
     }
     void this.router.navigate([], {
@@ -3202,9 +2793,10 @@ export class ReviewsComponent {
     try {
       const questions = parseReviewQuestions(this.newRqsText);
       const baseCols = [...PRESET_COLUMNS[this.newPreset]];
+      const rqLabelMap = this.rqLabelById();
       const rqCols = questions.map((q, idx) => ({
         key: `rq_${idx + 1}`,
-        label: formatRqColumnLabel(q, idx),
+        label: formatRqColumnLabel(q, idx, rqLabelMap),
         kind: 'finding',
       }));
       const columns: Record<string, unknown>[] = [
@@ -3254,18 +2846,36 @@ export class ReviewsComponent {
   toggleConfig(g: Record<string, unknown>): void {
     if (!this.configOpen()) {
       this.cfgTitle = this.reviewTitle(g);
-      this.cfgQuestionsText = this.reviewQuestions(g).join('\n');
+      const rawQuestions = this.reviewQuestions(g);
+      const rqMap = this.rqLabelById();
+      this.cfgResolvedRqIdByLine = new Map<string, string>();
+      const displayQuestions = rawQuestions.map((q) => {
+        const resolved = resolveQuestionLabel(q, rqMap);
+        if (resolved !== q) {
+          this.cfgResolvedRqIdByLine.set(normalizeQuestionText(resolved), q);
+        }
+        return resolved;
+      });
+      this.cfgQuestionsText = displayQuestions.join('\n');
+      this.cfgPrevQuestions = [...displayQuestions];
       this.cfgIncludeText = this.criteriaList(g, 'include').join('\n');
       this.cfgExcludeText = this.criteriaList(g, 'exclude').join('\n');
       this.cfgAppraisal = Boolean((g['review'] as Record<string, unknown>)?.['appraisal']);
       this.cfgScopeCollections.set(extractReviewScopeCollections(g));
-      this.cfgColumns.set(
-        this.gridColumns(g).map((c) => ({
-          key: String(c['key'] ?? ''),
-          label: String(c['label'] || c['key'] || ''),
-          kind: String(c['kind'] || 'finding'),
-        })),
-      );
+      const cols = this.gridColumns(g).map((c) => ({
+        key: String(c['key'] ?? ''),
+        label: String(c['label'] || c['key'] || ''),
+        kind: String(c['kind'] || 'finding'),
+      }));
+      this.cfgColumns.set(cols);
+      const colKeySet = new Set(cols.map((c) => c.key));
+      this.cfgRemovedColKeys = new Set<string>();
+      for (let idx = 0; idx < displayQuestions.length; idx++) {
+        const rqKey = `rq_${idx + 1}`;
+        if (!colKeySet.has(rqKey)) {
+          this.cfgRemovedColKeys.add(rqKey);
+        }
+      }
       this.pendingRemoveColKey.set('');
       this.newColLabel = '';
       this.newColKind = 'finding';
@@ -3287,7 +2897,14 @@ export class ReviewsComponent {
   onCfgQuestionsChanged(raw: string, g: Record<string, unknown>): void {
     const newQs = parseReviewQuestions(raw);
     const counts = this.allColumnDataCounts(g);
-    this.cfgColumns.update((cols) => syncColumnsWithQuestions(cols, newQs, counts));
+    this.cfgColumns.update((cols) =>
+      syncColumnsWithQuestions(cols, newQs, counts, {
+        previousQuestions: this.cfgPrevQuestions,
+        removedKeys: this.cfgRemovedColKeys,
+        rqLabelById: this.rqLabelById(),
+      }),
+    );
+    this.cfgPrevQuestions = newQs;
   }
 
   updateCfgColLabel(index: number, label: string): void {
@@ -3304,6 +2921,9 @@ export class ReviewsComponent {
 
   confirmRemoveCfgCol(key: string): void {
     this.cfgColumns.update((cols) => cols.filter((c) => c.key !== key));
+    if (/^rq_\d+$/.test(key)) {
+      this.cfgRemovedColKeys.add(key);
+    }
     this.pendingRemoveColKey.set('');
   }
 
@@ -3325,6 +2945,7 @@ export class ReviewsComponent {
     while (existingKeys.has(key)) {
       key = `${baseKey}_${n++}`;
     }
+    this.cfgRemovedColKeys.delete(key);
     this.cfgColumns.update((cols) => [...cols, { key, label, kind: 'finding' }]);
     this.newColLabel = '';
   }
@@ -3353,13 +2974,15 @@ export class ReviewsComponent {
     this.saving.set(true);
     this.error.set('');
     try {
-      const questions = parseReviewQuestions(this.cfgQuestionsText);
+      const parsedQuestions = parseReviewQuestions(this.cfgQuestionsText);
+      const questions = parsedQuestions.map((line) => {
+        const origId = this.cfgResolvedRqIdByLine.get(normalizeQuestionText(line));
+        return origId ?? line;
+      });
       const inc = this.cfgIncludeText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       const exc = this.cfgExcludeText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       const g = this.grid();
-      const baseCols = this.cfgColumns();
-      const syncedCols = syncColumnsWithQuestions(baseCols, questions, g ? this.allColumnDataCounts(g) : {});
-      const columns: Record<string, unknown>[] = syncedCols.map((c) => ({
+      const columns: Record<string, unknown>[] = this.cfgColumns().map((c) => ({
         key: c.key,
         label: c.label.trim() || c.key,
         kind: c.kind || 'finding',
@@ -3384,6 +3007,10 @@ export class ReviewsComponent {
       this.configOpen.set(false);
       this.toast.show('Review configuration saved', 'success');
       await Promise.all([this.loadDetail(reviewId), this.loadBase()]);
+    } catch (e) {
+      const msg = extractError(e, 'Update review failed');
+      this.error.set(msg);
+      this.toast.show(msg, 'error');
     } finally {
       this.saving.set(false);
     }
@@ -3400,7 +3027,8 @@ export class ReviewsComponent {
       ++this.detailLoadSeq;
       this.confirmDeleteReview.set(false);
       this.grid.set(null);
-      this.selectedCell.set(null);
+      this.rawSelectedCellKey.set(null);
+      this.resetInspectorSubforms();
       await this.loadBase();
       this.toast.show('Review deleted', 'info');
       void this.router.navigate(['/reviews']);
@@ -3498,15 +3126,7 @@ export class ReviewsComponent {
   }
 
   sourceAuthorsShort(src: Record<string, unknown>): string {
-    const raw = src['authors'];
-    const list = Array.isArray(raw)
-      ? raw.map((a) => String(a ?? '').trim()).filter(Boolean)
-      : typeof raw === 'string' && raw.trim()
-        ? [raw.trim()]
-        : [];
-    if (list.length === 0) return '';
-    if (list.length <= 2) return list.join(', ');
-    return `${list[0]} et al.`;
+    return formatSourceAuthorsShort(src);
   }
 
   sourceCollections(src: Record<string, unknown>): string[] {
@@ -3562,18 +3182,34 @@ export class ReviewsComponent {
     }
   }
 
+  isAbstractFullExpanded(sourceId: string): boolean {
+    return this.expandedFullAbstracts().has(sourceId);
+  }
+
+  toggleAbstractFullExpanded(sourceId: string): void {
+    this.expandedFullAbstracts.update((prev) => {
+      const next = new Set(prev);
+      if (next.has(sourceId)) next.delete(sourceId);
+      else next.add(sourceId);
+      return next;
+    });
+  }
+
   stopReviewScreen(): void {
     this.cancelReviewScreen = true;
   }
 
-  async screenReviewAbstracts(g: Record<string, unknown>): Promise<void> {
+  async screenReviewAbstracts(g: Record<string, unknown>, candidateIdsSnapshot?: readonly string[]): Promise<void> {
     const revId = this.reviewId(g);
     const revSlug = this.reviewSlug(g);
-    const candidates = this.screenableCandidates().map((s) => String(s['id']));
+    const candidates = candidateIdsSnapshot
+      ? [...candidateIdsSnapshot]
+      : this.screenableCandidates().map((s) => String(s['id']));
     if (!revId || candidates.length === 0 || this.screeningReview()) return;
     this.screeningReview.set(true);
     this.screeningReviewId.set(revId);
     this.cancelReviewScreen = false;
+    this.pendingSseReloadAfterScreen = false;
     let totalIncluded = 0;
     let totalExcluded = 0;
     let attempted = 0;
@@ -3618,7 +3254,9 @@ export class ReviewsComponent {
           if (!firstErr) firstErr = extractError(err, 'Screening failed');
         }
       }
-      if (totalIncluded + totalExcluded > 0) {
+      const needsReload = totalIncluded + totalExcluded > 0 || this.pendingSseReloadAfterScreen;
+      this.pendingSseReloadAfterScreen = false;
+      if (needsReload) {
         const active = this.activeSlug();
         const curGrid = this.grid();
         const stillOnReview =
@@ -3650,25 +3288,13 @@ export class ReviewsComponent {
       this.screeningReviewId.set('');
       this.screenProgress.set(null);
       this.cancelReviewScreen = false;
+      this.pendingSseReloadAfterScreen = false;
     }
   }
 
   candidateStatus(sourceId: string, sourceSlug: string): ScreeningStatus {
-    const g = this.grid();
-    const revId = g ? this.reviewId(g) : '';
-    const revSlug = g ? this.reviewSlug(g) : '';
-    const inclusions = (g?.['inclusions'] as Record<string, unknown>[] | undefined) ?? [];
-    const inc = inclusions.find((i) => String(i['source_id']) === sourceId);
-
-    const prop = this.inclusionProposals().find((p) => {
-      const tid = String(p['target_id'] ?? '');
-      return (
-        tid === `${revId}:${sourceId}` ||
-        tid === `${revSlug}:${sourceId}` ||
-        tid === `${revId}:${sourceSlug}` ||
-        tid === `${revSlug}:${sourceSlug}`
-      );
-    });
+    const inc = this.inclusionsBySource().get(sourceId);
+    const prop = this.proposalsBySource().get(sourceId) ?? this.proposalsBySource().get(sourceSlug);
     const propId = prop ? String(prop['id'] ?? '') : '';
     const propAfter = (prop?.['after'] as Record<string, unknown> | undefined) ?? {};
     const propDec = String(propAfter['decision'] ?? '');
@@ -3898,9 +3524,16 @@ export class ReviewsComponent {
           return;
         }
         if (plan.dismissProposal && effectiveStatus.proposalId) {
-          await this.api.client.POST('/api/proposals/{proposal_id}/dismiss', {
+          const dis = await this.api.client.POST('/api/proposals/{proposal_id}/dismiss', {
             params: { path: { proposal_id: effectiveStatus.proposalId } },
           });
+          if (dis.error) {
+            const msg = extractError(dis.error, 'Decision saved, but failed to dismiss AI proposal');
+            this.setRowError(sourceId, msg);
+            this.toast.show(msg, 'error');
+            await Promise.all([this.loadDetail(reviewId), this.loadBase()]);
+            return;
+          }
         }
       }
 
@@ -3931,6 +3564,30 @@ export class ReviewsComponent {
     }
   }
 
+  private cancelActiveInspectorSubform(): boolean {
+    if (this.editingProfileCell()) {
+      this.editingProfileCell.set(false);
+      return true;
+    }
+    if (this.editingFindingId()) {
+      this.editingFindingId.set('');
+      return true;
+    }
+    if (this.addingFindingOpen()) {
+      this.addingFindingOpen.set(false);
+      return true;
+    }
+    if (this.rejectTarget()) {
+      this.cancelReject();
+      return true;
+    }
+    if (this.confirmDeleteCellKey()) {
+      this.confirmDeleteCellKey.set('');
+      return true;
+    }
+    return false;
+  }
+
   // --- Keyboard shortcuts in Step 1 (U6-17) & Escape in Step 2 (U6-27) ---
   @HostListener('document:keydown', ['$event'])
   onDocumentKeydown(ev: KeyboardEvent): void {
@@ -3943,21 +3600,28 @@ export class ReviewsComponent {
       }
       return;
     }
+    if (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"]')) return;
 
     const target = ev.target as HTMLElement | null;
     const tag = target?.tagName?.toLowerCase() ?? '';
     const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(target?.isContentEditable);
 
-    if (ev.key === 'Escape' && this.step() === 'scope' && this.selectedSourceCardId() && !isTyping) {
+    if (ev.key === 'Escape' && this.step() === 'scope' && this.selectedSourceCard() && !isTyping) {
       ev.preventDefault();
       this.closeSourceCard();
       return;
     }
 
-    if (ev.key === 'Escape' && this.step() === 'grid' && this.selectedCell() && !isTyping) {
-      ev.preventDefault();
-      this.closeCellInspector();
-      return;
+    if (ev.key === 'Escape' && this.step() === 'grid' && this.selectedCell()) {
+      if (this.cancelActiveInspectorSubform()) {
+        ev.preventDefault();
+        return;
+      }
+      if (!isTyping) {
+        ev.preventDefault();
+        this.closeCellInspector();
+        return;
+      }
     }
 
     if (isTyping || !this.activeSlug() || this.step() !== 'scope' || this.configOpen()) return;
@@ -3978,12 +3642,19 @@ export class ReviewsComponent {
           : curIdx <= 0
             ? 0
             : curIdx - 1;
-      const nextId = String(candidates[nextIdx]['id']);
+      const nextSrc = candidates[nextIdx];
+      const nextId = String(nextSrc['id']);
+      const nextSlug = String(nextSrc['slug'] ?? '');
+      const st = this.candidateStatus(nextId, nextSlug);
       this.focusedSourceId.set(nextId);
+      this.focusedRowAnnouncement.set(
+        `Focused ${String(nextSrc['title'] || nextSlug)}, ${statusIconMeta(st).label} (${nextIdx + 1} of ${candidates.length})`,
+      );
       setTimeout(() => {
         const rowEl = this.el.nativeElement.querySelector<HTMLElement>(
           `tr[data-screen-row="${CSS.escape(nextId)}"]`,
         );
+        rowEl?.focus({ preventScroll: true });
         rowEl?.scrollIntoView({ block: 'nearest' });
       }, 0);
       return;
@@ -4004,26 +3675,19 @@ export class ReviewsComponent {
   }
 
   // --- Step 2: Grid & Cell Inspector ---
-  private setSelectedCellInternal(row: Record<string, unknown>, col: Record<string, unknown>): void {
-    this.rejectTarget.set('');
-    this.rejectNote = '';
-    this.rejectDeleteDefault = true;
-    this.confirmDeleteCellKey.set('');
-    this.editingProfileCell.set(false);
-    this.editingFindingId.set('');
-    this.addingFindingOpen.set(false);
-    this.selectedCell.set({
+  private setSelectedCellInternal(row: Record<string, unknown>, col: Record<string, unknown>, rIdx?: number, cIdx?: number): void {
+    this.resetInspectorSubforms();
+    this.rawSelectedCellKey.set({
       sourceId: String(row['source_id']),
-      sourceSlug: String(row['slug']),
-      sourceTitle: String(row['title']),
       colKey: String(col['key']),
-      colLabel: String(col['label'] || col['key']),
-      colKind: String(col['kind'] || 'finding'),
     });
+    if (rIdx !== undefined && cIdx !== undefined) {
+      this.activeGridCellPos.set(`${rIdx}:${cIdx}`);
+    }
   }
 
-  selectCell(row: Record<string, unknown>, col: Record<string, unknown>): void {
-    this.setSelectedCellInternal(row, col);
+  selectCell(row: Record<string, unknown>, col: Record<string, unknown>, rIdx?: number, cIdx?: number): void {
+    this.setSelectedCellInternal(row, col, rIdx, cIdx);
     const cellVal = `${String(row['source_id'])}:${String(col['key'])}`;
     void this.router.navigate([], {
       relativeTo: this.route,
@@ -4031,19 +3695,61 @@ export class ReviewsComponent {
       queryParamsHandling: 'merge',
       replaceUrl: true,
     });
-    // Ensure drawer is cleanly visible on narrow viewports too (U6-5)
+    // Only scroll drawer into view on narrow viewports where it is not sticky (FE-M4 / U6-5)
     setTimeout(() => {
       const drawer = this.el.nativeElement.querySelector<HTMLElement>('aside.inspector-drawer');
-      drawer?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      if (!drawer) return;
+      const pos = typeof window !== 'undefined' ? window.getComputedStyle(drawer).position : '';
+      if (pos !== 'sticky') {
+        drawer.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
     }, 0);
   }
 
   openCellByIds(g: Record<string, unknown>, sourceId: string, colKey: string): void {
-    const row = this.gridRows(g).find((r) => String(r['source_id']) === sourceId);
-    const col = this.gridColumns(g).find((c) => String(c['key']) === colKey);
-    if (row && col) {
-      this.selectCell(row, col);
+    const rows = this.gridRows(g);
+    const cols = this.gridColumns(g);
+    const rIdx = rows.findIndex((r) => String(r['source_id']) === sourceId);
+    const cIdx = cols.findIndex((c) => String(c['key']) === colKey);
+    if (rIdx >= 0 && cIdx >= 0) {
+      this.selectCell(rows[rIdx], cols[cIdx], rIdx, cIdx);
     }
+  }
+
+  isGridCellTabbable(
+    rIdx: number,
+    cIdx: number,
+    row: Record<string, unknown>,
+    col: Record<string, unknown>,
+  ): boolean {
+    const sc = this.selectedCell();
+    if (sc) {
+      return sc.sourceId === String(row['source_id']) && sc.colKey === String(col['key']);
+    }
+    const pos = this.activeGridCellPos();
+    const parts = pos.split(':');
+    const ar = Number(parts[0]);
+    const ac = Number(parts[1]);
+    const maxR = this.sortedGridRows().length - 1;
+    const maxC = this.gridColumnsList().length - 1;
+    if (!Number.isInteger(ar) || !Number.isInteger(ac) || ar < 0 || ar > maxR || ac < 0 || ac > maxC) {
+      return rIdx === 0 && cIdx === 0;
+    }
+    return rIdx === ar && cIdx === ac;
+  }
+
+  cellAriaLabel(row: Record<string, unknown>, col: Record<string, unknown>): string {
+    const title = String(row['title'] || row['slug'] || 'Source');
+    const colKey = String(col['key'] ?? '');
+    const colLabel = String(col['label'] || colKey || 'Column');
+    const preview = this.formatCell(row, colKey);
+    const meta = this.cellBadgeSummary(row, colKey);
+    if (!meta || preview === '—') {
+      return `${title}, ${colLabel}: empty`;
+    }
+    const ownerLabel = meta.owner === 'human' ? 'yours' : 'AI';
+    const shortVal = preview.length > 80 ? `${preview.slice(0, 77)}…` : preview;
+    return `${title}, ${colLabel}: ${shortVal} (${ownerLabel}, ${meta.state})`;
   }
 
   onGridCellKeydown(
@@ -4056,12 +3762,7 @@ export class ReviewsComponent {
   ): void {
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
-      this.selectCell(row, col);
-      return;
-    }
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      this.closeCellInspector();
+      this.selectCell(row, col, rIdx, cIdx);
       return;
     }
     const maxR = this.gridRows(g).length - 1;
@@ -4075,19 +3776,14 @@ export class ReviewsComponent {
     else return;
 
     ev.preventDefault();
+    this.activeGridCellPos.set(`${nr}:${nc}`);
     const target = this.el.nativeElement.querySelector<HTMLElement>(`td[data-cell-pos="${nr}:${nc}"]`);
     target?.focus();
   }
 
   closeCellInspector(): void {
-    this.selectedCell.set(null);
-    this.rejectTarget.set('');
-    this.rejectNote = '';
-    this.rejectDeleteDefault = true;
-    this.confirmDeleteCellKey.set('');
-    this.editingProfileCell.set(false);
-    this.editingFindingId.set('');
-    this.addingFindingOpen.set(false);
+    this.rawSelectedCellKey.set(null);
+    this.resetInspectorSubforms();
     void this.router.navigate([], {
       relativeTo: this.route,
       queryParams: { cell: null },
@@ -4102,7 +3798,9 @@ export class ReviewsComponent {
   }
 
   activeProfileCell(g: Record<string, unknown>, sc: SelectedCell): Record<string, unknown> | null {
-    const row = this.gridRows(g).find((r) => String(r['source_id']) === sc.sourceId);
+    const row = g === this.grid()
+      ? this.gridRowsById().get(sc.sourceId)
+      : this.gridRows(g).find((r) => String(r['source_id']) === sc.sourceId);
     const cells = (row?.['cells'] as Record<string, unknown> | undefined) ?? {};
     const val = cells[sc.colKey];
     if (val && typeof val === 'object' && !Array.isArray(val)) {
@@ -4112,14 +3810,16 @@ export class ReviewsComponent {
   }
 
   activeFindingCells(g: Record<string, unknown>, sc: SelectedCell): Record<string, unknown>[] {
-    const row = this.gridRows(g).find((r) => String(r['source_id']) === sc.sourceId);
+    const row = g === this.grid()
+      ? this.gridRowsById().get(sc.sourceId)
+      : this.gridRows(g).find((r) => String(r['source_id']) === sc.sourceId);
     const cells = (row?.['cells'] as Record<string, unknown> | undefined) ?? {};
     const val = cells[sc.colKey];
     return Array.isArray(val) ? (val as Record<string, unknown>[]) : [];
   }
 
   activeBlindCell(g: Record<string, unknown>, sc: SelectedCell): BlindCellInfo | null {
-    const blindInfo = extractBlindData(g, this.extraBlindPayload());
+    const blindInfo = g === this.grid() ? this.blindDataMemo() : extractBlindData(g, this.extraBlindPayload());
     const srcEntry = blindInfo.bySource.get(sc.sourceId);
     const colEntry = srcEntry?.cells[sc.colKey];
     const diff = this.blindDiffs().find((d) => d.source_id === sc.sourceId && d.column === sc.colKey);
@@ -4133,7 +3833,7 @@ export class ReviewsComponent {
 
   blindDiffSummaryText(g: Record<string, unknown>, d: BlindDiff): string {
     if (d.blind_value) return d.blind_value;
-    const blindInfo = extractBlindData(g, this.extraBlindPayload());
+    const blindInfo = g === this.grid() ? this.blindDataMemo() : extractBlindData(g, this.extraBlindPayload());
     const entry = blindInfo.bySource.get(d.source_id);
     return entry?.cells[d.column]?.value || '';
   }
@@ -4162,6 +3862,8 @@ export class ReviewsComponent {
       this.toast.show('Profile value saved', 'success');
       const g = this.grid();
       if (g) await this.loadDetail(this.reviewId(g));
+    } catch (e) {
+      this.toast.show(extractError(e, 'Failed to save profile value'), 'error');
     } finally {
       this.mutating.set(false);
     }
@@ -4195,6 +3897,8 @@ export class ReviewsComponent {
       this.toast.show('Finding updated', 'success');
       const g = this.grid();
       if (g) await this.loadDetail(this.reviewId(g));
+    } catch (e) {
+      this.toast.show(extractError(e, 'Failed to update finding'), 'error');
     } finally {
       this.mutating.set(false);
     }
@@ -4205,20 +3909,38 @@ export class ReviewsComponent {
   }
 
   async openAddFindingForm(sc: SelectedCell): Promise<void> {
+    const seq = ++this.addFindingQuotesSeq;
+    const targetSourceId = sc.sourceId;
     this.addFindingStatement = '';
     this.addFindingStance = '';
     this.addFindingQuoteId = '';
     this.addFindingQuoteText = '';
+    this.cellSourceQuotes.set([]);
     this.addingFindingOpen.set(true);
-    const res = await this.api.client.GET('/api/quotes', {
-      params: { query: { source_id: sc.sourceId } },
-    });
-    if (res.data) {
-      const quotes = res.data as Record<string, unknown>[];
-      this.cellSourceQuotes.set(quotes);
-      if (quotes.length === 1) this.addFindingQuoteId = String(quotes[0]['id']);
-    } else {
-      this.cellSourceQuotes.set([]);
+    try {
+      const res = await this.api.client.GET('/api/quotes', {
+        params: { query: { source_id: targetSourceId } },
+      });
+      if (seq !== this.addFindingQuotesSeq) return;
+      const cur = this.selectedCell();
+      if (!this.addingFindingOpen() || (cur && cur.sourceId !== targetSourceId)) return;
+      if (res.error) {
+        this.cellSourceQuotes.set([]);
+        this.toast.show(extractError(res.error, 'Failed to load source quotes'), 'error');
+        return;
+      }
+      if (res.data) {
+        const quotes = res.data as Record<string, unknown>[];
+        this.cellSourceQuotes.set(quotes);
+        if (quotes.length === 1) this.addFindingQuoteId = String(quotes[0]['id']);
+      } else {
+        this.cellSourceQuotes.set([]);
+      }
+    } catch (e) {
+      if (seq === this.addFindingQuotesSeq) {
+        this.cellSourceQuotes.set([]);
+        this.toast.show(extractError(e, 'Failed to load source quotes'), 'error');
+      }
     }
   }
 
@@ -4270,6 +3992,8 @@ export class ReviewsComponent {
       this.addFindingQuoteText = '';
       this.toast.show('Finding added to cell', 'success');
       await this.loadDetail(reviewId);
+    } catch (e) {
+      this.toast.show(extractError(e, 'Failed to add finding'), 'error');
     } finally {
       this.mutating.set(false);
     }
@@ -4278,14 +4002,12 @@ export class ReviewsComponent {
   openRejectTarget(key: string): void {
     this.rejectTarget.set(key);
     this.rejectNote = '';
-    this.rejectDeleteDefault = true;
     this.confirmDeleteCellKey.set('');
   }
 
   cancelReject(): void {
     this.rejectTarget.set('');
     this.rejectNote = '';
-    this.rejectDeleteDefault = true;
   }
 
   requestDeleteCell(key: string): void {
@@ -4306,9 +4028,11 @@ export class ReviewsComponent {
       }
       this.cancelReject();
       this.confirmDeleteCellKey.set('');
-      this.toast.show('Cell entry deleted', 'info');
+      this.toast.show('Profile field deleted', 'info');
       const g = this.grid();
       if (g) await this.loadDetail(this.reviewId(g));
+    } catch (e) {
+      this.toast.show(extractError(e, 'Delete failed'), 'error');
     } finally {
       this.mutating.set(false);
     }
@@ -4330,6 +4054,8 @@ export class ReviewsComponent {
       this.toast.show('Finding deleted', 'info');
       const g = this.grid();
       if (g) await this.loadDetail(this.reviewId(g));
+    } catch (e) {
+      this.toast.show(extractError(e, 'Delete failed'), 'error');
     } finally {
       this.mutating.set(false);
     }
@@ -4350,16 +4076,14 @@ export class ReviewsComponent {
       this.toast.show('Cell approved', 'success');
       const g = this.grid();
       if (g) await this.loadDetail(this.reviewId(g));
+    } catch (e) {
+      this.toast.show(extractError(e, 'Approve failed'), 'error');
     } finally {
       this.mutating.set(false);
     }
   }
 
   async rejectProfileCell(sourceId: string, field: string): Promise<void> {
-    if (this.rejectDeleteDefault) {
-      await this.deleteProfileCell(sourceId, field);
-      return;
-    }
     const note = this.rejectNote.trim();
     if (!note || this.mutating()) return;
     this.mutating.set(true);
@@ -4376,6 +4100,8 @@ export class ReviewsComponent {
       this.toast.show('Cell rejected', 'info');
       const g = this.grid();
       if (g) await this.loadDetail(this.reviewId(g));
+    } catch (e) {
+      this.toast.show(extractError(e, 'Reject failed'), 'error');
     } finally {
       this.mutating.set(false);
     }
@@ -4395,16 +4121,14 @@ export class ReviewsComponent {
     try {
       const g = this.grid();
       if ((await this.check.approve(itemId, 'Finding approved')) && g) await this.loadDetail(this.reviewId(g));
+    } catch (e) {
+      this.toast.show(extractError(e, 'Approve failed'), 'error');
     } finally {
       this.mutating.set(false);
     }
   }
 
   async rejectFinding(itemId: string): Promise<void> {
-    if (this.rejectDeleteDefault) {
-      await this.deleteFindingCell(itemId);
-      return;
-    }
     const note = this.rejectNote.trim();
     if (!note || this.mutating()) return;
     this.mutating.set(true);
@@ -4421,41 +4145,83 @@ export class ReviewsComponent {
       this.toast.show('Finding rejected', 'info');
       const g = this.grid();
       if (g) await this.loadDetail(this.reviewId(g));
+    } catch (e) {
+      this.toast.show(extractError(e, 'Reject failed'), 'error');
     } finally {
       this.mutating.set(false);
     }
   }
 
   async compareBlind(reviewId: string): Promise<void> {
+    if (this.comparingBlind()) return;
+    this.comparingBlind.set(true);
     this.error.set('');
-    const res = await this.api.client.POST('/api/reviews/{ref}/compare-blind', {
-      params: { path: { ref: reviewId } },
-    });
-    if (res.error) {
-      const msg = extractError(res.error, 'Blind comparison failed');
+    const activeBefore = this.activeSlug();
+    try {
+      const res = await this.api.client.POST('/api/reviews/{ref}/compare-blind', {
+        params: { path: { ref: reviewId } },
+      });
+      const stillActive = () => {
+        if (activeBefore && this.activeSlug() !== activeBefore) return false;
+        const cur = this.grid();
+        return !cur || this.reviewId(cur) === reviewId;
+      };
+      if (!stillActive()) return;
+      if (res.error) {
+        const msg = extractError(res.error, 'Blind comparison failed');
+        this.error.set(msg);
+        this.toast.show(msg, 'error');
+        return;
+      }
+      this.extraBlindPayload.set(res.data);
+      await this.loadDetail(reviewId);
+      if (!stillActive()) return;
+      const parsed = parseCompareBlindResponse(res.data, this.grid());
+      this.blindDiffs.set(parsed.diffs);
+      this.blindHasData.set(parsed.hasBlindData);
+      this.blindComparedCount.set(parsed.blindCount);
+      this.blindChecked.set(true);
+      if (!parsed.hasBlindData) {
+        this.toast.show('No second-reader extraction yet — run blind second reader first', 'info');
+      } else if (parsed.diffs.length === 0) {
+        this.toast.show(`Blind comparison: 0 disagreements (${parsed.blindCount} paper(s) compared)`, 'success');
+      } else {
+        this.toast.show(`Blind comparison: ${parsed.diffs.length} disagreement(s)`, 'info');
+      }
+    } catch (e) {
+      const msg = extractError(e, 'Blind comparison failed');
       this.error.set(msg);
       this.toast.show(msg, 'error');
-      return;
-    }
-    this.extraBlindPayload.set(res.data);
-    await this.loadDetail(reviewId);
-    const parsed = parseCompareBlindResponse(res.data, this.grid());
-    this.blindDiffs.set(parsed.diffs);
-    this.blindHasData.set(parsed.hasBlindData);
-    this.blindComparedCount.set(parsed.blindCount);
-    this.blindChecked.set(true);
-    if (!parsed.hasBlindData) {
-      this.toast.show('No second-reader extraction yet — run blind second reader first', 'info');
-    } else if (parsed.diffs.length === 0) {
-      this.toast.show(`Blind comparison: 0 disagreements (${parsed.blindCount} paper(s) compared)`, 'success');
-    } else {
-      this.toast.show(`Blind comparison: ${parsed.diffs.length} disagreement(s)`, 'info');
+    } finally {
+      this.comparingBlind.set(false);
     }
   }
 
   // --- Step 3: Synthesize ---
   openInSynth(reviewSlug: string): void {
     void this.router.navigate(['/synth'], { queryParams: { review: reviewSlug } });
+  }
+
+  async exportReviewCsv(g: Record<string, unknown>): Promise<void> {
+    const revId = this.reviewId(g);
+    if (!revId || this.exportingCsv()) return;
+    this.exportingCsv.set(true);
+    try {
+      const url = `/api/export/review/${encodeURIComponent(revId)}?fmt=csv`;
+      const csv = await this.api.fetchExportText(url);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = `review-${this.reviewSlug(g) || revId}.csv`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      this.toast.show('Review exported as CSV', 'success');
+    } catch (e) {
+      this.toast.show(extractError(e, 'CSV export failed'), 'error');
+    } finally {
+      this.exportingCsv.set(false);
+    }
   }
 
   async saveSynthFinding(reviewId: string): Promise<void> {
@@ -4474,6 +4240,7 @@ export class ReviewsComponent {
           answerRqId = '';
         } else if (opt.existingId) {
           answerRqId = opt.existingId;
+          this.sfAnswerRqId = answerRqId;
         } else {
           const rqRes = await this.api.client.POST('/api/knowledge/items', {
             body: {
@@ -4487,12 +4254,18 @@ export class ReviewsComponent {
             },
           });
           if (rqRes.data && typeof rqRes.data === 'object' && (rqRes.data as Record<string, unknown>)['id']) {
-            answerRqId = String((rqRes.data as Record<string, unknown>)['id']);
+            const createdRq = rqRes.data as Record<string, unknown>;
+            answerRqId = String(createdRq['id']);
+            this.sfAnswerRqId = answerRqId;
+            this.vaultItems.update((list) =>
+              list.some((it) => String(it['id']) === answerRqId) ? list : [...list, createdRq],
+            );
           } else {
             const errMsg = extractError(rqRes.error, 'Failed to create research question');
             const dupMatch = errMsg.match(/\b(rq-[0-9a-f]{6,})\b/i);
             if (dupMatch) {
               answerRqId = dupMatch[1];
+              this.sfAnswerRqId = answerRqId;
             } else {
               this.error.set(errMsg);
               this.toast.show(errMsg, 'error');
@@ -4528,6 +4301,10 @@ export class ReviewsComponent {
       this.sfGradeBasis = '';
       this.toast.show('Synthesized finding saved', 'success');
       await Promise.all([this.loadDetail(reviewId), this.loadBase()]);
+    } catch (e) {
+      const msg = extractError(e, 'Failed to save synthesized finding');
+      this.error.set(msg);
+      this.toast.show(msg, 'error');
     } finally {
       this.saving.set(false);
     }
@@ -4535,19 +4312,24 @@ export class ReviewsComponent {
 
   // --- Batch Cost Confirmation & Agent Jobs ---
   requestBatchConfirm(kind: BatchConfirmKind, g: Record<string, unknown>): void {
+    const revId = this.reviewId(g);
+    const revSlug = this.reviewSlug(g);
     const rows = this.gridRows(g);
     const cols = this.gridColumns(g);
     if (kind === 'screen_abstracts') {
-      const count = this.screenableCandidates().length;
-      if (count === 0) return;
-      this.pendingBatchConfirm.set(
-        buildBatchConfirmDetails({
+      const candidateIds = this.screenableCandidates().map((s) => String(s['id']));
+      if (candidateIds.length === 0) return;
+      this.pendingBatchConfirm.set({
+        ...buildBatchConfirmDetails({
           kind,
-          paperCount: count,
+          paperCount: candidateIds.length,
           online: this.wsState.online(),
           settings: this.wsState.settings(),
         }),
-      );
+        reviewId: revId,
+        reviewSlug: revSlug,
+        candidateIds,
+      });
       return;
     }
     if (!this.wsState.online() || rows.length === 0) return;
@@ -4563,8 +4345,8 @@ export class ReviewsComponent {
         }
       }
     }
-    this.pendingBatchConfirm.set(
-      buildBatchConfirmDetails({
+    this.pendingBatchConfirm.set({
+      ...buildBatchConfirmDetails({
         kind,
         paperCount: rows.length,
         columnCount: cols.length,
@@ -4573,7 +4355,9 @@ export class ReviewsComponent {
         appraisal: this.reviewOption(g, 'appraisal'),
         settings: this.wsState.settings(),
       }),
-    );
+      reviewId: revId,
+      reviewSlug: revSlug,
+    });
   }
 
   cancelBatchConfirm(): void {
@@ -4581,28 +4365,48 @@ export class ReviewsComponent {
   }
 
   async confirmBatchAction(): Promise<void> {
+    if (this.launchingJob()) return;
     const dlg = this.pendingBatchConfirm();
     const g = this.grid();
     this.pendingBatchConfirm.set(null);
     if (!dlg || !g) return;
+    if (this.reviewId(g) !== dlg.reviewId) return;
+    if (dlg.kind === 'fill_cells' || dlg.kind === 'blind_second_reader') {
+      if (!this.wsState.online()) {
+        this.toast.show(OFFLINE_AGENT_TOOLTIP, 'error');
+        return;
+      }
+      if (this.gridRows(g).length === 0) {
+        this.toast.show('Include at least one paper in Step 1 first', 'info');
+        return;
+      }
+    }
     if (dlg.kind === 'fill_cells') {
-      await this.launchJob('propose', 'cells --review ' + this.reviewSlug(g), 'Extraction fill job started');
+      await this.launchJob('propose', 'cells --review ' + dlg.reviewSlug, 'Extraction fill job started');
     } else if (dlg.kind === 'blind_second_reader') {
-      await this.launchJob('verify', '--blind ' + this.reviewSlug(g), 'Blind second-reader job started');
+      await this.launchJob('verify', '--blind ' + dlg.reviewSlug, 'Blind second-reader job started');
     } else if (dlg.kind === 'screen_abstracts') {
-      await this.screenReviewAbstracts(g);
+      await this.screenReviewAbstracts(g, dlg.candidateIds);
     }
   }
 
   async launchJob(cmd: 'propose' | 'verify', text: string, successMsg: string): Promise<void> {
-    const res = await this.api.client.POST('/api/jobs', {
-      body: { cmd, text },
-    });
-    if (res.error) {
-      this.toast.show(extractError(res.error, 'Failed to start job'), 'error');
-      return;
+    if (this.launchingJob()) return;
+    this.launchingJob.set(true);
+    try {
+      const res = await this.api.client.POST('/api/jobs', {
+        body: { cmd, text },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Failed to start job'), 'error');
+        return;
+      }
+      this.toast.show(successMsg, 'success');
+    } catch (e) {
+      this.toast.show(extractError(e, 'Failed to start job'), 'error');
+    } finally {
+      this.launchingJob.set(false);
     }
-    this.toast.show(successMsg, 'success');
   }
 
   // --- Helpers ---
@@ -4638,23 +4442,13 @@ export class ReviewsComponent {
   }
 
   reviewQuestionLabels(g: Record<string, unknown>): string[] {
-    const byId = new Map<string, string>();
-    for (const it of this.vaultItems()) {
-      if (it['kind'] === 'question' && it['id'] && it['statement']) {
-        byId.set(String(it['id']), String(it['statement']));
-      }
-    }
-    return this.reviewQuestions(g).map((q) => byId.get(q) ?? q);
+    const byId = this.rqLabelById();
+    return this.reviewQuestions(g).map((q) => resolveQuestionLabel(q, byId));
   }
 
   answeredQuestions(sf: Record<string, unknown>): string[] {
     const rels = (sf['relations'] as Record<string, unknown>[] | undefined) ?? [];
-    const byId = new Map<string, string>();
-    for (const it of this.vaultItems()) {
-      if (it['kind'] === 'question' && it['id']) {
-        byId.set(String(it['id']), String(it['statement'] || it['id']));
-      }
-    }
+    const byId = this.rqLabelById();
     const labels: string[] = [];
     for (const r of rels) {
       if (r['rel'] !== 'answers') continue;
@@ -4687,10 +4481,12 @@ export class ReviewsComponent {
   }
 
   gridColumns(g: Record<string, unknown>): Record<string, unknown>[] {
+    if (g === this.grid()) return this.gridColumnsList();
     return ((g['review'] as Record<string, unknown>)?.['columns'] as Record<string, unknown>[] | undefined) ?? [];
   }
 
   gridRows(g: Record<string, unknown>): Record<string, unknown>[] {
+    if (g === this.grid()) return this.sortedGridRows();
     const raw = (g['rows'] as Record<string, unknown>[] | undefined) ?? [];
     return sortGridRows(raw, this.gridSort());
   }
@@ -4732,7 +4528,9 @@ export class ReviewsComponent {
   }
 
   sourceTitleById(g: Record<string, unknown>, sourceId: string): string {
-    const row = this.gridRows(g).find((r) => String(r['source_id']) === sourceId);
+    const row = g === this.grid()
+      ? this.gridRowsById().get(sourceId)
+      : this.gridRows(g).find((r) => String(r['source_id']) === sourceId);
     if (row?.['title']) return String(row['title']);
     const p = this.papers().find((x) => String(x['id']) === sourceId);
     return p?.['title'] ? String(p['title']) : this.sourceSlugById(sourceId);
