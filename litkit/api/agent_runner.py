@@ -38,7 +38,7 @@ from ..services.workspace import (
     refuse_remote,
     safe_child,
 )
-from .agent_app import invalidate_session_cache
+from .agent_app import AGENT_TOOL_ALLOWLIST, invalidate_session_cache
 from .events import EventBus
 
 logger = logging.getLogger(__name__)
@@ -55,23 +55,16 @@ CMD_AGENT = {
     "counterfactual": "analyst",
     "devil": "analyst",
 }
-_READ_MCP = (
-    "search", "grep", "glob", "k_read", "source_get", "source_read",
-    "review_grid", "workspace_list", "code_read", "viz_read", "note_read",
-)
+_READ_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["analyst"]))
 _MANUSCRIPT_LOCAL_MCP = ("eval_read", "manuscript_grep", "source_get", "source_read")
 _MANUSCRIPT_LIBRARY_MCP = (
     "search", "grep", "glob", "k_read",
     "review_grid", "workspace_list", "viz_read",
 )
-_MANUSCRIPT_CHAT_MCP = (*_MANUSCRIPT_LOCAL_MCP, *_MANUSCRIPT_LIBRARY_MCP)
 _MANUSCRIPT_PROPOSE_MCP = ("annotate",)
-_CHAT_PROPOSE_MCP = (
-    "annotate", "note_write", "quote", "k_add", "k_link", "k_set", "work_add", "method_add", "paper_profile", "paper_card",
-    "paper_rq_add", "paper_rq_coverage", "paper_summary_set", "describe", "propose",
-    "code_node_add", "code_assign",
-)
-_SYNTH_PROPOSE_MCP = ("annotate", "note_write", "k_add", "k_link", "k_set", "paper_rq_coverage", "paper_summary_set", "propose", "compare_show", "compare_set")
+_MANUSCRIPT_CHAT_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["manuscript-chat"] - frozenset(_MANUSCRIPT_PROPOSE_MCP)))
+_CHAT_PROPOSE_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["litdesk-chat"] - AGENT_TOOL_ALLOWLIST["analyst"]))
+_SYNTH_PROPOSE_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["analyst-propose"] - AGENT_TOOL_ALLOWLIST["analyst"]))
 _LIVE_EVENTS = frozenset({
     "delta", "text", "tool", "usage", "compaction", "permission", "permission-done",
     "question", "question-done", "retry", "error", "status", "warn",
@@ -206,6 +199,18 @@ def _format_review_grid_hint(
     return f"  full grid: {call_hint}"
 
 
+def _collect_tail_entries(valid: list[tuple[str, str]], *, max_turns: int, max_chars: int) -> list[str]:
+    kept_rev: list[str] = []
+    used = 0
+    for role, txt in reversed(valid[-max_turns:]):
+        entry = f"[{role}]: {txt}"
+        if kept_rev and used + len(entry) + 1 > max_chars:
+            break
+        kept_rev.append(entry[:max_chars])
+        used += len(kept_rev[-1]) + 1
+    return list(reversed(kept_rev))
+
+
 def _build_chat_history_payload(
     messages: list[dict[str, Any]],
     *,
@@ -217,9 +222,7 @@ def _build_chat_history_payload(
         return "", 0, 0
     valid: list[tuple[str, str]] = []
     for m in messages:
-        if not isinstance(m, dict):
-            continue
-        if m.get("role") not in ("user", "assistant"):
+        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
             continue
         role = "assistant" if m.get("role") == "assistant" else "user"
         txt = str(m.get("content") or "").strip()
@@ -230,17 +233,9 @@ def _build_chat_history_payload(
         valid.append((role, _escape_chat_tags(txt)))
     if not valid:
         return "", 0, 0
-    kept_rev: list[str] = []
-    used = 0
-    for role, txt in reversed(valid[-max_turns:]):
-        entry = f"[{role}]: {txt}"
-        if kept_rev and used + len(entry) + 1 > max_chars:
-            break
-        kept_rev.append(entry[:max_chars])
-        used += len(kept_rev[-1]) + 1
-    if not kept_rev:
+    kept = _collect_tail_entries(valid, max_turns=max_turns, max_chars=max_chars)
+    if not kept:
         return "", 0, len(valid)
-    kept = list(reversed(kept_rev))
     header = "(Continuing this conversation in a new session; prior turns below, oldest to newest:)"
     if len(kept) < len(valid):
         header += f"\n[earlier messages omitted: showing newest {len(kept)} of {len(valid)} messages]"
@@ -316,17 +311,8 @@ def _build_recent_chat_block(
         valid.append((str(m["role"]), _escape_chat_tags(txt)))
     if not valid:
         return ""
-    kept_rev: list[str] = []
-    used = 0
-    for role, txt in reversed(valid[-max_turns:]):
-        entry = f"[{role}]: {txt}"
-        if kept_rev and used + len(entry) + 1 > max_chars:
-            break
-        kept_rev.append(entry[:max_chars])
-        used += len(kept_rev[-1]) + 1
-    if not kept_rev:
-        return ""
-    return "<recent-chat>\n" + "\n".join(reversed(kept_rev)) + "\n</recent-chat>"
+    kept = _collect_tail_entries(valid, max_turns=max_turns, max_chars=max_chars)
+    return ("<recent-chat>\n" + "\n".join(kept) + "\n</recent-chat>") if kept else ""
 
 
 def _numbered_note(body: str, limit: int) -> str:
@@ -428,28 +414,25 @@ def _chat_permissions(
     `agent_app.py` via turn-scoped `chats.propose_enabled` without resetting the OpenCode session).
     """
     _ = (source_id, attachment_ids, search_library, allowed_paper_ids)
+    _allow_mcp = lambda tools: [{"action": f"litkit_{t}", "resource": "*", "effect": "allow"} for t in tools]
     if kind == "manuscript":
         rules: list[dict[str, str]] = [
             {"action": "*", "resource": "*", "effect": "deny"},
             {"action": "skill", "resource": "lit-verify-manuscript", "effect": "allow"},
+            *_allow_mcp(_MANUSCRIPT_CHAT_MCP),
         ]
-        for t in _MANUSCRIPT_CHAT_MCP:
-            rules.append({"action": f"litkit_{t}", "resource": "*", "effect": "allow"})
         if propose:
-            for t in _MANUSCRIPT_PROPOSE_MCP:
-                rules.append({"action": f"litkit_{t}", "resource": "*", "effect": "allow"})
+            rules.extend(_allow_mcp(_MANUSCRIPT_PROPOSE_MCP))
         return rules
     if kind == "reader":
         rules = [
             {"action": "*", "resource": "*", "effect": "deny"},
             {"action": "skill", "resource": "lit-*" if propose else "lit-ask", "effect": "allow"},
             {"action": "subagent", "resource": "visualizer", "effect": "allow"},
+            *_allow_mcp(_READ_MCP),
         ]
-        for t in _READ_MCP:
-            rules.append({"action": f"litkit_{t}", "resource": "*", "effect": "allow"})
         if propose:
-            for t in _CHAT_PROPOSE_MCP:
-                rules.append({"action": f"litkit_{t}", "resource": "*", "effect": "allow"})
+            rules.extend(_allow_mcp(_CHAT_PROPOSE_MCP))
         return rules
     rules = [
         {"action": "*", "resource": "*", "effect": "deny"},
@@ -458,18 +441,16 @@ def _chat_permissions(
         {"action": "read", "resource": "*/.*", "effect": "deny"},
         {"action": "read", "resource": "*.env*", "effect": "deny"},
         {"action": "read", "resource": "sources/manuscripts/*", "effect": "deny"},
+        {"action": "skill", "resource": "lit-ask", "effect": "allow"},
     ]
-    if not propose:
-        rules.append({"action": "skill", "resource": "lit-ask", "effect": "allow"})
-    else:
-        rules.append({"action": "skill", "resource": "lit-ask", "effect": "allow"})
-        rules.append({"action": "skill", "resource": "lit-propose", "effect": "allow"})
-        rules.append({"action": "subagent", "resource": "visualizer", "effect": "allow"})
-    for t in _READ_MCP:
-        rules.append({"action": f"litkit_{t}", "resource": "*", "effect": "allow"})
     if propose:
-        for t in _SYNTH_PROPOSE_MCP:
-            rules.append({"action": f"litkit_{t}", "resource": "*", "effect": "allow"})
+        rules.extend([
+            {"action": "skill", "resource": "lit-propose", "effect": "allow"},
+            {"action": "subagent", "resource": "visualizer", "effect": "allow"},
+        ])
+    rules.extend(_allow_mcp(_READ_MCP))
+    if propose:
+        rules.extend(_allow_mcp(_SYNTH_PROPOSE_MCP))
     return rules
 
 
@@ -733,42 +714,64 @@ class AgentRunner:
         self.bus.publish({"t": "question-done", "id": fid, "session_id": sid})
         return {"ok": True, "id": fid}
 
+    @staticmethod
+    def _hydrate_job_row(row: Any, *, keep_tools_json: bool = False) -> dict[str, Any]:
+        d = dict(row)
+        raw = d.get("tools_json") if keep_tools_json else d.pop("tools_json", "[]")
+        d["tools"] = json.loads(raw or "[]")
+        return d
+
     def list_jobs(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         rows = self.ws.db.conn.execute(
             "SELECT * FROM jobs ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
             (limit, max(0, int(offset))),
         ).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            d["tools"] = json.loads(d.pop("tools_json", "[]") or "[]")
-            out.append(d)
-        return out
+        return [self._hydrate_job_row(r) for r in rows]
 
     def _running_inbox_job(self) -> dict[str, Any] | None:
         row = self.ws.db.conn.execute(
             "SELECT * FROM jobs WHERE cmd = 'inbox' AND status = 'running' ORDER BY started_at DESC LIMIT 1"
         ).fetchone()
-        if row is None:
-            return None
-        d = dict(row)
-        d["tools"] = json.loads(d.pop("tools_json", "[]") or "[]")
-        return d
+        return self._hydrate_job_row(row) if row is not None else None
+
+    def _resolve_job_models(
+        self, cmd: str, text: str, model: str | None
+    ) -> tuple[str | None, dict[str, str], str]:
+        settings = self.get_settings()
+        explicit = (model or "").strip()
+        default_model = (settings.get("default_model") or "").strip()
+        small_model = (settings.get("small_model") or "").strip()
+        verifier_model = (settings.get("verifier_model") or "").strip()
+        is_ms_verify = cmd == "verify" and bool(_VERIFY_MANUSCRIPT_RE.search(text or ""))
+        session_model: str | None = (
+            verifier_model if (is_ms_verify and not explicit and verifier_model) else (explicit or default_model or None)
+        )
+        agent_overrides: dict[str, str] = {}
+        override_agent = {"read": "extractor", "inbox": "inbox", "lint": "lint"}.get(cmd)
+        if override_agent:
+            if explicit:
+                agent_overrides[override_agent] = explicit
+            elif small_model and (cmd != "read" or not _read_needs_primary(text)):  # judging needs the main model
+                agent_overrides[override_agent] = small_model
+        elif cmd == "verify":
+            if verifier_model:
+                agent_overrides["verifier"] = verifier_model
+                agent_overrides["point-checker"] = verifier_model
+            if settings.get("second_reader_model"):
+                agent_overrides["second-reader"] = settings["second_reader_model"]
+                agent_overrides["blind-auditor"] = settings["second_reader_model"]
+        if explicit:
+            recorded = explicit
+        elif override_agent and override_agent in agent_overrides:
+            recorded = agent_overrides[override_agent]
+        elif is_ms_verify and verifier_model:
+            recorded = verifier_model
+        else:
+            recorded = default_model or str(self.oc.model or "")
+        return session_model, agent_overrides, recorded
 
     def _effective_job_model(self, cmd: str, text: str, model: str | None) -> str:
-        explicit = (model or "").strip()
-        if explicit:
-            return explicit
-        settings = self.get_settings()
-        small_model = (settings.get("small_model") or "").strip()
-        if cmd == "read" and small_model and not _read_needs_primary(text):
-            return small_model
-        if cmd in ("inbox", "lint") and small_model:
-            return small_model
-        verifier_model = (settings.get("verifier_model") or "").strip()
-        if cmd == "verify" and verifier_model and _VERIFY_MANUSCRIPT_RE.search(text or ""):
-            return verifier_model
-        return (settings.get("default_model") or "").strip() or str(self.oc.model or "")
+        return self._resolve_job_models(cmd, text, model)[2]
 
     def _canonical_job_key(self, cmd: str, text: str, model: str | None = None) -> tuple[str, str, str]:
         norm = text.strip()
@@ -792,61 +795,49 @@ class AgentRunner:
             row_args = str(r["args_text"] or "")
             row_model = str(r["model"] or "").strip() or self._effective_job_model(cmd, row_args, None)
             if self._canonical_job_key(cmd, row_args, row_model) == target_key:
-                d = dict(r)
-                d["tools"] = json.loads(d.pop("tools_json", "[]") or "[]")
-                return d
+                return self._hydrate_job_row(r)
         return None
 
-    def ensure_inbox_auto_naming(self, *, model: str | None = None) -> dict[str, Any] | None:
-        """Start one /inbox job for auto-naming uploads without scheduling redundant reruns for concurrent uploads."""
-        require_sandbox(self.oc.url)
+    def _start_inbox_job(self, *, text: str = "", model: str | None = None, queue_rerun: bool = False) -> dict[str, Any]:
+        clean_model = (model or "").strip()
         with self._inbox_lock:
             while self._inbox_launching:
+                if queue_rerun:
+                    self._inbox_pending_rerun = True
+                    if clean_model:
+                        self._inbox_pending_model = clean_model
                 if not self._inbox_cond.wait(timeout=15):
                     break
             existing = self._running_inbox_job()
             if existing is not None:
+                if queue_rerun:
+                    self._inbox_pending_rerun = True
+                    if clean_model:
+                        self._inbox_pending_model = clean_model
+                    return existing
                 return {**existing, "already_running": True}
             self._inbox_launching = True
             self._inbox_pending_rerun = False
             self._inbox_pending_model = None
         try:
-            return self._launch_job(cmd="inbox", text="", model=model, _inbox_chain=0)
+            return self._launch_job(cmd="inbox", text=text, model=model, _inbox_chain=0)
         finally:
             with self._inbox_lock:
                 if self._inbox_launching:
                     self._inbox_launching = False
                     self._inbox_cond.notify_all()
 
+    def ensure_inbox_auto_naming(self, *, model: str | None = None) -> dict[str, Any] | None:
+        """Start one /inbox job for auto-naming uploads without scheduling redundant reruns for concurrent uploads."""
+        require_sandbox(self.oc.url)
+        return self._start_inbox_job(model=model, queue_rerun=False)
+
     def start_job(self, *, cmd: str, text: str = "", model: str | None = None) -> dict[str, Any]:
         if cmd not in ALLOWED_COMMANDS:
             raise ValueError(f"disallowed command: {cmd!r}")
         require_sandbox(self.oc.url)
         if cmd == "inbox":
-            clean_model = (model or "").strip()
-            with self._inbox_lock:
-                while self._inbox_launching:
-                    self._inbox_pending_rerun = True
-                    if clean_model:
-                        self._inbox_pending_model = clean_model
-                    if not self._inbox_cond.wait(timeout=15):
-                        break
-                existing = self._running_inbox_job()
-                if existing is not None:
-                    self._inbox_pending_rerun = True
-                    if clean_model:
-                        self._inbox_pending_model = clean_model
-                    return existing
-                self._inbox_launching = True
-                self._inbox_pending_rerun = False
-                self._inbox_pending_model = None
-            try:
-                return self._launch_job(cmd=cmd, text=text, model=model, _inbox_chain=0)
-            finally:
-                with self._inbox_lock:
-                    if self._inbox_launching:
-                        self._inbox_launching = False
-                        self._inbox_cond.notify_all()
+            return self._start_inbox_job(text=text, model=model, queue_rerun=True)
         eff_job_model = self._effective_job_model(cmd, text, model)
         job_key = self._canonical_job_key(cmd, text, eff_job_model)
         wait_ev: threading.Event | None = None
@@ -883,45 +874,14 @@ class AgentRunner:
                 }
             except Exception:  # noqa: BLE001
                 inbox_before_ids = set()
-        settings = self.get_settings()
-        explicit_model = (model or "").strip()
-        verifier_model = (settings.get("verifier_model") or "").strip()
-        if cmd == "verify" and not explicit_model and verifier_model and _VERIFY_MANUSCRIPT_RE.search(text or ""):
-            eff_model: str | None = verifier_model
-        else:
-            eff_model = explicit_model or (settings.get("default_model") or "").strip() or None
-        small_model = (settings.get("small_model") or "").strip()
+        eff_model, agent_overrides, recorded_model = self._resolve_job_models(cmd, text, model)
         agent_name = CMD_AGENT.get(cmd, "build")
         perms = _chat_permissions(kind="synth", propose=False) if agent_name == "analyst" else None
         sid = self.oc.create_session(f"/{cmd} {text}".strip()[:80], permissions=perms, agent=agent_name, model=eff_model)
-        agent_overrides: dict[str, str] = {}
-        if cmd == "read":
-            if explicit_model:
-                agent_overrides["extractor"] = explicit_model
-            elif small_model and not _read_needs_primary(text):  # judging needs the main model
-                agent_overrides["extractor"] = small_model
-        elif cmd == "inbox":
-            if explicit_model:
-                agent_overrides["inbox"] = explicit_model
-            elif small_model:
-                agent_overrides["inbox"] = small_model
-        elif cmd == "lint":
-            if explicit_model:
-                agent_overrides["lint"] = explicit_model
-            elif small_model:
-                agent_overrides["lint"] = small_model
-        elif cmd == "verify":
-            if verifier_model:
-                agent_overrides["verifier"] = verifier_model
-                agent_overrides["point-checker"] = verifier_model
-            if settings.get("second_reader_model"):
-                agent_overrides["second-reader"] = settings["second_reader_model"]
-                agent_overrides["blind-auditor"] = settings["second_reader_model"]
         if agent_overrides:
             self.hub.set_model_policy(sid, agents=agent_overrides)
         jid = short_id("job", {"cmd": cmd, "text": text, "sid": sid, "ts": now_iso()})
         ts = now_iso()
-        recorded_model = self._effective_job_model(cmd, text, model)
         with self.ws.db.transaction(actor="human", record_revision=False) as tx:
             row = tx.insert_row(
                 "jobs",
@@ -1207,9 +1167,7 @@ class AgentRunner:
         if row is None:
             raise LookupError(f"job not found: {job_id}")
         if row["status"] != "running":
-            d = dict(row)
-            d["tools"] = json.loads(d.pop("tools_json", "[]") or "[]")
-            return d
+            return self._hydrate_job_row(row)
         with self._state_lock:
             self._stopped_jobs.add(job_id)
         if row["cmd"] == "inbox":
@@ -1226,12 +1184,10 @@ class AgentRunner:
             if cur is None:
                 raise LookupError(f"job not found: {job_id}")
             if cur["status"] != "running":
-                d = dict(cur)
-                d["tools"] = json.loads(d.pop("tools_json", "[]") or "[]")
-                return d
+                return self._hydrate_job_row(cur)
             updated = tx.update_row("jobs", {"id": job_id}, {"status": "stopped", "ended_at": now_iso()})
         self.bus.publish({"t": "job", "id": job_id, "status": "stopped"})
-        return {**updated, "tools": json.loads(updated.get("tools_json") or "[]")}
+        return self._hydrate_job_row(updated, keep_tools_json=True)
 
     def _set_chat_propose_flag(self, chat_id: str, enabled: bool) -> None:
         with self.ws.db.transaction(actor="human", record_revision=False) as tx:
@@ -1859,6 +1815,117 @@ class AgentRunner:
             blocks.append(f'<detached-page source_id="{_xml_attr(old_sid)}" page="{_xml_attr(str(old_pg))}"/>')
             next_hashes.pop(f"page:{old_pk}", None)
 
+    def _format_source_id_list(self, sids: list[str]) -> str:
+        srows = self.ws.db.conn.execute(
+            "SELECT id, slug FROM sources WHERE id IN (SELECT value FROM json_each(?)) ORDER BY slug, id",
+            (json.dumps(sorted(sids)),),
+        ).fetchall()
+        return ", ".join(f"{r['id']} ({r['slug']})" for r in srows) or ", ".join(sorted(sids))
+
+    def _append_library_scope_block(
+        self,
+        *,
+        eff_search_lib: bool,
+        extra_lib_ids: list[str] | None,
+        empty_label: str,
+        disabled_label: str,
+        prev_hashes: dict[str, str],
+        next_hashes: dict[str, str],
+        blocks: list[str],
+    ) -> None:
+        if eff_search_lib:
+            if extra_lib_ids is None:
+                lib_txt = "all non-manuscript library papers"
+            elif not extra_lib_ids:
+                lib_txt = empty_label
+            else:
+                lib_txt = self._format_source_id_list(extra_lib_ids)
+            lib_scope_hash = canonical_digest(lib_txt)
+            if lib_scope_hash != prev_hashes.get("library_scope"):
+                blocks.append(f"<library-scope>\nlibrary_papers={lib_txt}\n</library-scope>")
+                next_hashes["library_scope"] = lib_scope_hash
+        elif "library_scope" in prev_hashes:
+            blocks.append(f"<library-scope>\nlibrary_papers={disabled_label}\n</library-scope>")
+            next_hashes.pop("library_scope", None)
+
+    @staticmethod
+    def _append_viewport_context(
+        *,
+        tag: str,
+        hash_key: str,
+        static_lines: list[str],
+        reader_context: dict[str, Any] | None,
+        prev_hashes: dict[str, str],
+        next_hashes: dict[str, str],
+        prev_viewport: dict[str, Any],
+        blocks: list[str],
+        include_source_id: bool = False,
+    ) -> tuple[int | None, str, dict[str, Any]]:
+        rc = reader_context if isinstance(reader_context, dict) else {}
+        vp_page = rc.get("page")
+        vp_sec = str(rc.get("section") or "").strip()[:300]
+        vp_sid = str(rc.get("source_id") or "").strip()[:120] if include_source_id else ""
+        vp_sel = str(rc.get("selection") or "").strip()[:2000]
+        static_hash = canonical_digest(static_lines)
+        static_changed = static_hash != prev_hashes.get(hash_key)
+        vp_lines: list[str] = []
+        if vp_page is not None and (static_changed or vp_page != prev_viewport.get("page")):
+            vp_lines.append(f"page={vp_page}")
+        if include_source_id and vp_sid and (static_changed or vp_sid != prev_viewport.get("source_id")):
+            vp_lines.append(f"active_source_id={_escape_chat_tags(vp_sid)}")
+        if vp_sec and (static_changed or vp_sec != prev_viewport.get("section")):
+            sec_label = "active_document" if include_source_id else "section"
+            vp_lines.append(f"{sec_label}={_escape_chat_tags(vp_sec)}")
+        if vp_sel:
+            vp_lines.append(f"selection={_escape_chat_tags(vp_sel)}")
+        next_vp: dict[str, Any] = {"page": vp_page, "section": vp_sec}
+        if include_source_id:
+            next_vp["source_id"] = vp_sid
+        if static_changed:
+            blocks.append(f"<{tag}>\n" + "\n".join([*static_lines[:-1], *vp_lines, static_lines[-1]]) + f"\n</{tag}>")
+            next_hashes[hash_key] = static_hash
+        elif vp_lines:
+            blocks.append(f"<{tag}>\n" + "\n".join(vp_lines) + f"\n</{tag}>")
+        return vp_page, vp_sid, next_vp
+
+    def _apply_full_source_brief(
+        self,
+        *,
+        brief_state: dict[str, Any],
+        chat_id: str,
+        brief_src: dict[str, Any],
+        question: str,
+        prior_msgs: list[dict[str, Any]],
+        settings: dict[str, Any],
+        effective_model: str | None,
+        small_model_override: str | None,
+        pre_tools: list[dict[str, Any]],
+        blocks: list[str],
+        fresh_brief_source_ids: set[str],
+        next_briefs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not brief_state["done"]:
+            brief_state["done"] = True
+            brief_state["block"], brief_state["rec"] = self._build_full_source_extract_block(
+                chat_id=chat_id,
+                src=brief_src,
+                question=question,
+                prior_msgs=prior_msgs,
+                settings=settings,
+                effective_model=effective_model,
+                small_model_override=small_model_override,
+                pre_tools=pre_tools,
+            )
+        if brief_state["block"]:
+            blocks.append(brief_state["block"])
+        rec = brief_state["rec"]
+        if rec is not None:
+            fresh_brief_source_ids.add(str(rec["source_id"]))
+            next_briefs = [b for b in next_briefs if isinstance(b, dict) and b.get("source_id") != rec["source_id"]]
+            next_briefs.append(rec)
+            next_briefs = next_briefs[-2:]
+        return next_briefs
+
     @contextlib.contextmanager
     def _chat_turn_guard(self, chat_id: str, content: str):
         """Hold the per-chat lock and roll back an orphaned user message if the turn raises."""
@@ -2011,9 +2078,7 @@ class AgentRunner:
             old_sid = row["session_id"]
             sid = old_sid
             pre_tools: list[dict[str, Any]] = []
-            full_source_brief_done = False
-            cached_extract_block = ""
-            cached_brief_rec: dict[str, Any] | None = None
+            brief_state: dict[str, Any] = {"done": False, "block": "", "rec": None}
             raw_ctx_state = (row["context_state_json"] or "{}") if "context_state_json" in row.keys() else "{}"
             try:
                 saved_ctx_root = json.loads(raw_ctx_state)
@@ -2192,145 +2257,63 @@ class AgentRunner:
 
                 # Build safe, hash-deduplicated prompt framing blocks
                 blocks: list[str] = []
-                if kind == "reader" and row["source_id"]:
+                if kind in ("reader", "manuscript") and row["source_id"]:
                     src = sources.get_source(self.ws, row["source_id"])
-                    meta_line = f"source_id={_xml_attr(src['id'])} slug={_xml_attr(src['slug'])} title={_xml_attr(src['title'])}"
-                    lib_line = f"library_search={'on' if eff_search_lib else 'off (this paper only)'}"
-                    reader_static_hash = canonical_digest({"meta": meta_line, "lib": lib_line})
-                    vp_page = reader_context.get("page") if isinstance(reader_context, dict) else None
-                    vp_sec = str(reader_context.get("section") or "").strip()[:300] if isinstance(reader_context, dict) else ""
-                    vp_sel = str(reader_context.get("selection") or "").strip()[:2000] if isinstance(reader_context, dict) else ""
-                    vp_lines: list[str] = []
-                    if vp_page is not None and (reader_static_hash != prev_hashes.get("reader_ctx") or vp_page != prev_viewport.get("page")):
-                        vp_lines.append(f"page={vp_page}")
-                    if vp_sec and (reader_static_hash != prev_hashes.get("reader_ctx") or vp_sec != prev_viewport.get("section")):
-                        vp_lines.append(f"section={_escape_chat_tags(vp_sec)}")
-                    if vp_sel:
-                        vp_lines.append(f"selection={_escape_chat_tags(vp_sel)}")
-                    next_viewport = {"page": vp_page, "section": vp_sec}
-                    if reader_static_hash != prev_hashes.get("reader_ctx"):
-                        ctx_lines = [meta_line, *vp_lines, lib_line]
-                        blocks.append("<reader-context>\n" + "\n".join(ctx_lines) + "\n</reader-context>")
-                        next_hashes["reader_ctx"] = reader_static_hash
-                    elif vp_lines:
-                        blocks.append("<reader-context>\n" + "\n".join(vp_lines) + "\n</reader-context>")
-                    self._append_reader_annotations(
-                        source_ids=[src["id"]],
-                        primary_source_id=src["id"],
-                        slug_by_id={src["id"]: src["slug"]},
-                        include_annotations=rc_include_annotations,
-                        annotation_ids=rc_annotation_ids,
-                        prev_hashes=prev_hashes,
-                        next_hashes=next_hashes,
-                        blocks=blocks,
-                    )
-                    self._append_source_pages(
-                        doc_src=src,
-                        include_current_page=rc_include_current_page,
-                        current_page=vp_page,
-                        requested_pages=rc_pages,
-                        prev_hashes=prev_hashes,
-                        next_hashes=next_hashes,
-                        prev_page_keys=prev_page_keys,
-                        next_page_keys=next_page_keys,
-                        blocks=blocks,
-                    )
-                    if eff_search_lib:
-                        if extra_lib_ids is None:
-                            lib_txt = "all non-manuscript library papers"
-                        elif not extra_lib_ids:
-                            lib_txt = "(0 matching library papers — active paper only)"
-                        else:
-                            ph = ", ".join("?" for _ in extra_lib_ids)
-                            srows = self.ws.db.conn.execute(
-                                f"SELECT id, slug FROM sources WHERE id IN ({ph}) ORDER BY slug, id",
-                                extra_lib_ids,
-                            ).fetchall()
-                            lib_txt = ", ".join(f"{r['id']} ({r['slug']})" for r in srows) or ", ".join(sorted(extra_lib_ids))
-                        lib_scope_hash = canonical_digest(lib_txt)
-                        if lib_scope_hash != prev_hashes.get("library_scope"):
-                            blocks.append(f"<library-scope>\nlibrary_papers={lib_txt}\n</library-scope>")
-                            next_hashes["library_scope"] = lib_scope_hash
-                    elif "library_scope" in prev_hashes:
-                        blocks.append("<library-scope>\nlibrary_papers=disabled (active paper only)\n</library-scope>")
-                        next_hashes.pop("library_scope", None)
-                    if full_source:
-                        if not full_source_brief_done:
-                            full_source_brief_done = True
-                            cached_extract_block, cached_brief_rec = self._build_full_source_extract_block(
-                                chat_id=chat_id,
-                                src=src,
-                                question=content,
-                                prior_msgs=prior_msgs,
-                                settings=settings,
-                                effective_model=effective_model,
-                                small_model_override=chat_small_model,
-                                pre_tools=pre_tools,
+                    if kind == "reader":
+                        dossier_docs = [src]
+                        static_lines = [
+                            f"source_id={_xml_attr(src['id'])} slug={_xml_attr(src['slug'])} title={_xml_attr(src['title'])}",
+                            f"library_search={'on' if eff_search_lib else 'off (this paper only)'}",
+                        ]
+                        ctx_tag, ctx_hash_key = "reader-context", "reader_ctx"
+                        empty_lbl = "(0 matching library papers — active paper only)"
+                        disabled_lbl = "disabled (active paper only)"
+                    else:
+                        att_rows = sorted(
+                            sources.list_sources(self.ws, kind="manuscript", parent_source_id=src["id"]),
+                            key=lambda a: str(a["id"]),
+                        )
+                        dossier_docs = [src, *att_rows]
+                        static_lines = [
+                            f"dossier_source_id={_xml_attr(src['id'])} slug={_xml_attr(src['slug'])} title={_xml_attr(src['title'])} has_body={src['has_body']}",
+                        ]
+                        with contextlib.suppress(LookupError):
+                            ev = reviews.get_evaluation(self.ws, src["id"])["evaluation"]
+                            static_lines.append(f"evaluation_id={_xml_attr(ev['id'])} doc_type={_xml_attr(ev.get('doc_type', 'manuscript'))}")
+                        if att_rows:
+                            static_lines.append("attachments:")
+                            static_lines.extend(
+                                f"- source_id={_xml_attr(att['id'])} slug={_xml_attr(att['slug'])} kind={_xml_attr(att.get('resource_kind') or 'transcript')} title={_xml_attr(att['title'])}"
+                                for att in att_rows
                             )
-                        if cached_extract_block:
-                            blocks.append(cached_extract_block)
-                        if cached_brief_rec is not None:
-                            fresh_brief_source_ids.add(str(cached_brief_rec["source_id"]))
-                            next_briefs = [
-                                b for b in next_briefs if isinstance(b, dict) and b.get("source_id") != cached_brief_rec["source_id"]
-                            ]
-                            next_briefs.append(cached_brief_rec)
-                            next_briefs = next_briefs[-2:]
-                elif kind == "manuscript" and row["source_id"]:
-                    src = sources.get_source(self.ws, row["source_id"])
-                    att_rows = sorted(
-                        sources.list_sources(self.ws, kind="manuscript", parent_source_id=src["id"]),
-                        key=lambda a: str(a["id"]),
+                        static_lines.append(f"library_search={'on' if eff_search_lib else 'off (this dossier and attachments only)'}")
+                        ctx_tag, ctx_hash_key = "manuscript-context", "manuscript_ctx"
+                        empty_lbl = "(0 matching library papers)"
+                        disabled_lbl = "disabled (dossier and attachments only)"
+                    doc_ids = [str(d["id"]) for d in dossier_docs]
+                    slug_by_id = {str(d["id"]): str(d["slug"]) for d in dossier_docs}
+                    vp_page, vp_sid, next_viewport = self._append_viewport_context(
+                        tag=ctx_tag,
+                        hash_key=ctx_hash_key,
+                        static_lines=static_lines,
+                        reader_context=reader_context,
+                        prev_hashes=prev_hashes,
+                        next_hashes=next_hashes,
+                        prev_viewport=prev_viewport,
+                        blocks=blocks,
+                        include_source_id=(kind == "manuscript"),
                     )
-                    static_lines = [
-                        f"dossier_source_id={_xml_attr(src['id'])} slug={_xml_attr(src['slug'])} title={_xml_attr(src['title'])} has_body={src['has_body']}",
-                    ]
-                    try:
-                        ev_data = reviews.get_evaluation(self.ws, src["id"])
-                        ev = ev_data["evaluation"]
-                        static_lines.append(f"evaluation_id={_xml_attr(ev['id'])} doc_type={_xml_attr(ev.get('doc_type', 'manuscript'))}")
-                    except LookupError:
-                        pass
-                    if att_rows:
-                        static_lines.append("attachments:")
-                        for att in att_rows:
-                            static_lines.append(f"- source_id={_xml_attr(att['id'])} slug={_xml_attr(att['slug'])} kind={_xml_attr(att.get('resource_kind') or 'transcript')} title={_xml_attr(att['title'])}")
-                    dossier_docs = [src, *att_rows]
-                    dossier_src_ids = [src["id"], *(str(a["id"]) for a in att_rows)]
-                    dossier_slug_by_id = {src["id"]: src["slug"], **{str(a["id"]): str(a["slug"]) for a in att_rows}}
-                    static_lines.append(f"library_search={'on' if eff_search_lib else 'off (this dossier and attachments only)'}")
-                    ms_static_hash = canonical_digest(static_lines)
-                    vp_page = reader_context.get("page") if isinstance(reader_context, dict) else None
-                    vp_sec = str(reader_context.get("section") or "").strip()[:300] if isinstance(reader_context, dict) else ""
-                    vp_sid = str(reader_context.get("source_id") or "").strip()[:120] if isinstance(reader_context, dict) else ""
-                    vp_sel = str(reader_context.get("selection") or "").strip()[:2000] if isinstance(reader_context, dict) else ""
-                    vp_lines = []
-                    if vp_page is not None and (ms_static_hash != prev_hashes.get("manuscript_ctx") or vp_page != prev_viewport.get("page")):
-                        vp_lines.append(f"page={vp_page}")
-                    if vp_sid and (ms_static_hash != prev_hashes.get("manuscript_ctx") or vp_sid != prev_viewport.get("source_id")):
-                        vp_lines.append(f"active_source_id={_escape_chat_tags(vp_sid)}")
-                    if vp_sec and (ms_static_hash != prev_hashes.get("manuscript_ctx") or vp_sec != prev_viewport.get("section")):
-                        vp_lines.append(f"active_document={_escape_chat_tags(vp_sec)}")
-                    if vp_sel:
-                        vp_lines.append(f"selection={_escape_chat_tags(vp_sel)}")
-                    next_viewport = {"page": vp_page, "section": vp_sec, "source_id": vp_sid}
-                    if ms_static_hash != prev_hashes.get("manuscript_ctx"):
-                        blocks.append("<manuscript-context>\n" + "\n".join([*static_lines[:-1], *vp_lines, static_lines[-1]]) + "\n</manuscript-context>")
-                        next_hashes["manuscript_ctx"] = ms_static_hash
-                    elif vp_lines:
-                        blocks.append("<manuscript-context>\n" + "\n".join(vp_lines) + "\n</manuscript-context>")
                     self._append_reader_annotations(
-                        source_ids=dossier_src_ids,
+                        source_ids=doc_ids,
                         primary_source_id=src["id"],
-                        slug_by_id=dossier_slug_by_id,
+                        slug_by_id=slug_by_id,
                         include_annotations=rc_include_annotations,
                         annotation_ids=rc_annotation_ids,
                         prev_hashes=prev_hashes,
                         next_hashes=next_hashes,
                         blocks=blocks,
                     )
-                    # Strictly confine active_doc to the active dossier and its attachments
-                    active_doc = next((d for d in dossier_docs if str(d["id"]) == vp_sid), src)
+                    active_doc = next((d for d in dossier_docs if str(d["id"]) == vp_sid), src) if kind == "manuscript" else src
                     self._append_source_pages(
                         doc_src=active_doc,
                         include_current_page=rc_include_current_page,
@@ -2342,55 +2325,39 @@ class AgentRunner:
                         next_page_keys=next_page_keys,
                         blocks=blocks,
                     )
-                    if eff_search_lib:
-                        if extra_lib_ids is None:
-                            lib_txt = "all non-manuscript library papers"
-                        elif not extra_lib_ids:
-                            lib_txt = "(0 matching library papers)"
-                        else:
-                            ph = ", ".join("?" for _ in extra_lib_ids)
-                            srows = self.ws.db.conn.execute(
-                                f"SELECT id, slug FROM sources WHERE id IN ({ph}) ORDER BY slug, id",
-                                extra_lib_ids,
-                            ).fetchall()
-                            lib_txt = ", ".join(f"{r['id']} ({r['slug']})" for r in srows) or ", ".join(sorted(extra_lib_ids))
-                        lib_scope_hash = canonical_digest(lib_txt)
-                        if lib_scope_hash != prev_hashes.get("library_scope"):
-                            blocks.append(f"<library-scope>\nlibrary_papers={lib_txt}\n</library-scope>")
-                            next_hashes["library_scope"] = lib_scope_hash
-                    elif "library_scope" in prev_hashes:
-                        blocks.append("<library-scope>\nlibrary_papers=disabled (dossier and attachments only)\n</library-scope>")
-                        next_hashes.pop("library_scope", None)
+                    self._append_library_scope_block(
+                        eff_search_lib=eff_search_lib,
+                        extra_lib_ids=extra_lib_ids,
+                        empty_label=empty_lbl,
+                        disabled_label=disabled_lbl,
+                        prev_hashes=prev_hashes,
+                        next_hashes=next_hashes,
+                        blocks=blocks,
+                    )
                     if full_source:
-                        if not full_source_brief_done:
-                            full_source_brief_done = True
-                            dossier_docs = [src, *att_rows]
-                            req_doc_id = str(reader_context.get("source_id") or "").strip() if isinstance(reader_context, dict) else ""
+                        if kind == "manuscript":
                             def _has_raw(doc_row: dict[str, Any]) -> bool:
                                 rp = safe_child(self.ws.source_dir(doc_row["id"], doc_row["kind"]), "raw.md")
                                 return rp.is_file() and rp.stat().st_size > 0
-                            brief_src = next((d for d in dossier_docs if str(d["id"]) == req_doc_id and _has_raw(d)), None)
-                            if brief_src is None:
-                                brief_src = next((d for d in dossier_docs if _has_raw(d)), src)
-                            cached_extract_block, cached_brief_rec = self._build_full_source_extract_block(
-                                chat_id=chat_id,
-                                src=brief_src,
-                                question=content,
-                                prior_msgs=prior_msgs,
-                                settings=settings,
-                                effective_model=effective_model,
-                                small_model_override=chat_small_model,
-                                pre_tools=pre_tools,
+                            brief_src = next((d for d in dossier_docs if str(d["id"]) == vp_sid and _has_raw(d)), None) or next(
+                                (d for d in dossier_docs if _has_raw(d)), src
                             )
-                        if cached_extract_block:
-                            blocks.append(cached_extract_block)
-                        if cached_brief_rec is not None:
-                            fresh_brief_source_ids.add(str(cached_brief_rec["source_id"]))
-                            next_briefs = [
-                                b for b in next_briefs if isinstance(b, dict) and b.get("source_id") != cached_brief_rec["source_id"]
-                            ]
-                            next_briefs.append(cached_brief_rec)
-                            next_briefs = next_briefs[-2:]
+                        else:
+                            brief_src = src
+                        next_briefs = self._apply_full_source_brief(
+                            brief_state=brief_state,
+                            chat_id=chat_id,
+                            brief_src=brief_src,
+                            question=content,
+                            prior_msgs=prior_msgs,
+                            settings=settings,
+                            effective_model=effective_model,
+                            small_model_override=chat_small_model,
+                            pre_tools=pre_tools,
+                            blocks=blocks,
+                            fresh_brief_source_ids=fresh_brief_source_ids,
+                            next_briefs=next_briefs,
+                        )
                 elif kind == "synth":
                     sids = search.resolve_scope(self.ws, scope)
                     if sids is None:
@@ -2398,11 +2365,7 @@ class AgentRunner:
                     elif not sids:
                         scope_txt = "(empty scope — 0 matching sources)"
                     else:
-                        srows = self.ws.db.conn.execute(
-                            "SELECT id, slug FROM sources WHERE id IN (SELECT value FROM json_each(?)) ORDER BY slug, id",
-                            (json.dumps(sorted(sids)),),
-                        ).fetchall()
-                        scope_txt = ", ".join(f"{r['id']} ({r['slug']})" for r in srows) or ", ".join(sorted(sids))
+                        scope_txt = self._format_source_id_list(sids)
                     scope_lines = [f"scope_in={scope_txt}"]
                     if row["project_id"]:
                         scope_lines.append(f"project_id={_xml_attr(row['project_id'])}")
@@ -3007,6 +2970,53 @@ class AgentRunner:
             rec["error"] = reason_snip
         return extracted, rec
 
+    def _helper_model_and_status(self, model: str | None = None, *, check_opencode: bool = True) -> tuple[str | None, bool]:
+        settings = self.get_settings()
+        eff_model = (
+            (model or "").strip()
+            or (settings.get("small_model") or "").strip()
+            or (settings.get("default_model") or "").strip()
+            or None
+        )
+        oc_ok = False
+        if check_opencode:
+            try:
+                oc_ok = bool((self.oc.check() or {}).get("ok"))
+            except Exception:  # noqa: BLE001
+                oc_ok = False
+        return eff_model, oc_ok
+
+    def _run_oneshot_json(
+        self,
+        title: str,
+        prompt: str,
+        *,
+        model: str | None,
+        agent: str = "helper",
+        permissions: list[dict[str, str]] | None = None,
+        timeout: float = 120,
+    ) -> dict[str, Any] | None:
+        require_sandbox(self.oc.url)
+        perms = permissions if permissions is not None else [{"action": "*", "resource": "*", "effect": "deny"}]
+        sid = self.oc.create_session(title[:80], permissions=perms, agent=agent, model=model)
+        q = self.hub.listen(sid)
+        try:
+            self.oc.prompt(sid, prompt)
+            while True:
+                try:
+                    ev = q.get(timeout=timeout)
+                except queue.Empty:
+                    with contextlib.suppress(Exception):
+                        self.hub.stop(sid)
+                    raise
+                if ev.get("t") == "idle":
+                    break
+            reply = last_answer(self.oc.messages(sid, limit=10))
+        finally:
+            self.hub.unlisten(sid, q)
+            self.hub.forget(sid)
+        return _parse_json_object(reply)
+
     def auto_name_source(
         self,
         ref: str,
@@ -3016,26 +3026,15 @@ class AgentRunner:
         inspect_more: bool | None = None,
     ) -> dict[str, Any]:
         """Extract & verify bibliographic metadata for a source (page 1 -> optional bounded full-paper inspection -> offline heuristic)."""
+        def _src_snap(s: dict[str, Any]) -> tuple[Any, ...]:
+            return (s.get("updated_at"), s.get("title"), list(s.get("authors") or []), s.get("year"), s.get("venue"), s.get("doi"), s.get("slug"), s.get("owner"))
+
         src = sources.get_source(self.ws, ref)
-        start_snapshot = (
-            src.get("updated_at"),
-            src.get("title"),
-            list(src.get("authors") or []),
-            src.get("year"),
-            src.get("venue"),
-            src.get("doi"),
-            src.get("slug"),
-            src.get("owner"),
-        )
+        start_snapshot = _src_snap(src)
         page1 = ingest.get_source_page1(self.ws, src["id"])
         settings = self.get_settings()
         eff_inspect_more = bool(settings.get("auto_name_inspect_more", False)) if inspect_more is None else bool(inspect_more)
-        eff_model = (
-            (model or "").strip()
-            or (settings.get("small_model") or "").strip()
-            or (settings.get("default_model") or "").strip()
-            or None
-        )
+        eff_model, oc_ok = self._helper_model_and_status(model, check_opencode=(src["kind"] != "manuscript"))
         existing_venues = [
             str(r["venue"])
             for r in self.ws.db.conn.execute(
@@ -3046,24 +3045,10 @@ class AgentRunner:
 
         method = "heuristic"
         verified: dict[str, Any] = {"title": "", "authors": [], "year": None, "venue": "", "doi": ""}
-        oc_ok = False
-        if src["kind"] != "manuscript":
-            try:
-                oc_ok = bool((self.oc.check() or {}).get("ok"))
-            except Exception:  # noqa: BLE001
-                oc_ok = False
 
         if page1.strip():
             if oc_ok and src["kind"] != "manuscript":
                 try:
-                    require_sandbox(self.oc.url)
-                    perms = [{"action": "*", "resource": "*", "effect": "deny"}]
-                    sid = self.oc.create_session(
-                        f"auto-name {src['slug']}"[:80],
-                        permissions=perms,
-                        agent="helper",
-                        model=eff_model,
-                    )
                     prompt = (
                         "Extract bibliographic metadata from the following page 1 text.\n"
                         "Return ONLY a single JSON object with keys: "
@@ -3071,23 +3056,7 @@ class AgentRunner:
                         'Use ONLY exact text printed on page 1. Leave any field empty ("", [], or null) if not printed on page 1.\n\n'
                         f"<paper-text>\n{escape_prompt_tags(page1)}\n</paper-text>"
                     )
-                    q = self.hub.listen(sid)
-                    try:
-                        self.oc.prompt(sid, prompt)
-                        while True:
-                            try:
-                                ev = q.get(timeout=120)
-                            except queue.Empty:
-                                with contextlib.suppress(Exception):
-                                    self.hub.stop(sid)
-                                raise
-                            if ev.get("t") == "idle":
-                                break
-                        reply = last_answer(self.oc.messages(sid, limit=10))
-                    finally:
-                        self.hub.unlisten(sid, q)
-                        self.hub.forget(sid)
-                    parsed = _parse_json_object(reply)
+                    parsed = self._run_oneshot_json(f"auto-name {src['slug']}", prompt, model=eff_model)
                     if parsed:
                         cand = _verify_page1_meta(parsed, page1)
                         if _has_any_meta(cand):
@@ -3116,7 +3085,6 @@ class AgentRunner:
             )
             if full_text and len(full_text) > len(page1) + 20 and not skip_preprint:
                 try:
-                    require_sandbox(self.oc.url)
                     raw_rel = f"sources/papers/{src['id']}/raw.md"
                     perms = [
                         {"action": "*", "resource": "*", "effect": "deny"},
@@ -3126,12 +3094,6 @@ class AgentRunner:
                         {"action": "read", "resource": "*.env*", "effect": "deny"},
                         {"action": "read", "resource": "sources/manuscripts/*", "effect": "deny"},
                     ]
-                    sid = self.oc.create_session(
-                        f"auto-name-full {src['slug']}"[:80],
-                        permissions=perms,
-                        agent="analyst",
-                        model=eff_model,
-                    )
                     prompt = (
                         f"Some bibliographic metadata fields were not found on page 1: {', '.join(missing_fields)}.\n"
                         f"You may selectively read `{raw_rel}` (check title/headers, copyright footers, last page, or acknowledgments) "
@@ -3141,23 +3103,9 @@ class AgentRunner:
                         "Return ONLY a single JSON object with keys: "
                         '{"title": string, "authors": [string], "year": integer or null, "venue": string, "doi": string}.'
                     )
-                    q = self.hub.listen(sid)
-                    try:
-                        self.oc.prompt(sid, prompt)
-                        while True:
-                            try:
-                                ev = q.get(timeout=120)
-                            except queue.Empty:
-                                with contextlib.suppress(Exception):
-                                    self.hub.stop(sid)
-                                raise
-                            if ev.get("t") == "idle":
-                                break
-                        reply = last_answer(self.oc.messages(sid, limit=10))
-                    finally:
-                        self.hub.unlisten(sid, q)
-                        self.hub.forget(sid)
-                    parsed = _parse_json_object(reply)
+                    parsed = self._run_oneshot_json(
+                        f"auto-name-full {src['slug']}", prompt, model=eff_model, agent="analyst", permissions=perms
+                    )
                     if parsed:
                         cand_full = _verify_page1_meta(parsed, full_text)
                         filled_any = False
@@ -3184,17 +3132,7 @@ class AgentRunner:
                 latest = sources.get_source(self.ws, src["id"])
             except LookupError:
                 return {"applied": False, "method": method, "extracted": verified, "proposed_slug": proposed_slug}
-            latest_snapshot = (
-                latest.get("updated_at"),
-                latest.get("title"),
-                list(latest.get("authors") or []),
-                latest.get("year"),
-                latest.get("venue"),
-                latest.get("doi"),
-                latest.get("slug"),
-                latest.get("owner"),
-            )
-            if latest_snapshot != start_snapshot:
+            if _src_snap(latest) != start_snapshot:
                 # Source was edited while auto-name ran: only fill still-empty fields and preserve human ownership/slug.
                 f_title = verified["title"] if not (latest.get("title") or "").strip() else ""
                 f_authors = verified["authors"] if not (latest.get("authors") or []) else []
@@ -3204,44 +3142,23 @@ class AgentRunner:
                 if not (f_title or f_authors or f_year is not None or f_venue or f_doi):
                     return {"applied": False, "method": method, "extracted": verified, "source": latest, "proposed_slug": latest["slug"]}
                 updated = sources.rename_from_meta(
-                    self.ws,
-                    src["id"],
-                    title=f_title,
-                    authors=f_authors or None,
-                    year=f_year,
-                    venue=f_venue,
-                    doi=f_doi,
-                    slug=latest["slug"],
-                    actor="human",
-                    promote_human=(latest.get("owner") == "human"),
+                    self.ws, src["id"], title=f_title, authors=f_authors or None, year=f_year, venue=f_venue, doi=f_doi,
+                    slug=latest["slug"], actor="human", promote_human=(latest.get("owner") == "human"),
                 )
                 return {"applied": True, "method": method, "extracted": verified, "source": updated}
-            if method in ("opencode", "opencode-full"):
-                updated = sources.rename_from_meta(
-                    self.ws,
-                    src["id"],
-                    title=verified["title"],
-                    authors=verified["authors"] or None,
-                    year=verified["year"],
-                    venue=verified["venue"],
-                    doi=verified["doi"],
-                    actor="human",
-                    promote_human=False,
-                    origin_actor="agent",
-                    origin_model=eff_model or "",
-                )
-            else:
-                updated = sources.rename_from_meta(
-                    self.ws,
-                    src["id"],
-                    title=verified["title"],
-                    authors=verified["authors"] or None,
-                    year=verified["year"],
-                    venue=verified["venue"],
-                    doi=verified["doi"],
-                    actor="human",
-                    promote_human=(src.get("owner") == "human"),
-                )
+            is_oc = method in ("opencode", "opencode-full")
+            updated = sources.rename_from_meta(
+                self.ws,
+                src["id"],
+                title=verified["title"],
+                authors=verified["authors"] or None,
+                year=verified["year"],
+                venue=verified["venue"],
+                doi=verified["doi"],
+                actor="human",
+                promote_human=(False if is_oc else src.get("owner") == "human"),
+                **({"origin_actor": "agent", "origin_model": eff_model or ""} if is_oc else {}),
+            )
             return {"applied": True, "method": method, "extracted": verified, "source": updated}
         return {"applied": False, "method": method, "extracted": verified, "proposed_slug": proposed_slug}
 
@@ -3325,18 +3242,7 @@ class AgentRunner:
             return {"created": [], "skipped": list(source_ids), "method": "none", "message": "No collections exist yet."}
 
         examples_by_col = self._collection_examples_by_id(limit_per_col=5)
-        settings = self.get_settings()
-        eff_model = (
-            (model or "").strip()
-            or (settings.get("small_model") or "").strip()
-            or (settings.get("default_model") or "").strip()
-            or None
-        )
-        oc_ok = False
-        try:
-            oc_ok = bool((self.oc.check() or {}).get("ok"))
-        except Exception:  # noqa: BLE001
-            oc_ok = False
+        eff_model, oc_ok = self._helper_model_and_status(model)
 
         created: list[dict[str, Any]] = []
         skipped: list[str] = []
@@ -3374,15 +3280,7 @@ class AgentRunner:
 
             if oc_ok:
                 try:
-                    require_sandbox(self.oc.url)
                     paper_block, _, _ = self._source_title_abstract_block(src, include_assigned=True)
-                    perms = [{"action": "*", "resource": "*", "effect": "deny"}]
-                    sid = self.oc.create_session(
-                        f"suggest-cols {src['slug']}"[:80],
-                        permissions=perms,
-                        agent="helper",
-                        model=eff_model,
-                    )
                     prompt = (
                         "You are screening a paper for inclusion in existing research collections based on its title and abstract. "
                         "Your suggestions go to a human review queue where the user can approve or dismiss each one.\n"
@@ -3407,23 +3305,7 @@ class AgentRunner:
                         f"<collections>\n{escape_prompt_tags(col_catalog)}\n</collections>\n\n"
                         f"<paper>\n{paper_block}\n</paper>"
                     )
-                    q = self.hub.listen(sid)
-                    try:
-                        self.oc.prompt(sid, prompt)
-                        while True:
-                            try:
-                                ev = q.get(timeout=120)
-                            except queue.Empty:
-                                with contextlib.suppress(Exception):
-                                    self.hub.stop(sid)
-                                raise
-                            if ev.get("t") == "idle":
-                                break
-                        reply = last_answer(self.oc.messages(sid, limit=10))
-                    finally:
-                        self.hub.unlisten(sid, q)
-                        self.hub.forget(sid)
-                    parsed = _parse_json_object(reply)
+                    parsed = self._run_oneshot_json(f"suggest-cols {src['slug']}", prompt, model=eff_model)
                     raw_sugs = parsed.get("suggestions") if isinstance(parsed, dict) else None
                     if isinstance(raw_sugs, list):
                         for item in raw_sugs[:5]:
@@ -3516,18 +3398,7 @@ class AgentRunner:
         else:
             candidate_refs = list(dict.fromkeys(str(s or "").strip() for s in source_ids if str(s or "").strip()))
 
-        settings = self.get_settings()
-        eff_model = (
-            (model or "").strip()
-            or (settings.get("small_model") or "").strip()
-            or (settings.get("default_model") or "").strip()
-            or None
-        )
-        oc_ok = False
-        try:
-            oc_ok = bool((self.oc.check() or {}).get("ok"))
-        except Exception:  # noqa: BLE001
-            oc_ok = False
+        eff_model, oc_ok = self._helper_model_and_status(model)
 
         col_lines = [
             f"name: {_one_line_prompt_text(col['name'])}",
@@ -3565,15 +3436,7 @@ class AgentRunner:
 
             if oc_ok:
                 try:
-                    require_sandbox(self.oc.url)
                     paper_block, _, _ = self._source_title_abstract_block(src, include_assigned=False)
-                    perms = [{"action": "*", "resource": "*", "effect": "deny"}]
-                    sid = self.oc.create_session(
-                        f"scan-col {src['slug']}"[:80],
-                        permissions=perms,
-                        agent="helper",
-                        model=eff_model,
-                    )
                     prompt = (
                         "You are screening whether the paper below should be suggested for inclusion in a specific research collection "
                         "based on its title and abstract. Your suggestion goes to a human review queue where the user can approve or dismiss it.\n"
@@ -3596,23 +3459,7 @@ class AgentRunner:
                         f"<collection>\n{col_block}\n</collection>\n\n"
                         f"<paper>\n{paper_block}\n</paper>"
                     )
-                    q = self.hub.listen(sid)
-                    try:
-                        self.oc.prompt(sid, prompt)
-                        while True:
-                            try:
-                                ev = q.get(timeout=120)
-                            except queue.Empty:
-                                with contextlib.suppress(Exception):
-                                    self.hub.stop(sid)
-                                raise
-                            if ev.get("t") == "idle":
-                                break
-                        reply = last_answer(self.oc.messages(sid, limit=10))
-                    finally:
-                        self.hub.unlisten(sid, q)
-                        self.hub.forget(sid)
-                    parsed = _parse_json_object(reply)
+                    parsed = self._run_oneshot_json(f"scan-col {src['slug']}", prompt, model=eff_model)
                     if isinstance(parsed, dict):
                         raw_inc = parsed.get("include")
                         if isinstance(raw_inc, bool):
@@ -3756,18 +3603,7 @@ class AgentRunner:
         else:
             candidate_refs = list(dict.fromkeys(str(s or "").strip() for s in source_ids if str(s or "").strip()))
 
-        settings = self.get_settings()
-        eff_model = (
-            clean_model
-            or (settings.get("small_model") or "").strip()
-            or (settings.get("default_model") or "").strip()
-            or None
-        )
-        oc_ok = False
-        try:
-            oc_ok = bool((self.oc.check() or {}).get("ok"))
-        except Exception:  # noqa: BLE001
-            oc_ok = False
+        eff_model, oc_ok = self._helper_model_and_status(clean_model)
 
         raw_questions = [str(q).strip() for q in (rev.get("questions") or []) if str(q).strip()]
         questions: list[str] = []
@@ -3830,14 +3666,6 @@ class AgentRunner:
 
             if oc_ok:
                 try:
-                    require_sandbox(self.oc.url)
-                    perms = [{"action": "*", "resource": "*", "effect": "deny"}]
-                    sid = self.oc.create_session(
-                        f"screen-rev {src['slug']}"[:80],
-                        permissions=perms,
-                        agent="helper",
-                        model=eff_model,
-                    )
                     prompt = (
                         "You are performing title-and-abstract screening for a literature review. "
                         "Your proposed decision goes to the human reviewer for confirmation.\n"
@@ -3851,23 +3679,7 @@ class AgentRunner:
                         f"<review>\n{rev_block}\n</review>\n\n"
                         f"<paper>\n{paper_block}\n</paper>"
                     )
-                    q = self.hub.listen(sid)
-                    try:
-                        self.oc.prompt(sid, prompt)
-                        while True:
-                            try:
-                                ev = q.get(timeout=120)
-                            except queue.Empty:
-                                with contextlib.suppress(Exception):
-                                    self.hub.stop(sid)
-                                raise
-                            if ev.get("t") == "idle":
-                                break
-                        reply = last_answer(self.oc.messages(sid, limit=10))
-                    finally:
-                        self.hub.unlisten(sid, q)
-                        self.hub.forget(sid)
-                    parsed = _parse_json_object(reply)
+                    parsed = self._run_oneshot_json(f"screen-rev {src['slug']}", prompt, model=eff_model)
                     if isinstance(parsed, dict):
                         raw_dec = str(parsed.get("decision") or "").strip().lower()
                         raw_inc = parsed.get("include")
@@ -4026,25 +3838,13 @@ class AgentRunner:
 
         valid_id_set = {s["id"] for s in picked_sources}
         id_by_slug = {s["slug"]: s["id"] for s in picked_sources}
-        settings = self.get_settings()
-        eff_model = (
-            (model or "").strip()
-            or (settings.get("small_model") or "").strip()
-            or (settings.get("default_model") or "").strip()
-            or None
-        )
-        oc_ok = False
-        try:
-            oc_ok = bool((self.oc.check() or {}).get("ok"))
-        except Exception:  # noqa: BLE001
-            oc_ok = False
+        eff_model, oc_ok = self._helper_model_and_status(model)
 
         suggestions: list[dict[str, Any]] = []
         method = "heuristic"
 
         if oc_ok:
             try:
-                require_sandbox(self.oc.url)
                 existing_list = "\n".join(f"- {c['path']}" for c in all_cols) or "(none)"
                 briefs: list[str] = []
                 for s in picked_sources[:40]:
@@ -4062,13 +3862,6 @@ class AgentRunner:
                     if parent_col
                     else "Propose cohesive top-level collections to organize these sources.\n"
                 )
-                perms = [{"action": "*", "resource": "*", "effect": "deny"}]
-                sid = self.oc.create_session(
-                    "suggest-new-collections",
-                    permissions=perms,
-                    agent="helper",
-                    model=eff_model,
-                )
                 prompt = (
                     f"{parent_ctx}"
                     "Rules:\n"
@@ -4082,23 +3875,7 @@ class AgentRunner:
                     f"<existing-collections>\n{escape_prompt_tags(existing_list)}\n</existing-collections>\n\n"
                     f"<sources>\n{escape_prompt_tags(chr(10).join(briefs))}\n</sources>"
                 )
-                q = self.hub.listen(sid)
-                try:
-                    self.oc.prompt(sid, prompt)
-                    while True:
-                        try:
-                            ev = q.get(timeout=120)
-                        except queue.Empty:
-                            with contextlib.suppress(Exception):
-                                self.hub.stop(sid)
-                            raise
-                        if ev.get("t") == "idle":
-                            break
-                    reply = last_answer(self.oc.messages(sid, limit=10))
-                finally:
-                    self.hub.unlisten(sid, q)
-                    self.hub.forget(sid)
-                parsed = _parse_json_object(reply)
+                parsed = self._run_oneshot_json("suggest-new-collections", prompt, model=eff_model)
                 raw_sugs = parsed.get("suggestions") if isinstance(parsed, dict) else None
                 if isinstance(raw_sugs, list):
                     seen_names = set(existing_lower)
