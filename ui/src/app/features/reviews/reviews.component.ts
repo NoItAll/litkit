@@ -8,20 +8,27 @@ import { ApiService } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
-import { FocusTrapDirective } from '../../core/focus-trap';
 import { ToastService } from '../../core/toast.service';
 import { PROFILE_FIELD_OPTIONS, extractError, slugify } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
-import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
-import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
-import { SourceCardComponent } from '../../shared/source-card.component';
+import { BatchConfirmModalComponent } from './batch-confirm-modal.component';
+import { ReviewCellInspectorComponent } from './review-cell-inspector.component';
+import { AddReviewColumnEvent, ReviewConfigFormComponent } from './review-config-form.component';
+import { ReviewGridComponent } from './review-grid.component';
 import {
-  BatchConfirmDetails,
+  ReviewScreeningBatchState,
+  ReviewScreeningComponent,
+  ReviewScreeningFilters,
+  ReviewScreeningRowState,
+  ReviewScreeningScope,
+} from './review-screening.component';
+import { ReviewSynthesizeComponent } from './review-synthesize.component';
+import { REVIEWS_SHARED_STYLES } from './reviews-shared.styles';
+import {
   BatchConfirmKind,
   BlindCellInfo,
   BlindDiff,
-  BlindSourceEntry,
   COLUMN_PRESETS,
   ColumnPresetMeta,
   GridSortMode,
@@ -31,14 +38,35 @@ import {
   PicotsPreset,
   REVIEWS_SSE_TABLES,
   ReviewColumn,
-  ReviewRqOption,
   ReviewStep,
   ScreenStatusFilter,
   ScreeningStatus,
   SelectedCell,
-  StatusIconKind,
-  StatusIconMeta,
-  SyncColumnsOptions,
+  buildBatchConfirmDetails,
+  buildReviewRqOptions,
+  extractBlindData,
+  extractReviewScopeCollections,
+  filterCandidatesByCollections,
+  formatRqColumnLabel,
+  getColumnPresetMeta,
+  mergeScopeCollections,
+  normalizeQuestionText,
+  parseCompareBlindResponse,
+  parseReviewQuestions,
+  parseStepParam,
+  planScreeningAction,
+  resolveQuestionLabel,
+  resolveScreeningReason,
+  sortGridRows,
+  statusIconMeta,
+  stepToParam,
+  syncColumnsWithQuestions,
+} from './review-helpers';
+
+export { PROFILE_FIELD_OPTIONS } from '../../core/ui-utils';
+export {
+  COLUMN_PRESETS,
+  OFFLINE_AGENT_TOOLTIP,
   buildBatchConfirmDetails,
   buildReviewRqOptions,
   extractBlindData,
@@ -61,33 +89,6 @@ import {
   summarizeCellBadge,
   syncColumnsWithQuestions,
 } from './review-helpers';
-
-export {
-  COLUMN_PRESETS,
-  OFFLINE_AGENT_TOOLTIP,
-  PROFILE_FIELD_OPTIONS,
-  buildBatchConfirmDetails,
-  buildReviewRqOptions,
-  extractBlindData,
-  extractReviewScopeCollections,
-  filterCandidatesByCollections,
-  formatRqColumnLabel,
-  formatSourceAuthorsShort,
-  getColumnPresetMeta,
-  mergeScopeCollections,
-  normalizeQuestionText,
-  parseCompareBlindResponse,
-  parseReviewQuestions,
-  parseStepParam,
-  planScreeningAction,
-  resolveQuestionLabel,
-  resolveScreeningReason,
-  sortGridRows,
-  statusIconMeta,
-  stepToParam,
-  summarizeCellBadge,
-  syncColumnsWithQuestions,
-};
 export type {
   BatchConfirmDetails,
   BatchConfirmKind,
@@ -106,12 +107,21 @@ export type {
   StatusIconKind,
   StatusIconMeta,
   SyncColumnsOptions,
-};
+} from './review-helpers';
 
 @Component({
   selector: 'lk-reviews',
   standalone: true,
-  imports: [FormsModule, FocusTrapDirective, ExportMenuComponent, OwnerBadgeComponent, CheckBadgeComponent, SourceCardComponent],
+  imports: [
+    FormsModule,
+    ExportMenuComponent,
+    BatchConfirmModalComponent,
+    ReviewConfigFormComponent,
+    ReviewScreeningComponent,
+    ReviewGridComponent,
+    ReviewCellInspectorComponent,
+    ReviewSynthesizeComponent,
+  ],
   template: `
     <div class="page-wrap" [class.wide-wrap]="Boolean(activeSlug()) && (step() === 'grid' || (step() === 'scope' && Boolean(selectedSourceCard())))">
       @if (error()) {
@@ -354,165 +364,30 @@ export type {
         </header>
 
         @if (configOpen()) {
-          <section class="card config-card">
-            <div class="row between mb-sm">
-              <h2>Review Configuration</h2>
-              <button type="button" class="ghost sm" (click)="configOpen.set(false)">Close</button>
-            </div>
-            <form class="stack" (ngSubmit)="saveConfig(reviewId(g))">
-              <label class="field">
-                <span class="label">Title</span>
-                <input type="text" [(ngModel)]="cfgTitle" name="ctitle" required />
-              </label>
-              <label class="field">
-                <span class="label">Research Questions (one question per line — updates grid RQ headers)</span>
-                <textarea
-                  [(ngModel)]="cfgQuestionsText"
-                  (ngModelChange)="onCfgQuestionsChanged($event, g)"
-                  name="cqs"
-                  rows="3"
-                ></textarea>
-              </label>
-              <div class="form-grid">
-                <label class="field grow">
-                  <span class="label">Inclusion Criteria (one per line)</span>
-                  <textarea [(ngModel)]="cfgIncludeText" name="cinc" rows="3" placeholder="Peer-reviewed empirical studies…"></textarea>
-                </label>
-                <label class="field grow">
-                  <span class="label">Exclusion Criteria (one per line)</span>
-                  <textarea [(ngModel)]="cfgExcludeText" name="cexc" rows="3" placeholder="Case reports, non-English…"></textarea>
-                </label>
-              </div>
-
-              @if (collections().length > 0 || cfgScopeCollections().length > 0) {
-                <div class="field">
-                  <span class="label">Collection scope (leave unselected for all sources)</span>
-                  <div class="row scope-pills" role="group" aria-label="Restrict review to collections">
-                    <button
-                      type="button"
-                      class="pill"
-                      [class.active]="cfgScopeCollections().length === 0"
-                      [attr.aria-pressed]="cfgScopeCollections().length === 0"
-                      (click)="cfgScopeCollections.set([])"
-                    >
-                      All sources
-                    </button>
-                    @for (col of cfgScopeCollectionOptions(); track col.name) {
-                      <button
-                        type="button"
-                        class="pill"
-                        [class.active]="cfgScopeCollections().includes(col.name)"
-                        [attr.aria-pressed]="cfgScopeCollections().includes(col.name)"
-                        [title]="col.path"
-                        (click)="toggleCfgScopeCollection(col.name)"
-                      >
-                        {{ col.path }}
-                      </button>
-                    }
-                  </div>
-                </div>
-              }
-
-              <!-- Configurable Extraction Grid Columns (U6-11) -->
-              <div class="cfg-cols-box">
-                <div class="row between mb-xs">
-                  <span class="label">Extraction Grid Columns ({{ cfgColumns().length }})</span>
-                  <span class="muted sub-meta">Keys stay stable; editing questions above updates RQ column labels.</span>
-                </div>
-                <div class="stack col-edit-list">
-                  @for (col of cfgColumns(); track col.key; let i = $index) {
-                    @let fcnt = columnDataCount(g, col.key);
-                    <div class="row col-edit-row">
-                      <span class="mono muted col-key-tag">{{ col.key }}</span>
-                      <span class="chip">{{ col.kind }}</span>
-                      <input
-                        type="text"
-                        class="grow"
-                        [ngModel]="col.label"
-                        (ngModelChange)="updateCfgColLabel(i, $event)"
-                        [name]="'ccol_' + col.key"
-                        aria-label="Column label"
-                      />
-                      @if (fcnt > 0) {
-                        <span class="muted sub-meta" [title]="fcnt + ' populated cell(s) in this column'">{{ fcnt }} filled</span>
-                      }
-                      @if (pendingRemoveColKey() === col.key) {
-                        <span class="danger-text sub-meta">Hides {{ fcnt }} filled cell(s)?</span>
-                        <button type="button" class="danger sm" (click)="confirmRemoveCfgCol(col.key)">Remove</button>
-                        <button type="button" class="ghost sm" (click)="pendingRemoveColKey.set('')">Cancel</button>
-                      } @else {
-                        <button type="button" class="ghost sm danger-text" (click)="requestRemoveCfgCol(col.key, fcnt)">
-                          Remove
-                        </button>
-                      }
-                    </div>
-                  }
-                </div>
-                <div class="row mt-xs">
-                  @if (newColKind === 'profile') {
-                    <select
-                      [(ngModel)]="newColProfileKey"
-                      name="newColProfileKey"
-                      aria-label="Profile field"
-                      class="grow"
-                      [disabled]="availableProfileFields().length === 0"
-                    >
-                      @if (availableProfileFields().length === 0) {
-                        <option value="">All profile fields already added</option>
-                      } @else {
-                        <option value="">Select profile field…</option>
-                        @for (pf of availableProfileFields(); track pf.key) {
-                          <option [value]="pf.key">{{ pf.label }} ({{ pf.key }})</option>
-                        }
-                      }
-                    </select>
-                  } @else {
-                    <input
-                      type="text"
-                      [(ngModel)]="newColLabel"
-                      name="newColLabel"
-                      placeholder="New column label…"
-                      class="grow"
-                    />
-                  }
-                  <select
-                    [ngModel]="newColKind"
-                    (ngModelChange)="onNewColKindChange($event)"
-                    name="newColKind"
-                    aria-label="New column kind"
-                  >
-                    <option value="finding">Finding</option>
-                    <option value="profile">Profile</option>
-                  </select>
-                  <button
-                    type="button"
-                    class="sm"
-                    [disabled]="newColKind === 'profile' ? !newColProfileKey : !newColLabel.trim()"
-                    (click)="addCfgCol()"
-                  >
-                    + Add column
-                  </button>
-                </div>
-              </div>
-
-              <div class="critique-field">
-                <label class="row check-opt">
-                  <input type="checkbox" [(ngModel)]="cfgAppraisal" name="capp" />
-                  <span>Include critical appraisal (critique)</span>
-                </label>
-                <p class="muted sub-meta critique-explain">
-                  When running <strong>Fill cells</strong>, the AI also critiques each included paper for overclaiming, confounders, methodological flaws, or gaps (distinct from author-stated limitations) and shows critiques beside findings in the Extraction Grid. Uses extra Primary LLM calls.
-                </p>
-              </div>
-
-              <div class="row end">
-                <button type="button" class="ghost" (click)="configOpen.set(false)">Cancel</button>
-                <button type="submit" class="primary" [disabled]="saving()">
-                  {{ saving() ? 'Saving…' : 'Save Config' }}
-                </button>
-              </div>
-            </form>
-          </section>
+          <lk-review-config-form
+            [title]="cfgTitle"
+            [questionsText]="cfgQuestionsText"
+            [includeText]="cfgIncludeText"
+            [excludeText]="cfgExcludeText"
+            [appraisal]="cfgAppraisal"
+            [scopeCollections]="cfgScopeCollections()"
+            [columns]="cfgColumns()"
+            [collections]="collections()"
+            [columnFindingCounts]="cfgColumnFindingCounts()"
+            [saving]="saving()"
+            (titleChange)="cfgTitle = $event"
+            (questionsTextChange)="cfgQuestionsText = $event; onCfgQuestionsChanged($event, g)"
+            (includeTextChange)="cfgIncludeText = $event"
+            (excludeTextChange)="cfgExcludeText = $event"
+            (appraisalChange)="cfgAppraisal = $event"
+            (clearScopeCollections)="cfgScopeCollections.set([])"
+            (toggleScopeCollection)="toggleCfgScopeCollection($event)"
+            (columnLabelChange)="updateCfgColLabel($event.index, $event.label)"
+            (removeColumn)="confirmRemoveCfgCol($event)"
+            (addColumn)="onAddCfgCol($event)"
+            (save)="saveConfig(reviewId(g))"
+            (close)="configOpen.set(false)"
+          />
         }
 
         <!-- 3-Step Stepper -->
@@ -538,1061 +413,143 @@ export type {
 
         <!-- STEP 1: Scope & Screening -->
         @if (step() === 'scope') {
-          <section class="card quiet-card">
-            <div class="row between mb-sm">
-              <div>
-                <h3>Scope &amp; Criteria</h3>
-                @if (reviewQuestions(g).length > 0) {
-                  <ul class="clean-list">
-                    @for (q of reviewQuestionLabels(g); track $index) {
-                      <li class="prose-sm">{{ q }}</li>
-                    }
-                  </ul>
-                } @else {
-                  <p class="muted mb-0">No research questions defined yet. Click <strong>Config</strong> to add RQs and criteria.</p>
-                }
-              </div>
-              <div class="row nowrap">
-                @if (screeningReview() && screeningReviewId() === reviewId(g)) {
-                  <span class="muted tiny-txt" aria-live="polite">
-                    @if (screenProgress(); as sp) {
-                      Screening {{ sp.current }} of {{ sp.total }} ({{ sp.included }} incl. / {{ sp.excluded }} excl.)…
-                    } @else {
-                      Screening…
-                    }
-                  </span>
-                  <button type="button" class="ghost sm danger-text" (click)="stopReviewScreen()">Stop</button>
-                } @else if (screeningReview()) {
-                  <span class="muted tiny-txt" aria-live="polite">
-                    Screening another review@if (screenProgress(); as sp) { ({{ sp.current }}/{{ sp.total }})}…
-                  </span>
-                  <button type="button" class="ghost sm danger-text" (click)="stopReviewScreen()">Stop</button>
-                } @else {
-                  <button
-                    type="button"
-                    (click)="requestBatchConfirm('screen_abstracts', g)"
-                    [disabled]="screenableCandidates().length === 0 || launchingJob()"
-                    [title]="screenableCandidates().length === 0
-                      ? 'All sources have been screened or decided'
-                      : 'Screen ' + screenableCandidates().length + ' undecided source(s) from title and abstract (when in doubt, includes)'"
-                  >
-                    Screen abstracts ({{ screenableCandidates().length }})
-                  </button>
-                }
-              </div>
-            </div>
-
-            @if (criteriaList(g, 'include').length > 0 || criteriaList(g, 'exclude').length > 0) {
-              <div class="criteria-grid">
-                <div>
-                  <div class="crit-label ok-text">Include if</div>
-                  <ul class="clean-list muted">
-                    @for (c of criteriaList(g, 'include'); track $index) {
-                      <li>{{ c }}</li>
-                    }
-                  </ul>
-                </div>
-                <div>
-                  <div class="crit-label danger-text">Exclude if</div>
-                  <ul class="clean-list muted">
-                    @for (c of criteriaList(g, 'exclude'); track $index) {
-                      <li>{{ c }}</li>
-                    }
-                  </ul>
-                </div>
-              </div>
-            }
-
-            @if (collections().length > 0 || activeScopeCollections().length > 0) {
-              <div class="scope-bar row" role="group" aria-label="Restrict screening to collections">
-                <span class="label">Collection scope:</span>
-                <button
-                  type="button"
-                  class="pill"
-                  [class.active]="activeScopeCollections().length === 0"
-                  [attr.aria-pressed]="activeScopeCollections().length === 0"
-                  [disabled]="mutating()"
-                  (click)="setReviewScopeCollections(g, [])"
-                >
-                  All sources
-                </button>
-                @for (col of scopeCollectionOptions(); track col.name) {
-                  <button
-                    type="button"
-                    class="pill"
-                    [class.active]="activeScopeCollections().includes(col.name)"
-                    [attr.aria-pressed]="activeScopeCollections().includes(col.name)"
-                    [disabled]="mutating()"
-                    [title]="col.path"
-                    (click)="toggleReviewScopeCollection(g, col.name)"
-                  >
-                    {{ col.path }}
-                  </button>
-                }
-                @if (outOfScopeDecidedCount() > 0) {
-                  <span
-                    class="muted sub-meta out-of-scope-note"
-                    title="Human include/exclude decisions outside the selected collection(s) are preserved."
-                  >
-                    +{{ outOfScopeDecidedCount() }} decided outside scope
-                  </span>
-                }
-              </div>
-            }
-          </section>
-
-          <div class="row between mb-sm screen-toolbar">
-            <div class="row">
-              <input
-                type="search"
-                [ngModel]="screenFilter()"
-                (ngModelChange)="screenFilter.set($event)"
-                name="sfilter"
-                placeholder="Filter by title, author, slug, year…"
-                class="filter-input"
-              />
-              <button
-                type="button"
-                class="pill"
-                [class.active]="undecidedOnly()"
-                [attr.aria-pressed]="undecidedOnly()"
-                (click)="toggleUndecidedOnly()"
-              >
-                Undecided only
-              </button>
-              <button
-                type="button"
-                class="pill"
-                [class.active]="showAbstracts()"
-                [attr.aria-pressed]="showAbstracts()"
-                (click)="toggleShowAbstracts()"
-              >
-                {{ showAbstracts() ? 'Abstracts: On' : 'Abstracts: Off' }}
-              </button>
-              <div class="row stat-pills" role="group" aria-label="Filter by screening status">
-                <button
-                  type="button"
-                  class="pill"
-                  [class.active]="screenStatusFilter() === 'included'"
-                  (click)="toggleStatusFilter('included')"
-                >
-                  {{ screeningStats().included }} included
-                </button>
-                <button
-                  type="button"
-                  class="pill"
-                  [class.active]="screenStatusFilter() === 'excluded'"
-                  (click)="toggleStatusFilter('excluded')"
-                >
-                  {{ screeningStats().excluded }} excluded
-                </button>
-                <button
-                  type="button"
-                  class="pill"
-                  [class.active]="screenStatusFilter() === 'proposed'"
-                  (click)="toggleStatusFilter('proposed')"
-                >
-                  {{ screeningStats().proposed }} proposed
-                </button>
-                <button
-                  type="button"
-                  class="pill"
-                  [class.active]="screenStatusFilter() === 'undecided'"
-                  (click)="toggleStatusFilter('undecided')"
-                >
-                  {{ screeningStats().undecided }} undecided
-                </button>
-              </div>
-            </div>
-            <span class="muted kbd-hint" title="Keyboard shortcuts when not typing in an input">
-              Keys: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>i</kbd> include · <kbd>e</kbd> exclude · <kbd>m</kbd> maybe
-            </span>
-          </div>
-
-          <div class="status-legend muted" aria-label="Screening status legend">
-            <span class="legend-item">
-              <span class="status-icon legend-dot included" aria-hidden="true">✓</span>
-              <span>Included (yours)</span>
-            </span>
-            <span class="legend-item">
-              <span class="status-icon legend-dot excluded" aria-hidden="true">✗</span>
-              <span>Excluded (yours)</span>
-            </span>
-            <span class="legend-item">
-              <span class="status-icon legend-dot proposed-include" aria-hidden="true">✓</span>
-              <span>Dashed amber = AI proposal</span>
-            </span>
-            <span class="legend-item">
-              <span class="status-icon legend-dot undecided" aria-hidden="true">○</span>
-              <span>Undecided</span>
-            </span>
-          </div>
-          <div class="sr-only" aria-live="polite">{{ focusedRowAnnouncement() }}</div>
-
-          @if (filteredCandidates().length === 0) {
-            @if (papers().length === 0) {
-              <div class="empty">No candidate sources in the workspace yet.</div>
-            } @else if (scopedPapers().length === 0 && activeScopeCollections().length > 0) {
-              <div class="empty">
-                No sources in the selected collection scope.
-                <button type="button" class="sm ml-xs" (click)="setReviewScopeCollections(g, [])">Show all sources</button>
-              </div>
-            } @else {
-              <div class="empty">
-                No matching sources.
-                <button type="button" class="sm ml-xs" (click)="clearScreeningFilters()">Clear filter</button>
-              </div>
-            }
-          } @else {
-            <div class="screen-workspace" [class.with-card]="Boolean(selectedSourceCard())">
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Source</th>
-                      <th class="reason-col">Reason</th>
-                      <th class="status-col">Status</th>
-                      <th class="col-screen">Decision</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    @for (src of filteredCandidates(); track src['id']) {
-                      @let sid = String(src['id']);
-                      @let sslug = String(src['slug']);
-                      @let st = candidateStatus(sid, sslug);
-                      @let rowBusy = isSourceBusy(sid);
-                      @let rowErr = rowErrors()[sid];
-                      <tr
-                        [class.focused-row]="focusedSourceId() === sid"
-                        [attr.data-screen-row]="sid"
-                        tabindex="-1"
-                        (click)="focusedSourceId.set(sid)"
-                      >
-                        <td>
-                          <div class="src-head-line">
-                            <button type="button" class="link-btn src-title-btn" (click)="cite.openSource(sslug)">
-                              {{ src['title'] }}
-                            </button>
-                            <button
-                              type="button"
-                              class="ghost sm card-open-btn"
-                              [class.active-toggle]="selectedSourceCardId() === sid"
-                              [attr.aria-expanded]="selectedSourceCardId() === sid"
-                              [attr.aria-label]="'Source card for ' + String(src['title'] || sslug)"
-                              (click)="toggleSourceCard(sid); $event.stopPropagation()"
-                            >
-                              Card
-                            </button>
-                          </div>
-                          <div class="muted sub-meta src-bib-line">
-                            @let authLine = sourceAuthorsShort(src);
-                            @if (authLine) {
-                              <span>{{ authLine }}</span>
-                            }
-                            @if (src['venue']) {
-                              @if (authLine) { <span> · </span> }
-                              <span>{{ src['venue'] }}</span>
-                            }
-                            @if (src['year']) {
-                              @if (authLine || src['venue']) { <span> · </span> }
-                              <span>{{ src['year'] }}</span>
-                            }
-                            @if (authLine || src['venue'] || src['year']) { <span> · </span> }
-                            <span class="mono">{{ sslug }}</span>
-                          </div>
-                          @let srcCols = sourceCollections(src);
-                          @if (srcCols.length > 0) {
-                            <div class="src-col-chips">
-                              @for (cname of srcCols; track cname) {
-                                <span class="chip tiny-chip">{{ cname }}</span>
-                              }
-                            </div>
-                          }
-                          @let cardSnip = sourceCardSnippet(src);
-                          @if (cardSnip) {
-                            <div class="src-card-snippet">{{ cardSnip }}</div>
-                          }
-                          @let absPrev = candidateAbstractPreview(sid, reasonDraft(sid, st.reason));
-                          @if (absPrev.hasAbstract) {
-                            @let absShown = isAbstractVisible(sid);
-                            @if (absShown) {
-                              @let absFull = isAbstractFullExpanded(sid);
-                              <div class="abs-preview" (click)="$event.stopPropagation()">
-                                <p class="abs-preview-text">
-                                  @for (seg of (absFull ? absPrev.fullSegments : absPrev.snippetSegments); track $index) {
-                                    @if (seg.highlight) {
-                                      <mark class="abs-hl">{{ seg.text }}</mark>
-                                    } @else {
-                                      <span>{{ seg.text }}</span>
-                                    }
-                                  }
-                                </p>
-                                <div class="row abs-actions">
-                                  @if (absPrev.truncated) {
-                                    <button
-                                      type="button"
-                                      class="link-btn abs-toggle muted"
-                                      (click)="toggleAbstractFullExpanded(sid)"
-                                    >
-                                      {{ absFull ? 'Show snippet' : 'Show full abstract' }}
-                                    </button>
-                                    <span class="muted abs-sep" aria-hidden="true">·</span>
-                                  }
-                                  <button
-                                    type="button"
-                                    class="link-btn abs-toggle muted"
-                                    (click)="toggleAbstractVisible(sid)"
-                                  >
-                                    Hide abstract
-                                  </button>
-                                </div>
-                              </div>
-                            } @else {
-                              <button
-                                type="button"
-                                class="link-btn abs-toggle muted"
-                                (click)="toggleAbstractVisible(sid); $event.stopPropagation()"
-                              >
-                                Show abstract
-                              </button>
-                            }
-                          }
-                          @if (rowErr) {
-                            <div class="row-error" role="alert">
-                              <span>{{ rowErr }}</span>
-                              <button type="button" class="ghost sm" (click)="clearRowError(sid); $event.stopPropagation()">×</button>
-                            </div>
-                          }
-                        </td>
-                        <td class="reason-col">
-                          <textarea
-                            rows="3"
-                            class="inline-reason"
-                            [attr.data-reason-src]="sid"
-                            [attr.aria-label]="'Screening reason for ' + String(src['title'] || sslug)"
-                            [ngModel]="reasonDraft(sid, st.reason)"
-                            (ngModelChange)="setReasonDraft(sid, $event)"
-                            (keydown.enter)="onReasonEnter($event, reviewId(g), sid, sslug, st)"
-                            (blur)="saveReasonIfChanged(reviewId(g), sid, sslug, st)"
-                            [name]="'r_' + sid"
-                            placeholder="Add reason… (Enter saves, Shift+Enter newline)"
-                          ></textarea>
-                          <div aria-live="polite">
-                            @if (reasonStatus(sid) === 'saved') {
-                              <div class="reason-hint ok-text">Saved</div>
-                            } @else if (reasonStatus(sid) === 'saving') {
-                              <div class="reason-hint muted">Saving…</div>
-                            } @else if (hasUndecidedDraft(sid, st)) {
-                              <div class="reason-hint muted">Saved with your decision</div>
-                            }
-                          </div>
-                        </td>
-                        <td class="status-col">
-                          @let icon = statusIcon(st);
-                          <span
-                            class="status-icon"
-                            [class]="icon.kind"
-                            [title]="icon.label"
-                            [attr.aria-label]="icon.label"
-                            role="img"
-                          >
-                            <span aria-hidden="true">{{ icon.glyph }}</span>
-                          </span>
-                        </td>
-                        <td class="col-screen">
-                          <div class="row nowrap">
-                            <button
-                              type="button"
-                              class="sm"
-                              [class.primary]="st.decision === 'include' && st.owner === 'human'"
-                              [disabled]="rowBusy"
-                              (click)="decideSource(reviewId(g), sid, sslug, 'include', st.proposalId)"
-                            >
-                              Include
-                            </button>
-                            <button
-                              type="button"
-                              class="sm"
-                              [class.danger]="st.decision === 'exclude' && st.owner === 'human'"
-                              [disabled]="rowBusy"
-                              (click)="decideSource(reviewId(g), sid, sslug, 'exclude', st.proposalId)"
-                            >
-                              Exclude
-                            </button>
-                            <button
-                              type="button"
-                              class="sm ghost"
-                              [disabled]="rowBusy"
-                              (click)="decideSource(reviewId(g), sid, sslug, 'maybe', st.proposalId)"
-                            >
-                              Clear
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    }
-                  </tbody>
-                </table>
-              </div>
-
-              @if (selectedSourceCard(); as cardSrc) {
-                @let csid = String(cardSrc['id']);
-                @let cslug = String(cardSrc['slug']);
-                @let cst = candidateStatus(csid, cslug);
-                @let cabs = candidateAbstractPreview(csid, reasonDraft(csid, cst.reason));
-                <aside class="source-card-drawer" aria-label="Source card drawer">
-                  <lk-source-card
-                    [source]="cardSrc"
-                    [abstractSegments]="cabs.hasAbstract ? cabs.fullSegments : null"
-                    [abstractText]="candidateAbstractText(csid)"
-                    [openLabel]="'Preview source →'"
-                    (closeCard)="closeSourceCard()"
-                    (openReader)="cite.openSource($event)"
-                  />
-                </aside>
-              }
-            </div>
-          }
+          <lk-review-screening
+            [scope]="screeningScope()"
+            [filters]="screeningFilters()"
+            [candidates]="filteredCandidates()"
+            [collections]="collections()"
+            [statusBySource]="screeningStatusBySource()"
+            [abstracts]="gridAbstracts()"
+            [rowState]="screeningRowState()"
+            [batchState]="screeningBatchState()"
+            (requestScreenAbstracts)="requestBatchConfirm('screen_abstracts', g)"
+            (stopReviewScreen)="stopReviewScreen()"
+            (clearScopeCollections)="setReviewScopeCollections(g, [])"
+            (toggleScopeCollection)="toggleReviewScopeCollection(g, $event)"
+            (filterQueryChange)="screenFilter.set($event)"
+            (toggleUndecidedOnly)="toggleUndecidedOnly()"
+            (toggleShowAbstracts)="toggleShowAbstracts()"
+            (toggleStatusFilter)="toggleStatusFilter($event)"
+            (clearFilters)="clearScreeningFilters()"
+            (focusSource)="focusedSourceId.set($event)"
+            (openSource)="cite.openSource($event)"
+            (toggleSourceCard)="toggleSourceCard($event)"
+            (closeSourceCard)="closeSourceCard()"
+            (clearRowError)="clearRowError($event)"
+            (reasonDraftChange)="setReasonDraft($event.sourceId, $event.value)"
+            (saveReason)="saveReasonIfChanged(reviewId(g), $event.sourceId, $event.sourceSlug, $event.status)"
+            (decideSource)="decideSource(reviewId(g), $event.sourceId, $event.sourceSlug, $event.decision, $event.proposalId)"
+          />
         }
 
         <!-- STEP 2: Extraction Grid -->
         @if (step() === 'grid') {
-          <div class="row between mb-sm">
-            <div class="row">
-              <span class="muted">
-                Click or press Enter on any cell to inspect, edit, approve, or reject.
-              </span>
-              <label class="row sort-picker">
-                <span class="muted sub-meta">Sort</span>
-                <select
-                  [ngModel]="gridSort()"
-                  (ngModelChange)="gridSort.set($event)"
-                  name="gsort"
-                  aria-label="Sort extraction grid rows"
-                >
-                  <option value="title">Title (A–Z)</option>
-                  <option value="year_asc">Year (oldest first)</option>
-                  <option value="year_desc">Year (newest first)</option>
-                  <option value="author">Author (A–Z)</option>
-                </select>
-              </label>
-            </div>
-            <div class="row">
-              <button
-                type="button"
-                class="sm"
-                (click)="requestBatchConfirm('fill_cells', g)"
-                [disabled]="!wsState.online() || gridRows(g).length === 0 || launchingJob()"
-                [title]="!wsState.online()
-                  ? offlineAgentTooltip
-                  : gridRows(g).length === 0
-                    ? 'Include at least one paper in Step 1 first'
-                    : 'Ask Primary LLM to extract grid cell values across included papers'"
-              >
-                Fill cells (/propose)
-              </button>
-              <button
-                type="button"
-                class="sm"
-                (click)="requestBatchConfirm('blind_second_reader', g)"
-                [disabled]="!wsState.online() || gridRows(g).length === 0 || launchingJob()"
-                [title]="!wsState.online()
-                  ? offlineAgentTooltip
-                  : gridRows(g).length === 0
-                    ? 'Include at least one paper in Step 1 first'
-                    : 'Run an independent blind second-reader extraction (Primary LLM or second-reader override)'"
-              >
-                Blind second-reader (/verify)
-              </button>
-              <button type="button" class="sm" [disabled]="comparingBlind()" (click)="compareBlind(reviewId(g))">
-                {{ comparingBlind() ? 'Comparing…' : 'Compare blind' }}
-              </button>
-            </div>
-          </div>
-
-          @if (blindChecked()) {
-            @if (!blindHasData()) {
-              <div class="alert warn row between" role="status">
-                <span>No second-reader extraction yet — run blind second reader first.</span>
-                <button type="button" class="ghost sm" (click)="blindChecked.set(false)">Dismiss</button>
-              </div>
-            } @else if (blindDiffs().length === 0) {
-              <div class="alert ok row between" role="status">
-                <span>
-                  Blind comparison complete — compared {{ blindComparedCount() }} of {{ gridRows(g).length }} paper(s) (stance only), 0 stance disagreements found.
-                </span>
-                <button type="button" class="ghost sm" (click)="blindChecked.set(false)">Dismiss</button>
-              </div>
-            } @else {
-              <div class="alert warn" role="status">
-                <div class="row between mb-xs">
-                  <strong>
-                    {{ blindDiffs().length }} blind second-reader disagreement(s) flagged
-                    @if (blindComparedCount() > 0) {
-                      (compared {{ blindComparedCount() }} of {{ gridRows(g).length }} paper(s))
-                    }
-                  </strong>
-                  <button type="button" class="ghost sm" (click)="blindChecked.set(false)">Dismiss</button>
-                </div>
-                <ul class="clean-list">
-                  @for (d of blindDiffs(); track d.item_id + d.column) {
-                    @let bval = blindDiffSummaryText(g, d);
-                    <li>
-                      <button
-                        type="button"
-                        class="link-btn"
-                        (click)="openCellByIds(g, d.source_id, d.column)"
-                      >
-                        {{ sourceTitleById(g, d.source_id) }} · {{ colLabelByKey(g, d.column) }}
-                      </button>
-                      — first <strong>{{ d.first }}</strong> vs blind <strong>{{ d.blind }}</strong>
-                      @if (bval) {
-                        <span class="muted"> · Second reader wrote: “{{ bval }}”</span>
-                      }
-                      <span class="mono muted"> ({{ d.item_id }})</span>
-                    </li>
-                  }
-                </ul>
-              </div>
+          <lk-review-grid
+            [rows]="gridRows(g)"
+            [columns]="gridColumns(g)"
+            [gridSort]="gridSort()"
+            [online]="wsState.online()"
+            [launchingJob]="launchingJob()"
+            [comparingBlind]="comparingBlind()"
+            [blindChecked]="blindChecked()"
+            [blindHasData]="blindHasData()"
+            [blindComparedCount]="blindComparedCount()"
+            [blindDiffs]="blindDiffs()"
+            [blindBySource]="blindDataMemo().bySource"
+            [papers]="papers()"
+            [selectedCell]="selectedCell()"
+            [activeGridCellPos]="activeGridCellPos()"
+            (gridSortChange)="gridSort.set($event)"
+            (requestBatch)="requestBatchConfirm($event, g)"
+            (compareBlind)="compareBlind(reviewId(g))"
+            (dismissBlind)="blindChecked.set(false)"
+            (openSource)="cite.openSource($event)"
+            (openCellByIds)="openCellByIds(g, $event.sourceId, $event.colKey)"
+            (selectCell)="selectCell($event.row, $event.col, $event.rIdx, $event.cIdx)"
+            (activeGridCellPosChange)="activeGridCellPos.set($event)"
+          >
+            @if (selectedCell(); as sc) {
+              <lk-review-cell-inspector
+                inspector
+                [selectedCell]="sc"
+                [profileCell]="currentProfileCell()"
+                [findingCells]="currentFindingCells()"
+                [blindCell]="currentBlindCell()"
+                [appraisal]="reviewOption(g, 'appraisal')"
+                [mutating]="mutating()"
+                [cellSourceQuotes]="cellSourceQuotes()"
+                [editingProfileCell]="editingProfileCell()"
+                [profileEditValue]="profileEditValue"
+                [editingFindingId]="editingFindingId()"
+                [editFindingStatement]="editFindingStatement"
+                [editFindingStance]="editFindingStance"
+                [addingFindingOpen]="addingFindingOpen()"
+                [addFindingStatement]="addFindingStatement"
+                [addFindingStance]="addFindingStance"
+                [addFindingQuoteId]="addFindingQuoteId"
+                [addFindingQuoteText]="addFindingQuoteText"
+                [rejectTarget]="rejectTarget()"
+                [rejectNote]="rejectNote"
+                [confirmDeleteCellKey]="confirmDeleteCellKey()"
+                (profileEditValueChange)="profileEditValue = $event"
+                (editFindingStatementChange)="editFindingStatement = $event"
+                (editFindingStanceChange)="editFindingStance = $event"
+                (addFindingStatementChange)="addFindingStatement = $event"
+                (addFindingStanceChange)="addFindingStance = $event"
+                (addFindingQuoteIdChange)="addFindingQuoteId = $event"
+                (addFindingQuoteTextChange)="addFindingQuoteText = $event"
+                (rejectNoteChange)="rejectNote = $event"
+                (close)="closeCellInspector()"
+                (openSource)="cite.openSource($event.slug, $event.opts)"
+                (openQuoteRef)="openQuoteRef($event.sourceSlug, $event.quoteId)"
+                (openQuoteObj)="openQuoteObj($event.sourceSlug, $event.quote)"
+                (openFindingInCheck)="openFindingInCheck($event)"
+                (approveProfileCell)="approveProfileCell(sc.sourceId, sc.colKey)"
+                (startEditProfileCell)="startEditProfileCell(currentProfileCell())"
+                (cancelEditProfileCell)="editingProfileCell.set(false)"
+                (saveProfileCellEdit)="saveProfileCellEdit(sc, currentProfileCell())"
+                (rejectProfileCell)="rejectProfileCell(sc.sourceId, sc.colKey)"
+                (deleteProfileCell)="deleteProfileCell(sc.sourceId, sc.colKey)"
+                (approveFinding)="approveFinding($event)"
+                (startEditFinding)="startEditFinding($event)"
+                (cancelEditFinding)="editingFindingId.set('')"
+                (saveFindingEdit)="saveFindingEdit($event)"
+                (rejectFinding)="rejectFinding($event)"
+                (deleteFindingCell)="deleteFindingCell($event)"
+                (openAddFindingForm)="openAddFindingForm(sc)"
+                (cancelAddFinding)="addingFindingOpen.set(false)"
+                (submitAddFinding)="submitAddFinding(reviewId(g), sc)"
+                (openRejectTarget)="openRejectTarget($event)"
+                (cancelReject)="cancelReject()"
+                (requestDeleteCell)="requestDeleteCell($event)"
+                (cancelDeleteCell)="confirmDeleteCellKey.set('')"
+              />
             }
-          }
-
-          @if (gridRows(g).length === 0) {
-            <div class="empty">
-              No human-included sources yet. Return to <strong>1 · Scope &amp; Screening</strong> to include sources.
-            </div>
-          } @else {
-            <div class="grid-workspace" [class.with-inspector]="Boolean(selectedCell())">
-              <div class="table-wrap grid-scroll">
-                <table class="grid-table" role="grid">
-                  <thead>
-                    <tr>
-                      <th class="sticky-col">Source</th>
-                      <th class="year-col">Year</th>
-                      @for (col of gridColumns(g); track col['key']) {
-                        <th>{{ col['label'] || col['key'] }}</th>
-                      }
-                    </tr>
-                  </thead>
-                  <tbody>
-                    @for (row of gridRows(g); track row['source_id']; let rIdx = $index) {
-                      <tr>
-                        <td class="sticky-col">
-                          <button type="button" class="link-btn" (click)="cite.openSource(String(row['slug']))">
-                            {{ row['title'] }}
-                          </button>
-                          <div class="muted mono sub-meta">{{ row['slug'] }}</div>
-                        </td>
-                        <td class="muted mono year-col">{{ row['year'] || '—' }}</td>
-                        @for (col of gridColumns(g); track col['key']; let cIdx = $index) {
-                          <td
-                            class="grid-cell"
-                            role="gridcell"
-                            [attr.tabindex]="isGridCellTabbable(rIdx, cIdx, row, col) ? 0 : -1"
-                            [attr.aria-label]="cellAriaLabel(row, col)"
-                            [attr.data-cell-pos]="rIdx + ':' + cIdx"
-                            [attr.aria-selected]="isCellSelected(String(row['source_id']), String(col['key']))"
-                            [class.selected-cell]="isCellSelected(String(row['source_id']), String(col['key']))"
-                            (click)="selectCell(row, col, rIdx, cIdx)"
-                            (keydown)="onGridCellKeydown($event, g, rIdx, cIdx, row, col)"
-                          >
-                            <div class="cell-preview">{{ formatCell(row, String(col['key'])) }}</div>
-                            @let meta = cellBadgeSummary(row, String(col['key']));
-                            @if (meta) {
-                              <div class="cell-meta">
-                                <span class="tiny-state" [attr.data-state]="meta.state">{{ meta.glyph }}</span>
-                                <span class="muted">{{ meta.owner === 'human' ? 'Yours' : 'AI' }}</span>
-                                @if (meta.count > 1) {
-                                  <span class="cell-count mono" [title]="meta.count + ' findings in this cell'">({{ meta.count }})</span>
-                                }
-                              </div>
-                            }
-                          </td>
-                        }
-                      </tr>
-                    }
-                  </tbody>
-                </table>
-              </div>
-
-              <!-- Sticky Side / Docked Cell Inspector Drawer (U6-5, U6-8, U6-9) -->
-              @if (selectedCell(); as sc) {
-                <aside class="card inspector-drawer" aria-label="Cell Inspector">
-                  <div class="row between mb-sm inspector-head">
-                    <div class="grow">
-                      <h3 class="inspector-title">Cell Inspector</h3>
-                      <div class="row">
-                        <button type="button" class="link-btn" (click)="cite.openSource(sc.sourceSlug)">
-                          {{ sc.sourceTitle }}
-                        </button>
-                        <span class="muted">·</span>
-                        <span class="chip">{{ sc.colLabel }}</span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      class="ghost sm icon-close-btn"
-                      aria-label="Close cell inspector"
-                      title="Close (Esc)"
-                      (click)="closeCellInspector()"
-                    >✕</button>
-                  </div>
-
-                  @if (sc.colKind === 'profile') {
-                    @let pcell = activeProfileCell(g, sc);
-                    @let pKey = 'profile:' + sc.sourceId + ':' + sc.colKey;
-                    @if (editingProfileCell()) {
-                      <form class="stack edit-box" (ngSubmit)="saveProfileCellEdit(sc, pcell)">
-                        <label class="field">
-                          <span class="label">{{ sc.colLabel }}</span>
-                          <textarea
-                            [(ngModel)]="profileEditValue"
-                            name="profEditVal"
-                            rows="3"
-                            placeholder="Enter value for {{ sc.colLabel }}…"
-                            required
-                          ></textarea>
-                        </label>
-                        <div class="row">
-                          <button type="submit" class="primary sm" [disabled]="!profileEditValue.trim() || mutating()">
-                            {{ mutating() ? 'Saving…' : 'Save value' }}
-                          </button>
-                          <button type="button" class="ghost sm" [disabled]="mutating()" (click)="editingProfileCell.set(false)">
-                            Cancel
-                          </button>
-                        </div>
-                      </form>
-                    } @else if (pcell) {
-                      <div class="stack">
-                        <div class="prose">{{ pcell['value'] }}</div>
-                        <div class="row">
-                          <lk-owner-badge [owner]="String(pcell['owner'] || 'agent')" />
-                          <lk-check-badge [state]="String(pcell['check_state'] || 'unchecked')" />
-                          @if (pcell['quote_id']) {
-                            <button
-                              type="button"
-                              class="link-btn quote-link"
-                              (click)="openQuoteRef(sc.sourceSlug, String(pcell['quote_id']))"
-                            >
-                              View verbatim quote →
-                            </button>
-                          }
-                        </div>
-                        @if (pcell['check_note']) {
-                          <div class="muted sub-meta">
-                            {{ pcell['check_state'] === 'rejected' ? 'Rejection note:' : 'Note:' }} {{ pcell['check_note'] }}
-                          </div>
-                        }
-                        <div class="row">
-                          @if (pcell['owner'] !== 'human' || pcell['check_state'] !== 'checked') {
-                            <button type="button" class="primary sm" [disabled]="mutating()" (click)="approveProfileCell(sc.sourceId, sc.colKey)">
-                              ✓ Approve
-                            </button>
-                          }
-                          <button type="button" class="sm" [disabled]="mutating()" (click)="startEditProfileCell(pcell)">
-                            Edit
-                          </button>
-                          @if (pcell['check_state'] !== 'rejected') {
-                            <button type="button" class="danger sm" [disabled]="mutating()" (click)="openRejectTarget(pKey)">
-                              ✗ Reject
-                            </button>
-                          }
-                          @if (confirmDeleteCellKey() === pKey) {
-                            <span class="danger-text sub-meta">Delete profile field from this paper (affects all reviews)?</span>
-                            <button type="button" class="danger sm" [disabled]="mutating()" (click)="deleteProfileCell(sc.sourceId, sc.colKey)">
-                              Confirm delete
-                            </button>
-                            <button type="button" class="ghost sm" [disabled]="mutating()" (click)="confirmDeleteCellKey.set('')">
-                              Cancel
-                            </button>
-                          } @else {
-                            <button type="button" class="ghost sm danger-text" [disabled]="mutating()" (click)="requestDeleteCell(pKey)">
-                              Delete
-                            </button>
-                          }
-                        </div>
-                        @if (rejectTarget() === pKey) {
-                          <form class="stack inline-reject" (ngSubmit)="rejectProfileCell(sc.sourceId, sc.colKey)">
-                            <input
-                              type="text"
-                              [(ngModel)]="rejectNote"
-                              name="pnote"
-                              placeholder="Rejection reason (required)…"
-                              required
-                            />
-                            <div class="row">
-                              <button
-                                type="submit"
-                                class="danger sm"
-                                [disabled]="!rejectNote.trim() || mutating()"
-                              >
-                                Confirm Reject
-                              </button>
-                              <button type="button" class="ghost sm" (click)="cancelReject()">Cancel</button>
-                            </div>
-                          </form>
-                        }
-                      </div>
-                    } @else {
-                      <div class="stack">
-                        <p class="muted mb-0">No value extracted for <strong>{{ sc.colLabel }}</strong> yet.</p>
-                        <div class="row">
-                          <button type="button" class="primary sm" (click)="startEditProfileCell(null)">
-                            + Add value
-                          </button>
-                        </div>
-                      </div>
-                    }
-                  } @else {
-                    @let fcells = activeFindingCells(g, sc);
-                    @if (fcells.length === 0) {
-                      <p class="muted mb-sm">No findings extracted for <strong>{{ sc.colLabel }}</strong> yet.</p>
-                    } @else {
-                      <div class="stack mb-sm">
-                        @for (f of fcells; track f['id']) {
-                          @let fid = String(f['id']);
-                          <div class="finding-box">
-                            @if (editingFindingId() === fid) {
-                              <form class="stack" (ngSubmit)="saveFindingEdit(fid)">
-                                <label class="field">
-                                  <span class="label">Statement</span>
-                                  <textarea
-                                    [(ngModel)]="editFindingStatement"
-                                    name="efStmt"
-                                    rows="3"
-                                    required
-                                  ></textarea>
-                                </label>
-                                <label class="field">
-                                  <span class="label">Stance</span>
-                                  <select [(ngModel)]="editFindingStance" name="efStance">
-                                    <option value="">Unspecified</option>
-                                    <option value="supports">supports</option>
-                                    <option value="contests">contests</option>
-                                    <option value="mixed">mixed</option>
-                                  </select>
-                                </label>
-                                <div class="row">
-                                  <button type="submit" class="primary sm" [disabled]="!editFindingStatement.trim() || mutating()">
-                                    {{ mutating() ? 'Saving…' : 'Save changes' }}
-                                  </button>
-                                  <button type="button" class="ghost sm" [disabled]="mutating()" (click)="editingFindingId.set('')">
-                                    Cancel
-                                  </button>
-                                </div>
-                              </form>
-                            } @else {
-                              <div class="prose mb-xs">{{ f['statement'] }}</div>
-                              <div class="row mb-xs">
-                                <span class="mono muted">{{ fid }}</span>
-                                @if (f['stance']) {
-                                  <span class="chip">{{ f['stance'] }}</span>
-                                }
-                                <lk-owner-badge
-                                  [owner]="String(f['owner'] || 'agent')"
-                                  [originActor]="f['origin_actor'] ? String(f['origin_actor']) : null"
-                                  [originModel]="f['origin_model'] ? String(f['origin_model']) : null"
-                                  [approvedAt]="f['approved_at'] ? String(f['approved_at']) : null"
-                                />
-                                <lk-check-badge
-                                  [state]="String(f['effective_check_state'] || f['check_state'] || 'unchecked')"
-                                  [retracted]="Boolean(f['retracted'])"
-                                />
-                              </div>
-
-                              @for (q of itemQuotes(f); track q['id']) {
-                                <div class="quote-snippet">
-                                  <span class="prose-sm">“{{ q['text'] }}”</span>
-                                  <button
-                                    type="button"
-                                    class="link-btn quote-link"
-                                    (click)="openQuoteObj(sc.sourceSlug, q)"
-                                  >
-                                    View on PDF@if (q['page']) { (p. {{ q['page'] }})} →
-                                  </button>
-                                </div>
-                              }
-
-                              @if (reviewOption(g, 'appraisal')) {
-                                @for (c of itemCritiques(f); track c['id']) {
-                                  <p class="prose-sm critique">Critique ({{ c['owner'] === 'human' ? 'yours' : 'AI' }}): {{ c['note'] }}</p>
-                                }
-                              }
-
-                              <div class="row mt-xs">
-                                @if (f['owner'] !== 'human' || (f['effective_check_state'] || f['check_state']) !== 'checked') {
-                                  <button type="button" class="primary sm" [disabled]="mutating()" (click)="approveFinding(fid)">
-                                    ✓ Approve
-                                  </button>
-                                }
-                                <button type="button" class="sm" [disabled]="mutating()" (click)="startEditFinding(f)">
-                                  Edit
-                                </button>
-                                <button type="button" class="ghost sm" (click)="openFindingInCheck(fid)">
-                                  Check view
-                                </button>
-                                @if (f['check_state'] !== 'rejected' && !f['retracted']) {
-                                  <button type="button" class="danger sm" [disabled]="mutating()" (click)="openRejectTarget('item:' + fid)">
-                                    ✗ Reject
-                                  </button>
-                                }
-                                @if (confirmDeleteCellKey() === 'item:' + fid) {
-                                  <span class="danger-text sub-meta">Delete finding everywhere?</span>
-                                  <button type="button" class="danger sm" [disabled]="mutating()" (click)="deleteFindingCell(fid)">
-                                    Confirm delete
-                                  </button>
-                                  <button type="button" class="ghost sm" [disabled]="mutating()" (click)="confirmDeleteCellKey.set('')">
-                                    Cancel
-                                  </button>
-                                } @else {
-                                  <button type="button" class="ghost sm danger-text" [disabled]="mutating()" (click)="requestDeleteCell('item:' + fid)">
-                                    Delete
-                                  </button>
-                                }
-                              </div>
-
-                              @if (rejectTarget() === 'item:' + fid) {
-                                <form class="stack inline-reject mt-xs" (ngSubmit)="rejectFinding(fid)">
-                                  <input
-                                    type="text"
-                                    [(ngModel)]="rejectNote"
-                                    [name]="'fnote_' + fid"
-                                    placeholder="Rejection reason (required)…"
-                                    required
-                                  />
-                                  <div class="row">
-                                    <button
-                                      type="submit"
-                                      class="danger sm"
-                                      [disabled]="!rejectNote.trim() || mutating()"
-                                    >
-                                      Confirm Reject
-                                    </button>
-                                    <button type="button" class="ghost sm" (click)="cancelReject()">Cancel</button>
-                                  </div>
-                                </form>
-                              }
-                            }
-                          </div>
-                        }
-                      </div>
-                    }
-
-                    <!-- Add Finding Manually in Cell (U6-8) -->
-                    @if (addingFindingOpen()) {
-                      <form class="stack edit-box" (ngSubmit)="submitAddFinding(reviewId(g), sc)">
-                        <strong class="small-h">Add finding for {{ sc.colLabel }}</strong>
-                        <label class="field">
-                          <span class="label">Finding statement</span>
-                          <textarea
-                            [(ngModel)]="addFindingStatement"
-                            name="afStmt"
-                            rows="2"
-                            placeholder="State the finding from this paper…"
-                            required
-                          ></textarea>
-                        </label>
-                        <label class="field">
-                          <span class="label">Stance (optional)</span>
-                          <select [(ngModel)]="addFindingStance" name="afStance">
-                            <option value="">Unspecified</option>
-                            <option value="supports">supports</option>
-                            <option value="contests">contests</option>
-                            <option value="mixed">mixed</option>
-                          </select>
-                        </label>
-                        @if (cellSourceQuotes().length > 0) {
-                          <label class="field">
-                            <span class="label">Existing quote from this source</span>
-                            <select [(ngModel)]="addFindingQuoteId" name="afQuoteId">
-                              <option value="">— Or paste a new verbatim passage below —</option>
-                              @for (q of cellSourceQuotes(); track q['id']) {
-                                <option [value]="String(q['id'])">
-                                  {{ q['page'] ? 'p.' + q['page'] + ' · ' : '' }}{{ String(q['text'] || '').slice(0, 90) }}
-                                </option>
-                              }
-                            </select>
-                          </label>
-                        }
-                        @if (!addFindingQuoteId) {
-                          <label class="field">
-                            <span class="label">Verbatim backing passage (required if no quote selected)</span>
-                            <textarea
-                              [(ngModel)]="addFindingQuoteText"
-                              name="afQuoteText"
-                              rows="2"
-                              placeholder="Paste exact verbatim text from the source…"
-                            ></textarea>
-                          </label>
-                        }
-                        <div class="row">
-                          <button
-                            type="submit"
-                            class="primary sm"
-                            [disabled]="!addFindingStatement.trim() || (!addFindingQuoteId && !addFindingQuoteText.trim()) || mutating()"
-                          >
-                            {{ mutating() ? 'Saving…' : 'Save finding' }}
-                          </button>
-                          <button type="button" class="ghost sm" [disabled]="mutating()" (click)="addingFindingOpen.set(false)">
-                            Cancel
-                          </button>
-                        </div>
-                      </form>
-                    } @else {
-                      <div class="row">
-                        <button type="button" class="sm" (click)="openAddFindingForm(sc)">
-                          + Add finding
-                        </button>
-                      </div>
-                    }
-                  }
-
-                  <!-- Second Reader (Blind) Side-by-Side Comparison (U6-9) -->
-                  @if (activeBlindCell(g, sc); as blind) {
-                    <div class="blind-box mt-sm">
-                      <div class="row between mb-xs">
-                        <strong class="small-h">Second Reader (Blind)</strong>
-                        @if (blind.stance) {
-                          <span class="chip">{{ blind.stance }}</span>
-                        }
-                      </div>
-                      @if (blind.value) {
-                        <div class="prose-sm mb-xs">{{ blind.value }}</div>
-                      } @else if (blind.stance) {
-                        <div class="muted sub-meta">Recorded stance: <strong>{{ blind.stance }}</strong></div>
-                      }
-                      @if (blind.quote) {
-                        <div class="quote-snippet">
-                          <span class="prose-sm">“{{ blind.quote }}”</span>
-                          <button
-                            type="button"
-                            class="link-btn quote-link"
-                            (click)="cite.openSource(sc.sourceSlug, { quote: blind.quote })"
-                          >
-                            View in source →
-                          </button>
-                        </div>
-                      }
-                    </div>
-                  }
-                </aside>
-              }
-            </div>
-          }
+          </lk-review-grid>
         }
 
         <!-- STEP 3: Synthesize & Export -->
         @if (step() === 'synthesize') {
-          <section class="card">
-            <div class="row between">
-              <div>
-                <h2>Synthesize across {{ gridRows(g).length }} included source(s)</h2>
-                <p class="muted mb-0">
-                  Open Synth scoped to this review's human-included corpus, or record a synthesized finding directly below.
-                </p>
-              </div>
-              <div class="row">
-                <button type="button" class="primary" (click)="openInSynth(reviewSlug(g))">
-                  Open in Synth (scoped to {{ gridRows(g).length }} included)
-                </button>
-                <button type="button" [disabled]="exportingCsv()" (click)="exportReviewCsv(g)">
-                  {{ exportingCsv() ? 'Exporting…' : 'Export CSV' }}
-                </button>
-              </div>
-            </div>
-          </section>
-
-          <section class="card">
-            <h2 class="mb-sm">Save Synthesized Finding (sf-)</h2>
-            <form class="stack" (ngSubmit)="saveSynthFinding(reviewId(g))">
-              <textarea
-                [(ngModel)]="sfStatement"
-                name="sfstmt"
-                rows="3"
-                placeholder="State the cross-source synthesized finding clearly…"
-                required
-              ></textarea>
-              <div class="form-grid">
-                <label class="field grow">
-                  <span class="label">Answers Research Question (optional)</span>
-                  @let rqOpts = synthRqOptions();
-                  <select [(ngModel)]="sfAnswerRqId" name="sfrq">
-                    <option value="">None</option>
-                    @if (rqOpts.reviewOptions.length > 0) {
-                      <optgroup label="This review's research questions">
-                        @for (opt of rqOpts.reviewOptions; track opt.value) {
-                          <option [value]="opt.value">{{ opt.label }}</option>
-                        }
-                      </optgroup>
-                    }
-                    @if (rqOpts.otherOptions.length > 0) {
-                      <optgroup label="Other workspace questions">
-                        @for (opt of rqOpts.otherOptions; track opt.value) {
-                          <option [value]="opt.value">{{ opt.label }}</option>
-                        }
-                      </optgroup>
-                    }
-                  </select>
-                  @if (rqOpts.reviewOptions.length === 0 && rqOpts.otherOptions.length === 0) {
-                    <span class="muted sub-meta">Add research questions in <strong>Config</strong> or <strong>Knowledge → Questions</strong>.</span>
-                  }
-                </label>
-                <label class="field">
-                  <span class="label" title="GRADE (Grading of Recommendations, Assessment, Development, and Evaluation) rates certainty in the combined body of evidence from High to Very low">GRADE Confidence (optional)</span>
-                  <select [(ngModel)]="sfGradeLevel" name="sfgrade">
-                    <option value="">Not rated</option>
-                    <option value="high">High</option>
-                    <option value="moderate">Moderate</option>
-                    <option value="low">Low</option>
-                    <option value="very low">Very low</option>
-                  </select>
-                </label>
-                <label class="field grow">
-                  <span class="label">GRADE Basis (optional)</span>
-                  <input type="text" [(ngModel)]="sfGradeBasis" name="sfbasis" placeholder="e.g. 5 empirical studies, consistent results, small samples" />
-                </label>
-              </div>
-              <p class="muted sub-meta mb-0">
-                <strong>GRADE</strong> rates your overall certainty in the combined evidence (High → Very low) based on study design, consistency, directness, and limitations. <em>Basis</em> is an optional short note explaining your rating.
-              </p>
-              <div class="row end">
-                <button type="submit" class="primary" [disabled]="saving() || !sfStatement.trim()">
-                  {{ saving() ? 'Saving…' : 'Save Synthesized Finding' }}
-                </button>
-              </div>
-            </form>
-          </section>
-
-          <section class="card">
-            <h2>Linked Synthesized Findings ({{ linkedSyntheses().length }})</h2>
-            @if (linkedSyntheses().length === 0) {
-              <p class="muted mb-0">No synthesized findings linked to this review yet.</p>
-            } @else {
-              <div class="stack">
-                @for (sf of linkedSyntheses(); track sf['id']) {
-                  <div class="synth-row">
-                    <div class="row between">
-                      <button type="button" class="link-btn prose" (click)="cite.openItem(String(sf['id']))">
-                        {{ sf['statement'] }}
-                      </button>
-                      <div class="row nowrap">
-                        @if (gradeLevel(sf)) {
-                          <span class="chip">GRADE: {{ gradeLevel(sf) }}</span>
-                        }
-                        <lk-owner-badge [owner]="String(sf['owner'] || 'human')" />
-                        <lk-check-badge [state]="String(sf['effective_check_state'] || sf['check_state'] || 'checked')" />
-                      </div>
-                    </div>
-                    <div class="muted mono sub-meta">{{ sf['id'] }}</div>
-                    @let ansList = answeredQuestions(sf);
-                    @if (ansList.length > 0) {
-                      <div class="muted sub-meta">Answers: {{ ansList.join(' · ') }}</div>
-                    }
-                  </div>
-                }
-              </div>
-            }
-          </section>
+          <lk-review-synthesize
+            [includedCount]="gridRows(g).length"
+            [rqOptions]="synthRqOptions()"
+            [linkedSyntheses]="linkedSyntheses()"
+            [rqLabelById]="rqLabelById()"
+            [saving]="saving()"
+            [exportingCsv]="exportingCsv()"
+            [sfStatement]="sfStatement"
+            [sfAnswerRqId]="sfAnswerRqId"
+            [sfGradeLevel]="sfGradeLevel"
+            [sfGradeBasis]="sfGradeBasis"
+            (sfStatementChange)="sfStatement = $event"
+            (sfAnswerRqIdChange)="sfAnswerRqId = $event"
+            (sfGradeLevelChange)="sfGradeLevel = $event"
+            (sfGradeBasisChange)="sfGradeBasis = $event"
+            (openInSynth)="openInSynth(reviewSlug(g))"
+            (exportCsv)="exportReviewCsv(g)"
+            (saveSynthFinding)="saveSynthFinding(reviewId(g))"
+            (openItem)="cite.openItem($event)"
+          />
         }
       } @else {
         <div class="empty">
@@ -1604,541 +561,100 @@ export type {
         </div>
       }
       @if (pendingBatchConfirm(); as dlg) {
-        <div class="confirm-backdrop" (click)="cancelBatchConfirm()">
-          <section
-            class="card confirm-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="batch-confirm-title"
-            lkFocusTrap
-            [trapEscape]="true"
-            (escapeClose)="cancelBatchConfirm()"
-            tabindex="-1"
-            (click)="$event.stopPropagation()"
-          >
-            <div class="row between mb-xs">
-              <h2 id="batch-confirm-title" class="confirm-title">{{ dlg.title }}</h2>
-              <button type="button" class="ghost sm icon-close-btn" aria-label="Close confirmation dialog" (click)="cancelBatchConfirm()">✕</button>
-            </div>
-            <p class="prose-sm mb-sm">{{ dlg.summary }}</p>
-            <div class="confirm-meta mb-sm">
-              <span class="label">Model</span>
-              <span class="mono">{{ dlg.modelLabel }}</span>
-            </div>
-            <ul class="clean-list muted sub-meta mb-sm">
-              @for (note of dlg.notes; track $index) {
-                <li>{{ note }}</li>
-              }
-            </ul>
-            <div class="row end">
-              <button type="button" class="ghost" data-autofocus (click)="cancelBatchConfirm()">Cancel</button>
-              <button
-                type="button"
-                class="primary"
-                [disabled]="launchingJob() || (dlg.kind === 'screen_abstracts' && screeningReview())"
-                (click)="confirmBatchAction()"
-              >
-                {{ dlg.confirmLabel }}
-              </button>
-            </div>
-          </section>
-        </div>
+        <lk-batch-confirm-modal
+          [dialog]="dlg"
+          [launching]="launchingJob()"
+          [screeningReview]="screeningReview()"
+          (confirm)="confirmBatchAction()"
+          (cancel)="cancelBatchConfirm()"
+        />
       }
     </div>
   `,
-  styles: [`
-    .wide-wrap { max-width: none; }
-    .critique { margin: 0; padding-left: 0.65rem; border-left: 2px solid var(--warn-fg); }
-    .page-head { margin-bottom: 1.1rem; }
-    .page-head h1 { margin: 0; }
-    .detail-head { margin-bottom: 1rem; }
-    .detail-title { margin: 0.4rem 0 0; }
-    .create-card, .config-card { margin-bottom: 1rem; }
-    .quiet-card { background: var(--surface); }
-    .mb-0 { margin-bottom: 0; }
-    .mb-xs { margin-bottom: 0.35rem; }
-    .mb-sm { margin-bottom: 0.65rem; }
-    .mt-xs { margin-top: 0.45rem; }
-    .mt-sm { margin-top: 0.75rem; }
-    .ml-xs { margin-left: 0.45rem; }
-    .end { justify-content: flex-end; }
-    .nowrap { flex-wrap: nowrap; }
-    .form-grid { display: flex; gap: 0.75rem; flex-wrap: wrap; }
-    .field { display: flex; flex-direction: column; gap: 0.25rem; }
-    .slug-field { width: 210px; }
-    .label { font-size: 0.78rem; font-weight: 600; color: var(--muted); }
-    .small-h { font-size: 0.84rem; }
-    .check-opt { font-size: 0.86rem; cursor: pointer; }
-    .sub-meta { font-size: 0.78rem; margin-top: 0.15rem; }
-    .preset-explain {
-      margin-top: 0.25rem;
-      padding: 0.5rem 0.65rem;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-      display: flex;
-      flex-direction: column;
-      gap: 0.35rem;
-    }
-    .preset-summary { font-size: 0.82rem; color: var(--text); line-height: 1.4; }
-    .preset-cols-preview {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.3rem;
-      font-size: 0.78rem;
-    }
-    .preset-col-chip { font-size: 0.74rem; padding: 0.08rem 0.42rem; }
-    .preset-col-finding { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
-    .col-actions { width: 1%; white-space: nowrap; text-align: right; }
-    .col-screen { width: 1%; white-space: nowrap; }
-    .active-toggle { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
-
-    .delete-confirm-bar {
-      padding: 0.6rem 0.8rem;
-      border: 1px solid var(--danger-fg);
-      border-radius: var(--radius-sm);
-      background: var(--danger-bg);
-      color: var(--danger-fg);
-      font-size: 0.86rem;
-    }
-
-    .cfg-cols-box {
-      padding: 0.65rem 0.75rem;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-    }
-    .col-edit-list { gap: 0.4rem; }
-    .col-edit-row { flex-wrap: wrap; }
-    .col-key-tag { min-width: 96px; font-size: 0.76rem; }
-
-    .stepper {
-      display: flex;
-      align-items: center;
-      gap: 0.45rem;
-      flex-wrap: wrap;
-      padding: 0.5rem 0.2rem;
-      margin-bottom: 1rem;
-      border-bottom: 1px solid var(--border);
-    }
-    .step-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.45rem;
-      padding: 0.35rem 0.75rem;
-      border-radius: 999px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      font-weight: 550;
-    }
-    .step-btn:hover { background: var(--hover); color: var(--text); border-color: transparent; }
-    .step-btn.active {
-      background: var(--accent-soft);
-      color: var(--accent);
-      border-color: var(--accent);
-    }
-    .step-num {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 20px;
-      height: 20px;
-      border-radius: 999px;
-      font-size: 0.74rem;
-      font-weight: 700;
-      background: var(--surface-2);
-      color: var(--text);
-    }
-    .step-btn.active .step-num { background: var(--accent); color: var(--accent-ink); }
-    .step-meta { font-size: 0.76rem; color: var(--muted); font-weight: 450; }
-    .step-sep { color: var(--border-strong); }
-
-    .clean-list { margin: 0.25rem 0 0; padding-left: 1.15rem; }
-    .clean-list li { margin-bottom: 0.2rem; }
-    .prose-sm { font-family: var(--font-read); font-size: 0.93rem; line-height: 1.55; }
-    .criteria-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 1rem;
-      padding-top: 0.65rem;
-      border-top: 1px solid var(--border);
-    }
-    .crit-label { font-size: 0.76rem; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; }
-    .ok-text { color: var(--ok-fg); }
-    .danger-text { color: var(--danger-fg); }
-
-    .screen-toolbar { gap: 0.5rem; }
-    .scope-pills { gap: 0.3rem; }
-    .scope-bar {
-      margin-top: 0.65rem;
-      padding-top: 0.65rem;
-      border-top: 1px solid var(--border);
-      gap: 0.35rem;
-    }
-    .out-of-scope-note { margin-top: 0; margin-left: 0.25rem; }
-    .filter-input { width: 220px; min-height: 30px; }
-    .stat-pills { gap: 0.3rem; }
-    .kbd-hint { font-size: 0.76rem; }
-    .kbd-hint kbd {
-      display: inline-block;
-      padding: 0.04rem 0.3rem;
-      border: 1px solid var(--border-strong);
-      border-radius: 4px;
-      background: var(--surface-2);
-      font-family: var(--font-mono);
-      font-size: 0.72rem;
-    }
-    .focused-row td { background: var(--accent-soft); }
-    .row-error {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.35rem;
-      margin-top: 0.25rem;
-      padding: 0.2rem 0.45rem;
-      border-radius: var(--radius-sm);
-      background: var(--danger-bg);
-      color: var(--danger-fg);
-      font-size: 0.78rem;
-    }
-
-    .screen-workspace { display: block; }
-    .screen-workspace.with-card {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 400px;
-      gap: 1rem;
-      align-items: start;
-    }
-    .source-card-drawer {
-      position: sticky;
-      top: 0.75rem;
-      max-height: calc(100vh - 110px);
-      overflow-y: auto;
-    }
-    @media (max-width: 1200px) {
-      .screen-workspace.with-card {
-        grid-template-columns: minmax(0, 1fr);
+  styles: [
+    REVIEWS_SHARED_STYLES,
+    `
+      .wide-wrap { max-width: none; }
+      .page-head { margin-bottom: 1.1rem; }
+      .page-head h1 { margin: 0; }
+      .detail-head { margin-bottom: 1rem; }
+      .detail-title { margin: 0.4rem 0 0; }
+      .create-card { margin-bottom: 1rem; }
+      .slug-field { width: 210px; }
+      .danger-text { color: var(--danger-fg); }
+      .preset-explain {
+        margin-top: 0.25rem;
+        padding: 0.5rem 0.65rem;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--surface-2);
+        display: flex;
+        flex-direction: column;
+        gap: 0.35rem;
       }
-      .source-card-drawer {
-        position: static;
-        max-height: none;
+      .preset-summary { font-size: 0.82rem; color: var(--text); line-height: 1.4; }
+      .preset-cols-preview {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.3rem;
+        font-size: 0.78rem;
       }
-    }
+      .preset-col-chip { font-size: 0.74rem; padding: 0.08rem 0.42rem; }
+      .preset-col-finding { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 
-    .src-head-line {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 0.45rem;
-    }
-    .src-title-btn { flex: 1 1 auto; }
-    .card-open-btn {
-      flex: 0 0 auto;
-      font-size: 0.74rem;
-      min-height: 22px;
-      padding: 0.08rem 0.45rem;
-    }
-    .src-bib-line { line-height: 1.38; }
-    .src-col-chips {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.25rem;
-      margin-top: 0.25rem;
-    }
-    .tiny-chip {
-      font-size: 0.7rem;
-      padding: 0.05rem 0.4rem;
-    }
-    .src-card-snippet {
-      margin-top: 0.3rem;
-      font-size: 0.81rem;
-      line-height: 1.42;
-      color: var(--text);
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-    }
-
-    .status-col {
-      width: 1%;
-      white-space: nowrap;
-      text-align: center;
-    }
-    .status-icon {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 26px;
-      height: 26px;
-      border-radius: 999px;
-      font-size: 0.88rem;
-      font-weight: 700;
-      line-height: 1;
-      user-select: none;
-    }
-    .status-icon.undecided {
-      color: var(--muted);
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-    }
-    .status-icon.included {
-      color: var(--ok-fg);
-      background: var(--ok-bg);
-      border: 1px solid transparent;
-    }
-    .status-icon.excluded {
-      color: var(--danger-fg);
-      background: var(--danger-bg);
-      border: 1px solid transparent;
-    }
-    .status-icon.proposed-include,
-    .status-icon.proposed-exclude,
-    .status-icon.proposed-maybe {
-      color: var(--warn-fg);
-      background: var(--warn-bg);
-      border: 1.5px dashed var(--warn-fg);
-    }
-
-    .reason-col { min-width: 260px; }
-    textarea.inline-reason {
-      width: 100%;
-      min-height: 4.2rem;
-      padding: 0.35rem 0.5rem;
-      background: transparent;
-      border-color: transparent;
-      font-size: 0.84rem;
-      line-height: 1.45;
-      resize: vertical;
-      field-sizing: content;
-    }
-    textarea.inline-reason:hover { border-color: var(--border); background: var(--surface); }
-    textarea.inline-reason:focus { border-color: var(--accent); background: var(--surface); }
-    .reason-hint { font-size: 0.72rem; margin-top: 0.1rem; padding-left: 0.45rem; }
-    .abs-preview {
-      margin-top: 0.35rem;
-      padding: 0.38rem 0.55rem;
-      border-left: 2px solid var(--border-strong);
-      background: var(--surface-2);
-      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-      max-width: 560px;
-    }
-    .abs-preview-text {
-      margin: 0;
-      font-size: 0.8rem;
-      line-height: 1.48;
-      color: var(--muted);
-      overflow-wrap: break-word;
-    }
-    .abs-hl {
-      background: var(--warn-bg);
-      color: var(--text);
-      padding: 0.04rem 0.16rem;
-      border-radius: 3px;
-      font-weight: 500;
-    }
-    .status-legend {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.75rem;
-      margin-bottom: 0.5rem;
-      font-size: 0.74rem;
-    }
-    .legend-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.3rem;
-    }
-    .legend-dot {
-      width: 18px;
-      height: 18px;
-      font-size: 0.7rem;
-    }
-    .sr-only {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      padding: 0;
-      margin: -1px;
-      overflow: hidden;
-      clip: rect(0, 0, 0, 0);
-      white-space: nowrap;
-      border: 0;
-    }
-    .abs-actions { gap: 0.35rem; margin-top: 0.2rem; }
-    .abs-sep { font-size: 0.74rem; }
-    .abs-toggle {
-      font-size: 0.74rem;
-      padding: 0;
-      min-height: 0;
-    }
-    .tiny-txt { font-size: 0.78rem; }
-
-    .sort-picker select { min-height: 28px; font-size: 0.82rem; }
-    .grid-workspace { display: block; }
-    .grid-workspace.with-inspector {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 380px;
-      gap: 1rem;
-      align-items: start;
-    }
-    @media (max-width: 960px) {
-      .grid-workspace.with-inspector {
-        grid-template-columns: minmax(0, 1fr);
+      .delete-confirm-bar {
+        padding: 0.6rem 0.8rem;
+        border: 1px solid var(--danger-fg);
+        border-radius: var(--radius-sm);
+        background: var(--danger-bg);
+        color: var(--danger-fg);
+        font-size: 0.86rem;
       }
-      .inspector-drawer {
-        position: static;
-        max-height: none;
+
+      .stepper {
+        display: flex;
+        align-items: center;
+        gap: 0.45rem;
+        flex-wrap: wrap;
+        padding: 0.5rem 0.2rem;
+        margin-bottom: 1rem;
+        border-bottom: 1px solid var(--border);
       }
-    }
-
-    .grid-scroll {
-      max-height: calc(100vh - 260px);
-      min-height: 300px;
-      overflow: auto;
-    }
-    .grid-table {
-      border-collapse: separate;
-      border-spacing: 0;
-    }
-    .grid-table th, .grid-table td {
-      min-width: 150px;
-      border-bottom: 1px solid var(--border);
-      border-right: 1px solid var(--border);
-    }
-    .grid-table thead th {
-      position: sticky;
-      top: 0;
-      z-index: 3;
-      background: var(--surface-2);
-    }
-    .grid-table .year-col { min-width: 68px; width: 68px; }
-    .grid-table .sticky-col {
-      position: sticky;
-      left: 0;
-      z-index: 2;
-      background: var(--surface);
-      min-width: 210px;
-      max-width: 280px;
-      border-right: 1px solid var(--border-strong);
-    }
-    .grid-table thead th.sticky-col {
-      top: 0;
-      left: 0;
-      z-index: 4;
-      background: var(--surface-2);
-    }
-    .grid-cell { cursor: pointer; transition: background-color 100ms ease; }
-    .grid-cell:hover { background: var(--hover); }
-    .grid-cell:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: -2px;
-    }
-    .grid-cell.selected-cell {
-      background: var(--accent-soft);
-      box-shadow: inset 0 0 0 1.5px var(--accent);
-    }
-    .cell-preview {
-      display: -webkit-box;
-      -webkit-line-clamp: 3;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
-      font-size: 0.86rem;
-    }
-    .cell-meta { display: flex; align-items: center; gap: 0.35rem; margin-top: 0.25rem; font-size: 0.72rem; }
-    .cell-count { font-size: 0.7rem; color: var(--muted); }
-    .tiny-state { font-weight: 700; color: var(--muted); }
-    .tiny-state[data-state='checked'] { color: var(--ok-fg); }
-    .tiny-state[data-state='objection'] { color: var(--warn-fg); }
-    .tiny-state[data-state='rejected'] { color: var(--danger-fg); }
-    .tiny-state[data-state='expired'] { color: var(--stale-fg); }
-
-    .inspector-drawer {
-      position: sticky;
-      top: 0.75rem;
-      max-height: calc(100vh - 110px);
-      overflow-y: auto;
-      border-color: var(--accent);
-      margin-bottom: 0;
-    }
-    .inspector-head { align-items: flex-start; }
-    .icon-close-btn {
-      flex: 0 0 auto;
-      min-width: 26px;
-      min-height: 26px;
-      padding: 0.1rem 0.35rem;
-      font-size: 0.92rem;
-      line-height: 1;
-    }
-    .inspector-title { margin: 0 0 0.2rem; font-size: 1rem; }
-    .edit-box {
-      padding: 0.65rem 0.75rem;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-    }
-    .blind-box {
-      padding: 0.65rem 0.8rem;
-      border: 1px solid var(--warn-fg);
-      border-radius: var(--radius-sm);
-      background: var(--warn-bg);
-    }
-    .finding-box {
-      padding: 0.75rem 0.9rem;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--bg);
-    }
-    .quote-snippet {
-      margin-top: 0.4rem;
-      padding: 0.4rem 0.65rem;
-      border-left: 2px solid var(--border-strong);
-      background: var(--surface);
-      font-size: 0.86rem;
-      display: flex;
-      flex-direction: column;
-      gap: 0.2rem;
-    }
-    .quote-link { font-size: 0.8rem; color: var(--accent); align-self: flex-start; }
-    .inline-reject { padding: 0.5rem; background: var(--surface-2); border-radius: var(--radius-sm); }
-    .synth-row { padding: 0.6rem 0; border-top: 1px solid var(--border); }
-    .synth-row:first-child { border-top: 0; padding-top: 0; }
-    .critique-field {
-      padding: 0.5rem 0.65rem;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-    }
-    .critique-explain { margin: 0.25rem 0 0 1.4rem; line-height: 1.45; }
-    .confirm-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: 90;
-      background: var(--backdrop);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 1rem;
-    }
-    .confirm-modal {
-      width: min(480px, 100%);
-      margin: 0;
-      box-shadow: var(--shadow-md);
-    }
-    .confirm-title { margin: 0; font-size: 1.05rem; }
-    .confirm-meta {
-      display: flex;
-      align-items: baseline;
-      gap: 0.5rem;
-      padding: 0.45rem 0.65rem;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-      font-size: 0.82rem;
-    }
-  `],
+      .step-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.35rem 0.75rem;
+        border-radius: 999px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        font-weight: 550;
+      }
+      .step-btn:hover { background: var(--hover); color: var(--text); border-color: transparent; }
+      .step-btn.active {
+        background: var(--accent-soft);
+        color: var(--accent);
+        border-color: var(--accent);
+      }
+      .step-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        border-radius: 999px;
+        font-size: 0.74rem;
+        font-weight: 700;
+        background: var(--surface-2);
+        color: var(--text);
+      }
+      .step-btn.active .step-num { background: var(--accent); color: var(--accent-ink); }
+      .step-meta { font-size: 0.76rem; color: var(--muted); font-weight: 450; }
+      .step-sep { color: var(--border-strong); }
+    `,
+  ],
 })
 export class ReviewsComponent {
   private readonly api = inject(ApiService);
@@ -2153,9 +669,7 @@ export class ReviewsComponent {
   readonly cite = inject(CiteModalService);
   readonly String = String;
   readonly Boolean = Boolean;
-  readonly encodeURIComponent = encodeURIComponent;
   readonly slugify = (text: string) => slugify(text, 48);
-  readonly offlineAgentTooltip = OFFLINE_AGENT_TOOLTIP;
 
   readonly activeSlug = toSignal(
     this.route.paramMap.pipe(map((pm) => pm.get('slug') ?? '')),
@@ -2221,15 +735,6 @@ export class ReviewsComponent {
   cfgAppraisal = false;
   readonly cfgScopeCollections = signal<string[]>([]);
   readonly cfgColumns = signal<ReviewColumn[]>([]);
-  readonly pendingRemoveColKey = signal('');
-  newColLabel = '';
-  newColKind: 'finding' | 'profile' = 'finding';
-  newColProfileKey = '';
-
-  readonly availableProfileFields = computed(() => {
-    const used = new Set(this.cfgColumns().map((c) => c.key));
-    return PROFILE_FIELD_OPTIONS.filter((f) => !used.has(f.key));
-  });
 
   // Screening filter, status toggles, keyboard focus, per-row drafts & errors
   readonly screenFilter = signal('');
@@ -2241,7 +746,6 @@ export class ReviewsComponent {
   readonly showAbstracts = signal(true);
   readonly collapsedAbstracts = signal<Set<string>>(new Set());
   private readonly expandedWhenHidden = signal<Set<string>>(new Set());
-  private readonly expandedFullAbstracts = signal<Set<string>>(new Set());
   private readonly reasonDrafts = signal<Record<string, string>>({});
   private readonly reasonStatuses = signal<Record<string, 'saving' | 'saved'>>({});
   private readonly busySources = signal<Record<string, boolean>>({});
@@ -2410,14 +914,6 @@ export class ReviewsComponent {
     filterCandidatesByCollections(this.papers(), this.activeScopeCollections(), this.collections()),
   );
 
-  readonly scopeCollectionOptions = computed(() =>
-    this.buildCollectionOptions(this.activeScopeCollections()),
-  );
-
-  readonly cfgScopeCollectionOptions = computed(() =>
-    this.buildCollectionOptions(this.cfgScopeCollections()),
-  );
-
   readonly outOfScopeDecidedCount = computed(() => {
     if (this.activeScopeCollections().length === 0) return 0;
     const inScope = new Set(this.scopedPapers().map((p) => String(p['id'])));
@@ -2484,23 +980,96 @@ export class ReviewsComponent {
     }),
   );
 
-  private buildCollectionOptions(selected: readonly string[]): { name: string; path: string }[] {
-    const seen = new Set<string>();
-    const out: { name: string; path: string }[] = [];
-    for (const col of this.collections()) {
-      const name = String(col['name'] ?? '').trim();
-      if (!name || seen.has(name)) continue;
-      seen.add(name);
-      out.push({ name, path: String(col['path'] || name) });
+  readonly cfgColumnFindingCounts = computed<Record<string, number>>(() => {
+    const g = this.grid();
+    return g ? this.allColumnDataCounts(g) : {};
+  });
+
+  readonly gridAbstracts = computed<Record<string, { text?: string; is_abstract?: boolean }>>(() => {
+    const g = this.grid();
+    return (g?.['abstracts'] as Record<string, { text?: string; is_abstract?: boolean }> | undefined) ?? {};
+  });
+
+  readonly screeningScope = computed<ReviewScreeningScope>(() => {
+    const g = this.grid();
+    if (!g) {
+      return {
+        reviewId: '',
+        questionLabels: [],
+        includeCriteria: [],
+        excludeCriteria: [],
+        activeCollections: [],
+        outOfScopeDecidedCount: 0,
+        totalPapersCount: this.papers().length,
+        scopedPapersCount: this.scopedPapers().length,
+        screenableCount: this.screenableCandidates().length,
+      };
     }
-    for (const name of selected) {
-      if (name && !seen.has(name)) {
-        seen.add(name);
-        out.push({ name, path: name });
-      }
+    return {
+      reviewId: this.reviewId(g),
+      questionLabels: this.reviewQuestionLabels(g),
+      includeCriteria: this.criteriaList(g, 'include'),
+      excludeCriteria: this.criteriaList(g, 'exclude'),
+      activeCollections: this.activeScopeCollections(),
+      outOfScopeDecidedCount: this.outOfScopeDecidedCount(),
+      totalPapersCount: this.papers().length,
+      scopedPapersCount: this.scopedPapers().length,
+      screenableCount: this.screenableCandidates().length,
+    };
+  });
+
+  readonly screeningFilters = computed<ReviewScreeningFilters>(() => ({
+    query: this.screenFilter(),
+    undecidedOnly: this.undecidedOnly(),
+    showAbstracts: this.showAbstracts(),
+    statusFilter: this.screenStatusFilter(),
+    stats: this.screeningStats(),
+  }));
+
+  readonly screeningRowState = computed<ReviewScreeningRowState>(() => ({
+    focusedSourceId: this.focusedSourceId(),
+    focusedRowAnnouncement: this.focusedRowAnnouncement(),
+    selectedSourceCardId: this.selectedSourceCardId(),
+    reasonDrafts: this.reasonDrafts(),
+    reasonStatuses: this.reasonStatuses(),
+    busySources: this.busySources(),
+    rowErrors: this.rowErrors(),
+  }));
+
+  readonly screeningBatchState = computed<ReviewScreeningBatchState>(() => ({
+    screeningReview: this.screeningReview(),
+    screeningReviewId: this.screeningReviewId(),
+    progress: this.screenProgress(),
+    launchingJob: this.launchingJob(),
+    mutating: this.mutating(),
+  }));
+
+  readonly screeningStatusBySource = computed<Map<string, ScreeningStatus>>(() => {
+    const map = new Map<string, ScreeningStatus>();
+    for (const src of this.filteredCandidates()) {
+      const sid = String(src['id']);
+      map.set(sid, this.candidateStatus(sid, String(src['slug'])));
     }
-    return out;
-  }
+    return map;
+  });
+
+  readonly currentProfileCell = computed<Record<string, unknown> | null>(() => {
+    const g = this.grid();
+    const sc = this.selectedCell();
+    return g && sc ? this.activeProfileCell(g, sc) : null;
+  });
+
+  readonly currentFindingCells = computed<Record<string, unknown>[]>(() => {
+    const g = this.grid();
+    const sc = this.selectedCell();
+    return g && sc ? this.activeFindingCells(g, sc) : [];
+  });
+
+  readonly currentBlindCell = computed<BlindCellInfo | null>(() => {
+    const g = this.grid();
+    const sc = this.selectedCell();
+    return g && sc ? this.activeBlindCell(g, sc) : null;
+  });
 
   private clearReasonStatusTimers(): void {
     for (const timer of this.reasonStatusTimers.values()) {
@@ -2568,7 +1137,6 @@ export class ReviewsComponent {
       this.rowErrors.set({});
       this.collapsedAbstracts.set(new Set());
       this.expandedWhenHidden.set(new Set());
-      this.expandedFullAbstracts.set(new Set());
       this.selectedSourceCardId.set('');
       this.focusedSourceId.set('');
       this.focusedRowAnnouncement.set('');
@@ -2876,22 +1444,8 @@ export class ReviewsComponent {
           this.cfgRemovedColKeys.add(rqKey);
         }
       }
-      this.pendingRemoveColKey.set('');
-      this.newColLabel = '';
-      this.newColKind = 'finding';
-      this.newColProfileKey = '';
     }
     this.configOpen.update((v) => !v);
-  }
-
-  onNewColKindChange(kind: 'finding' | 'profile'): void {
-    this.newColKind = kind;
-    if (kind === 'profile') {
-      const avail = this.availableProfileFields();
-      if (!avail.some((f) => f.key === this.newColProfileKey)) {
-        this.newColProfileKey = avail[0]?.key ?? '';
-      }
-    }
   }
 
   onCfgQuestionsChanged(raw: string, g: Record<string, unknown>): void {
@@ -2911,32 +1465,21 @@ export class ReviewsComponent {
     this.cfgColumns.update((cols) => cols.map((c, idx) => (idx === index ? { ...c, label } : c)));
   }
 
-  requestRemoveCfgCol(key: string, filledCount: number): void {
-    if (filledCount > 0) {
-      this.pendingRemoveColKey.set(key);
-    } else {
-      this.confirmRemoveCfgCol(key);
-    }
-  }
-
   confirmRemoveCfgCol(key: string): void {
     this.cfgColumns.update((cols) => cols.filter((c) => c.key !== key));
     if (/^rq_\d+$/.test(key)) {
       this.cfgRemovedColKeys.add(key);
     }
-    this.pendingRemoveColKey.set('');
   }
 
-  addCfgCol(): void {
-    if (this.newColKind === 'profile') {
-      const opt = PROFILE_FIELD_OPTIONS.find((f) => f.key === this.newColProfileKey);
+  onAddCfgCol(ev: AddReviewColumnEvent): void {
+    if (ev.kind === 'profile') {
+      const opt = PROFILE_FIELD_OPTIONS.find((f) => f.key === ev.profileKey);
       if (!opt || this.cfgColumns().some((c) => c.key === opt.key)) return;
       this.cfgColumns.update((cols) => [...cols, { key: opt.key, label: opt.label, kind: 'profile' }]);
-      const remaining = this.availableProfileFields();
-      this.newColProfileKey = remaining[0]?.key ?? '';
       return;
     }
-    const label = this.newColLabel.trim();
+    const label = ev.label.trim();
     if (!label) return;
     const baseKey = slugify(label, 28).replace(/-/g, '_') || 'col';
     const existingKeys = new Set(this.cfgColumns().map((c) => c.key));
@@ -2947,7 +1490,6 @@ export class ReviewsComponent {
     }
     this.cfgRemovedColKeys.delete(key);
     this.cfgColumns.update((cols) => [...cols, { key, label, kind: 'finding' }]);
-    this.newColLabel = '';
   }
 
   columnDataCount(g: Record<string, unknown>, colKey: string): number {
@@ -3121,25 +1663,6 @@ export class ReviewsComponent {
     this.selectedSourceCardId.set('');
   }
 
-  statusIcon(st: ScreeningStatus): StatusIconMeta {
-    return statusIconMeta(st);
-  }
-
-  sourceAuthorsShort(src: Record<string, unknown>): string {
-    return formatSourceAuthorsShort(src);
-  }
-
-  sourceCollections(src: Record<string, unknown>): string[] {
-    const cols = src['collections'];
-    return Array.isArray(cols) ? cols.map((c) => String(c ?? '').trim()).filter(Boolean) : [];
-  }
-
-  sourceCardSnippet(src: Record<string, unknown>): string {
-    const card = src['card'] && typeof src['card'] === 'object' ? (src['card'] as Record<string, unknown>) : null;
-    if (!card) return '';
-    return String(card['summary'] || card['main_result'] || '').trim();
-  }
-
   candidateAbstractText(sourceId: string): string {
     const g = this.grid();
     const map = (g?.['abstracts'] as Record<string, { text?: string; is_abstract?: boolean }> | undefined) ?? {};
@@ -3180,19 +1703,6 @@ export class ReviewsComponent {
         return next;
       });
     }
-  }
-
-  isAbstractFullExpanded(sourceId: string): boolean {
-    return this.expandedFullAbstracts().has(sourceId);
-  }
-
-  toggleAbstractFullExpanded(sourceId: string): void {
-    this.expandedFullAbstracts.update((prev) => {
-      const next = new Set(prev);
-      if (next.has(sourceId)) next.delete(sourceId);
-      else next.add(sourceId);
-      return next;
-    });
   }
 
   stopReviewScreen(): void {
@@ -3344,24 +1854,8 @@ export class ReviewsComponent {
     return { decision: '', owner: '', reason: '', label: 'Undecided', cssClass: 'undecided', proposalId: '' };
   }
 
-  reasonDraft(sourceId: string, fallback: string): string {
-    const drafts = this.reasonDrafts();
-    return Object.prototype.hasOwnProperty.call(drafts, sourceId) ? drafts[sourceId] : fallback;
-  }
-
   setReasonDraft(sourceId: string, value: string): void {
     this.reasonDrafts.update((m) => ({ ...m, [sourceId]: value }));
-  }
-
-  reasonStatus(sourceId: string): 'saving' | 'saved' | '' {
-    return this.reasonStatuses()[sourceId] ?? '';
-  }
-
-  hasUndecidedDraft(sourceId: string, st: ScreeningStatus): boolean {
-    const hasHumanDec = st.owner === 'human' && (st.decision === 'include' || st.decision === 'exclude');
-    if (hasHumanDec) return false;
-    const drafts = this.reasonDrafts();
-    return Object.prototype.hasOwnProperty.call(drafts, sourceId) && Boolean(drafts[sourceId].trim());
   }
 
   isSourceBusy(sourceId: string): boolean {
@@ -3404,18 +1898,6 @@ export class ReviewsComponent {
       this.reasonStatusTimers.delete(sourceId);
     }, 2200);
     this.reasonStatusTimers.set(sourceId, timer);
-  }
-
-  onReasonEnter(
-    ev: Event,
-    reviewId: string,
-    sourceId: string,
-    sourceSlug: string,
-    st: ScreeningStatus,
-  ): void {
-    if ('shiftKey' in ev && (ev as KeyboardEvent).shiftKey) return;
-    ev.preventDefault();
-    void this.saveReasonIfChanged(reviewId, sourceId, sourceSlug, st);
   }
 
   /** Save typed screening reason on Enter/blur when row already has a human decision (U6-3). */
@@ -3716,42 +2198,6 @@ export class ReviewsComponent {
     }
   }
 
-  isGridCellTabbable(
-    rIdx: number,
-    cIdx: number,
-    row: Record<string, unknown>,
-    col: Record<string, unknown>,
-  ): boolean {
-    const sc = this.selectedCell();
-    if (sc) {
-      return sc.sourceId === String(row['source_id']) && sc.colKey === String(col['key']);
-    }
-    const pos = this.activeGridCellPos();
-    const parts = pos.split(':');
-    const ar = Number(parts[0]);
-    const ac = Number(parts[1]);
-    const maxR = this.sortedGridRows().length - 1;
-    const maxC = this.gridColumnsList().length - 1;
-    if (!Number.isInteger(ar) || !Number.isInteger(ac) || ar < 0 || ar > maxR || ac < 0 || ac > maxC) {
-      return rIdx === 0 && cIdx === 0;
-    }
-    return rIdx === ar && cIdx === ac;
-  }
-
-  cellAriaLabel(row: Record<string, unknown>, col: Record<string, unknown>): string {
-    const title = String(row['title'] || row['slug'] || 'Source');
-    const colKey = String(col['key'] ?? '');
-    const colLabel = String(col['label'] || colKey || 'Column');
-    const preview = this.formatCell(row, colKey);
-    const meta = this.cellBadgeSummary(row, colKey);
-    if (!meta || preview === '—') {
-      return `${title}, ${colLabel}: empty`;
-    }
-    const ownerLabel = meta.owner === 'human' ? 'yours' : 'AI';
-    const shortVal = preview.length > 80 ? `${preview.slice(0, 77)}…` : preview;
-    return `${title}, ${colLabel}: ${shortVal} (${ownerLabel}, ${meta.state})`;
-  }
-
   onGridCellKeydown(
     ev: KeyboardEvent,
     g: Record<string, unknown>,
@@ -3792,11 +2238,6 @@ export class ReviewsComponent {
     });
   }
 
-  isCellSelected(sourceId: string, colKey: string): boolean {
-    const sc = this.selectedCell();
-    return Boolean(sc && sc.sourceId === sourceId && sc.colKey === colKey);
-  }
-
   activeProfileCell(g: Record<string, unknown>, sc: SelectedCell): Record<string, unknown> | null {
     const row = g === this.grid()
       ? this.gridRowsById().get(sc.sourceId)
@@ -3829,13 +2270,6 @@ export class ReviewsComponent {
     const quote = colEntry?.quote || diff?.blind_quote || '';
     if (!value && !stance && !quote) return null;
     return { value, stance, quote };
-  }
-
-  blindDiffSummaryText(g: Record<string, unknown>, d: BlindDiff): string {
-    if (d.blind_value) return d.blind_value;
-    const blindInfo = g === this.grid() ? this.blindDataMemo() : extractBlindData(g, this.extraBlindPayload());
-    const entry = blindInfo.bySource.get(d.source_id);
-    return entry?.cells[d.column]?.value || '';
   }
 
   // --- Inline editing & manual cell entry (U6-8) ---
@@ -4109,10 +2543,6 @@ export class ReviewsComponent {
 
   reviewOption(g: Record<string, unknown>, key: string): boolean {
     return Boolean((g['review'] as Record<string, unknown> | undefined)?.[key]);
-  }
-
-  itemCritiques(f: Record<string, unknown>): Record<string, unknown>[] {
-    return (f['critiques'] as Record<string, unknown>[] | undefined) ?? [];
   }
 
   async approveFinding(itemId: string): Promise<void> {
@@ -4446,18 +2876,6 @@ export class ReviewsComponent {
     return this.reviewQuestions(g).map((q) => resolveQuestionLabel(q, byId));
   }
 
-  answeredQuestions(sf: Record<string, unknown>): string[] {
-    const rels = (sf['relations'] as Record<string, unknown>[] | undefined) ?? [];
-    const byId = this.rqLabelById();
-    const labels: string[] = [];
-    for (const r of rels) {
-      if (r['rel'] !== 'answers') continue;
-      const dst = String(r['dst_item_id'] ?? '').trim();
-      if (dst) labels.push(byId.get(dst) ?? dst);
-    }
-    return labels;
-  }
-
   reviewQuestionsCount(r: Record<string, unknown>): number {
     return ((r['questions'] as unknown[] | undefined) ?? []).length;
   }
@@ -4489,55 +2907,5 @@ export class ReviewsComponent {
     if (g === this.grid()) return this.sortedGridRows();
     const raw = (g['rows'] as Record<string, unknown>[] | undefined) ?? [];
     return sortGridRows(raw, this.gridSort());
-  }
-
-  formatCell(row: Record<string, unknown>, colKey: string): string {
-    const cells = (row['cells'] as Record<string, unknown> | undefined) ?? {};
-    const val = cells[colKey];
-    if (!val) return '—';
-    if (Array.isArray(val)) {
-      return val.map((it) => String((it as Record<string, unknown>)['statement'] ?? '')).filter(Boolean).join('; ') || '—';
-    }
-    if (typeof val === 'object') {
-      return String((val as Record<string, unknown>)['value'] ?? '—');
-    }
-    return String(val);
-  }
-
-  cellBadgeSummary(
-    row: Record<string, unknown>,
-    colKey: string,
-  ): { state: string; glyph: string; owner: 'human' | 'agent'; count: number } | null {
-    const cells = (row['cells'] as Record<string, unknown> | undefined) ?? {};
-    return summarizeCellBadge(cells[colKey]);
-  }
-
-  itemQuotes(f: Record<string, unknown>): Record<string, unknown>[] {
-    return (f['quotes'] as Record<string, unknown>[] | undefined) ?? [];
-  }
-
-  gradeLevel(it: Record<string, unknown>): string {
-    const g = it['grade'] as Record<string, unknown> | null | undefined;
-    const val = g?.['overall'] ?? g?.['level'];
-    return val ? String(val) : '';
-  }
-
-  sourceSlugById(sourceId: string): string {
-    const found = this.papers().find((p) => String(p['id']) === sourceId);
-    return found ? String(found['slug']) : sourceId;
-  }
-
-  sourceTitleById(g: Record<string, unknown>, sourceId: string): string {
-    const row = g === this.grid()
-      ? this.gridRowsById().get(sourceId)
-      : this.gridRows(g).find((r) => String(r['source_id']) === sourceId);
-    if (row?.['title']) return String(row['title']);
-    const p = this.papers().find((x) => String(x['id']) === sourceId);
-    return p?.['title'] ? String(p['title']) : this.sourceSlugById(sourceId);
-  }
-
-  colLabelByKey(g: Record<string, unknown>, colKey: string): string {
-    const col = this.gridColumns(g).find((c) => String(c['key']) === colKey);
-    return col ? String(col['label'] || col['key']) : colKey;
   }
 }
