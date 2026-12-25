@@ -1,0 +1,231 @@
+"""Notes, note versions, entity references, and synthesis project routes."""
+from __future__ import annotations
+
+import asyncio
+import re
+from typing import Any
+
+from fastapi import APIRouter, Query
+from pydantic import field_validator
+
+from ...models import StrictModel
+from ...services import ingest, notes_chats
+from ._shared import HumanAppContext, ScopeSpec, dump_scope
+
+_SCOPE_IN_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$")
+
+
+class NoteSaveBody(StrictModel):
+    title: str = ""
+    body_md: str = ""
+    project_id: str | None = None
+    clear_project: bool = False
+    include_in_evidence: bool | None = None
+    create_only: bool = False
+    expected_hash: str | None = None
+
+
+class NoteAppendBody(StrictModel):
+    text: str
+    create_title: str | None = None
+    project_id: str | None = None
+
+
+class NoteVersionCreateBody(StrictModel):
+    name: str = ""
+    description: str = ""
+
+
+class NoteVersionUpdateBody(StrictModel):
+    name: str | None = None
+    description: str | None = None
+
+
+class NoteVersionRestoreBody(StrictModel):
+    save_current_name: str | None = None
+    save_current_description: str = ""
+
+
+class NotePointCheckBody(StrictModel):
+    model: str | None = None
+    scope_in: str | None = None
+
+    @field_validator("scope_in")
+    @classmethod
+    def _valid_scope_in(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        if not s:
+            return None
+        if s.startswith("-") or not _SCOPE_IN_RE.match(s):
+            raise ValueError("scope_in must match ^[A-Za-z0-9._:/-]{1,120}$ and not start with '-'")
+        return s
+
+
+class SynthProjectCreateBody(StrictModel):
+    title: str
+    description: str = ""
+    scope: ScopeSpec | None = None
+    slug: str | None = None
+
+
+class SynthProjectUpdateBody(StrictModel):
+    title: str | None = None
+    description: str | None = None
+    scope: ScopeSpec | None = None
+
+
+def build_router(ctx: HumanAppContext) -> APIRouter:
+    router = APIRouter()
+    ws, runner = ctx.ws, ctx.runner
+
+    @router.get("/api/references/suggest")
+    def api_suggest_references(
+        q: str = "",
+        kind: str | None = None,
+        limit: int = Query(30, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return notes_chats.suggest_references(ws, q=q, kind=kind, limit=limit)
+
+    @router.get("/api/references/resolve")
+    def api_resolve_reference(target: str = Query(...)) -> dict[str, Any]:
+        ingest.ensure_workspace_pdf_page_labels(ws)
+        return notes_chats.resolve_reference(ws, target)
+
+    @router.get("/api/notes")
+    def api_list_notes(project_id: str | None = None) -> list[dict[str, Any]]:
+        return notes_chats.list_notes(ws, project_id=project_id)
+
+    @router.get("/api/notes/{ref}")
+    def api_get_note(ref: str) -> dict[str, Any]:
+        return notes_chats.get_note(ws, ref)
+
+    @router.put("/api/notes/{slug}")
+    def api_save_note(slug: str, body: NoteSaveBody) -> dict[str, Any]:
+        return notes_chats.upsert_note(
+            ws,
+            slug,
+            title=body.title,
+            body_md=body.body_md,
+            project_id=body.project_id,
+            clear_project=body.clear_project,
+            include_in_evidence=body.include_in_evidence,
+            create_only=body.create_only,
+            expected_hash=body.expected_hash,
+            actor="human",
+        )
+
+    @router.delete("/api/notes/{ref}")
+    def api_delete_note(ref: str) -> dict[str, Any]:
+        notes_chats.delete_note(ws, ref, actor="human")
+        return {"deleted": True, "ref": ref}
+
+    @router.post("/api/notes/{ref}/append")
+    def api_append_note(ref: str, body: NoteAppendBody) -> dict[str, Any]:
+        return notes_chats.append_to_note(
+            ws,
+            ref,
+            body.text,
+            create_title=body.create_title,
+            project_id=body.project_id,
+            actor="human",
+        )
+
+    @router.post("/api/notes/{ref}/approve")
+    def api_approve_note(ref: str) -> dict[str, Any]:
+        return notes_chats.approve_note(ws, ref, actor="human")
+
+    @router.get("/api/notes/{ref}/linked-sources")
+    def api_note_linked_sources(ref: str) -> list[dict[str, Any]]:
+        return notes_chats.get_note_linked_sources(ws, ref)
+
+    @router.get("/api/notes/{ref}/links")
+    def api_note_links(ref: str) -> dict[str, Any]:
+        return notes_chats.get_note_links(ws, ref)
+
+    @router.get("/api/notes/{ref}/versions")
+    def api_list_note_versions(ref: str) -> list[dict[str, Any]]:
+        return notes_chats.list_note_versions(ws, ref)
+
+    @router.post("/api/notes/{ref}/versions")
+    def api_create_note_version(ref: str, body: NoteVersionCreateBody) -> dict[str, Any]:
+        return notes_chats.create_note_version(
+            ws,
+            ref,
+            name=body.name,
+            description=body.description,
+            actor="human",
+        )
+
+    @router.patch("/api/notes/{ref}/versions/{version_id}")
+    def api_update_note_version(ref: str, version_id: str, body: NoteVersionUpdateBody) -> dict[str, Any]:
+        return notes_chats.update_note_version(
+            ws,
+            ref,
+            version_id,
+            name=body.name,
+            description=body.description,
+            actor="human",
+        )
+
+    @router.delete("/api/notes/{ref}/versions/{version_id}")
+    def api_delete_note_version(ref: str, version_id: str) -> dict[str, Any]:
+        return notes_chats.delete_note_version(ws, ref, version_id, actor="human")
+
+    @router.post("/api/notes/{ref}/versions/{version_id}/restore")
+    def api_restore_note_version(ref: str, version_id: str, body: NoteVersionRestoreBody | None = None) -> dict[str, Any]:
+        b = body or NoteVersionRestoreBody()
+        return notes_chats.restore_note_version(
+            ws,
+            ref,
+            version_id,
+            save_current_name=b.save_current_name,
+            save_current_description=b.save_current_description,
+            actor="human",
+        )
+
+    @router.post("/api/notes/{ref}/point-check")
+    async def api_note_point_check(ref: str, body: NotePointCheckBody | None = None) -> dict[str, Any]:
+        b = body or NotePointCheckBody()
+        note = notes_chats.get_note(ws, ref)
+        args = f"--note {note['slug']}"
+        if b.scope_in and b.scope_in.strip():
+            args += f" --in {b.scope_in.strip()}"
+        return await asyncio.to_thread(runner.start_job, cmd="verify", text=args, model=b.model)
+
+    @router.get("/api/synth/projects")
+    def api_list_synth_projects() -> list[dict[str, Any]]:
+        return notes_chats.list_synth_projects(ws)
+
+    @router.post("/api/synth/projects")
+    def api_create_synth_project(body: SynthProjectCreateBody) -> dict[str, Any]:
+        return notes_chats.create_synth_project(
+            ws,
+            title=body.title,
+            description=body.description,
+            scope=dump_scope(body.scope),
+            slug=body.slug,
+            actor="human",
+        )
+
+    @router.get("/api/synth/projects/{ref}")
+    def api_get_synth_project(ref: str) -> dict[str, Any]:
+        return notes_chats.get_synth_project(ws, ref)
+
+    @router.patch("/api/synth/projects/{ref}")
+    def api_update_synth_project(ref: str, body: SynthProjectUpdateBody) -> dict[str, Any]:
+        return notes_chats.update_synth_project(
+            ws,
+            ref,
+            title=body.title,
+            description=body.description,
+            scope=dump_scope(body.scope),
+            actor="human",
+        )
+
+    @router.delete("/api/synth/projects/{ref}")
+    def api_delete_synth_project(ref: str) -> dict[str, Any]:
+        return notes_chats.delete_synth_project(ws, ref, actor="human")
+
+    return router

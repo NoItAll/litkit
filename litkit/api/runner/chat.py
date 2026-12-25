@@ -1,0 +1,1180 @@
+"""Interactive chat turn orchestration, session lifecycle, compaction, and model/thinking switching."""
+from __future__ import annotations
+
+import contextlib
+import json
+import queue
+import re
+import time
+from typing import Any
+
+from ...agent import (
+    AgentDown,
+    AgentHTTPError,
+    estimate_messages_chars,
+    extract_tools,
+    extract_usage,
+    last_answer,
+    latest_session_usage,
+    parse_usage,
+)
+from ...db import require_non_manuscript
+from ...model_spec import normalize_model, parse_model_spec, parse_thinking_variant
+from ...models import canonical_digest, now_iso
+from ...services import notes_chats, reviews, search, sources
+from ...services.workspace import dump_json, safe_child
+from ..agent_app import invalidate_session_cache
+from .policy import (
+    RUNNER_LOGGER,
+    _CHAT_PROPOSE_MCP,
+    _LIVE_EVENTS,
+    _MANUSCRIPT_PROPOSE_MCP,
+    _SYNTH_PROPOSE_MCP,
+    _chat_permissions,
+    _chat_session_policy,
+    _resolve_chat_library_scope,
+)
+from .prompt_context import (
+    _build_carried_briefs_blocks,
+    _build_chat_history_payload,
+    _escape_chat_tags,
+    _format_review_grid_hint,
+    _format_tok_short,
+    _normalize_annotation_ids,
+    _normalize_reader_pages,
+    _numbered_note,
+    _xml_attr,
+    append_library_scope_block,
+    append_reader_annotations,
+    append_source_pages,
+    append_viewport_context,
+    collect_turn_viz_events,
+    format_linked_context,
+    format_source_id_list,
+)
+
+
+class ChatMixin:
+    """Mixin implementing interactive chat turns, compaction, and cancellation for AgentRunner."""
+
+    def _set_chat_propose_flag(self, chat_id: str, enabled: bool) -> None:
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.conn.execute("UPDATE chats SET propose_enabled = ? WHERE id = ?", (1 if enabled else 0, chat_id))
+
+    def _resolve_default_model_id(self) -> str | None:
+        try:
+            dm = self.oc.default_model()
+            return str(dm["id"]) if isinstance(dm, dict) and dm.get("id") else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _resolve_model_context_limit(self, model_id: str | None) -> int | None:
+        target = (model_id or "").strip()
+        if not target:
+            try:
+                dm = self.oc.default_model()
+            except Exception:  # noqa: BLE001
+                dm = None
+            if isinstance(dm, dict):
+                lim = dm.get("context_limit")
+                if isinstance(lim, int) and not isinstance(lim, bool) and lim > 0:
+                    return lim
+                target = str(dm.get("id") or "").strip()
+        if not target:
+            return None
+        try:
+            catalog = self.oc.models()
+        except Exception:  # noqa: BLE001
+            return None
+        for m in catalog or ():
+            if isinstance(m, dict) and m.get("id") == target:
+                lim = m.get("context_limit")
+                return int(lim) if isinstance(lim, int) and not isinstance(lim, bool) and lim > 0 else None
+        return None
+
+    def stop_chat(self, chat_id: str) -> dict[str, Any]:
+        row = self.ws.db.conn.execute("SELECT id, session_id FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"chat not found: {chat_id}")
+        with contextlib.suppress(Exception):
+            self._set_chat_propose_flag(chat_id, False)
+        with self._state_lock:
+            self._cancelled_chats.add(chat_id)
+            sid = self._active_chat_sids.get(chat_id) or row["session_id"]
+        if sid:
+            try:
+                self.hub.stop(sid)
+            except (AgentDown, AgentHTTPError):
+                pass
+        self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "stopped"}})
+        return {"stopped": True, "chat_id": chat_id, "session_id": sid}
+
+    def compact_chat(self, chat_id: str) -> dict[str, Any]:
+        """Compact the active OpenCode session history for a chat using OpenCode's native /compact endpoint."""
+        self._require_sandbox()
+        with self._get_chat_lock(chat_id):
+            with self._state_lock:
+                self._cancelled_chats.discard(chat_id)
+            row = self.ws.db.conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"chat not found: {chat_id}")
+            sid = (row["session_id"] or "").strip()
+            prior_msgs = json.loads(row["messages_json"] or "[]")
+            if not sid:
+                raise ValueError("This chat has no active OpenCode session to compact yet.")
+            has_turns = any(isinstance(m, dict) and m.get("role") in ("user", "assistant") for m in prior_msgs)
+            if not has_turns:
+                raise ValueError("This chat has no conversation history to compact yet.")
+            # Verify the session still exists on OpenCode (also re-registers sid in litkit-gate after restarts)
+            try:
+                sess = self.oc.session(sid)
+            except AgentHTTPError as e:
+                if e.code == 404:
+                    raise ValueError("The OpenCode session for this chat is no longer active; send a message to start a fresh session.") from None
+                raise
+            if not isinstance(sess, dict):
+                raise ValueError("The OpenCode session for this chat is no longer active; send a message to start a fresh session.")
+
+            raw_ctx_state = (row["context_state_json"] or "{}") if "context_state_json" in row.keys() else "{}"
+            try:
+                prev_ctx = json.loads(raw_ctx_state)
+                if not isinstance(prev_ctx, dict):
+                    prev_ctx = {}
+            except ValueError:
+                prev_ctx = {}
+            prev_usage = prev_ctx.get("usage") if isinstance(prev_ctx.get("usage"), dict) else {}
+            before_tokens = int(prev_usage.get("tokens") or 0)
+            before_est = bool(prev_usage.get("estimated", False))
+
+            self.hub.reset(sid)
+            q = self.hub.listen(sid)
+            with self._state_lock:
+                self._active_chat_sids[chat_id] = sid
+            self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "status", "status": "compacting"}})
+
+            compaction_usage: dict[str, Any] | None = None
+            summarizer_output_tokens = 0
+            compaction_error = ""
+            was_cancelled = False
+            was_deleted = False
+            try:
+                send_ctx = self.hub.sending(sid) if hasattr(self.hub, "sending") else contextlib.nullcontext()
+                with send_ctx:
+                    resp = self.oc.compact(sid)
+                if isinstance(resp, dict):
+                    if (u := parse_usage(resp)) is not None:
+                        compaction_usage = u
+                    elif isinstance(resp.get("data"), dict) and (u := parse_usage(resp["data"])) is not None:
+                        compaction_usage = u
+
+                saw_started = False
+                deadline = time.monotonic() + 180.0
+                initial_wait_until = time.monotonic() + 1.0
+                while True:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        with contextlib.suppress(Exception):
+                            self.hub.stop(sid)
+                        raise TimeoutError("chat compaction timed out waiting for OpenCode")
+                    wait_sec = min(1.0, max(0.05, (deadline if saw_started else initial_wait_until) - now))
+                    try:
+                        ev = q.get(timeout=wait_sec)
+                    except queue.Empty:
+                        if saw_started:
+                            continue
+                        if time.monotonic() < initial_wait_until:
+                            continue
+                        # No async start event arrived: check whether OpenCode still reports the session active.
+                        active = self.hub._active_sids() if hasattr(self.hub, "_active_sids") else None
+                        if active is not None and sid in active:
+                            saw_started = True
+                            continue
+                        break
+                    ev_t = ev.get("t")
+                    if ev_t == "compaction":
+                        phase = ev.get("phase")
+                        if phase == "started":
+                            saw_started = True
+                            self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": ev})
+                        elif phase == "ended":
+                            if isinstance(ev.get("usage"), dict):
+                                compaction_usage = ev["usage"]
+                            self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": ev})
+                            break
+                        elif phase == "failed":
+                            compaction_error = str(ev.get("message") or "Compaction failed")
+                            self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": ev})
+                            break
+                    elif ev_t == "status":
+                        if ev.get("status") in ("busy", "compacting", "thinking"):
+                            saw_started = True
+                        self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": ev})
+                    elif ev_t == "usage":
+                        out_toks = int(ev.get("output") or 0)
+                        if out_toks > 0:
+                            summarizer_output_tokens = out_toks
+                    elif ev_t == "error" and not ev.get("sub"):
+                        compaction_error = str(ev.get("message") or "Compaction failed")
+                        self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": ev})
+                    elif ev_t == "idle":
+                        break
+            finally:
+                with self._state_lock:
+                    was_deleted = chat_id in self._deleted_chats
+                    was_cancelled = chat_id in self._cancelled_chats
+                    self._deleted_chats.discard(chat_id)
+                    self._cancelled_chats.discard(chat_id)
+                    if self._active_chat_sids.get(chat_id) == sid:
+                        self._active_chat_sids.pop(chat_id, None)
+                self.hub.unlisten(sid, q)
+                self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "done"}})
+
+            if was_deleted or self.ws.db.conn.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone() is None:
+                raise LookupError(f"chat not found: {chat_id}")
+            if was_cancelled:
+                raise ValueError("Compaction was stopped.")
+            if compaction_error:
+                raise AgentHTTPError("POST", f"/api/session/{sid}/compact", 502, json.dumps({"message": compaction_error}))
+
+            oc_msgs: list[dict[str, Any]] = []
+            with contextlib.suppress(Exception):
+                oc_msgs = self.oc.messages(sid, limit=40) or []
+            if compaction_usage is None:
+                compaction_usage = latest_session_usage(oc_msgs)
+
+            est_chars = estimate_messages_chars(oc_msgs)
+            eff_model = (row["model"] or "").strip() or (self.get_settings().get("default_model") or "").strip() or None
+            model_limit = self._resolve_model_context_limit(eff_model) or (
+                int(prev_usage["limit"]) if isinstance(prev_usage.get("limit"), int) and prev_usage["limit"] > 0 else None
+            )
+            ts = now_iso()
+            if compaction_usage is not None:
+                usage_rec: dict[str, Any] = {**compaction_usage}
+            else:
+                after_est_toks = (
+                    max(1, round(est_chars / 4))
+                    if est_chars > 0
+                    else summarizer_output_tokens
+                )
+                usage_rec = {
+                    "tokens": after_est_toks,
+                    "input": after_est_toks,
+                    "output": 0,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "estimated": True,
+                }
+            usage_rec["limit"] = model_limit
+            usage_rec["model"] = eff_model or str(prev_usage.get("model") or "")
+            usage_rec["rotated"] = False
+            usage_rec["has_brief"] = bool(prev_ctx.get("briefs"))
+            usage_rec["compacted"] = True
+            usage_rec["compacted_at"] = ts
+
+            next_ctx_state: dict[str, Any] = {
+                "sid": sid,
+                "hashes": {},
+                "note_slugs": {},
+                "page_keys": {},
+                "viewport": {},
+                "stance": "discuss",
+                "propose": None,
+                "briefs": list(prev_ctx.get("briefs") or []),
+                "est_chars": est_chars,
+                "usage": usage_rec,
+            }
+            with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                tx.update_row(
+                    "chats",
+                    {"id": chat_id},
+                    {"context_state_json": dump_json(next_ctx_state), "updated_at": ts},
+                )
+
+            after_tokens = int(usage_rec.get("tokens") or 0)
+            after_est = bool(usage_rec.get("estimated", False))
+            if before_tokens > 0 and after_tokens > 0:
+                b_pre = "~" if before_est else ""
+                a_pre = "~" if after_est else ""
+                notice = f"Chat history compacted via OpenCode ({b_pre}{_format_tok_short(before_tokens)} → {a_pre}{_format_tok_short(after_tokens)} tokens)"
+            elif after_tokens > 0:
+                a_pre = "~" if after_est else ""
+                notice = f"Chat history compacted via OpenCode ({a_pre}{_format_tok_short(after_tokens)} tokens)"
+            else:
+                notice = "Chat history compacted via OpenCode"
+            return notes_chats.append_chat_message(
+                self.ws,
+                chat_id,
+                role="notice",
+                content=notice,
+                extra={"compacted": True, "ts": ts},
+            )
+
+    def _resolve_model_thinking(self, effective_model: str | None, requested: str) -> str:
+        """Validate requested thinking variant against the effective model's advertised variants when available."""
+        clean = parse_thinking_variant(requested)
+        if not clean:
+            return ""
+        try:
+            catalog = self.oc.models()
+        except Exception:  # noqa: BLE001
+            return clean
+        if not catalog:
+            return clean
+        target_id = effective_model
+        if not target_id:
+            try:
+                dm = self.oc.default_model()
+                target_id = dm["id"] if isinstance(dm, dict) else None
+            except Exception:  # noqa: BLE001
+                target_id = None
+        if not target_id:
+            return clean
+        info = next((m for m in catalog if m.get("id") == target_id), None)
+        if info is None:
+            return clean
+        variants = info.get("variants") or []
+        return clean if clean in variants else ""
+
+    def _format_linked_context(self, refs: list[str], *, skip_note_ids: set[str]) -> str:
+        return format_linked_context(self.ws, refs, skip_note_ids=skip_note_ids)
+
+    def _collect_turn_viz_events(self, session_id: str, since_rev_id: int) -> list[dict[str, Any]]:
+        return collect_turn_viz_events(self.ws, session_id, since_rev_id)
+
+    def _append_reader_annotations(self, **kwargs: Any) -> None:
+        append_reader_annotations(self.ws, **kwargs)
+
+    def _append_source_pages(self, **kwargs: Any) -> None:
+        append_source_pages(self.ws, **kwargs)
+
+    def _format_source_id_list(self, sids: list[str]) -> str:
+        return format_source_id_list(self.ws, sids)
+
+    def _append_library_scope_block(self, **kwargs: Any) -> None:
+        append_library_scope_block(self.ws, **kwargs)
+
+    @staticmethod
+    def _append_viewport_context(**kwargs: Any) -> tuple[int | None, str, dict[str, Any]]:
+        return append_viewport_context(**kwargs)
+
+    @contextlib.contextmanager
+    def _chat_turn_guard(self, chat_id: str, content: str):
+        """Hold the per-chat lock and roll back an orphaned user message if the turn raises."""
+        user_ts_out: list[str] = []
+        with self._get_chat_lock(chat_id):
+            try:
+                yield user_ts_out
+            except Exception:
+                if user_ts_out:
+                    with contextlib.suppress(Exception):
+                        notes_chats.pop_last_user_message(
+                            self.ws,
+                            chat_id,
+                            expected_ts=user_ts_out[0],
+                            expected_content=content,
+                        )
+                raise
+
+    def chat_turn(
+        self,
+        chat_id: str,
+        *,
+        content: str,
+        propose: bool = False,
+        model: str | None = None,
+        small_model: str | None = None,
+        thinking: str | None = None,
+        note_slug: str | None = None,
+        note_slugs: list[str] | None = None,
+        linked_refs: list[str] | None = None,
+        stance: str = "discuss",
+        reader_context: dict[str, Any] | None = None,
+        full_source: bool = False,
+        search_library: bool | None = None,
+        library_collections: list[str] | None = None,
+        library_sources: list[str] | None = None,
+    ) -> dict[str, Any]:
+        stance = notes_chats.normalize_stance(stance)
+        rc_include_current_page = False
+        rc_pages: list[int] = []
+        rc_include_annotations = True
+        rc_annotation_ids: list[str] | None = None
+        if isinstance(reader_context, dict):
+            raw_page = reader_context.get("page")
+            if raw_page is not None and (isinstance(raw_page, bool) or not isinstance(raw_page, int)):
+                raise ValueError("reader_context.page must be an integer")
+            rc_include_current_page = bool(reader_context.get("include_current_page", False))
+            rc_pages = _normalize_reader_pages(reader_context.get("pages"))
+            if "include_annotations" in reader_context and reader_context.get("include_annotations") is not None:
+                rc_include_annotations = bool(reader_context.get("include_annotations"))
+            rc_annotation_ids = _normalize_annotation_ids(reader_context.get("annotation_ids"))
+        self._require_sandbox()
+
+        with self._chat_turn_guard(chat_id, content) as user_ts_out:
+            with self._state_lock:
+                self._cancelled_chats.discard(chat_id)
+            row = self.ws.db.conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"chat not found: {chat_id}")
+
+            kind = row["kind"]
+            if kind == "reader" and row["source_id"]:
+                require_non_manuscript(self.ws.db.conn, row["source_id"], what="reader chat")
+
+            settings = self.get_settings()
+            row_model = (row["model"] or "").strip()
+            row_thinking = (row["thinking"] or "").strip() if "thinking" in row.keys() else ""
+            default_model = (settings.get("default_model") or "").strip() or None
+            if model is None:
+                effective_model = row_model or default_model
+            else:
+                clean_model = model.strip()
+                effective_model = (parse_model_spec(clean_model) if clean_model else None) or default_model
+
+            requested_thinking = row_thinking if thinking is None else parse_thinking_variant(thinking)
+            effective_thinking = self._resolve_model_thinking(effective_model, requested_thinking)
+            requested_small_model = parse_model_spec(small_model) if small_model is not None else None
+
+            scope = json.loads(row["scope_json"] or "{}")
+            scope_dirty = False
+            chat_small_model: str | None = None
+            if kind in ("reader", "manuscript"):
+                if search_library is not None and bool(scope.get("search_library", False)) != bool(search_library):
+                    scope["search_library"] = bool(search_library)
+                    scope_dirty = True
+                if library_collections is not None:
+                    clean_cols = [str(c).strip() for c in library_collections if str(c).strip()]
+                    if scope.get("collections") != clean_cols:
+                        scope["collections"] = clean_cols
+                        scope_dirty = True
+                if library_sources is not None:
+                    clean_srcs = [str(s).strip() for s in library_sources if str(s).strip()]
+                    if scope.get("sources") != clean_srcs:
+                        scope["sources"] = clean_srcs
+                        scope_dirty = True
+                if small_model is not None:
+                    if requested_small_model:
+                        if scope.get("small_model") != requested_small_model:
+                            scope["small_model"] = requested_small_model
+                            scope_dirty = True
+                    elif "small_model" in scope:
+                        scope.pop("small_model", None)
+                        scope_dirty = True
+                try:
+                    chat_small_model = parse_model_spec(scope.get("small_model"))
+                except ValueError as exc:
+                    RUNNER_LOGGER.warning("chat_turn: ignoring invalid persisted scope.small_model on %s: %s", chat_id, exc)
+                    chat_small_model = None
+                if scope_dirty:
+                    with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                        tx.update_row("chats", {"id": chat_id}, {"scope_json": dump_json(scope), "updated_at": now_iso()})
+            if kind == "synth" and row["project_id"]:
+                has_explicit = any(scope.get(k) for k in ("collections", "sources", "clusters", "codebooks", "studies", "review", "reviews"))
+                if not has_explicit:
+                    prow = self.ws.db.conn.execute("SELECT scope_json FROM synth_projects WHERE id = ?", (row["project_id"],)).fetchone()
+                    if prow is not None:
+                        proj_scope = json.loads(prow["scope_json"] or "{}")
+                        scope = {**proj_scope, **{k: v for k, v in scope.items() if v}}
+
+            prior_msgs = json.loads(row["messages_json"] or "[]")
+            user_ts = now_iso()
+            notes_chats.append_chat_message(
+                self.ws,
+                chat_id,
+                role="user",
+                content=content,
+                extra={"stance": stance, "thinking": effective_thinking, "ts": user_ts},
+            )
+            if user_ts_out is not None:
+                user_ts_out.append(user_ts)
+
+            eff_propose = bool(propose)
+            policy = _chat_session_policy(kind, propose=eff_propose)
+            agent_name = policy.agent
+            policy_sig = policy.policy_sig
+            attachment_ids: list[str] = []
+            if kind == "manuscript" and row["source_id"]:
+                attachment_ids = sorted(
+                    str(a["id"])
+                    for a in sources.list_sources(self.ws, kind="manuscript", parent_source_id=row["source_id"])
+                )
+            eff_search_lib, allowed_paper_ids, extra_lib_ids = _resolve_chat_library_scope(
+                self.ws,
+                kind=kind,
+                source_id=row["source_id"],
+                scope=scope,
+            )
+            row_policy_sig = (row["session_policy_sig"] or "").strip() if "session_policy_sig" in row.keys() else ""
+            old_sid = row["session_id"]
+            sid = old_sid
+            pre_tools: list[dict[str, Any]] = []
+            brief_state: dict[str, Any] = {"done": False, "block": "", "rec": None}
+            raw_ctx_state = (row["context_state_json"] or "{}") if "context_state_json" in row.keys() else "{}"
+            try:
+                saved_ctx_root = json.loads(raw_ctx_state)
+                if not isinstance(saved_ctx_root, dict):
+                    saved_ctx_root = {}
+            except ValueError:
+                saved_ctx_root = {}
+            carried_briefs_source: list[dict[str, Any]] = [
+                b for b in (saved_ctx_root.get("briefs") or []) if isinstance(b, dict)
+            ]
+
+            for attempt in range(2):
+                created_new_session = False
+                if attempt == 1:
+                    sid = None
+                    old_sid = None
+                    raw_ctx_state = "{}"
+                if sid:
+                    with self._state_lock:
+                        in_mem_policy = self._chat_policy.get(chat_id)
+                    if in_mem_policy is not None:
+                        if in_mem_policy != policy_sig:
+                            sid = None
+                    elif row_policy_sig:
+                        if row_policy_sig != policy_sig:
+                            sid = None
+                        else:
+                            try:
+                                sess = self.oc.session(sid)
+                            except Exception:  # noqa: BLE001
+                                sid = None
+                            else:
+                                if sess is None:
+                                    sid = None
+                                elif isinstance(sess, dict):
+                                    sess_ag = sess.get("agent")
+                                    perms = sess.get("permissions")
+                                    if sess_ag != agent_name or not isinstance(perms, list):
+                                        sid = None
+                                    else:
+                                        prop_actions = {f"litkit_{t}" for t in (*_CHAT_PROPOSE_MCP, *_SYNTH_PROPOSE_MCP, *_MANUSCRIPT_PROPOSE_MCP)}
+                                        has_prop = any(
+                                            isinstance(r, dict) and r.get("effect") == "allow" and r.get("action") in prop_actions
+                                            for r in perms
+                                        )
+                                        if has_prop != policy.session_propose:
+                                            sid = None
+                                        else:
+                                            with self._state_lock:
+                                                if chat_id not in self._chat_model and "model" in sess:
+                                                    norm_m = normalize_model(sess.get("model"))
+                                                    self._chat_model[chat_id] = norm_m["id"] if norm_m else None
+                                                if chat_id not in self._chat_thinking and "variant" in sess:
+                                                    raw_var = sess.get("variant")
+                                                    try:
+                                                        self._chat_thinking[chat_id] = parse_thinking_variant(raw_var) if isinstance(raw_var, str) else ""
+                                                    except ValueError:
+                                                        self._chat_thinking[chat_id] = ""
+                    else:
+                        sid = None
+                resolved_target = effective_model
+                if sid:
+                    with self._state_lock:
+                        last_session_model = self._chat_model.get(chat_id, row_model or None)
+                        last_session_thinking = self._chat_thinking.get(chat_id, row_thinking)
+                    if effective_model is None and last_session_model is not None:
+                        resolved_target = self._resolve_default_model_id()
+                    model_changed = (
+                        (resolved_target != last_session_model)
+                        if not (effective_model is None and last_session_model is None)
+                        else False
+                    )
+                    thinking_changed = effective_thinking != last_session_thinking
+                    if model_changed or thinking_changed:
+                        if last_session_thinking and not effective_thinking:
+                            sid = None
+                        elif resolved_target:
+                            try:
+                                if effective_thinking:
+                                    self.oc.switch_model(sid, resolved_target, variant=effective_thinking)
+                                else:
+                                    self.oc.switch_model(sid, resolved_target)
+                            except AgentHTTPError as e:
+                                if e.code in (403, 404):
+                                    with self._state_lock:
+                                        self._chat_policy.pop(chat_id, None)
+                                        self._chat_model.pop(chat_id, None)
+                                        self._chat_thinking.pop(chat_id, None)
+                                    sid = None
+                                else:
+                                    raise
+                            else:
+                                invalidate_session_cache(sid)
+                                with self._state_lock:
+                                    self._chat_model[chat_id] = resolved_target
+                                    self._chat_thinking[chat_id] = effective_thinking
+                                with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                                    tx.update_row("chats", {"id": chat_id}, {"model": effective_model or "", "thinking": effective_thinking, "updated_at": now_iso()})
+                        elif not model_changed and effective_thinking:
+                            with self._state_lock:
+                                self._chat_thinking[chat_id] = effective_thinking
+                            with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                                tx.update_row("chats", {"id": chat_id}, {"thinking": effective_thinking, "updated_at": now_iso()})
+                        else:
+                            sid = None
+                    elif effective_model != (row_model or None) or effective_thinking != row_thinking:
+                        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                            tx.update_row("chats", {"id": chat_id}, {"model": effective_model or "", "thinking": effective_thinking, "updated_at": now_iso()})
+                if not sid:
+                    created_new_session = True
+                    if old_sid:
+                        invalidate_session_cache(old_sid)
+                        with contextlib.suppress(Exception):
+                            self.hub.stop(old_sid)
+                        self.hub.forget(old_sid)
+                    perms = _chat_permissions(
+                        kind=kind,
+                        propose=policy.session_propose,
+                        source_id=row["source_id"],
+                        attachment_ids=attachment_ids,
+                        search_library=eff_search_lib,
+                        allowed_paper_ids=allowed_paper_ids,
+                    )
+                    create_kw: dict[str, Any] = {"permissions": perms, "agent": agent_name, "model": effective_model}
+                    if effective_thinking:
+                        create_kw["variant"] = effective_thinking
+                    sid = self.oc.create_session(row["title"] or f"{kind} chat", **create_kw)
+                    with self._state_lock:
+                        self._chat_policy[chat_id] = policy_sig
+                        self._chat_model[chat_id] = effective_model
+                        self._chat_thinking[chat_id] = effective_thinking
+                    updates: dict[str, Any] = {
+                        "session_id": sid,
+                        "model": effective_model or "",
+                        "thinking": effective_thinking,
+                        "session_policy_sig": policy_sig,
+                        "context_state_json": dump_json({"briefs": carried_briefs_source}) if carried_briefs_source else "{}",
+                        "updated_at": now_iso(),
+                    }
+                    with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                        tx.update_row("chats", {"id": chat_id}, updates)
+                else:
+                    with self._state_lock:
+                        self._chat_policy[chat_id] = policy_sig
+                        if chat_id not in self._chat_model:
+                            self._chat_model[chat_id] = resolved_target
+                        self._chat_thinking[chat_id] = effective_thinking
+
+                try:
+                    prev_ctx = json.loads(raw_ctx_state)
+                    if not isinstance(prev_ctx, dict) or prev_ctx.get("sid") != sid:
+                        prev_ctx = {}
+                except ValueError:
+                    prev_ctx = {}
+                prev_hashes: dict[str, str] = dict(prev_ctx.get("hashes") or {})
+                prev_note_slugs: dict[str, str] = dict(prev_ctx.get("note_slugs") or {})
+                prev_page_keys: dict[str, dict[str, Any]] = dict(prev_ctx.get("page_keys") or {})
+                prev_viewport: dict[str, Any] = dict(prev_ctx.get("viewport") or {})
+                prev_stance: str = str(prev_ctx.get("stance") or "discuss")
+                prev_propose: bool | None = prev_ctx.get("propose") if isinstance(prev_ctx.get("propose"), bool) else None
+                prev_est_chars: int = 0 if created_new_session else int(prev_ctx.get("est_chars") or 0)
+                next_hashes: dict[str, str] = dict(prev_hashes)
+                next_page_keys: dict[str, dict[str, Any]] = {}
+                next_viewport: dict[str, Any] = dict(prev_viewport)
+                next_briefs: list[dict[str, Any]] = list(
+                    prev_ctx.get("briefs") if isinstance(prev_ctx.get("briefs"), list) else carried_briefs_source
+                )
+                fresh_brief_source_ids: set[str] = set()
+
+                blocks: list[str] = []
+                if kind in ("reader", "manuscript") and row["source_id"]:
+                    src = sources.get_source(self.ws, row["source_id"])
+                    if kind == "reader":
+                        dossier_docs = [src]
+                        static_lines = [
+                            f"source_id={_xml_attr(src['id'])} slug={_xml_attr(src['slug'])} title={_xml_attr(src['title'])}",
+                            f"library_search={'on' if eff_search_lib else 'off (this paper only)'}",
+                        ]
+                        ctx_tag, ctx_hash_key = "reader-context", "reader_ctx"
+                        empty_lbl = "(0 matching library papers — active paper only)"
+                        disabled_lbl = "disabled (active paper only)"
+                    else:
+                        att_rows = sorted(
+                            sources.list_sources(self.ws, kind="manuscript", parent_source_id=src["id"]),
+                            key=lambda a: str(a["id"]),
+                        )
+                        dossier_docs = [src, *att_rows]
+                        static_lines = [
+                            f"dossier_source_id={_xml_attr(src['id'])} slug={_xml_attr(src['slug'])} title={_xml_attr(src['title'])} has_body={src['has_body']}",
+                        ]
+                        with contextlib.suppress(LookupError):
+                            ev = reviews.get_evaluation(self.ws, src["id"])["evaluation"]
+                            static_lines.append(f"evaluation_id={_xml_attr(ev['id'])} doc_type={_xml_attr(ev.get('doc_type', 'manuscript'))}")
+                        if att_rows:
+                            static_lines.append("attachments:")
+                            static_lines.extend(
+                                f"- source_id={_xml_attr(att['id'])} slug={_xml_attr(att['slug'])} kind={_xml_attr(att.get('resource_kind') or 'transcript')} title={_xml_attr(att['title'])}"
+                                for att in att_rows
+                            )
+                        static_lines.append(f"library_search={'on' if eff_search_lib else 'off (this dossier and attachments only)'}")
+                        ctx_tag, ctx_hash_key = "manuscript-context", "manuscript_ctx"
+                        empty_lbl = "(0 matching library papers)"
+                        disabled_lbl = "disabled (dossier and attachments only)"
+                    doc_ids = [str(d["id"]) for d in dossier_docs]
+                    slug_by_id = {str(d["id"]): str(d["slug"]) for d in dossier_docs}
+                    vp_page, vp_sid, next_viewport = self._append_viewport_context(
+                        tag=ctx_tag,
+                        hash_key=ctx_hash_key,
+                        static_lines=static_lines,
+                        reader_context=reader_context,
+                        prev_hashes=prev_hashes,
+                        next_hashes=next_hashes,
+                        prev_viewport=prev_viewport,
+                        blocks=blocks,
+                        include_source_id=(kind == "manuscript"),
+                    )
+                    self._append_reader_annotations(
+                        source_ids=doc_ids,
+                        primary_source_id=src["id"],
+                        slug_by_id=slug_by_id,
+                        include_annotations=rc_include_annotations,
+                        annotation_ids=rc_annotation_ids,
+                        prev_hashes=prev_hashes,
+                        next_hashes=next_hashes,
+                        blocks=blocks,
+                    )
+                    active_doc = next((d for d in dossier_docs if str(d["id"]) == vp_sid), src) if kind == "manuscript" else src
+                    self._append_source_pages(
+                        doc_src=active_doc,
+                        include_current_page=rc_include_current_page,
+                        current_page=vp_page,
+                        requested_pages=rc_pages,
+                        prev_hashes=prev_hashes,
+                        next_hashes=next_hashes,
+                        prev_page_keys=prev_page_keys,
+                        next_page_keys=next_page_keys,
+                        blocks=blocks,
+                    )
+                    self._append_library_scope_block(
+                        eff_search_lib=eff_search_lib,
+                        extra_lib_ids=extra_lib_ids,
+                        empty_label=empty_lbl,
+                        disabled_label=disabled_lbl,
+                        prev_hashes=prev_hashes,
+                        next_hashes=next_hashes,
+                        blocks=blocks,
+                    )
+                    if full_source:
+                        if kind == "manuscript":
+                            def _has_raw(doc_row: dict[str, Any]) -> bool:
+                                rp = safe_child(self.ws.source_dir(doc_row["id"], doc_row["kind"]), "raw.md")
+                                return rp.is_file() and rp.stat().st_size > 0
+                            brief_src = next((d for d in dossier_docs if str(d["id"]) == vp_sid and _has_raw(d)), None) or next(
+                                (d for d in dossier_docs if _has_raw(d)), src
+                            )
+                        else:
+                            brief_src = src
+                        next_briefs = self._apply_full_source_brief(
+                            brief_state=brief_state,
+                            chat_id=chat_id,
+                            brief_src=brief_src,
+                            question=content,
+                            prior_msgs=prior_msgs,
+                            settings=settings,
+                            effective_model=effective_model,
+                            small_model_override=chat_small_model,
+                            pre_tools=pre_tools,
+                            blocks=blocks,
+                            fresh_brief_source_ids=fresh_brief_source_ids,
+                            next_briefs=next_briefs,
+                        )
+                elif kind == "synth":
+                    sids = search.resolve_scope(self.ws, scope)
+                    if sids is None:
+                        scope_txt = "all non-manuscript sources"
+                    elif not sids:
+                        scope_txt = "(empty scope — 0 matching sources)"
+                    else:
+                        scope_txt = self._format_source_id_list(sids)
+                    scope_lines = [f"scope_in={scope_txt}"]
+                    if row["project_id"]:
+                        scope_lines.append(f"project_id={_xml_attr(row['project_id'])}")
+                    raw_rev_refs: list[str] = []
+                    if isinstance(scope, dict):
+                        rv_single = scope.get("review")
+                        if isinstance(rv_single, str) and rv_single.strip():
+                            raw_rev_refs.append(rv_single.strip())
+                        rv_many = scope.get("reviews")
+                        if isinstance(rv_many, list):
+                            for rv in rv_many:
+                                if isinstance(rv, str) and rv.strip():
+                                    raw_rev_refs.append(rv.strip())
+                    seen_rev_ids: set[str] = set()
+                    for rv_ref in raw_rev_refs:
+                        rrow = self.ws.db.conn.execute(
+                            "SELECT id, slug, title FROM reviews WHERE kind = 'review' AND (id = ? OR slug = ?)",
+                            (rv_ref, rv_ref),
+                        ).fetchone()
+                        if rrow is not None and rrow["id"] not in seen_rev_ids:
+                            seen_rev_ids.add(rrow["id"])
+                            scope_lines.append(
+                                _format_review_grid_hint(
+                                    str(rrow["slug"] or ""),
+                                    review_id=str(rrow["id"] or ""),
+                                    title=str(rrow["title"] or ""),
+                                    include_write_hint=True,
+                                )
+                            )
+                    scope_block = "\n".join(scope_lines)
+                    scope_hash = canonical_digest(scope_block)
+                    if scope_hash != prev_hashes.get("ask_scope"):
+                        blocks.append(f"<ask-scope>\n{scope_block}\n</ask-scope>")
+                        next_hashes["ask_scope"] = scope_hash
+
+                note_refs: list[str] = []
+                if note_slug:
+                    note_refs.append(note_slug)
+                for ns in note_slugs or []:
+                    if ns:
+                        note_refs.append(ns)
+                if row["note_id"]:
+                    note_refs.append(row["note_id"])
+                if isinstance(scope, dict):
+                    for nid in scope.get("note_ids") or []:
+                        if nid:
+                            note_refs.append(str(nid))
+                resolved_notes: list[dict[str, Any]] = []
+                seen_nids: set[str] = set()
+                for nref in note_refs:
+                    try:
+                        note = notes_chats.get_note(self.ws, nref)
+                    except LookupError:
+                        continue
+                    if note["id"] not in seen_nids:
+                        seen_nids.add(note["id"])
+                        resolved_notes.append(note)
+                next_note_slugs: dict[str, str] = {}
+                if resolved_notes:
+                    primary = resolved_notes[0]
+                    extras = sorted(resolved_notes[1:], key=lambda n: str(n["id"]))
+                    p_key = f"note:{primary['id']}"
+                    p_owner = str(primary.get("owner") or "human")
+                    p_ev = bool(primary.get("include_in_evidence"))
+                    p_hash = canonical_digest({"role": "primary", "slug": primary["slug"], "title": primary["title"], "body_md": primary["body_md"], "owner": p_owner, "include_in_evidence": p_ev})
+                    next_note_slugs[primary["id"]] = primary["slug"]
+                    if p_hash != prev_hashes.get(p_key):
+                        blocks.append(
+                            f'<current-note slug="{_xml_attr(primary["slug"])}" owner="{_xml_attr(p_owner)}" evidence="{"true" if p_ev else "false"}">\n'
+                            f'{_escape_chat_tags(_numbered_note(primary["body_md"], 8000))}\n'
+                            "</current-note>"
+                        )
+                        next_hashes[p_key] = p_hash
+                    if extras:
+                        extra_parts: list[str] = []
+                        omitted_extras = 0
+                        remaining_budget = 12000
+                        for n in extras:
+                            n_key = f"note:{n['id']}"
+                            n_owner = str(n.get("owner") or "human")
+                            n_ev = bool(n.get("include_in_evidence"))
+                            n_hash = canonical_digest({"role": "extra", "slug": n["slug"], "title": n["title"], "body_md": n["body_md"], "owner": n_owner, "include_in_evidence": n_ev})
+                            next_note_slugs[n["id"]] = n["slug"]
+                            if n_hash != prev_hashes.get(n_key):
+                                if remaining_budget > 0:
+                                    cap = min(4000, remaining_budget)
+                                    numbered = _numbered_note(n["body_md"], cap)
+                                    remaining_budget -= len(numbered)
+                                    extra_parts.append(
+                                        f'<note slug="{_xml_attr(n["slug"])}" title="{_xml_attr(n["title"])}" owner="{_xml_attr(n_owner)}" evidence="{"true" if n_ev else "false"}">\n'
+                                        f"{_escape_chat_tags(numbered)}\n"
+                                        "</note>"
+                                    )
+                                    next_hashes[n_key] = n_hash
+                                else:
+                                    omitted_extras += 1
+                        if omitted_extras:
+                            extra_parts.append(
+                                f"[cut: {omitted_extras} additional attached note(s) omitted due to size budget; read them with note_read]"
+                            )
+                        if extra_parts:
+                            blocks.append("<attached-notes>\n" + "\n\n".join(extra_parts) + "\n</attached-notes>")
+                for old_nid in sorted(set(prev_note_slugs) - set(next_note_slugs)):
+                    blocks.append(f'<detached-note slug="{_xml_attr(prev_note_slugs[old_nid])}"/>')
+                    next_hashes.pop(f"note:{old_nid}", None)
+
+                all_linked: list[str] = []
+                raw_linked: list[str] = []
+                if isinstance(scope, dict):
+                    for lr in scope.get("linked_refs") or []:
+                        if lr:
+                            raw_linked.append(str(lr))
+                for lr in linked_refs or []:
+                    if lr:
+                        raw_linked.append(str(lr))
+                if kind == "synth" or eff_search_lib:
+                    all_linked = raw_linked
+                elif kind == "reader" and row["source_id"]:
+                    for lr in raw_linked:
+                        if lr.lower().startswith("viz:"):
+                            vslug = lr.split(":", 1)[1].strip()
+                            vrow = self.ws.db.conn.execute(
+                                "SELECT source_id FROM visualizations WHERE slug = ? OR id = ?",
+                                (vslug, vslug),
+                            ).fetchone()
+                            if vrow is not None and vrow["source_id"] == row["source_id"]:
+                                all_linked.append(lr)
+                if all_linked:
+                    ctx_text = self._format_linked_context(all_linked, skip_note_ids=seen_nids)
+                    if ctx_text:
+                        linked_hash = canonical_digest(ctx_text)
+                        if linked_hash != prev_hashes.get("linked_ctx"):
+                            blocks.append(f"<attached-context>\n{ctx_text}\n</attached-context>")
+                            next_hashes["linked_ctx"] = linked_hash
+                    elif "linked_ctx" in prev_hashes:
+                        blocks.append("<detached-context/>")
+                        next_hashes.pop("linked_ctx", None)
+                elif "linked_ctx" in prev_hashes:
+                    blocks.append("<detached-context/>")
+                    next_hashes.pop("linked_ctx", None)
+
+                if prev_propose is None or eff_propose != prev_propose:
+                    opt_name = "Allow annotations" if kind == "manuscript" else "Allow proposals"
+                    if eff_propose:
+                        blocks.append(
+                            f'<propose-mode enabled="on">{opt_name} is ON: you may record grounded writes when explicitly requested by the user.</propose-mode>'
+                        )
+                    else:
+                        viz_note = "" if kind == "manuscript" else " (Invoking the `visualizer` subagent to create or refine figures is still allowed.)"
+                        blocks.append(
+                            f'<propose-mode enabled="off">Read-only mode ({opt_name} is OFF): do not call knowledge/note/annotation write tools; if the user asks to save/annotate/propose, tell them to enable {opt_name} in chat options.{viz_note}</propose-mode>'
+                        )
+
+                prompt_content = content
+                viz_cmd_match = re.match(r"^/viz(?:\s+(.*))?$", content.strip(), re.I | re.S) if kind in ("synth", "reader") else None
+                if viz_cmd_match is not None:
+                    viz_goal = (viz_cmd_match.group(1) or "").strip()
+                    blocks.append(
+                        "<viz-request>The user explicitly invoked /viz. Gather all relevant grounded evidence "
+                        "(papers, notes, collections, knowledge items, exact citation IDs, verbatim numbers, and any linked viz:<slug> to refine) "
+                        "and invoke the `visualizer` subagent to create or patch the figure. This does not require Allow proposals.</viz-request>"
+                    )
+                    prompt_content = viz_goal or "Create an interactive visualization for the current context."
+
+                if stance != prev_stance:
+                    if stance != "discuss":
+                        instr = notes_chats.SPARRING_STANCES[stance]["instruction"]
+                        blocks.append(f'<spar-stance mode="{_xml_attr(stance)}">\n{instr}\n</spar-stance>')
+                    else:
+                        blocks.append('<spar-stance mode="discuss">Return to normal balanced discussion mode.</spar-stance>')
+
+                rotation_info: dict[str, Any] | None = None
+                if created_new_session and prior_msgs:
+                    hist_block, kept_msgs, total_msgs = _build_chat_history_payload(prior_msgs)
+                    carried_brief_blocks = _build_carried_briefs_blocks(
+                        carried_briefs_source,
+                        skip_source_ids=fresh_brief_source_ids,
+                    )
+                    if carried_brief_blocks:
+                        blocks.extend(carried_brief_blocks)
+                    if hist_block:
+                        blocks.append(hist_block)
+                    if kept_msgs > 0 or carried_brief_blocks:
+                        rotation_info = {
+                            "carried": kept_msgs,
+                            "total": total_msgs,
+                            "has_brief": bool(carried_brief_blocks),
+                        }
+
+                next_ctx_state: dict[str, Any] = {
+                    "sid": sid,
+                    "hashes": next_hashes,
+                    "note_slugs": next_note_slugs,
+                    "page_keys": next_page_keys,
+                    "viewport": next_viewport,
+                    "stance": stance,
+                    "propose": eff_propose,
+                    "briefs": next_briefs,
+                }
+
+                blocks.append(prompt_content)
+                framed = "\n\n".join(blocks)
+
+                with self._state_lock:
+                    was_deleted = chat_id in self._deleted_chats
+                    cancelled = chat_id in self._cancelled_chats
+                    if cancelled:
+                        self._cancelled_chats.discard(chat_id)
+                    if was_deleted:
+                        self._deleted_chats.discard(chat_id)
+                if was_deleted:
+                    self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "done"}})
+                    return {"id": chat_id, "deleted": True, "messages": [], "note": "chat was deleted"}
+                if cancelled:
+                    self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "done"}})
+                    return notes_chats.append_chat_message(
+                        self.ws,
+                        chat_id,
+                        role="assistant",
+                        content="(stopped)",
+                        model=effective_model or "",
+                        extra={"tools": pre_tools, "thinking": effective_thinking, "session_id": sid, "stopped": True, "ts": now_iso()},
+                    )
+
+                turn_events: list[dict[str, Any]] = []
+                self.hub.reset(sid)
+                q = self.hub.listen(sid)
+                with self._state_lock:
+                    self._active_chat_sids[chat_id] = sid
+                was_cancelled = False
+                was_deleted = False
+                had_error = False
+                error_msg = ""
+                answer_text = ""
+                turn_usage: dict[str, Any] | None = None
+                retry_stale_session = False
+                turn_failed = False
+                try:
+                    turn_start_rev = int(
+                        self.ws.db.conn.execute("SELECT COALESCE(MAX(rev_id), 0) FROM revisions").fetchone()[0]
+                    )
+                    self._set_chat_propose_flag(chat_id, eff_propose)
+                    send_ctx = self.hub.sending(sid) if hasattr(self.hub, "sending") else contextlib.nullcontext()
+                    try:
+                        with send_ctx:
+                            if effective_thinking:
+                                self.oc.prompt(sid, framed, variant=effective_thinking)
+                            else:
+                                self.oc.prompt(sid, framed)
+                    except AgentHTTPError as e:
+                        if e.code in (403, 404) and attempt == 0 and not created_new_session:
+                            retry_stale_session = True
+                        else:
+                            raise
+                    if not retry_stale_session:
+                        while True:
+                            try:
+                                ev = q.get(timeout=300)
+                            except queue.Empty:
+                                waiting = self.hub.waiting() if hasattr(self.hub, "waiting") else ()
+                                if isinstance(waiting, (set, frozenset, list, tuple)) and sid in waiting:
+                                    continue
+                                with contextlib.suppress(Exception):
+                                    self.hub.stop(sid)
+                                raise TimeoutError("chat turn timed out waiting for OpenCode response") from None
+                            ev_t = ev.get("t")
+                            if ev_t == "idle":
+                                break
+                            turn_events.append(ev)
+                            if ev_t == "usage" and isinstance(ev.get("tokens"), int) and ev["tokens"] > 0:
+                                turn_usage = {
+                                    "tokens": int(ev["tokens"]),
+                                    "input": int(ev.get("input") or 0),
+                                    "output": int(ev.get("output") or 0),
+                                    "cache_read": int(ev.get("cache_read") or 0),
+                                    "cache_write": int(ev.get("cache_write") or 0),
+                                    "estimated": False,
+                                }
+                            if ev_t in _LIVE_EVENTS:
+                                self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": ev})
+                            if ev_t == "error" and not ev.get("sub"):
+                                had_error = True
+                                if ev.get("message"):
+                                    error_msg = str(ev["message"])
+                        with self._state_lock:
+                            still_deleted = chat_id in self._deleted_chats
+                        if not still_deleted:
+                            msgs = self.oc.messages(sid, limit=20)
+                            answer_text = last_answer(msgs)
+                            tools = [*pre_tools, *extract_tools(backlog=turn_events, messages=msgs)]
+                            if (msg_usage := extract_usage(msgs)) is not None:
+                                turn_usage = msg_usage
+                        else:
+                            tools = list(pre_tools)
+                except Exception:
+                    turn_failed = True
+                    raise
+                finally:
+                    with contextlib.suppress(Exception):
+                        self._set_chat_propose_flag(chat_id, False)
+                    with self._state_lock:
+                        was_deleted = chat_id in self._deleted_chats
+                        was_cancelled = chat_id in self._cancelled_chats
+                        if self._active_chat_sids.get(chat_id) == sid:
+                            self._active_chat_sids.pop(chat_id, None)
+                        if not retry_stale_session:
+                            self._cancelled_chats.discard(chat_id)
+                            self._deleted_chats.discard(chat_id)
+                    self.hub.unlisten(sid, q)
+                    if turn_failed and user_ts_out:
+                        with contextlib.suppress(Exception):
+                            notes_chats.pop_last_user_message(
+                                self.ws,
+                                chat_id,
+                                expected_ts=user_ts_out[0],
+                                expected_content=content,
+                            )
+                        user_ts_out.clear()
+                    if retry_stale_session:
+                        invalidate_session_cache(sid)
+                        self.hub.forget(sid)
+                        with self._state_lock:
+                            self._chat_policy.pop(chat_id, None)
+                            self._chat_model.pop(chat_id, None)
+                            self._chat_thinking.pop(chat_id, None)
+                    else:
+                        self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "done"}})
+                if retry_stale_session:
+                    continue
+                if was_deleted or self.ws.db.conn.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone() is None:
+                    return {"id": chat_id, "deleted": True, "messages": [], "note": "chat was deleted"}
+                if error_msg and not was_cancelled:
+                    reply = f"{answer_text}\n\nError: {error_msg}" if answer_text else f"Error: {error_msg}"
+                else:
+                    fallback = "(stopped)" if was_cancelled else "(no response)"
+                    reply = answer_text or fallback
+                if not was_cancelled and not had_error and not error_msg:
+                    est_chars = prev_est_chars + len(framed) + len(reply)
+                    model_limit = self._resolve_model_context_limit(resolved_target or effective_model)
+                    if turn_usage is not None:
+                        usage_rec: dict[str, Any] = {**turn_usage}
+                    else:
+                        usage_rec = {
+                            "tokens": max(1, round(est_chars / 4)),
+                            "input": max(1, round((prev_est_chars + len(framed)) / 4)),
+                            "output": max(0, round(len(reply) / 4)),
+                            "cache_read": 0,
+                            "cache_write": 0,
+                            "estimated": True,
+                        }
+                    usage_rec["limit"] = model_limit
+                    usage_rec["model"] = resolved_target or effective_model or ""
+                    usage_rec["rotated"] = bool(rotation_info)
+                    usage_rec["has_brief"] = bool(next_briefs)
+                    if rotation_info is not None:
+                        usage_rec["carried_messages"] = rotation_info["carried"]
+                        usage_rec["total_messages"] = rotation_info["total"]
+                    next_ctx_state["est_chars"] = est_chars
+                    next_ctx_state["usage"] = usage_rec
+                    with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                        tx.update_row(
+                            "chats",
+                            {"id": chat_id},
+                            {"context_state_json": dump_json(next_ctx_state), "session_policy_sig": policy_sig},
+                        )
+                msg_extra: dict[str, Any] = {
+                    "tools": tools,
+                    "thinking": effective_thinking,
+                    "session_id": sid,
+                    "ts": now_iso(),
+                }
+                if kind in ("synth", "reader"):
+                    viz_events = self._collect_turn_viz_events(sid, turn_start_rev)
+                    if viz_events:
+                        msg_extra["viz_events"] = viz_events
+                if rotation_info is not None:
+                    msg_extra["session_rotated"] = rotation_info
+                if was_cancelled:
+                    msg_extra["stopped"] = True
+                elif had_error or error_msg:
+                    msg_extra["error"] = True
+                return notes_chats.append_chat_message(
+                    self.ws,
+                    chat_id,
+                    role="assistant",
+                    content=reply,
+                    model=effective_model or "",
+                    extra=msg_extra,
+                )
+            raise RuntimeError("chat_turn failed after session recovery retry")

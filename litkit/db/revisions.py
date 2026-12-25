@@ -34,14 +34,32 @@ def record_session_parent(db: Database, session_id: str, parent_id: str) -> None
         tx.conn.execute("INSERT OR IGNORE INTO session_parents(session_id, parent_id) VALUES (?, ?)", (session_id, parent_id))
 
 
+def session_tree(conn: Any, session_ids: list[str] | set[str], *, include_ancestors: bool = False) -> list[str]:
+    """Return `session_ids` plus all descendant subagent sessions (and optionally ancestors)."""
+    seeds = sorted({str(s).strip() for s in session_ids if str(s).strip()})
+    if not seeds:
+        return []
+    if not include_ancestors:
+        rows = conn.execute(
+            "WITH RECURSIVE tree(sid) AS (SELECT value FROM json_each(?) UNION "
+            "SELECT p.session_id FROM session_parents p JOIN tree ON p.parent_id = tree.sid) SELECT sid FROM tree",
+            (json.dumps(seeds),),
+        ).fetchall()
+        return [str(r["sid"]) for r in rows if r["sid"]]
+    rows = conn.execute(
+        "WITH RECURSIVE tree(sid) AS ("
+        "SELECT value FROM json_each(?) UNION "
+        "SELECT p.session_id FROM session_parents p JOIN tree ON p.parent_id = tree.sid UNION "
+        "SELECT p.parent_id FROM session_parents p JOIN tree ON p.session_id = tree.sid"
+        ") SELECT sid FROM tree",
+        (json.dumps(seeds),),
+    ).fetchall()
+    return [str(r["sid"]) for r in rows if r["sid"]]
+
+
 def _session_tree(tx: Tx, session_ids: list[str]) -> list[str]:
     """`session_ids` and all their subagent sessions."""
-    rows = tx.conn.execute(
-        "WITH RECURSIVE tree(sid) AS (SELECT value FROM json_each(?) UNION "
-        "SELECT p.session_id FROM session_parents p JOIN tree ON p.parent_id = tree.sid) SELECT sid FROM tree",
-        (json.dumps(session_ids),),
-    ).fetchall()
-    return [r["sid"] for r in rows]
+    return session_tree(tx.conn, session_ids)
 
 
 def items_written(db: Database, session_id: str) -> list[str]:
