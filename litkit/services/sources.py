@@ -660,6 +660,28 @@ def check_profile_field(
         )
 
 
+def delete_profile_field(
+    ws: Workspace,
+    ref: str,
+    field: str,
+    *,
+    actor: Actor = "human",
+) -> dict[str, Any]:
+    """Delete a study profile field from a non-manuscript source (human-only, undoable)."""
+    if actor != "human":
+        raise AuthorityError("deleting profile fields is human-only")
+    if field not in PROFILE_FIELDS:
+        raise ValueError(f"unknown profile field {field!r}; expected one of {PROFILE_FIELDS}")
+    src = get_source(ws, ref)
+    with ws.db.transaction(actor="human", tool="profile_delete", summary=f"delete profile {src['slug']}:{field}") as tx:
+        require_non_manuscript(tx.conn, src["id"], what="study profile")
+        existing = tx.fetch_one("source_profile_fields", {"source_id": src["id"], "field": field})
+        if not existing:
+            raise LookupError(f"profile field not found: {src['slug']}:{field}")
+        tx.delete_row("source_profile_fields", {"source_id": src["id"], "field": field})
+    return {"deleted": True, "source_id": src["id"], "field": field}
+
+
 def set_source_type(
     ws: Workspace,
     ref: str,

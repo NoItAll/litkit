@@ -19,7 +19,7 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 ## Knowledge
 - 5 item kinds (`cited`, `finding`, `synthesized`, `model` — explanation or process, never an AI model — `question`), 4 relations (`supports`, `contests`, `answers`, `about`), GRADE ratings, impact graphs, and shared scoping.
 - Unified `proposals` (`edit|link|drop|inclusion|refinement|cluster_label`) with provenance and human accept/dismiss.
-- Desk lists unchecked claims your own work rests on; `/check` shows each by its passage.
+- Desk surfaces unchecked AI syntheses and claims your own work rests on; `/check` shows each by its passage.
 
 ## Checks & Undo
 - Single check state (`○ ⚠ ✓ ✗ ↻`) + user-only `retracted`, UTC ISO-8601 timestamps, single actor enum (`human | agent`).
@@ -31,9 +31,8 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 - `verifier` objections (numbers too), blind `second-reader` review grids, blind `blind-auditor` fact audits, and `/lint` repair (proposes fixes on human-owned items).
 
 ## Search & Synth
-- SQLite FTS5 BM25 + `float32` embeddings (RRF), `Ctrl+Shift+F` library search (`Ctrl+F` in viewers), persisted Embeddings toggle (Synth & Notes too), and default-on
-  surrounding-paragraph context. Settings: Ollama/custom models & prefixes, index status + Rebuild, `Lexical | Balanced | Semantic`,
-  RRF/pool/floors, Reset ([REFERENCE](REFERENCE.md#settings-models-embeddings--search)).
+- SQLite FTS5 BM25 + `float32` embeddings (RRF), `Ctrl+Shift+F` search (`Ctrl+F` in viewers), persisted Embeddings toggle (Synth & Notes),
+  default-on paragraph context; Ollama/custom models, Rebuild, presets, RRF/floors ([REFERENCE](REFERENCE.md#settings-models-embeddings--search)).
 - Subprocess-isolated `grep` (ReDoS timeout + 4-worker cap), `glob` (`sources/papers/` only), `--in` scope resolution, whole-paper search (`/api/sources/{ref}/search`), and **Analyst** (`/query`, `/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`).
 
 ## Coding
@@ -56,7 +55,7 @@ Appendix to [FEATURES.md](FEATURES.md). Arguments and export catalog: [REFERENCE
 - Synth Projects, per-chat thinking-effort selector, `+ Link` entity context linking, and opt-in live-scoped **Search library** toggle for Reader & Grading chats.
 
 ## Reviews & Grading
-- Multi-RQ reviews with title+abstract screening (verbatim notes + abstract previews), human-gated inclusion, columns, critique, blind diffs, CSV.
+- Multi-RQ reviews with collection-scoped title+abstract screening (verbatim notes, abstract previews, source card), human-gated inclusion, deletable extraction grid cells, columns, critique, blind diffs, CSV.
 - **Grading Mode**: artifact-first dossiers (body optional), deterministic citation inventory (`author_year`/`numbered`)
   with selective sampling, custom rubrics + presets, `Follows` draft comparison, isolated `manuscript-chat`, and reports.
 

@@ -261,6 +261,7 @@ class ReviewCreateBody(StrictModel):
     questions: list[str] = []
     columns: list[dict[str, Any]] | None = None
     appraisal: bool = False
+    scope: dict[str, Any] | None = None
     manuscript_source_id: str | None = None
     rubric_id: str | None = None
 
@@ -1279,6 +1280,10 @@ def create_human_app(
     def api_set_profile(ref: str, field: str, body: ProfileSetBody) -> dict[str, Any]:
         return sources.set_profile_field(ws, ref, field, body.value, quote_id=body.quote_id, actor="human")
 
+    @app.delete("/api/sources/{ref}/profile/{field}")
+    def api_delete_profile(ref: str, field: str) -> dict[str, Any]:
+        return sources.delete_profile_field(ws, ref, field, actor="human")
+
     @app.post("/api/sources/{ref}/profile/{field}/check")
     def api_check_profile(ref: str, field: str, body: CheckVerdictBody) -> dict[str, Any]:
         return sources.check_profile_field(ws, ref, field, body.verdict, note=body.note, actor="human")
@@ -1763,7 +1768,7 @@ def create_human_app(
 
     @app.post("/api/reviews")
     def api_create_review(body: ReviewCreateBody) -> dict[str, Any]:
-        return reviews.create_review(ws, body.slug, title=body.title, kind=body.kind, questions=body.questions, columns=body.columns, appraisal=body.appraisal, manuscript_source_id=body.manuscript_source_id, rubric_id=body.rubric_id, actor="human")
+        return reviews.create_review(ws, body.slug, title=body.title, kind=body.kind, questions=body.questions, columns=body.columns, appraisal=body.appraisal, scope=body.scope, manuscript_source_id=body.manuscript_source_id, rubric_id=body.rubric_id, actor="human")
 
     @app.patch("/api/reviews/{ref}")
     def api_update_review(ref: str, body: ReviewUpdateBody) -> dict[str, Any]:

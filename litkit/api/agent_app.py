@@ -331,7 +331,7 @@ def _tool_catalog() -> list[dict[str, Any]]:
         "compare_show": ("Show what the explanations, processes and methods for a question can do, and which cells are filled", AgentCompareShowInput.model_json_schema()),
         "compare_set": ("Add a candidate to a question's comparison and fill one cell, with evidence. A cell the user owns is not overwritten: your value becomes a proposal", AgentCompareInput.model_json_schema()),
         "workspace_list": (
-            "Read workspace-wide summaries/lists: kind='clusters' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' (optional offset/limit for list kinds)",
+            "Read workspace-wide summaries/lists: kind='clusters' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' | 'reviews' (optional offset/limit for list kinds)",
             AgentWorkspaceListInput.model_json_schema(),
         ),
         "describe": ("Record an AI figure/table description (lead only)", AgentFigureDescriptionInput.model_json_schema()),
@@ -1137,6 +1137,29 @@ def create_agent_app(
                 )
             if dto.kind == "questions":
                 return _paginate_list(synthesis.open_questions(ws), offset=dto.offset, limit=dto.limit)
+            if dto.kind == "reviews":
+                inc_counts = {
+                    str(r["review_id"]): int(r["cnt"] or 0)
+                    for r in ws.db.conn.execute(
+                        "SELECT review_id, COUNT(*) AS cnt FROM review_inclusions WHERE decision = 'include' AND owner = 'human' GROUP BY review_id"
+                    ).fetchall()
+                }
+                rev_rows = ws.db.conn.execute(
+                    "SELECT id, slug, title, questions_json, columns_json, scope_json FROM reviews WHERE kind = 'review' ORDER BY updated_at DESC, id ASC"
+                ).fetchall()
+                entries = [
+                    {
+                        "id": r["id"],
+                        "slug": r["slug"],
+                        "title": r["title"],
+                        "questions": json.loads(r["questions_json"] or "[]"),
+                        "columns": json.loads(r["columns_json"] or "[]"),
+                        "scope": json.loads(r["scope_json"] or "{}"),
+                        "included_count": inc_counts.get(str(r["id"]), 0),
+                    }
+                    for r in rev_rows
+                ]
+                return _paginate_list(entries, offset=dto.offset, limit=dto.limit)
             return synthesis.rq_tracking_summary(ws)
         if name == "work_add":
             dto = AgentWorkInput.model_validate(args)

@@ -1524,9 +1524,22 @@ class AgentRunner:
             elif rk == "review":
                 qs = data.get("questions") or []
                 inc = data.get("inclusion_counts") or {}
-                bits = [f"[Review {_one_line_prompt_text(data.get('slug') or '')} ({data.get('id')}): {_one_line_prompt_text(data.get('title') or '')}] included={inc.get('include', 0)}"]
+                rslug_raw = " ".join(str(data.get("slug") or "").split())[:120]
+                rslug = _xml_attr(rslug_raw)
+                bits = [f"[Review {rslug} ({_xml_attr(str(data.get('id') or ''))}): {_one_line_prompt_text(data.get('title') or '')}] included={inc.get('include', 0)}"]
                 if qs:
                     bits.append("  RQs: " + "; ".join(_one_line_prompt_text(q, 160) for q in qs[:5]))
+                col_parts: list[str] = []
+                for c in (data.get("columns") or [])[:20]:
+                    if isinstance(c, dict) and c.get("key"):
+                        ckey = _one_line_prompt_text(c["key"], 80)
+                        clabel = _one_line_prompt_text(c.get("label") or "", 80)
+                        col_parts.append(f"{ckey} ({clabel})" if clabel and clabel.lower() != ckey.lower() else ckey)
+                if col_parts:
+                    bits.append("  columns: " + ", ".join(col_parts))
+                bits.append(
+                    f'  full grid: call litkit_review_grid(review_ref="{rslug}") for the full extraction grid (all rows & PICOTS profile cells)'
+                )
                 rev_items = self.ws.db.conn.execute(
                     "SELECT id, kind, statement, review_col FROM items WHERE review_id = ? AND retracted = 0 AND check_state != 'rejected' ORDER BY updated_at DESC, id ASC LIMIT 12",
                     (data.get("id"),),
@@ -2339,6 +2352,32 @@ class AgentRunner:
                     scope_lines = [f"scope_in={scope_txt}"]
                     if row["project_id"]:
                         scope_lines.append(f"project_id={_xml_attr(row['project_id'])}")
+                    raw_rev_refs: list[str] = []
+                    if isinstance(scope, dict):
+                        rv_single = scope.get("review")
+                        if isinstance(rv_single, str) and rv_single.strip():
+                            raw_rev_refs.append(rv_single.strip())
+                        rv_many = scope.get("reviews")
+                        if isinstance(rv_many, list):
+                            for rv in rv_many:
+                                if isinstance(rv, str) and rv.strip():
+                                    raw_rev_refs.append(rv.strip())
+                    seen_rev_ids: set[str] = set()
+                    for rv_ref in raw_rev_refs:
+                        rrow = self.ws.db.conn.execute(
+                            "SELECT id, slug, title FROM reviews WHERE kind = 'review' AND (id = ? OR slug = ?)",
+                            (rv_ref, rv_ref),
+                        ).fetchone()
+                        if rrow is not None and rrow["id"] not in seen_rev_ids:
+                            seen_rev_ids.add(rrow["id"])
+                            rslug = _xml_attr(" ".join(str(rrow["slug"] or "").split())[:120])
+                            rid = _xml_attr(" ".join(str(rrow["id"] or "").split())[:64])
+                            rtitle = _xml_attr(" ".join(str(rrow["title"] or "").split())[:200])
+                            scope_lines.append(
+                                f'review={rslug} (id={rid}, title="{rtitle}") — call litkit_review_grid(review_ref="{rslug}") '
+                                f'to inspect the full extraction grid (columns, PICOTS profile, findings, syntheses) '
+                                f'and pass review_id="{rid}" when recording synthesized findings for this review'
+                            )
                     scope_block = "\n".join(scope_lines)
                     scope_hash = canonical_digest(scope_block)
                     if scope_hash != prev_hashes.get("ask_scope"):
@@ -3627,7 +3666,7 @@ class AgentRunner:
         }
 
         if source_ids is None:
-            # Default: screen all non-manuscript sources that don't yet have a human or agent decision
+            # Default: screen all non-manuscript sources (restricted to rev["scope"] if set) that don't yet have a human or agent decision
             already_screened = set(human_decided_ids) | {
                 sid
                 for sid, row in existing_inclusions.items()
@@ -3642,11 +3681,22 @@ class AgentRunner:
                     rid_part, sid_part = tid.split(":", 1)
                     if rid_part in (rev["id"], rev["slug"]):
                         already_screened.add(sid_part)
-            candidate_refs = [
-                str(s["id"])
-                for s in sources.list_sources(self.ws, include_manuscripts=False)
-                if str(s["id"]) not in already_screened and str(s["slug"]) not in already_screened
-            ]
+            rev_scope = rev.get("scope")
+            scoped_ids: set[str] | None = None
+            if isinstance(rev_scope, dict) and rev_scope:
+                resolved_scope = search.resolve_scope(self.ws, rev_scope)
+                if resolved_scope is not None:
+                    scoped_ids = set(resolved_scope)
+            if scoped_ids is not None and not scoped_ids:
+                candidate_refs = []
+            else:
+                candidate_refs = [
+                    str(s["id"])
+                    for s in sources.list_sources(self.ws, include_manuscripts=False)
+                    if (scoped_ids is None or str(s["id"]) in scoped_ids)
+                    and str(s["id"]) not in already_screened
+                    and str(s["slug"]) not in already_screened
+                ]
         else:
             candidate_refs = list(dict.fromkeys(str(s or "").strip() for s in source_ids if str(s or "").strip()))
 

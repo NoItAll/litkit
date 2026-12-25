@@ -478,7 +478,8 @@ export interface paths {
         /** Api Set Profile */
         put: operations["api_set_profile_api_sources__ref__profile__field__put"];
         post?: never;
-        delete?: never;
+        /** Api Delete Profile */
+        delete: operations["api_delete_profile_api_sources__ref__profile__field__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3781,6 +3782,10 @@ export interface components {
              * @default false
              */
             appraisal: boolean;
+            /** Scope */
+            scope?: {
+                [key: string]: unknown;
+            } | null;
             /** Manuscript Source Id */
             manuscript_source_id?: string | null;
             /** Rubric Id */
@@ -4985,6 +4990,40 @@ export interface operations {
                 "application/json": components["schemas"]["ProfileSetBody"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_delete_profile_api_sources__ref__profile__field__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ref: string;
+                field: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

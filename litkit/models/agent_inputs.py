@@ -405,7 +405,7 @@ class AgentKReadInput(StrictModel):
 
 
 class AgentWorkspaceListInput(StrictModel):
-    kind: Literal["clusters", "methods", "proposals", "questions", "rq_tracking"]
+    kind: Literal["clusters", "methods", "proposals", "questions", "rq_tracking", "reviews"]
     offset: StrictInt | None = Field(default=None, ge=0, description="Pagination offset (list kinds only)")
     limit: StrictInt | None = Field(default=None, ge=1, description="Pagination limit (list kinds only)")
 
