@@ -37,6 +37,18 @@ def _hit_sort_key(item: dict[str, Any]) -> tuple[bool, str, int, str]:
     return (item.get("source_id") is None, str(item.get("source_id") or ""), min_pos, item["id"])
 
 
+def _make_group(kind: str, ref: str, title: str, hits: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "ref": ref,
+        "title": title,
+        "item_ids": [h["id"] for h in hits],
+        "source_count": len({h["source_id"] for h in hits if h.get("source_id")}),
+        "objections": sum(h["effective_check_state"] == "objection" for h in hits),
+        "expired": sum(h["effective_check_state"] == "expired" for h in hits),
+    }
+
+
 def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]:
     """Group claims that need a check by the work of yours that uses them; list recent readings as news only."""
     items = {it["id"]: it for it in list_items(ws, active_only=True)}
@@ -61,15 +73,7 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
     def add(kind: str, ref: str, title: str, roots: list[str]) -> None:
         if hits := to_check(roots):
             hits.sort(key=_hit_sort_key)
-            groups.append({
-                "kind": kind,
-                "ref": ref,
-                "title": title,
-                "item_ids": [h["id"] for h in hits],
-                "source_count": len({h["source_id"] for h in hits if h.get("source_id")}),
-                "objections": sum(h["effective_check_state"] == "objection" for h in hits),
-                "expired": sum(h["effective_check_state"] == "expired" for h in hits),
-            })
+            groups.append(_make_group(kind, ref, title, hits))
 
     for it in items.values():
         if it["owner"] == "human" and it["kind"] in DERIVED:
@@ -105,16 +109,7 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
     )
     changed = [i["id"] for i in changed_items]
     if changed_items:
-        states = [i["effective_check_state"] for i in changed_items]
-        groups.insert(0, {
-            "kind": "changed",
-            "ref": "",
-            "title": "",
-            "item_ids": changed,
-            "source_count": len({i["source_id"] for i in changed_items if i.get("source_id")}),
-            "objections": states.count("objection"),
-            "expired": states.count("expired"),
-        })
+        groups.insert(0, _make_group("changed", "", "", changed_items))
 
     queued_ids = grouped | set(changed)
     if not include_recent:

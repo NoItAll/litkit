@@ -278,6 +278,23 @@ def get_note(ws: Workspace, ref: str) -> dict[str, Any]:
     return _hydrate_note(ws, row)
 
 
+def _insert_note_row(
+    tx: Any, *, slug: str, title: str, fallback_title: str, body_md: str,
+    project_id: str | None, include_in_evidence: bool, prov: Any, ts: str,
+) -> dict[str, Any]:
+    nid = short_id("note", slug)
+    return tx.insert_row(
+        "notes",
+        {
+            "id": nid, "slug": slug, "title": title.strip() or fallback_title, "body_md": body_md,
+            "marks_json": "[]", "project_id": project_id, "include_in_evidence": 1 if include_in_evidence else 0,
+            "owner": prov.owner, "origin_actor": prov.origin_actor, "origin_model": prov.origin_model,
+            "approved_at": prov.approved_at, "created_at": ts, "updated_at": ts,
+        },
+        {"id": nid},
+    )
+
+
 def upsert_note(
     ws: Workspace,
     slug: str,
@@ -304,28 +321,13 @@ def upsert_note(
     resolved_pid: str | None = None
     if project_id is not None and str(project_id).strip():
         resolved_pid = _resolve_project_id(ws, str(project_id).strip())
+    ev_flag = bool(actor == "human" and include_in_evidence)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="note_save", summary=f"note {clean_slug}") as tx:
         if create_only:
             final_slug = _unique_note_slug(tx.conn, slug)
-            nid = short_id("note", final_slug)
-            row = tx.insert_row(
-                "notes",
-                {
-                    "id": nid,
-                    "slug": final_slug,
-                    "title": title.strip() or final_slug,
-                    "body_md": body_md,
-                    "marks_json": "[]",
-                    "project_id": resolved_pid,
-                    "include_in_evidence": 1 if (actor == "human" and include_in_evidence) else 0,
-                    "owner": prov.owner,
-                    "origin_actor": prov.origin_actor,
-                    "origin_model": prov.origin_model,
-                    "approved_at": prov.approved_at,
-                    "created_at": ts,
-                    "updated_at": ts,
-                },
-                {"id": nid},
+            row = _insert_note_row(
+                tx, slug=final_slug, title=title, fallback_title=final_slug, body_md=body_md,
+                project_id=resolved_pid, include_in_evidence=ev_flag, prov=prov, ts=ts,
             )
         else:
             existing = tx.conn.execute("SELECT * FROM notes WHERE slug = ? OR id = ?", (clean_slug, slug)).fetchone()
@@ -353,25 +355,9 @@ def upsert_note(
                     upd["include_in_evidence"] = 1 if include_in_evidence else 0
                 row = tx.update_row("notes", {"id": existing["id"]}, upd)
             else:
-                nid = short_id("note", clean_slug)
-                row = tx.insert_row(
-                    "notes",
-                    {
-                        "id": nid,
-                        "slug": clean_slug,
-                        "title": title.strip() or clean_slug,
-                        "body_md": body_md,
-                        "marks_json": "[]",
-                        "project_id": resolved_pid,
-                        "include_in_evidence": 1 if (actor == "human" and include_in_evidence) else 0,
-                        "owner": prov.owner,
-                        "origin_actor": prov.origin_actor,
-                        "origin_model": prov.origin_model,
-                        "approved_at": prov.approved_at,
-                        "created_at": ts,
-                        "updated_at": ts,
-                    },
-                    {"id": nid},
+                row = _insert_note_row(
+                    tx, slug=clean_slug, title=title, fallback_title=clean_slug, body_md=body_md,
+                    project_id=resolved_pid, include_in_evidence=ev_flag, prov=prov, ts=ts,
                 )
         index_note(tx, row)
     return _hydrate_note(ws, row)
@@ -410,25 +396,9 @@ def append_to_note(
         if row is None:
             if create_title is None:
                 raise LookupError(f"note not found: {ref}")
-            nid = short_id("note", clean_slug)
-            updated = tx.insert_row(
-                "notes",
-                {
-                    "id": nid,
-                    "slug": clean_slug,
-                    "title": create_title.strip() or ref,
-                    "body_md": chunk,
-                    "marks_json": "[]",
-                    "project_id": resolved_pid,
-                    "include_in_evidence": 0,
-                    "owner": prov.owner,
-                    "origin_actor": prov.origin_actor,
-                    "origin_model": prov.origin_model,
-                    "approved_at": prov.approved_at,
-                    "created_at": ts,
-                    "updated_at": ts,
-                },
-                {"id": nid},
+            updated = _insert_note_row(
+                tx, slug=clean_slug, title=create_title, fallback_title=ref, body_md=chunk,
+                project_id=resolved_pid, include_in_evidence=False, prov=prov, ts=ts,
             )
         else:
             require_write_permission(dict(row), actor, entity=f"note {row['slug']}")
@@ -1408,6 +1378,22 @@ def _clean_chat_scope(raw_scope: dict[str, Any] | None) -> dict[str, Any] | None
     return cleaned
 
 
+def _resolve_chat_source(ws: Workspace, kind: str, source_id: str | None) -> str | None:
+    if not source_id or not str(source_id).strip():
+        if kind in ("reader", "manuscript"):
+            raise ValueError(f"{kind} chat requires source_id")
+        return None
+    srow = ws.db.conn.execute("SELECT id, kind FROM sources WHERE id = ? OR slug = ?", (source_id, source_id)).fetchone()
+    if srow is None:
+        raise LookupError(f"{'manuscript' if kind == 'manuscript' else 'source'} not found: {source_id}")
+    if kind == "manuscript":
+        if srow["kind"] != "manuscript":
+            raise ValueError("manuscript chat requires a manuscript source")
+    else:
+        require_non_manuscript(ws.db.conn, srow["id"], what=f"{kind} chat")
+    return str(srow["id"])
+
+
 def create_chat(
     ws: Workspace,
     *,
@@ -1423,31 +1409,7 @@ def create_chat(
 ) -> dict[str, Any]:
     if kind not in ("reader", "synth", "manuscript"):
         raise ValueError("chat kind must be reader, synth, or manuscript")
-    resolved_source_id: str | None = None
-    if kind == "reader":
-        if not source_id or not str(source_id).strip():
-            raise ValueError("reader chat requires source_id")
-        srow = ws.db.conn.execute("SELECT id, kind FROM sources WHERE id = ? OR slug = ?", (source_id, source_id)).fetchone()
-        if srow is None:
-            raise LookupError(f"source not found: {source_id}")
-        require_non_manuscript(ws.db.conn, srow["id"], what="reader chat")
-        resolved_source_id = srow["id"]
-    elif kind == "synth":
-        if source_id and str(source_id).strip():
-            srow = ws.db.conn.execute("SELECT id, kind FROM sources WHERE id = ? OR slug = ?", (source_id, source_id)).fetchone()
-            if srow is None:
-                raise LookupError(f"source not found: {source_id}")
-            require_non_manuscript(ws.db.conn, srow["id"], what="synth chat")
-            resolved_source_id = srow["id"]
-    elif kind == "manuscript":
-        if not source_id or not str(source_id).strip():
-            raise ValueError("manuscript chat requires source_id")
-        srow = ws.db.conn.execute("SELECT id, kind FROM sources WHERE id = ? OR slug = ?", (source_id, source_id)).fetchone()
-        if srow is None:
-            raise LookupError(f"manuscript not found: {source_id}")
-        if srow["kind"] != "manuscript":
-            raise ValueError("manuscript chat requires a manuscript source")
-        resolved_source_id = srow["id"]
+    resolved_source_id = _resolve_chat_source(ws, kind, source_id)
     resolved_project_id: str | None = None
     eff_scope = dict(_clean_chat_scope(scope) or {})
     if project_id is not None and str(project_id).strip():

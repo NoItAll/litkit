@@ -5,7 +5,7 @@ from collections import defaultdict
 import json
 from typing import Any
 
-from ..db import AuthorityError, promote_record_to_human, require_non_manuscript, require_write_permission
+from ..db import AuthorityError, JSON_EACH_SQL, json_id_array, promote_record_to_human, require_non_manuscript, require_write_permission
 from ..models import Actor, PROFILE_FIELDS, canonical_digest, forbid_user_keys, new_provenance, now_iso, short_id
 from . import citations as citations_svc, screening
 from .knowledge import _hydrate_items, add_objection, list_items, verify_quote_in_source
@@ -47,6 +47,9 @@ DEFAULT_RUBRIC_TEMPLATES: dict[str, dict[str, Any]] = {
         ],
     },
 }
+
+
+_VALID_DOC_TYPES = frozenset({"expose", "manuscript", "thesis", "artifacts", "other"})
 
 
 def _validate_review_columns(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -118,7 +121,7 @@ def create_review(
         resolved_ms_id = ms_row["id"]
     elif manuscript_source_id is not None and str(manuscript_source_id).strip():
         raise ValueError("literature review cannot have a manuscript_source_id")
-    if doc_type not in ("expose", "manuscript", "thesis", "artifacts", "other"):
+    if doc_type not in _VALID_DOC_TYPES:
         raise ValueError(f"invalid doc_type: {doc_type!r}")
     resolved_cols = (
         _validate_review_columns(list(columns))
@@ -210,6 +213,37 @@ def get_review(ws: Workspace, ref: str) -> dict[str, Any]:
     return _hydrate_review(dict(row))
 
 
+def _collect_review_meta_updates(
+    ws: Workspace, *, ts: str, title: str | None = None, doc_type: str | None = None,
+    draft_label: str | None = None, rubric_id: str | None = None,
+    overall_grade: str | None = None, overall_comment: str | None = None,
+) -> dict[str, Any]:
+    updates: dict[str, Any] = {"updated_at": ts}
+    if title is not None:
+        if not (clean := title.strip()):
+            raise ValueError("title cannot be empty")
+        updates["title"] = clean
+    if doc_type is not None:
+        if doc_type not in _VALID_DOC_TYPES:
+            raise ValueError(f"invalid doc_type: {doc_type!r}")
+        updates["doc_type"] = doc_type
+    if draft_label is not None:
+        updates["draft_label"] = draft_label.strip()
+    if overall_grade is not None:
+        updates["overall_grade"] = overall_grade.strip()
+    if overall_comment is not None:
+        updates["overall_comment"] = overall_comment.strip()
+    if rubric_id is not None:
+        if not (clean_rubric := rubric_id.strip()):
+            updates["rubric_id"] = None
+        else:
+            rrow = ws.db.conn.execute("SELECT id FROM rubrics WHERE id = ? OR slug = ?", (clean_rubric, clean_rubric)).fetchone()
+            if rrow is None:
+                raise LookupError(f"rubric not found: {clean_rubric}")
+            updates["rubric_id"] = rrow["id"]
+    return updates
+
+
 def update_review(
     ws: Workspace,
     ref: str,
@@ -231,12 +265,10 @@ def update_review(
     if actor != "human":
         raise AuthorityError("updating a review is human-only")
     rev = get_review(ws, ref)
-    updates: dict[str, Any] = {"updated_at": now_iso()}
-    if title is not None:
-        clean = title.strip()
-        if not clean:
-            raise ValueError("title cannot be empty")
-        updates["title"] = clean
+    updates = _collect_review_meta_updates(
+        ws, ts=now_iso(), title=title, doc_type=doc_type, draft_label=draft_label,
+        rubric_id=rubric_id, overall_grade=overall_grade, overall_comment=overall_comment,
+    )
     if questions is not None:
         updates["questions_json"] = dump_json(list(questions))
     if criteria is not None:
@@ -247,28 +279,6 @@ def update_review(
         updates["appraisal"] = 1 if appraisal else 0
     if scope is not None:
         updates["scope_json"] = dump_json(scope)
-    if doc_type is not None:
-        if doc_type not in ("expose", "manuscript", "thesis", "artifacts", "other"):
-            raise ValueError(f"invalid doc_type: {doc_type!r}")
-        updates["doc_type"] = doc_type
-    if draft_label is not None:
-        updates["draft_label"] = draft_label.strip()
-    if overall_grade is not None:
-        updates["overall_grade"] = overall_grade.strip()
-    if overall_comment is not None:
-        updates["overall_comment"] = overall_comment.strip()
-    if rubric_id is not None:
-        clean_rubric = rubric_id.strip()
-        if not clean_rubric:
-            updates["rubric_id"] = None
-        else:
-            rrow = ws.db.conn.execute(
-                "SELECT id FROM rubrics WHERE id = ? OR slug = ?",
-                (clean_rubric, clean_rubric),
-            ).fetchone()
-            if rrow is None:
-                raise LookupError(f"rubric not found: {clean_rubric}")
-            updates["rubric_id"] = rrow["id"]
     with ws.db.transaction(actor="human", tool="review_update", summary=f"update {rev['slug']}") as tx:
         tx.update_row("reviews", {"id": rev["id"]}, updates)
         if rev["kind"] == "evaluation" and rev.get("manuscript_source_id") and title is not None:
@@ -323,34 +333,10 @@ def update_evaluation_meta(
         raise AuthorityError("updating an evaluation is human-only")
     rev = _resolve_evaluation_row(ws, ref)
     ts = now_iso()
-    rev_updates: dict[str, Any] = {"updated_at": ts}
-    if title is not None:
-        clean_title = title.strip()
-        if not clean_title:
-            raise ValueError("title cannot be empty")
-        rev_updates["title"] = clean_title
-    if doc_type is not None:
-        if doc_type not in ("expose", "manuscript", "thesis", "artifacts", "other"):
-            raise ValueError(f"invalid doc_type: {doc_type!r}")
-        rev_updates["doc_type"] = doc_type
-    if draft_label is not None:
-        rev_updates["draft_label"] = draft_label.strip()
-    if overall_grade is not None:
-        rev_updates["overall_grade"] = overall_grade.strip()
-    if overall_comment is not None:
-        rev_updates["overall_comment"] = overall_comment.strip()
-    if rubric_id is not None:
-        clean_rubric = rubric_id.strip()
-        if not clean_rubric:
-            rev_updates["rubric_id"] = None
-        else:
-            rrow = ws.db.conn.execute(
-                "SELECT id FROM rubrics WHERE id = ? OR slug = ?",
-                (clean_rubric, clean_rubric),
-            ).fetchone()
-            if rrow is None:
-                raise LookupError(f"rubric not found: {clean_rubric}")
-            rev_updates["rubric_id"] = rrow["id"]
+    rev_updates = _collect_review_meta_updates(
+        ws, ts=ts, title=title, doc_type=doc_type, draft_label=draft_label,
+        rubric_id=rubric_id, overall_grade=overall_grade, overall_comment=overall_comment,
+    )
 
     ms_id = rev.get("manuscript_source_id")
     src_updates: dict[str, Any] = {}
@@ -609,9 +595,17 @@ def blind_review_metadata(ws: Workspace, review_ref: str) -> dict[str, Any]:
     }
 
 
+def _hydrate_rubric(row: Any) -> dict[str, Any]:
+    return {
+        **dict(row),
+        "scale": json.loads(row["scale_json"] or "[]"),
+        "criteria": json.loads(row["criteria_json"] or "[]"),
+    }
+
+
 def list_rubrics(ws: Workspace) -> list[dict[str, Any]]:
     rows = ws.db.conn.execute("SELECT * FROM rubrics ORDER BY updated_at DESC").fetchall()
-    return [{**dict(r), "scale": json.loads(r["scale_json"] or "[]"), "criteria": json.loads(r["criteria_json"] or "[]")} for r in rows]
+    return [_hydrate_rubric(r) for r in rows]
 
 
 def delete_rubric(ws: Workspace, ref: str, *, actor: Actor = "human") -> dict[str, Any]:
@@ -719,11 +713,7 @@ def get_evaluation(ws: Workspace, eval_ref: str) -> dict[str, Any]:
     if rev.get("rubric_id"):
         rrow = ws.db.conn.execute("SELECT * FROM rubrics WHERE id = ?", (rev["rubric_id"],)).fetchone()
         if rrow:
-            rubric = {
-                **dict(rrow),
-                "scale": json.loads(rrow["scale_json"] or "[]"),
-                "criteria": json.loads(rrow["criteria_json"] or "[]"),
-            }
+            rubric = _hydrate_rubric(rrow)
     return {
         "evaluation": rev,
         "manuscript": manuscript,
@@ -756,61 +746,59 @@ def _batch_citation_summaries(ws: Workspace, source_ids: list[str]) -> dict[str,
     if not source_ids:
         return out
     seen_secs: dict[str, set[str]] = {sid: set() for sid in source_ids}
-    for i in range(0, len(source_ids), 500):
-        chunk = source_ids[i : i + 500]
-        ph = ", ".join("?" for _ in chunk)
-        agg_rows = ws.db.conn.execute(
-            f"""SELECT
-                    mc.source_id,
-                    COALESCE(MAX(NULLIF(mc.style, '')), 'author_year') AS style,
-                    SUM(CASE WHEN mc.entry_type = 'occurrence' THEN 1 ELSE 0 END) AS total_occurrences,
-                    COUNT(DISTINCT CASE WHEN mc.entry_type = 'occurrence' THEN mc.ref_key END) AS unique_refs,
-                    SUM(CASE WHEN mc.entry_type = 'occurrence' AND mc.matched_source_id IS NOT NULL AND mc.matched_source_id != '' THEN 1 ELSE 0 END) AS in_library_occurrences,
-                    COUNT(DISTINCT CASE WHEN mc.entry_type = 'occurrence' AND mc.matched_source_id IS NOT NULL AND mc.matched_source_id != '' THEN mc.ref_key END) AS in_library_refs,
-                    SUM(CASE WHEN mc.entry_type = 'occurrence' AND mc.finding_id IS NOT NULL AND mc.finding_id != '' THEN 1 ELSE 0 END) AS verified_occurrences,
-                    SUM(CASE WHEN mc.entry_type = 'occurrence' AND (
-                        (ef.verdict_kind IS NOT NULL AND ef.verdict_kind != '' AND ef.verdict_kind != 'supported' AND COALESCE(ef.check_state, '') != 'rejected')
-                        OR (mc.quote_match = 'mismatch' AND COALESCE(ef.check_state, '') != 'rejected' AND COALESCE(ef.verdict_kind, '') != 'supported')
-                    ) THEN 1 ELSE 0 END) AS issue_occurrences,
-                    SUM(CASE WHEN mc.entry_type = 'occurrence' AND mc.quote_match = 'mismatch' AND COALESCE(ef.check_state, '') != 'rejected' AND COALESCE(ef.verdict_kind, '') != 'supported' THEN 1 ELSE 0 END) AS quote_mismatches,
-                    SUM(CASE WHEN mc.entry_type = 'bib_only' THEN 1 ELSE 0 END) AS bib_only_count,
-                    SUM(CASE WHEN mc.entry_type = 'missing_bib' THEN 1 ELSE 0 END) AS missing_bib_count
-                FROM manuscript_citations mc
-                LEFT JOIN evaluation_findings ef ON ef.id = mc.finding_id
-                WHERE mc.source_id IN ({ph})
-                GROUP BY mc.source_id""",
-            chunk,
-        ).fetchall()
-        for r in agg_rows:
-            sid = str(r["source_id"])
-            u_refs = int(r["unique_refs"] or 0)
-            in_lib_refs = int(r["in_library_refs"] or 0)
-            out[sid].update({
-                "style": str(r["style"] or "author_year"),
-                "total_occurrences": int(r["total_occurrences"] or 0),
-                "unique_refs": u_refs,
-                "in_library_occurrences": int(r["in_library_occurrences"] or 0),
-                "in_library_refs": in_lib_refs,
-                "missing_library_refs": u_refs - in_lib_refs,
-                "verified_occurrences": int(r["verified_occurrences"] or 0),
-                "issue_occurrences": int(r["issue_occurrences"] or 0),
-                "quote_mismatches": int(r["quote_mismatches"] or 0),
-                "bib_only_count": int(r["bib_only_count"] or 0),
-                "missing_bib_count": int(r["missing_bib_count"] or 0),
-            })
-        sec_rows = ws.db.conn.execute(
-            f"""SELECT mc.source_id, COALESCE(NULLIF(mc.section, ''), '(Unheaded)') AS sec
-                FROM manuscript_citations mc
-                WHERE mc.source_id IN ({ph}) AND mc.entry_type = 'occurrence'
-                ORDER BY COALESCE(mc.page, mc.line_no, 999999), mc.ref_key, mc.id""",
-            chunk,
-        ).fetchall()
-        for r in sec_rows:
-            sid = str(r["source_id"])
-            sec = str(r["sec"])
-            if sec not in seen_secs[sid]:
-                seen_secs[sid].add(sec)
-                out[sid]["sections"].append(sec)
+    sids_json = json_id_array(source_ids)
+    agg_rows = ws.db.conn.execute(
+        f"""SELECT
+                mc.source_id,
+                COALESCE(MAX(NULLIF(mc.style, '')), 'author_year') AS style,
+                SUM(CASE WHEN mc.entry_type = 'occurrence' THEN 1 ELSE 0 END) AS total_occurrences,
+                COUNT(DISTINCT CASE WHEN mc.entry_type = 'occurrence' THEN mc.ref_key END) AS unique_refs,
+                SUM(CASE WHEN mc.entry_type = 'occurrence' AND mc.matched_source_id IS NOT NULL AND mc.matched_source_id != '' THEN 1 ELSE 0 END) AS in_library_occurrences,
+                COUNT(DISTINCT CASE WHEN mc.entry_type = 'occurrence' AND mc.matched_source_id IS NOT NULL AND mc.matched_source_id != '' THEN mc.ref_key END) AS in_library_refs,
+                SUM(CASE WHEN mc.entry_type = 'occurrence' AND mc.finding_id IS NOT NULL AND mc.finding_id != '' THEN 1 ELSE 0 END) AS verified_occurrences,
+                SUM(CASE WHEN mc.entry_type = 'occurrence' AND (
+                    (ef.verdict_kind IS NOT NULL AND ef.verdict_kind != '' AND ef.verdict_kind != 'supported' AND COALESCE(ef.check_state, '') != 'rejected')
+                    OR (mc.quote_match = 'mismatch' AND COALESCE(ef.check_state, '') != 'rejected' AND COALESCE(ef.verdict_kind, '') != 'supported')
+                ) THEN 1 ELSE 0 END) AS issue_occurrences,
+                SUM(CASE WHEN mc.entry_type = 'occurrence' AND mc.quote_match = 'mismatch' AND COALESCE(ef.check_state, '') != 'rejected' AND COALESCE(ef.verdict_kind, '') != 'supported' THEN 1 ELSE 0 END) AS quote_mismatches,
+                SUM(CASE WHEN mc.entry_type = 'bib_only' THEN 1 ELSE 0 END) AS bib_only_count,
+                SUM(CASE WHEN mc.entry_type = 'missing_bib' THEN 1 ELSE 0 END) AS missing_bib_count
+            FROM manuscript_citations mc
+            LEFT JOIN evaluation_findings ef ON ef.id = mc.finding_id
+            WHERE mc.source_id IN ({JSON_EACH_SQL})
+            GROUP BY mc.source_id""",
+        (sids_json,),
+    ).fetchall()
+    for r in agg_rows:
+        sid = str(r["source_id"])
+        u_refs = int(r["unique_refs"] or 0)
+        in_lib_refs = int(r["in_library_refs"] or 0)
+        out[sid].update({
+            "style": str(r["style"] or "author_year"),
+            "total_occurrences": int(r["total_occurrences"] or 0),
+            "unique_refs": u_refs,
+            "in_library_occurrences": int(r["in_library_occurrences"] or 0),
+            "in_library_refs": in_lib_refs,
+            "missing_library_refs": u_refs - in_lib_refs,
+            "verified_occurrences": int(r["verified_occurrences"] or 0),
+            "issue_occurrences": int(r["issue_occurrences"] or 0),
+            "quote_mismatches": int(r["quote_mismatches"] or 0),
+            "bib_only_count": int(r["bib_only_count"] or 0),
+            "missing_bib_count": int(r["missing_bib_count"] or 0),
+        })
+    sec_rows = ws.db.conn.execute(
+        f"""SELECT mc.source_id, COALESCE(NULLIF(mc.section, ''), '(Unheaded)') AS sec
+            FROM manuscript_citations mc
+            WHERE mc.source_id IN ({JSON_EACH_SQL}) AND mc.entry_type = 'occurrence'
+            ORDER BY COALESCE(mc.page, mc.line_no, 999999), mc.ref_key, mc.id""",
+        (sids_json,),
+    ).fetchall()
+    for r in sec_rows:
+        sid = str(r["source_id"])
+        sec = str(r["sec"])
+        if sec not in seen_secs[sid]:
+            seen_secs[sid].add(sec)
+            out[sid]["sections"].append(sec)
     return out
 
 
@@ -832,11 +820,7 @@ def list_dossiers(ws: Workspace) -> list[dict[str, Any]]:
                     (ms["id"],),
                 ).fetchone()
                 if ev_row is None:
-                    ev_slug = valid_slug(ms["slug"])
-                    n = 2
-                    while tx.conn.execute("SELECT 1 FROM reviews WHERE slug = ?", (ev_slug,)).fetchone():
-                        ev_slug = f"{ms['slug'][:42]}-{n}"
-                        n += 1
+                    ev_slug = _unique_review_slug(tx.conn, valid_slug(ms["slug"]))
                     ev = create_review(ws, ev_slug, title=ms["title"], kind="evaluation", manuscript_source_id=ms["id"], actor="human")
                 else:
                     ev = get_review(ws, ev_row["id"])
