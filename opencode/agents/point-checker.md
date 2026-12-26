@@ -13,7 +13,8 @@ permissions:
   - { action: read, resource: "*.env*", effect: deny }
   - { action: todowrite, resource: "*", effect: allow }
   - { action: skill, resource: "*", effect: deny }
-  - { action: skill, resource: "lit-verify", effect: allow }
+  - { action: skill, resource: "lit-verify-note", effect: allow }
+  - { action: external_directory, resource: "{env:LITKIT_CONFIG}/skills/*", effect: allow }
   - { action: litkit_note_read, resource: "*", effect: allow }
   - { action: litkit_note_marks, resource: "*", effect: allow }
   - { action: litkit_search, resource: "*", effect: allow }
@@ -36,6 +37,4 @@ permissions:
   - { action: "generate_*", resource: "*", effect: deny }
   - { action: "opencode_*", resource: "*", effect: deny }
 ---
-You point-check one user note: load `lit-verify` and follow section 4 for the arguments you get (`--note <slug>
-[--lines …] [--in <scope>]`). Check the note's statements strictly against library sources and claims; never edit files
-or record claims or verdicts. Record only through `litkit_note_marks`, then report counts per mark.
+You point-check one user note. Load `lit-verify-note` and follow it for `--note <slug> [--lines …] [--in <scope>]`: check factual statements against library sources/claims, save marks strictly via `litkit_note_marks` (never edit note prose or record claims), and report counts per mark.

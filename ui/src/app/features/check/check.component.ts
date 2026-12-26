@@ -1,17 +1,42 @@
-import { Component, HostListener, computed, effect, inject, signal, untracked } from '@angular/core';
+import { Component, ElementRef, HostListener, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService } from '../../core/api.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { ToastService } from '../../core/toast.service';
-import { extractError, kindLabel } from '../../core/ui-utils';
+import { extractError, formatAuthorsShort, kindLabel, truncateText } from '../../core/ui-utils';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 import { type SourceJumpTarget, SourceViewerComponent } from '../../shared/source-viewer.component';
 
 type Rec = Record<string, unknown>;
-type Outcome = 'approved' | 'rejected' | 'edited' | 'skipped';
+type Outcome = 'approved' | 'rejected' | 'edited' | 'skipped' | 'missing';
+
+const TERMINAL_OUTCOMES: ReadonlySet<Outcome> = new Set(['approved', 'edited', 'rejected', 'missing']);
+const BADGE_META: Readonly<Record<'current' | Outcome | 'pending', { symbol: string; title: string }>> = {
+  current: { symbol: '●', title: 'Current claim' },
+  approved: { symbol: '✓', title: 'Approved' },
+  rejected: { symbol: '✗', title: 'Rejected' },
+  edited: { symbol: '✎', title: 'Edited' },
+  skipped: { symbol: '↷', title: 'Skipped' },
+  missing: { symbol: '–', title: 'Missing (removed)' },
+  pending: { symbol: '○', title: 'Not checked yet' },
+};
+
+export interface QueueEntry {
+  id: string;
+  index: number;
+  sourceId: string;
+  sourceTitle: string;
+  statement: string;
+}
+
+export interface QueuePaperGroup {
+  sourceKey: string;
+  sourceTitle: string;
+  entries: QueueEntry[];
+}
 
 const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
 
@@ -22,13 +47,78 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
   imports: [FormsModule, RouterLink, SourceViewerComponent, OwnerBadgeComponent, CheckBadgeComponent],
   template: `
     <div class="check-page">
-      <header class="row between check-head">
-        <div class="row">
-          <button type="button" class="ghost sm" (click)="leave()">← Back</button>
-          <strong>Check claims</strong>
-          @if (!finished()) { <span class="muted">{{ index() + 1 }} of {{ ids().length }}</span> }
+      <header class="check-head">
+        <div class="row between check-head-main">
+          <div class="row check-head-left">
+            <button type="button" class="ghost sm" (click)="leave()">← Back</button>
+            <strong class="check-title">{{ queueTitle() || 'Check claims' }}</strong>
+            @if (!finished()) {
+              <span class="muted check-progress">
+                Claim {{ index() + 1 }} of {{ ids().length }}
+                @if (paperCount() > 1 && currentPaperNumber() > 0) {
+                  <span> · Paper {{ currentPaperNumber() }} of {{ paperCount() }}</span>
+                }
+                @if (paperClaimPos()) {
+                  <span> ({{ paperClaimPos() }})</span>
+                }
+              </span>
+            }
+          </div>
+          <div class="row check-head-right">
+            @if (ids().length > 1) {
+              <div class="queue-wrap">
+                <button
+                  #queueToggleBtn
+                  type="button"
+                  class="ghost sm queue-toggle"
+                  [class.active]="queueOpen()"
+                  aria-haspopup="true"
+                  aria-controls="check-queue-popover"
+                  [attr.aria-expanded]="queueOpen()"
+                  (click)="toggleQueue($event)"
+                >
+                  Queue ({{ ids().length }}) {{ queueOpen() ? '▴' : '▾' }}
+                </button>
+                @if (queueOpen()) {
+                  <div id="check-queue-popover" class="queue-popover" role="region" aria-label="Check queue" (click)="$event.stopPropagation()">
+                    @for (g of queueGroups(); track g.sourceKey) {
+                      <div class="queue-group">
+                        <div class="queue-group-head">
+                          <span class="queue-group-title">{{ g.sourceTitle }}</span>
+                          <span class="muted mono queue-group-cnt">{{ g.entries.length }}</span>
+                        </div>
+                        @for (e of g.entries; track e.id) {
+                          <button
+                            type="button"
+                            class="queue-item"
+                            [class.current]="e.index === index()"
+                            [attr.aria-current]="e.index === index() ? 'true' : null"
+                            (click)="goToIndex(e.index)"
+                          >
+                            <span
+                              class="queue-badge"
+                              aria-hidden="true"
+                              [attr.data-outcome]="entryBadgeKind(e)"
+                              [attr.title]="entryBadgeTitle(e)"
+                            >{{ entryBadgeSymbol(e) }}</span>
+                            <span class="sr-only">{{ entryBadgeTitle(e) }}: </span>
+                            <span class="queue-stmt">{{ e.statement || e.id }}</span>
+                          </button>
+                        }
+                      </div>
+                    }
+                  </div>
+                }
+              </div>
+            }
+            <span class="muted hint">A approve · R reject · E edit · S skip · P previous</span>
+          </div>
         </div>
-        <span class="muted hint">A approve · R reject · E edit · S skip · P previous</span>
+        @if (!finished() && ids().length > 1 && index() < ids().length - 1) {
+          <div class="check-subhint muted">
+            Approving, rejecting, or skipping advances automatically to the {{ paperCount() > 1 ? 'next claim & paper' : 'next claim' }}.
+          </div>
+        }
       </header>
 
       @if (finished()) {
@@ -207,7 +297,63 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
   `,
   styles: [`
     .check-page { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-    .check-head { flex: 0 0 auto; padding: 0.6rem 1rem; border-bottom: 1px solid var(--border); background: var(--surface); }
+    .check-head { flex: 0 0 auto; padding: 0.55rem 1rem; border-bottom: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; gap: 0.3rem; }
+    .check-head-main { gap: 0.5rem 0.85rem; flex-wrap: wrap; align-items: center; }
+    .check-head-left { gap: 0.5rem; flex-wrap: wrap; align-items: baseline; min-width: 0; }
+    .check-head-right { gap: 0.65rem; flex-wrap: wrap; align-items: center; margin-left: auto; }
+    .check-title { overflow-wrap: break-word; }
+    .check-progress { font-size: 0.86rem; }
+    .check-subhint { font-size: 0.78rem; padding-left: 0.15rem; }
+    .queue-wrap { position: relative; }
+    .queue-toggle.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+    .queue-popover {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      z-index: 40;
+      width: min(380px, calc(100vw - 2rem));
+      max-height: min(65vh, 460px);
+      overflow-y: auto;
+      padding: 0.45rem;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .queue-group { display: flex; flex-direction: column; gap: 0.15rem; }
+    .queue-group + .queue-group { padding-top: 0.4rem; border-top: 1px solid var(--border); }
+    .queue-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; padding: 0.15rem 0.35rem; font-size: 0.76rem; font-weight: 600; color: var(--muted); }
+    .queue-group-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .queue-group-cnt { flex: 0 0 auto; font-size: 0.72rem; }
+    .queue-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.45rem;
+      width: 100%;
+      padding: 0.32rem 0.42rem;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text);
+      font-size: 0.82rem;
+      font-weight: 400;
+      text-align: left;
+      white-space: normal;
+      cursor: pointer;
+    }
+    .queue-item:hover { background: var(--surface-2); }
+    .queue-item.current { background: var(--accent-soft); border-color: var(--accent); font-weight: 550; }
+    .queue-badge { flex: 0 0 auto; width: 1rem; text-align: center; font-weight: 700; color: var(--muted); }
+    .queue-badge[data-outcome="current"] { color: var(--accent); }
+    .queue-badge[data-outcome="approved"] { color: var(--ok-fg); }
+    .queue-badge[data-outcome="rejected"] { color: var(--danger-fg); }
+    .queue-badge[data-outcome="edited"] { color: var(--ok-fg); }
+    .queue-badge[data-outcome="skipped"] { color: var(--warn-fg); }
+    .queue-badge[data-outcome="missing"] { color: var(--muted); }
+    .queue-stmt { flex: 1 1 0; min-width: 0; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
     .hint { font-size: 0.8rem; }
     .check-body { flex: 1 1 auto; min-height: 0; display: flex; }
     .check-left { flex: 1 1 60%; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
@@ -297,11 +443,69 @@ export class CheckComponent {
   readonly kindLabel = kindLabel;
   readonly Boolean = Boolean;
 
+  readonly queueToggleBtn = viewChild<ElementRef<HTMLButtonElement>>('queueToggleBtn');
+
   readonly ids = computed(() => [...new Set((this.params()?.get('items') ?? '').split(',').filter(Boolean))], {
     equal: (a, b) => a.join() === b.join(),
   });
+  readonly queueTitle = computed(() => truncateText(this.params()?.get('title') ?? '', 120, { trim: true, trimEnd: true }));
   readonly index = signal(0);
   readonly finished = computed(() => this.index() >= this.ids().length);
+  readonly queueOpen = signal(false);
+  private readonly queueMetaById = signal<Record<string, { sourceId: string; sourceTitle: string; statement: string }>>({});
+  readonly queueEntries = computed<QueueEntry[]>(() => {
+    const meta = this.queueMetaById();
+    return this.ids().map((id, index) => {
+      const m = meta[id];
+      return {
+        id,
+        index,
+        sourceId: m?.sourceId ?? '',
+        sourceTitle: m?.sourceTitle ?? '',
+        statement: m?.statement ?? '',
+      };
+    });
+  });
+  readonly queueGroups = computed<QueuePaperGroup[]>(() => {
+    const byKey = new Map<string, QueuePaperGroup>();
+    const groups: QueuePaperGroup[] = [];
+    const outs = this.outcomes();
+    for (const entry of this.queueEntries()) {
+      const isMissing = outs[entry.id] === 'missing' && !entry.sourceId;
+      const key = entry.sourceId || (isMissing ? '__missing__' : '__unlinked__');
+      let g = byKey.get(key);
+      if (!g) {
+        g = {
+          sourceKey: key,
+          sourceTitle: entry.sourceTitle || (entry.sourceId ? entry.sourceId : isMissing ? 'Unavailable' : 'No paper attached'),
+          entries: [],
+        };
+        byKey.set(key, g);
+        groups.push(g);
+      }
+      g.entries.push(entry);
+    }
+    return groups;
+  });
+  private readonly paperQueueGroups = computed(
+    () => this.queueGroups().filter((g) => g.sourceKey !== '__unlinked__' && g.sourceKey !== '__missing__'),
+  );
+  readonly paperCount = computed(() => this.paperQueueGroups().length);
+  readonly currentPaperNumber = computed(() => {
+    const id = this.ids()[this.index()];
+    if (!id) return 0;
+    const idx = this.paperQueueGroups().findIndex((g) => g.entries.some((e) => e.id === id));
+    return idx >= 0 ? idx + 1 : 0;
+  });
+  readonly paperClaimPos = computed(() => {
+    if (this.paperCount() <= 1) return '';
+    const id = this.ids()[this.index()];
+    if (!id) return '';
+    const group = this.paperQueueGroups().find((g) => g.entries.some((e) => e.id === id));
+    if (!group || group.entries.length <= 1) return '';
+    const pos = group.entries.findIndex((e) => e.id === id) + 1;
+    return pos > 0 ? `claim ${pos} of ${group.entries.length} in this paper` : '';
+  });
   readonly item = signal<Rec | null>(null);
   readonly loadError = signal('');
   readonly supportingBasis = signal<Rec[]>([]);
@@ -335,7 +539,7 @@ export class CheckComponent {
   readonly outcomes = signal<Record<string, Outcome>>({});
   readonly summary = computed(() => {
     const all = Object.values(this.outcomes());
-    return (['approved', 'edited', 'rejected', 'skipped'] as Outcome[])
+    return (['approved', 'edited', 'rejected', 'skipped', 'missing'] as Outcome[])
       .map((o) => ({ o, n: all.filter((x) => x === o).length }))
       .filter((x) => x.n > 0)
       .map((x) => `${x.n} ${x.o}`)
@@ -344,6 +548,7 @@ export class CheckComponent {
   draft = '';
   reason = '';
   private seq = 0;
+  private queueSeq = 0;
 
   constructor() {
     effect(() => {
@@ -353,6 +558,8 @@ export class CheckComponent {
         const initialIdx = Number.isInteger(rawAt) && rawAt >= 0 && rawAt < list.length ? rawAt : 0;
         this.index.set(initialIdx);
         this.outcomes.set({});
+        this.queueOpen.set(false);
+        void this.loadQueueMeta(list);
       });
     });
     effect(() => {
@@ -361,21 +568,75 @@ export class CheckComponent {
     });
   }
 
+  async loadQueueMeta(list: string[] = this.ids()): Promise<void> {
+    const seq = ++this.queueSeq;
+    if (list.length <= 1) {
+      this.queueMetaById.set({});
+      return;
+    }
+    const idSet = new Set(list);
+    try {
+      const [itemsRes, sourcesRes] = await Promise.all([
+        this.api.client.GET('/api/knowledge/items', { params: { query: { active_only: true } } }),
+        this.api.client.GET('/api/sources', { params: { query: { include_manuscripts: false } } }),
+      ]);
+      if (seq !== this.queueSeq) return;
+      const itemsRaw = Array.isArray(itemsRes.data) ? (itemsRes.data as Rec[]) : [];
+      const sourcesRaw = Array.isArray(sourcesRes.data) ? (sourcesRes.data as Rec[]) : [];
+      const sourceById = new Map<string, Rec>();
+      for (const s of sourcesRaw) {
+        const sid = String(s['id'] ?? '').trim();
+        if (sid) sourceById.set(sid, s);
+      }
+      const next: Record<string, { sourceId: string; sourceTitle: string; statement: string }> = {};
+      for (const it of itemsRaw) {
+        const iid = String(it['id'] ?? '').trim();
+        if (!iid || !idSet.has(iid)) continue;
+        const quotes = this.list(it, 'quotes');
+        const sourceId = String(
+          it['source_id'] ?? it['about_source_id'] ?? quotes[0]?.['source_id'] ?? '',
+        ).trim();
+        const src = sourceId ? sourceById.get(sourceId) : undefined;
+        const sourceTitle = String(
+          it['source_title'] ?? src?.['title'] ?? src?.['slug'] ?? sourceId,
+        ).trim();
+        const statement = String(it['statement'] ?? '').trim();
+        next[iid] = { sourceId, sourceTitle, statement };
+      }
+      this.queueMetaById.set(next);
+    } catch {
+      // Queue metadata is supplementary; keep single-item walkthrough working.
+    }
+  }
+
+  toggleQueue(ev: Event): void {
+    ev.stopPropagation();
+    this.queueOpen.update((v) => !v);
+  }
+
+  entryBadgeKind(e: QueueEntry): 'current' | Outcome | 'pending' {
+    if (e.index === this.index()) return 'current';
+    return this.outcomes()[e.id] ?? 'pending';
+  }
+
+  entryBadgeSymbol(e: QueueEntry): string {
+    return BADGE_META[this.entryBadgeKind(e)].symbol;
+  }
+
+  entryBadgeTitle(e: QueueEntry): string {
+    return BADGE_META[this.entryBadgeKind(e)].title;
+  }
+
+  @HostListener('document:click')
+  onDocClick(): void {
+    if (this.queueOpen()) this.queueOpen.set(false);
+  }
+
   list(rec: Rec, key: string): Rec[] { return (rec[key] as Rec[] | undefined) ?? []; }
 
   sourceByline(src: Rec | null): string {
     if (!src) return '';
-    const rawAuthors = Array.isArray(src['authors'])
-      ? (src['authors'] as unknown[]).map((a) => String(a ?? '').trim()).filter(Boolean)
-      : [];
-    const authorLabel =
-      rawAuthors.length === 0
-        ? ''
-        : rawAuthors.length === 1
-          ? rawAuthors[0]
-          : rawAuthors.length === 2
-            ? `${rawAuthors[0]} & ${rawAuthors[1]}`
-            : `${rawAuthors[0]} et al.`;
+    const authorLabel = formatAuthorsShort(src['authors'], { pairSep: ' & ', arrayOnly: true });
     const year = src['year'] ? String(src['year']) : '';
     return [authorLabel, year].filter(Boolean).join(', ');
   }
@@ -406,6 +667,14 @@ export class CheckComponent {
   onKey(ev: KeyboardEvent): void {
     if (ev.isComposing || ev.keyCode === 229) return;
     if (typeof document !== 'undefined' && document.querySelector('[role="dialog"]')) return;
+    if (this.queueOpen()) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        this.queueOpen.set(false);
+        queueMicrotask(() => this.queueToggleBtn()?.nativeElement.focus());
+      }
+      return;
+    }
     if (ev.key === 'Escape' && this.mode()) {
       ev.preventDefault();
       this.mode.set('');
@@ -444,8 +713,17 @@ export class CheckComponent {
     const res = await this.api.client.GET('/api/knowledge/items/{item_id}', { params: { path: { item_id: id } } });
     if (seq !== this.seq) return;
     if (res.error) {
-      if (res.response.status === 404) this.next();
-      else {
+      if (res.response.status === 404) {
+        this.queueMetaById.update((prev) => ({
+          ...prev,
+          [id]: {
+            sourceId: prev[id]?.sourceId ?? '',
+            sourceTitle: prev[id]?.sourceTitle ?? '',
+            statement: prev[id]?.statement || 'Claim removed or unavailable',
+          },
+        }));
+        this.next('missing');
+      } else {
         const msg = extractError(res.error, 'Could not load the claim');
         this.loadError.set(msg);
         this.toast.show(msg, 'error');
@@ -488,6 +766,31 @@ export class CheckComponent {
     this.refItems.set(byId);
     this.supportingBasis.set(supportIds.map((rid) => byId[rid]).filter((x): x is Rec => Boolean(x)));
     this.contestingBasis.set(contestIds.map((rid) => byId[rid]).filter((x): x is Rec => Boolean(x)));
+    const loadedSrc = this.claimSource();
+    const loadedSourceId = String(
+      loadedSrc?.['id'] ?? it['source_id'] ?? it['about_source_id'] ?? quote?.['source_id'] ?? '',
+    ).trim();
+    const loadedSourceTitle = String(
+      loadedSrc?.['title'] ?? loadedSrc?.['slug'] ?? it['source_title'] ?? loadedSourceId,
+    ).trim();
+    const loadedStatement = String(it['statement'] ?? '').trim();
+    this.queueMetaById.update((prev) => {
+      const cur = prev[id];
+      const nextSourceId = cur?.sourceId || loadedSourceId;
+      const nextSourceTitle = cur?.sourceTitle || loadedSourceTitle;
+      const nextStatement = loadedStatement || cur?.statement || '';
+      if (cur && cur.sourceId === nextSourceId && cur.sourceTitle === nextSourceTitle && cur.statement === nextStatement) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [id]: {
+          sourceId: nextSourceId,
+          sourceTitle: nextSourceTitle,
+          statement: nextStatement,
+        },
+      };
+    });
     this.item.set(it);
   }
 
@@ -516,6 +819,7 @@ export class CheckComponent {
   }
 
   goToIndex(idx: number): void {
+    this.queueOpen.set(false);
     this.index.set(idx);
     void this.router.navigate([], {
       relativeTo: this.route,
@@ -527,7 +831,14 @@ export class CheckComponent {
 
   next(outcome?: Outcome): void {
     const id = this.ids()[this.index()];
-    if (outcome && id) this.outcomes.update((o) => ({ ...o, [id]: outcome }));
+    if (outcome && id) {
+      this.outcomes.update((o) => {
+        if (outcome === 'skipped' && o[id] && TERMINAL_OUTCOMES.has(o[id])) {
+          return o;
+        }
+        return { ...o, [id]: outcome };
+      });
+    }
     this.goToIndex(this.index() + 1);
   }
 
@@ -540,10 +851,20 @@ export class CheckComponent {
   async saveEdit(): Promise<void> {
     const statement = this.draft.trim();
     if (!statement || this.busy()) return;
+    const itemId = String(this.item()?.['id'] ?? '');
+    if (!itemId) return;
     this.busy.set(true);
-    const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', { params: { path: { item_id: String(this.item()?.['id']) } }, body: { statement } });
+    const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', { params: { path: { item_id: itemId } }, body: { statement } });
     this.busy.set(false);
     if (res.error) { this.toast.show(extractError(res.error, 'Could not save the change'), 'error'); return; }
+    this.queueMetaById.update((prev) => ({
+      ...prev,
+      [itemId]: {
+        sourceId: prev[itemId]?.sourceId ?? '',
+        sourceTitle: prev[itemId]?.sourceTitle ?? '',
+        statement,
+      },
+    }));
     const updatedSig = (res.data as Rec | undefined)?.['current_sig'] ? String((res.data as Rec)['current_sig']) : null;
     await this.verdict({ verdict: 'accept', note: '', settle_objections: this.openObjections().length > 0 }, 'edited', updatedSig);
   }
@@ -579,6 +900,8 @@ export class CheckComponent {
 
   leave(): void {
     const back = this.params()?.get('back') ?? '';
-    void this.router.navigateByUrl(back.startsWith('/') && !back.startsWith('/check') ? back : '/desk');
+    void this.router.navigateByUrl(
+      back.startsWith('/') && !back.startsWith('//') && !back.startsWith('/check') ? back : '/desk',
+    );
   }
 }

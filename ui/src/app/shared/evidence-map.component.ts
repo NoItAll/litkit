@@ -97,7 +97,6 @@ export const IMPACT_COLORS = {
   `,
   styles: [`
     :host { display: block; font-family: var(--font-ui); }
-    .mb-0 { margin-bottom: 0; }
     .filters { flex-wrap: wrap; gap: 0.4rem 0.6rem; font-size: 0.85rem; }
     .filters select, .filters input { font-size: inherit; }
     .legend-item { display: inline-flex; align-items: center; font-weight: 500; }

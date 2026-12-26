@@ -9,12 +9,13 @@ import threading
 import time
 import unicodedata
 from collections import Counter, OrderedDict
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
 
 from ..models.common import now_iso
-from .connection import Database, Tx
+from .connection import Database, JSON_EACH_SQL, Tx, json_id_array
 from .guards import require_non_manuscript
 
 logger = logging.getLogger(__name__)
@@ -23,7 +24,6 @@ MAX_QUERY_CHARS = 500
 MAX_QUERY_TOKENS = 24
 FTS_TIMEOUT_SEC = 5.0
 NEAR, MIN_COS = 0.15, 0.2
-_DELETE_CHUNK = 500
 _MAX_CACHED_MODELS = 2
 _MANUSCRIPT_CACHE_MAX = 4
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[-.][^\W_]+)*", re.UNICODE)
@@ -218,11 +218,11 @@ def delete_search_unit(tx: Tx, unit_id: str) -> None:
 
 def delete_search_units_for_source(tx: Tx, source_id: str) -> None:
     rows = tx.conn.execute("SELECT unit_id FROM search_units WHERE source_id = ?", (source_id,)).fetchall()
-    uids = [r["unit_id"] for r in rows]
-    for i in range(0, len(uids), _DELETE_CHUNK):
-        chunk = uids[i : i + _DELETE_CHUNK]
-        ph = ", ".join("?" for _ in chunk)
-        tx.conn.execute(f"DELETE FROM search_fts WHERE unit_id IN ({ph})", chunk)
+    if rows:
+        tx.conn.execute(
+            f"DELETE FROM search_fts WHERE unit_id IN ({JSON_EACH_SQL})",
+            (json_id_array(r["unit_id"] for r in rows),),
+        )
     tx.conn.execute("DELETE FROM search_units WHERE source_id = ?", (source_id,))
     tx.touched_tables.update({"search_units", "search_fts"})
 
@@ -232,6 +232,7 @@ def _filter_sql(
     unit_types: list[str] | None = None,
     unit_kinds: list[str] | None = None,
     source_ids: list[str] | None = None,
+    include_unlinked: bool = False,
     blind: bool = False,
     active_only: bool = False,
     alias: str = "u",
@@ -247,12 +248,18 @@ def _filter_sql(
         clauses.append(f"{alias}.unit_kind IN ({ph})")
         params.extend(unit_kinds)
     if source_ids is not None:
+        unlinked_sql = (
+            f"({alias}.source_id IS NULL AND ({alias}.unit_type = 'note' OR "
+            f"({alias}.unit_type = 'item' AND {alias}.unit_kind IN ('question', 'synthesized', 'model'))))"
+        )
         if not source_ids:
-            clauses.append("1 = 0")
+            clauses.append(unlinked_sql if include_unlinked else "1 = 0")
+        elif include_unlinked:
+            clauses.append(f"({alias}.source_id IN ({JSON_EACH_SQL}) OR {unlinked_sql})")
+            params.append(json_id_array(source_ids))
         else:
-            ph = ", ".join("?" for _ in source_ids)
-            clauses.append(f"{alias}.source_id IN ({ph})")
-            params.extend(source_ids)
+            clauses.append(f"{alias}.source_id IN ({JSON_EACH_SQL})")
+            params.append(json_id_array(source_ids))
     if blind:
         clauses.append(f"{alias}.is_blind = 1")
     if active_only:
@@ -267,6 +274,7 @@ def fts_search(
     unit_types: list[str] | None = None,
     unit_kinds: list[str] | None = None,
     source_ids: list[str] | None = None,
+    include_unlinked: bool = False,
     blind: bool = False,
     active_only: bool = False,
     limit: int = 50,
@@ -282,6 +290,7 @@ def fts_search(
         unit_types=unit_types,
         unit_kinds=unit_kinds,
         source_ids=source_ids,
+        include_unlinked=include_unlinked,
         blind=blind,
         active_only=active_only,
     )
@@ -331,6 +340,26 @@ def fts_search(
         finally:
             db.conn.set_progress_handler(None, 0)
     return rows
+
+
+def _format_lexical_hits(hits: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {**h, "rank": r, "score": round(float(h.pop("bm25_score", 0.0)), 4), "mode": "lexical"}
+        for r, h in enumerate((dict(raw) for raw in hits), 1)
+    ]
+
+
+def weighted_rrf(
+    lex_order: Iterable[int], dense_order: Iterable[int], *, rrf_k: int, w_lex: float, w_sem: float,
+) -> list[tuple[int, float]]:
+    """Fuse lexical and dense rank lists via max-normalized weighted RRF with deterministic tie-breaking."""
+    rr: Counter[int] = Counter()
+    denom_base = float(max(1, int(rrf_k))) + 1.0
+    for r, idx in enumerate(lex_order):
+        rr[int(idx)] += w_lex * denom_base / (denom_base + r)
+    for r, idx in enumerate(dense_order):
+        rr[int(idx)] += w_sem * denom_base / (denom_base + r)
+    return sorted(rr.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
 class EmbeddingStore:
@@ -430,11 +459,8 @@ class EmbeddingStore:
             (provider, model),
         ).fetchall()
         stale = [r["key"] for r in rows if r["key"] not in valid_keys]
-        for i in range(0, len(stale), _DELETE_CHUNK):
-            chunk = stale[i : i + _DELETE_CHUNK]
-            ph = ", ".join("?" for _ in chunk)
-            tx.conn.execute(f"DELETE FROM embeddings WHERE key IN ({ph})", chunk)
         if stale:
+            tx.conn.execute(f"DELETE FROM embeddings WHERE key IN ({JSON_EACH_SQL})", (json_id_array(stale),))
             tx.touched_tables.add("embeddings")
         return len(stale)
 
@@ -562,6 +588,7 @@ class EmbeddingStore:
         unit_types: list[str] | None = None,
         unit_kinds: list[str] | None = None,
         source_ids: list[str] | None = None,
+        include_unlinked: bool = False,
         blind: bool = False,
         active_only: bool = False,
         max_items: int = 32,
@@ -571,6 +598,7 @@ class EmbeddingStore:
             unit_types=unit_types,
             unit_kinds=unit_kinds,
             source_ids=source_ids,
+            include_unlinked=include_unlinked,
             blind=blind,
             active_only=active_only,
         )
@@ -601,6 +629,7 @@ class EmbeddingStore:
         unit_types: list[str] | None = None,
         unit_kinds: list[str] | None = None,
         source_ids: list[str] | None = None,
+        include_unlinked: bool = False,
         blind: bool = False,
         active_only: bool = False,
         limit: int = 10,
@@ -629,17 +658,14 @@ class EmbeddingStore:
                 unit_types=unit_types,
                 unit_kinds=unit_kinds,
                 source_ids=source_ids,
+                include_unlinked=include_unlinked,
                 blind=blind,
                 active_only=active_only,
                 limit=eff_limit,
             )
             if stats is not None:
                 stats.update({"total": 0, "embedded": 0, "unindexed": 0})
-            out: list[dict[str, Any]] = []
-            for r, h in enumerate(lex_hits, 1):
-                sc = float(h.pop("bm25_score", 0.0))
-                out.append({**h, "rank": r, "score": round(sc, 4), "mode": "lexical"})
-            return out, "lexical"
+            return _format_lexical_hits(lex_hits), "lexical"
 
         q = np.asarray(query_vec, dtype=np.float32).reshape(-1)
         if q.size == 0 or not np.all(np.isfinite(q)):
@@ -649,6 +675,7 @@ class EmbeddingStore:
             unit_types=unit_types,
             unit_kinds=unit_kinds,
             source_ids=source_ids,
+            include_unlinked=include_unlinked,
             blind=blind,
             active_only=active_only,
         )
@@ -674,6 +701,7 @@ class EmbeddingStore:
                 unit_types=unit_types,
                 unit_kinds=unit_kinds,
                 source_ids=source_ids,
+                include_unlinked=include_unlinked,
                 blind=blind,
                 active_only=active_only,
                 limit=k_cand,
@@ -714,23 +742,15 @@ class EmbeddingStore:
                     unit_types=unit_types,
                     unit_kinds=unit_kinds,
                     source_ids=source_ids,
+                    include_unlinked=include_unlinked,
                     blind=blind,
                     active_only=active_only,
                     limit=eff_limit,
                 )
                 if not fb_hits:
                     return [], "semantic"
-                out = []
-                for r, h in enumerate(fb_hits, 1):
-                    sc = float(h.pop("bm25_score", 0.0))
-                    out.append({**h, "rank": r, "score": round(sc, 4), "mode": "lexical"})
-                return out, "lexical"
-            out = []
-            for r, idx in enumerate(lex_order[:eff_limit], 1):
-                h = dict(lex_by_uid[uids[idx]])
-                sc = float(h.pop("bm25_score", 0.0))
-                out.append({**h, "rank": r, "score": round(sc, 4), "mode": "lexical"})
-            return out, "lexical"
+                return _format_lexical_hits(fb_hits), "lexical"
+            return _format_lexical_hits(lex_by_uid[uids[idx]] for idx in lex_order[:eff_limit]), "lexical"
 
         q = q / max(float(np.linalg.norm(q)), 1e-12)
         if q.size != mat.shape[1]:
@@ -769,14 +789,7 @@ class EmbeddingStore:
             # Pure semantic mode: report actual cosine similarity rather than tiny 1/(k+1+r) rank scores.
             ranked_all = [(i, sim_map[i]) for i in dense_order]
         else:
-            # Normalize weighted RRF by its theoretical max 1/(rrf_k+1) so scores span (0, 1] while preserving exact RRF order.
-            rr: Counter[int] = Counter()
-            denom_base = float(eff_rrf_k) + 1.0
-            for r, idx in enumerate(lex_order):
-                rr[int(idx)] += w_lex * denom_base / (denom_base + r)
-            for r, idx in enumerate(dense_order):
-                rr[int(idx)] += w_sem * denom_base / (denom_base + r)
-            ranked_all = sorted(rr.items(), key=lambda kv: (-kv[1], kv[0]))
+            ranked_all = weighted_rrf(lex_order, dense_order, rrf_k=eff_rrf_k, w_lex=w_lex, w_sem=w_sem)
 
         if floor:
             max_sim = float(present_sims[top_pos[0]])

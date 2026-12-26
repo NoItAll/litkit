@@ -5,6 +5,7 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService, UploadError } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
+import { DocChatController, toDocChatTarget } from '../../core/doc-chat';
 import { EventsService } from '../../core/events.service';
 import {
   computePageOffset,
@@ -15,14 +16,16 @@ import {
 } from '../../core/page-labels';
 import { ToastService } from '../../core/toast.service';
 import {
-  READER_SPLIT_MAX_PCT,
-  READER_SPLIT_MIN_PCT,
-  clampSplitPct,
+  PROFILE_FIELD_OPTIONS,
+  asStringList,
   expandCollectionDescendants,
   extractError,
+  formatAuthorsShort,
   kindLabel,
+  parseAuthors,
   readSplitPct,
-  writeSplitPct,
+  shortModelName,
+  truncateText,
 } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import {
@@ -31,8 +34,8 @@ import {
   hasAnnotationComment,
   parseAnnotationSectionLines,
 } from '../../shared/annotations-overview.component';
-import { ChatPanelComponent, ChatSendEvent } from '../../shared/chat-panel.component';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
+import { DocChatPaneComponent } from '../../shared/doc-chat-pane.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
 import { ModelPickerComponent } from '../../shared/model-picker.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
@@ -42,6 +45,7 @@ import {
   SourceSelectionEvent,
   SourceViewerComponent,
 } from '../../shared/source-viewer.component';
+import { SplitHandleComponent } from '../../shared/split-handle.component';
 
 type SourceKind = 'paper' | 'transcript';
 type ReaderTab = 'chat' | 'codes' | 'highlights' | 'profile' | 'claims';
@@ -98,15 +102,6 @@ interface InboxDraft {
   slug: string;
 }
 
-const PICOTS_FIELDS: Array<{ key: string; label: string }> = [
-  { key: 'population', label: 'Population' },
-  { key: 'intervention', label: 'Intervention' },
-  { key: 'comparison', label: 'Comparison' },
-  { key: 'outcome', label: 'Outcome' },
-  { key: 'time', label: 'Time' },
-  { key: 'setting', label: 'Setting' },
-  { key: 'design', label: 'Design' },
-];
 const EXTRACT_TARGETS: Array<{ key: string; label: string; hint: string; transcript?: boolean }> = [
   { key: 'paper_rqs', label: 'Paper’s own aims / RQs', hint: 'The questions this paper states or, failing that, its own aim, quoted (pq-)' },
   { key: 'findings', label: 'Findings', hint: "This source's own empirical or analytical results (fn-)", transcript: true },
@@ -116,7 +111,7 @@ const EXTRACT_TARGETS: Array<{ key: string; label: string; hint: string; transcr
   { key: 'cited', label: 'Cited Claims', hint: 'Claims attributed to other cited works (fa-)' },
   { key: 'profile', label: 'PICOTS Profile', hint: 'Empirical/review study design fields (population, intervention, comparison, outcome, time, setting, design)' },
   { key: 'models', label: 'Explanations and processes', hint: 'How things relate and why, or what to do in which order (mo-). Not AI models.', transcript: true },
-  { key: 'critique', label: 'Critique', hint: 'What an AI reviewer would object to, tied to the passage. Never evidence. Uses the main model.' },
+  { key: 'critique', label: 'Critique', hint: 'What an AI reviewer would object to, tied to the passage. Never evidence. Uses Primary LLM.' },
 ];
 const PASSAGE_GROUPS: Array<{ label: string; match: string }> = [
   { label: 'Limitations', match: 'limitation' },
@@ -138,7 +133,8 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
     CheckBadgeComponent,
     ExportMenuComponent,
     ModelPickerComponent,
-    ChatPanelComponent,
+    DocChatPaneComponent,
+    SplitHandleComponent,
     SourceViewerComponent,
     AnnotationsOverviewComponent,
   ],
@@ -1245,7 +1241,6 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
 
           <!-- Split-Pane Body -->
           <div
-            #readerBodyEl
             class="reader-body"
             [class.split-dragging]="splitDragging()"
             [style.--reader-left-pct]="leftPanePct() + '%'"
@@ -1486,21 +1481,14 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
             </div>
 
             @if (panelOpen()) {
-              <div
-                class="split-handle"
-                [class.active]="splitDragging()"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize document and side panel"
-                tabindex="0"
-                [attr.aria-valuenow]="Math.round(leftPanePct())"
-                [attr.aria-valuemin]="splitMinPct"
-                [attr.aria-valuemax]="splitMaxPct"
-                title="Drag to resize · Double-click to reset"
-                (pointerdown)="onSplitPointerDown($event)"
-                (dblclick)="resetSplit()"
-                (keydown)="onSplitKeydown($event)"
-              ></div>
+              <lk-split-handle
+                [pct]="leftPanePct()"
+                [storageKey]="splitStorageKey"
+                [defaultPct]="splitDefaultPct"
+                ariaLabel="Resize document and side panel"
+                (pctChange)="leftPanePct.set($event)"
+                (draggingChange)="splitDragging.set($event)"
+              />
               <aside class="reader-right" aria-label="Reader companion panel">
                 <div class="panel-head">
                   <nav class="panel-tabs" role="tablist" aria-label="Source companion views">
@@ -1577,9 +1565,11 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
                         }
                         }
                         <div class="extract-model-row">
-                          <span class="muted tiny-hint">Model (optional — pick another LLM to enrich)</span>
+                          <span class="muted tiny-hint">Model (optional — defaults to Secondary LLM, or Primary LLM for For a question / Critique)</span>
                           <lk-model-picker
                             [model]="extractModel()"
+                            [placeholder]="extractModelPlaceholder(sel)"
+                            ariaLabel="Extraction model"
                             [disabled]="!ws.online()"
                             (modelChange)="extractModel.set($event)"
                           />
@@ -1601,174 +1591,19 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
                     </div>
                   }
                   @if (readerTab() === 'chat') {
-                    <div class="chat-tab-wrap">
-                      <div class="reader-chat-bar row between">
-                        <div class="pop-anchor reader-hist-anchor">
-                          <button
-                            type="button"
-                            class="ghost sm reader-hist-btn"
-                            [class.active-btn]="readerHistoryOpen()"
-                            [attr.aria-expanded]="readerHistoryOpen()"
-                            (click)="toggleReaderHistory($event)"
-                            title="Browse and switch past chats for this source"
-                          >
-                            <span class="reader-hist-lbl">{{ readerChat() ? readerChatLabel(readerChat()!) : 'Chats' }}</span>
-                            <span class="mono muted">({{ readerChats().length }}) ▾</span>
-                          </button>
-
-                          @if (readerHistoryOpen()) {
-                            <div class="reader-hist-pop" role="region" aria-label="Past source chats" (click)="$event.stopPropagation()">
-                              <div class="row between reader-hist-head">
-                                <span class="pop-title">Chat History ({{ readerChats().length }})</span>
-                                <button
-                                  type="button"
-                                  class="primary sm"
-                                  [disabled]="creatingReaderChat() || chatSending()"
-                                  (click)="startNewReaderChat(sel)"
-                                >
-                                  {{ creatingReaderChat() ? 'Starting…' : '+ New chat' }}
-                                </button>
-                              </div>
-                              @if (readerChats().length === 0) {
-                                <div class="muted reader-hist-empty">No past chats yet.</div>
-                              } @else {
-                                <div class="reader-hist-list" role="list" aria-label="Past source chats">
-                                  @for (ch of readerChats(); track String(ch['id'])) {
-                                    <div
-                                      class="reader-hist-item"
-                                      role="listitem"
-                                      [class.active]="String(readerChat()?.['id'] || '') === String(ch['id'])"
-                                    >
-                                      <button
-                                        type="button"
-                                        class="reader-hist-select"
-                                        [disabled]="chatSending()"
-                                        [attr.aria-current]="String(readerChat()?.['id'] || '') === String(ch['id']) ? 'true' : null"
-                                        (click)="selectReaderChat(ch)"
-                                      >
-                                        <span class="reader-hist-title">{{ readerChatLabel(ch) }}</span>
-                                        <span class="reader-hist-meta muted">{{ readerChatMeta(ch) }}</span>
-                                      </button>
-                                      @if (confirmDeleteReaderChatId() === String(ch['id'])) {
-                                        <div class="row reader-hist-del-confirm">
-                                          <button
-                                            type="button"
-                                            class="danger sm tiny-btn"
-                                            [disabled]="chatSending() || deletingReaderChatId() !== ''"
-                                            (click)="deleteReaderChat(String(ch['id']), sel)"
-                                          >
-                                            {{ deletingReaderChatId() === String(ch['id']) ? '…' : 'Del' }}
-                                          </button>
-                                          <button
-                                            type="button"
-                                            class="ghost sm tiny-btn"
-                                            [disabled]="deletingReaderChatId() !== ''"
-                                            (click)="confirmDeleteReaderChatId.set('')"
-                                          >
-                                            ✕
-                                          </button>
-                                        </div>
-                                      } @else {
-                                        <button
-                                          type="button"
-                                          class="ghost sm reader-hist-del"
-                                          [disabled]="chatSending()"
-                                          (click)="confirmDeleteReaderChatId.set(String(ch['id']))"
-                                          aria-label="Delete chat"
-                                          title="Delete chat"
-                                        >
-                                          ×
-                                        </button>
-                                      }
-                                    </div>
-                                  }
-                                </div>
-                              }
-                            </div>
-                          }
-                        </div>
-
-                        <div class="row nowrap chat-bar-actions">
-                          @if (readerChat(); as rch) {
-                            <lk-export-menu kind="chat" [entityId]="String(rch['id'])" [compact]="true" />
-                          }
-                          <button
-                            type="button"
-                            class="sm new-chat-btn"
-                            [disabled]="creatingReaderChat() || chatSending()"
-                            (click)="startNewReaderChat(sel)"
-                            title="Start a new chat session on this source"
-                          >
-                            {{ creatingReaderChat() ? 'Starting…' : '+ New chat' }}
-                          </button>
-                        </div>
-                      </div>
-
-                      @if (pendingSelectionText()) {
-                        <div class="sel-ctx-bar row between">
-                          <span class="chip sel-ctx-chip" [title]="pendingSelectionText()">
-                            <span class="sel-ctx-txt">Selection: “{{ truncate(pendingSelectionText(), 56) }}”</span>
-                            <button
-                              type="button"
-                              class="chip-x"
-                              (click)="clearPendingSelection()"
-                              aria-label="Remove attached passage"
-                              title="Remove attached passage"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        </div>
-                      }
-
-                      <div class="chat-panel-box" #chatPanelBox>
-                        <lk-chat-panel
-                          mode="reader"
-                          [chat]="readerChat()"
-                          [selectedModel]="chatModel()"
-                          [thinking]="chatThinking()"
-                          [stance]="chatStance()"
-                          [propose]="chatPropose()"
-                          [fullSource]="chatFullSource()"
-                          [searchLibrary]="chatSearchLibrary()"
-                          [libraryCollections]="chatLibraryCollections()"
-                          [librarySources]="chatLibrarySources()"
-                          [excludeSourceId]="String(sel['id'] || '')"
-                          [sending]="chatSending()"
-                          [contextChips]="chatContextChips()"
-                          [linkedRefs]="chatLinkedRefs()"
-                          [selection]="pendingSelectionText()"
-                          [currentPage]="Number(sel['pages'] ?? 0) > 0 ? page() : null"
-                          [totalPages]="Number(sel['pages'] ?? 0)"
-                          [pageLabels]="sourcePageLabels(sel)"
-                          [annotations]="annotations()"
-                          [includeCurrentPage]="chatIncludeCurrentPage()"
-                          [contextPages]="chatContextPages()"
-                          [includeAnnotations]="chatIncludeAnnotations()"
-                          [selectedAnnotationIds]="chatSelectedAnnotationIds()"
-                          [showInsertVizInNote]="true"
-                          emptyHint="Discuss this source, or type /viz to create a figure (locked to this source by default; enable Search library in options to cross-read other sources)."
-                          (modelChange)="onChatModelChange($event)"
-                          (thinkingChange)="onChatThinkingChange($event)"
-                          (stanceChange)="chatStance.set($event)"
-                          (proposeChange)="chatPropose.set($event)"
-                          (fullSourceChange)="chatFullSource.set($event)"
-                          (searchLibraryChange)="onChatSearchLibraryChange($event)"
-                          (libraryScopeChange)="onChatLibraryScopeChange($event)"
-                          (linkedRefsChange)="onChatLinkedRefsChange($event)"
-                          (includeCurrentPageChange)="onChatIncludeCurrentPageChange($event)"
-                          (contextPagesChange)="onChatContextPagesChange($event)"
-                          (includeAnnotationsChange)="onChatIncludeAnnotationsChange($event)"
-                          (selectedAnnotationIdsChange)="chatSelectedAnnotationIds.set($event)"
-                          (chatUpdated)="onReaderChatUpdated($event)"
-                          (selectionConsumed)="pendingSelectionText.set('')"
-                          (send)="sendReaderTurn($event, sel)"
-                          (stop)="stopReaderChat()"
-                          (sendToNote)="appendTextToNote($event, sel)"
-                          (insertVizInNote)="appendTextToNote('[[viz:' + $event + ']]', sel)"
-                        />
-                      </div>
-                    </div>
+                    <lk-doc-chat-pane
+                      [ctrl]="docChat"
+                      [excludeSourceId]="String(sel['id'] || '')"
+                      [contextChips]="chatContextChips()"
+                      [currentPage]="Number(sel['pages'] ?? 0) > 0 ? page() : null"
+                      [totalPages]="Number(sel['pages'] ?? 0)"
+                      [pageLabels]="sourcePageLabels(sel)"
+                      [annotations]="annotations()"
+                      [showInsertVizInNote]="true"
+                      emptyHint="Discuss this source, or type /viz to create a figure (locked to this source by default; enable Search library in options to cross-read other sources)."
+                      (sendToNote)="appendTextToNote($event, sel)"
+                      (insertVizInNote)="appendTextToNote('[[viz:' + $event + ']]', sel)"
+                    />
                   }
 
                   @if (readerTab() === 'codes') {
@@ -2515,32 +2350,6 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
     .reader-body.split-dragging { user-select: none; cursor: col-resize; }
     .reader-left { position: relative; flex: 0 0 var(--reader-left-pct, 60%); min-width: 0; display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--bg); }
     .reader-left.full-width { flex: 1 1 100%; }
-    .split-handle {
-      position: relative;
-      flex: 0 0 7px;
-      width: 7px;
-      cursor: col-resize;
-      background: transparent;
-      touch-action: none;
-      user-select: none;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      z-index: 5;
-    }
-    .split-handle::before {
-      content: '';
-      width: 1px;
-      height: 100%;
-      background: var(--border);
-      transition: width 100ms ease, background-color 100ms ease;
-    }
-    .split-handle:hover::before,
-    .split-handle:focus-visible::before,
-    .split-handle.active::before {
-      width: 3px;
-      background: var(--accent);
-    }
     .reader-right { flex: 1 1 0%; min-width: 0; display: flex; flex-direction: column; min-height: 0; background: var(--surface); overflow: hidden; }
 
     .claim-draft-popover { position: absolute; top: 3.8rem; right: 1rem; width: min(420px, calc(100% - 2rem)); max-height: calc(100% - 4.5rem); overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius); box-shadow: var(--shadow-md); padding: 0.75rem 0.85rem; z-index: 36; display: flex; flex-direction: column; gap: 0.5rem; }
@@ -2551,7 +2360,6 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
     .claim-aim-picker { display: flex; flex-direction: column; gap: 0.3rem; padding: 0.4rem 0.5rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
     .claim-aim-list { display: flex; flex-direction: column; gap: 0.25rem; max-height: 96px; overflow-y: auto; }
     .claim-aim-opt { align-items: flex-start; font-size: 0.78rem; line-height: 1.35; }
-    .chat-bar-actions { gap: 0.3rem; flex: 0 0 auto; }
     .ann-pop-head { font-size: 0.84rem; }
     .ann-pop-quote { margin: 0; font-size: 0.82rem; line-height: 1.42; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
     .ann-pop-textarea { width: 100%; min-height: 82px; font-size: 0.85rem; line-height: 1.5; resize: vertical; }
@@ -2564,9 +2372,6 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
       .panel-tabs button { padding: 0.32rem 0.38rem; font-size: 0.75rem; }
       .panel-extract-btn { padding: 0.12rem 0.42rem; font-size: 0.74rem; }
     }
-    .sel-ctx-bar { flex: 0 0 auto; }
-    .sel-ctx-chip { display: inline-flex; align-items: center; gap: 0.35rem; max-width: 100%; background: var(--accent-soft); color: var(--accent); border-color: transparent; }
-    .sel-ctx-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .code-picker-list { max-height: 170px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); padding: 0.2rem; display: flex; flex-direction: column; gap: 2px; }
     .code-picker-opt { display: flex; flex-direction: column; align-items: flex-start; gap: 0.1rem; width: 100%; min-height: 0; padding: 0.3rem 0.45rem; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; text-align: left; white-space: normal; }
     .code-picker-opt:hover { background: var(--hover); }
@@ -2580,52 +2385,13 @@ const DEFAULT_EXTRACT_ONLY: string[] = ['paper_rqs', 'findings', 'limitations'];
     .panel-extract-btn { min-height: 26px; padding: 0.15rem 0.55rem; font-size: 0.78rem; }
     .panel-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
     .panel-scroll { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0.9rem 1rem 1.5rem; }
-    .chat-tab-wrap { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 0.45rem 0.65rem 0.65rem; gap: 0.4rem; }
-    .reader-chat-bar { position: relative; flex: 0 0 auto; flex-wrap: nowrap; gap: 0.4rem; padding-bottom: 0.25rem; border-bottom: 1px solid var(--border); }
-    .new-chat-btn { flex: 0 0 auto; }
-    .reader-hist-anchor { position: static; min-width: 0; flex: 1 1 auto; }
-    .reader-hist-btn { max-width: 100%; justify-content: flex-start; gap: 0.35rem; font-size: 0.8rem; }
-    .reader-hist-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; font-weight: 560; }
-    .reader-hist-pop {
-      position: absolute;
-      left: 0;
-      top: calc(100% + 4px);
-      z-index: 45;
-      width: min(340px, calc(100% - 16px));
-      max-height: 320px;
-      display: flex;
-      flex-direction: column;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow-md);
-      overflow: hidden;
-    }
-    .reader-hist-head { padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--border); background: var(--surface-2); }
-    .reader-hist-empty { padding: 0.75rem; font-size: 0.82rem; text-align: center; }
-    .reader-hist-list { overflow-y: auto; padding: 0.3rem; display: flex; flex-direction: column; gap: 2px; }
-    .reader-hist-item { display: flex; align-items: center; gap: 0.2rem; border-radius: var(--radius-sm); border: 1px solid transparent; padding: 0.08rem 0.16rem 0.08rem 0.08rem; }
-    .reader-hist-item:hover { background: var(--hover); }
-    .reader-hist-item.active { background: var(--accent-soft); border-color: var(--border); }
-    .reader-hist-select { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 0.1rem; padding: 0.3rem 0.4rem; border: 0; background: transparent; text-align: left; white-space: normal; }
-    .reader-hist-select:hover { background: transparent; }
-    .reader-hist-title { font-size: 0.82rem; font-weight: 560; color: var(--text); width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .reader-hist-item.active .reader-hist-title { color: var(--accent); }
-    .reader-hist-meta { font-size: 0.71rem; }
-    .reader-hist-del { flex: 0 0 auto; min-width: 22px; min-height: 22px; padding: 0; font-size: 0.9rem; color: var(--muted); }
-    .reader-hist-item:hover .reader-hist-del, .reader-hist-del:focus-visible { color: var(--text); }
-    .reader-hist-del:hover { color: var(--danger-fg); background: var(--danger-bg); }
-    .reader-hist-del-confirm { gap: 2px; flex: 0 0 auto; }
-    .tiny-btn { min-height: 22px; padding: 0.08rem 0.36rem; font-size: 0.72rem; }
     .note-open-link { font-size: 0.77rem; font-weight: 550; white-space: nowrap; }
-    .chat-panel-box { flex: 1 1 auto; min-height: 0; }
 
     .ann-list { display: flex; flex-direction: column; gap: 0.65rem; }
     .ann-card { padding: 0.65rem 0.75rem; border: 1px solid var(--border); border-left-width: 3px; border-radius: var(--radius-sm); background: var(--surface); display: flex; flex-direction: column; gap: 0.4rem; }
     .page-jump { font-size: 0.78rem; color: var(--accent); }
     .ann-quote { margin: 0; font-size: 0.88rem; line-height: 1.5; }
     .ann-actions { gap: 0.3rem; padding-top: 0.2rem; border-top: 1px solid var(--border); }
-    .danger-text { color: var(--danger-fg); }
 
     .study-profile { margin-bottom: 1rem; padding-bottom: 0.85rem; border-bottom: 1px solid var(--border); }
     .study-field { display: flex; flex-direction: column; gap: 0.15rem; }
@@ -2703,9 +2469,9 @@ export class PapersComponent {
   readonly Number = Number;
   readonly Boolean = Boolean;
   readonly Math = Math;
-  readonly splitMinPct = READER_SPLIT_MIN_PCT;
-  readonly splitMaxPct = READER_SPLIT_MAX_PCT;
-  readonly picotsFields = PICOTS_FIELDS;
+  readonly splitStorageKey = PAPER_SPLIT_STORAGE_KEY;
+  readonly splitDefaultPct = PAPER_SPLIT_DEFAULT_PCT;
+  readonly picotsFields = PROFILE_FIELD_OPTIONS;
   readonly editingStudy = signal('');
   studyDraft: Record<string, string> = {};
 
@@ -2718,8 +2484,7 @@ export class PapersComponent {
   readonly deleteModalEl = viewChild<ElementRef<HTMLElement>>('deleteModalEl');
   readonly addColNameInput = viewChild<ElementRef<HTMLInputElement>>('addColNameInput');
   readonly codeFilterInput = viewChild<ElementRef<HTMLInputElement>>('codeFilterInput');
-  readonly chatPanelBox = viewChild<ElementRef<HTMLElement>>('chatPanelBox');
-  readonly readerBodyEl = viewChild<ElementRef<HTMLElement>>('readerBodyEl');
+  readonly docChatPane = viewChild(DocChatPaneComponent);
 
   // Library state
   readonly sources = signal<Record<string, unknown>[]>([]);
@@ -2797,7 +2562,6 @@ export class PapersComponent {
   readonly page = signal(1);
   readonly viewerJump = signal<SourceJumpTarget | null>(null);
   readonly viewerRefreshTick = signal(0);
-  readonly pendingSelectionText = signal('');
 
   readonly claimDraft = signal<ClaimDraft | null>(null);
   readonly claimDiscardConfirm = signal(false);
@@ -2821,7 +2585,6 @@ export class PapersComponent {
   readonly panelOpen = signal(true);
   readonly leftPanePct = signal<number>(readSplitPct(PAPER_SPLIT_STORAGE_KEY, PAPER_SPLIT_DEFAULT_PCT));
   readonly splitDragging = signal(false);
-  private splitCleanup: (() => void) | null = null;
   readonly readerTab = signal<ReaderTab>('chat');
   readonly drawer = signal<DrawerKind>(null);
   readonly extractOpen = signal(false);
@@ -2852,27 +2615,43 @@ export class PapersComponent {
     return [...groups].filter(([, quotes]) => quotes.length > 0).map(([label, quotes]) => ({ label, quotes }));
   });
 
-  // Reader Chat
-  readonly readerChats = signal<Record<string, unknown>[]>([]);
-  readonly readerChat = signal<Record<string, unknown> | null>(null);
-  readonly readerHistoryOpen = signal(false);
-  readonly creatingReaderChat = signal(false);
-  readonly deletingReaderChatId = signal('');
-  readonly confirmDeleteReaderChatId = signal('');
-  readonly chatModel = signal('');
-  readonly chatThinking = signal('');
-  readonly chatLinkedRefs = signal<string[]>([]);
-  readonly chatSearchLibrary = signal(false);
-  readonly chatLibraryCollections = signal<string[]>([]);
-  readonly chatLibrarySources = signal<string[]>([]);
-  readonly chatStance = signal('discuss');
-  readonly chatPropose = signal(false);
-  readonly chatFullSource = signal(false);
-  readonly chatIncludeCurrentPage = signal(false);
-  readonly chatContextPages = signal<number[]>([]);
-  readonly chatIncludeAnnotations = signal(true);
-  readonly chatSelectedAnnotationIds = signal<string[] | null>(null);
-  readonly chatSending = signal(false);
+  // Reader Chat (stateful controller owned by PapersComponent so tab switches never wipe chat state)
+  readonly docChat = new DocChatController({
+    mode: 'reader',
+    titlePrefix: 'Reader:',
+    api: this.api,
+    toast: this.toast,
+    ws: this.ws,
+    getContextKey: () => this.loadedSourceId,
+    getTargetSource: () => toDocChatTarget(this.selected()),
+    getReaderContext: (overrideTarget) => {
+      const target = overrideTarget ?? this.selected();
+      return { page: Number(target?.['pages'] ?? 0) > 0 ? this.page() : null, section: '' };
+    },
+    quoteSelectionInContent: true,
+    linkedRefsWhenLibraryOff: 'viz-only',
+    contextPagesMode: 'flat',
+    turnErrorFallback: 'Chat turn failed',
+    onHistoryToggle: () => {
+      this.extractOpen.set(false);
+      this.moreMenuOpen.set(false);
+    },
+    onClearQueryChat: () => {
+      if (this.queryParamMap()?.has('chat')) {
+        void this.router.navigate([], {
+          relativeTo: this.route,
+          queryParams: { chat: null },
+          queryParamsHandling: 'merge',
+          replaceUrl: true,
+        });
+      }
+    },
+    getQueryChat: (target) => {
+      const rawId = (this.queryParamMap()?.get('chat') ?? '').trim();
+      if (!rawId) return null;
+      return { rawId, key: `${target.slug || target.id}:${rawId}` };
+    },
+  });
 
   // Management drawers
   metaTitle = '';
@@ -2915,12 +2694,9 @@ export class PapersComponent {
   private pendingDrawer: DrawerKind = null;
   private loadedSourceId = '';
   private lastAppliedQueryPageKey = '';
-  private lastAppliedQueryChatKey = '';
   private inboxLoadedOnce = false;
   private jumpSeq = 0;
   private readerPanelSeq = 0;
-  private readerChatSeq = 0;
-  private readerTurnSeq = 0;
   private draftCodebookSeq = 0;
   private deleteModalSeq = 0;
   private deletePlanSeq = 0;
@@ -2929,7 +2705,6 @@ export class PapersComponent {
   private prevDeleteModalFocus: HTMLElement | null = null;
   private savedLibraryScrollTop = 0;
   private hadActiveSlug = false;
-  private readonly ensureChatInFlight = new Map<string, Promise<void>>();
 
   readonly selected = computed<Record<string, unknown> | null>(() => {
     const slug = this.activeSlug();
@@ -3202,8 +2977,7 @@ export class PapersComponent {
   readonly chatContextChips = computed(() => [] as string[]);
 
   sourcePageLabels(sel: Record<string, unknown>): string[] {
-    const raw = sel['page_labels'];
-    return Array.isArray(raw) ? (raw as unknown[]).map(String) : [];
+    return asStringList(sel['page_labels']);
   }
 
   constructor() {
@@ -3241,7 +3015,6 @@ export class PapersComponent {
     });
     this.destroyRef.onDestroy(() => {
       document.removeEventListener('scroll', onScroll, { capture: true });
-      this.stopSplitDrag();
       jobSub.unsubscribe();
     });
 
@@ -3276,11 +3049,8 @@ export class PapersComponent {
         const returningFromReader = this.hadActiveSlug;
         this.hadActiveSlug = false;
         ++this.readerPanelSeq;
-        ++this.readerChatSeq;
-        ++this.readerTurnSeq;
         this.loadedSourceId = '';
         this.lastAppliedQueryPageKey = '';
-        this.lastAppliedQueryChatKey = '';
         this.selectedDetail.set(null);
         this.readerPanelError.set('');
         this.sourceClaims.set([]);
@@ -3289,7 +3059,7 @@ export class PapersComponent {
         this.sourceVisualizations.set([]);
         this.sourceCodes.set([]);
         this.annotations.set([]);
-        this.resetReaderChatState();
+        this.docChat.reset();
         if (returningFromReader && this.savedLibraryScrollTop > 0) {
           const targetTop = this.savedLibraryScrollTop;
           requestAnimationFrame(() => {
@@ -3304,8 +3074,6 @@ export class PapersComponent {
       if (!match) {
         if (!untracked(() => this.loadingSources()) && this.loadedSourceId) {
           ++this.readerPanelSeq;
-          ++this.readerChatSeq;
-          ++this.readerTurnSeq;
           this.loadedSourceId = '';
           this.selectedDetail.set(null);
           this.sourceClaims.set([]);
@@ -3314,7 +3082,7 @@ export class PapersComponent {
           this.sourceVisualizations.set([]);
           this.sourceCodes.set([]);
           this.annotations.set([]);
-          this.resetReaderChatState();
+          this.docChat.reset();
         }
         return;
       }
@@ -3366,17 +3134,10 @@ export class PapersComponent {
       const chatId = (this.queryParamMap()?.get('chat') ?? '').trim();
       const sel = this.selected();
       if (!slug || !chatId || !sel) return;
-      const key = `${slug}:${chatId}`;
-      if (key === this.lastAppliedQueryChatKey) return;
-      this.lastAppliedQueryChatKey = key;
-      this.panelOpen.set(true);
-      this.readerTab.set('chat');
-      const existing = this.readerChats().find((c) => String(c['id']) === chatId);
-      if (existing) {
-        this.activateReaderChat(existing);
-        this.clearChatQueryParam();
-      } else {
-        void this.ensureReaderChat(sel, chatId);
+      const target = toDocChatTarget(sel);
+      if (target && this.docChat.applyQueryChat(target, chatId)) {
+        this.panelOpen.set(true);
+        this.readerTab.set('chat');
       }
     });
   }
@@ -3388,8 +3149,7 @@ export class PapersComponent {
     this.bulkColOpen.set(false);
     this.extractOpen.set(false);
     this.moreMenuOpen.set(false);
-    this.readerHistoryOpen.set(false);
-    this.confirmDeleteReaderChatId.set('');
+    this.docChat.closeHistory();
   }
 
   @HostListener('document:keydown.escape', ['$event'])
@@ -3421,8 +3181,8 @@ export class PapersComponent {
       this.bulkColOpen() ||
       this.extractOpen() ||
       this.moreMenuOpen() ||
-      this.readerHistoryOpen() ||
-      this.confirmDeleteReaderChatId()
+      this.docChat.historyOpen() ||
+      this.docChat.confirmDeleteId()
     ) {
       ev.preventDefault();
       this.rowMenuId.set('');
@@ -3430,8 +3190,7 @@ export class PapersComponent {
       this.bulkColOpen.set(false);
       this.extractOpen.set(false);
       this.moreMenuOpen.set(false);
-      this.readerHistoryOpen.set(false);
-      this.confirmDeleteReaderChatId.set('');
+      this.docChat.closeHistory();
     }
   }
 
@@ -3440,74 +3199,6 @@ export class PapersComponent {
     if (this.rowMenuId()) this.rowMenuId.set('');
     if (this.addColOpen()) this.addColOpen.set(false);
     if (this.bulkColOpen()) this.bulkColOpen.set(false);
-  }
-
-  onSplitPointerDown(ev: PointerEvent): void {
-    if (ev.button !== 0) return;
-    const body = this.readerBodyEl()?.nativeElement;
-    if (!body) return;
-    this.stopSplitDrag();
-    this.splitDragging.set(true);
-    const pointerId = ev.pointerId;
-    const prevUserSelect = typeof document !== 'undefined' ? document.body.style.userSelect : '';
-    if (typeof document !== 'undefined') document.body.style.userSelect = 'none';
-    let moved = false;
-    const onMove = (me: PointerEvent) => {
-      if (me.pointerId !== pointerId) return;
-      const rect = body.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      moved = true;
-      me.preventDefault();
-      const pct = ((me.clientX - rect.left) / rect.width) * 100;
-      this.leftPanePct.set(clampSplitPct(pct, PAPER_SPLIT_DEFAULT_PCT));
-    };
-    const finish = () => {
-      this.stopSplitDrag();
-      if (moved) writeSplitPct(PAPER_SPLIT_STORAGE_KEY, this.leftPanePct());
-    };
-    const onUp = (ue: PointerEvent) => {
-      if (ue.pointerId !== pointerId) return;
-      finish();
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-    window.addEventListener('blur', finish);
-    this.splitCleanup = () => {
-      if (typeof document !== 'undefined') document.body.style.userSelect = prevUserSelect;
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-      window.removeEventListener('blur', finish);
-    };
-  }
-
-  onSplitKeydown(ev: KeyboardEvent): void {
-    const step = ev.shiftKey ? 5 : 2;
-    let next: number | null = null;
-    if (ev.key === 'ArrowLeft') next = this.leftPanePct() - step;
-    else if (ev.key === 'ArrowRight') next = this.leftPanePct() + step;
-    else if (ev.key === 'Home') next = READER_SPLIT_MIN_PCT;
-    else if (ev.key === 'End') next = READER_SPLIT_MAX_PCT;
-    else if (ev.key === 'Enter' || ev.key === '0') next = PAPER_SPLIT_DEFAULT_PCT;
-    if (next === null) return;
-    ev.preventDefault();
-    const clamped = clampSplitPct(next, PAPER_SPLIT_DEFAULT_PCT);
-    this.leftPanePct.set(clamped);
-    writeSplitPct(PAPER_SPLIT_STORAGE_KEY, clamped);
-  }
-
-  resetSplit(): void {
-    this.leftPanePct.set(PAPER_SPLIT_DEFAULT_PCT);
-    writeSplitPct(PAPER_SPLIT_STORAGE_KEY, PAPER_SPLIT_DEFAULT_PCT);
-  }
-
-  private stopSplitDrag(): void {
-    this.splitDragging.set(false);
-    if (this.splitCleanup) {
-      this.splitCleanup();
-      this.splitCleanup = null;
-    }
   }
 
   // ==================== LIBRARY ====================
@@ -3543,8 +3234,6 @@ export class PapersComponent {
         const det = this.selectedDetail();
         if (det && !validIds.has(String(det['id']))) {
           ++this.readerPanelSeq;
-          ++this.readerChatSeq;
-          ++this.readerTurnSeq;
           this.loadedSourceId = '';
           this.selectedDetail.set(null);
           this.sourceClaims.set([]);
@@ -3553,7 +3242,7 @@ export class PapersComponent {
           this.sourceVisualizations.set([]);
           this.sourceCodes.set([]);
           this.annotations.set([]);
-          this.resetReaderChatState();
+          this.docChat.reset();
         }
       }
       if (cols.data) this.allCollections.set(cols.data as Record<string, unknown>[]);
@@ -4329,9 +4018,6 @@ export class PapersComponent {
   // ==================== READER LIFECYCLE ====================
   private async loadReaderSource(src: Record<string, unknown>): Promise<void> {
     const sid = String(src['id']);
-    ++this.readerChatSeq;
-    ++this.readerTurnSeq;
-    this.chatSending.set(false);
     this.selectedDetail.set(src);
     this.sourceClaims.set([]);
     this.sourceQuotes.set([]);
@@ -4353,10 +4039,9 @@ export class PapersComponent {
     this.rejectProfileReason = '';
     this.rejectingClaimId.set('');
     this.rejectClaimReason = '';
-    this.resetReaderChatState();
+    this.docChat.reset({ keepQueryChatKey: true });
     this.deletePlan.set(null);
     this.suggestedCols.set([]);
-    this.pendingSelectionText.set('');
     await this.refreshReaderPanels(sid);
     if (this.loadedSourceId !== sid) return;
     const queryEdit = this.queryParamMap()?.get('edit');
@@ -4369,7 +4054,7 @@ export class PapersComponent {
     } else {
       this.drawer.set(null);
     }
-    if (this.readerTab() === 'chat') void this.ensureReaderChat(this.selectedDetail() ?? src);
+    if (this.readerTab() === 'chat') void this.docChat.ensureChat(this.selectedDetail() ?? src);
   }
 
   async refreshReaderPanels(sourceId: string): Promise<void> {
@@ -4407,8 +4092,8 @@ export class PapersComponent {
     }
   }
 
-  toggleExtractMenu(ev: Event): void { ev.stopPropagation(); this.extractOpen.update((v) => !v); this.moreMenuOpen.set(false); this.readerHistoryOpen.set(false); }
-  toggleMoreMenu(ev: Event): void { ev.stopPropagation(); this.moreMenuOpen.update((v) => !v); this.extractOpen.set(false); this.readerHistoryOpen.set(false); }
+  toggleExtractMenu(ev: Event): void { ev.stopPropagation(); this.extractOpen.update((v) => !v); this.moreMenuOpen.set(false); this.docChat.closeHistory(); }
+  toggleMoreMenu(ev: Event): void { ev.stopPropagation(); this.moreMenuOpen.update((v) => !v); this.extractOpen.set(false); this.docChat.closeHistory(); }
 
   toggleExtractOnly(key: string, checked: boolean): void {
     this.userToggledExtract = true;
@@ -4442,6 +4127,14 @@ export class PapersComponent {
   }
 
   extractKeys(sel: Record<string, unknown>): string[] { return this.extractTargets(sel).map((t) => t.key).filter((k) => this.extractOnly().has(k)); }
+
+  extractModelPlaceholder(sel: Record<string, unknown>): string {
+    const primary = this.ws.defaultModel();
+    const small = this.ws.smallModel();
+    const needsPrimary = this.extractFor() || this.extractKeys(sel).includes('critique');
+    if (!needsPrimary && small) return `Secondary (${shortModelName(small)})`;
+    return primary ? `Primary (${shortModelName(primary)})` : 'Primary (OpenCode default)';
+  }
 
   startExtractFor(): void { this.extractFor.set(true); void this.loadQuestions(); }
 
@@ -4923,18 +4616,11 @@ export class PapersComponent {
     this.page.set(pg);
   }
 
-  clearPendingSelection(): void {
-    this.pendingSelectionText.set('');
-  }
-
   onViewerDiscuss(ev: SourceSelectionEvent, sel: Record<string, unknown>): void {
-    this.pendingSelectionText.set(ev.text);
+    this.docChat.selection.set(ev.text);
     this.panelOpen.set(true);
     this.openReaderChatTab(sel);
-    queueMicrotask(() => {
-      const ta = this.chatPanelBox()?.nativeElement.querySelector<HTMLTextAreaElement>('textarea');
-      ta?.focus();
-    });
+    queueMicrotask(() => this.docChatPane()?.focusInput());
   }
 
   onViewerCreateClaim(ev: SourceSelectionEvent, sel: Record<string, unknown>): void {
@@ -5132,518 +4818,13 @@ export class PapersComponent {
   // ==================== RIGHT PANEL: CHAT, HIGHLIGHTS, PROFILE, CLAIMS ====================
   openReaderChatTab(sel: Record<string, unknown>): void {
     this.readerTab.set('chat');
-    void this.ensureReaderChat(sel);
-  }
-
-  toggleReaderHistory(ev: Event): void {
-    ev.stopPropagation();
-    this.extractOpen.set(false);
-    this.moreMenuOpen.set(false);
-    this.readerHistoryOpen.update((v) => !v);
-    this.confirmDeleteReaderChatId.set('');
-  }
-
-  private resetReaderChatState(): void {
-    this.readerChats.set([]);
-    this.readerChat.set(null);
-    this.readerHistoryOpen.set(false);
-    this.confirmDeleteReaderChatId.set('');
-    this.chatModel.set('');
-    this.chatThinking.set('');
-    this.chatLinkedRefs.set([]);
-    this.chatSearchLibrary.set(false);
-    this.chatLibraryCollections.set([]);
-    this.chatLibrarySources.set([]);
-    this.chatStance.set('discuss');
-    this.chatPropose.set(false);
-    this.chatFullSource.set(false);
-    this.chatIncludeCurrentPage.set(false);
-    this.chatContextPages.set([]);
-    this.chatIncludeAnnotations.set(true);
-    this.chatSelectedAnnotationIds.set(null);
-    this.chatSending.set(false);
-  }
-
-  private activateReaderChat(ch: Record<string, unknown>): void {
-    const prevId = String(this.readerChat()?.['id'] ?? '');
-    const nextId = String(ch['id'] ?? '');
-    this.readerChat.set(ch);
-    this.chatModel.set(String(ch['model'] ?? '').trim());
-    this.chatThinking.set(String(ch['thinking'] ?? '').trim());
-    if (nextId !== prevId) {
-      this.chatStance.set('discuss');
-      this.chatPropose.set(false);
-      this.chatFullSource.set(false);
-    }
-    const sc = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    this.chatLinkedRefs.set(Array.isArray(sc['linked_refs']) ? (sc['linked_refs'] as unknown[]).map(String) : []);
-    this.chatSearchLibrary.set(Boolean(sc['search_library']));
-    this.chatLibraryCollections.set(Array.isArray(sc['collections']) ? (sc['collections'] as unknown[]).map(String) : []);
-    this.chatLibrarySources.set(Array.isArray(sc['sources']) ? (sc['sources'] as unknown[]).map(String) : []);
-    this.chatIncludeCurrentPage.set(Boolean(sc['include_current_page']));
-    this.chatContextPages.set(
-      Array.isArray(sc['context_pages'])
-        ? (sc['context_pages'] as unknown[]).map(Number).filter((p) => Number.isInteger(p) && p >= 1)
-        : [],
-    );
-    this.chatIncludeAnnotations.set(sc['include_annotations'] !== false);
-    this.chatSelectedAnnotationIds.set(null);
-  }
-
-  private syncReaderChatInList(updated: Record<string, unknown>, moveToTop = false): void {
-    const cid = String(updated['id'] ?? '');
-    if (!cid) return;
-    this.readerChats.update((list) => {
-      const rest = list.filter((c) => String(c['id']) !== cid);
-      if (moveToTop || rest.length === list.length) {
-        return [updated, ...rest];
-      }
-      return list.map((c) => (String(c['id']) === cid ? updated : c));
-    });
-  }
-
-  private clearChatQueryParam(): void {
-    if (this.queryParamMap()?.has('chat')) {
-      void this.router.navigate([], {
-        relativeTo: this.route,
-        queryParams: { chat: null },
-        queryParamsHandling: 'merge',
-        replaceUrl: true,
-      });
-    }
-  }
-
-  selectReaderChat(ch: Record<string, unknown>): void {
-    if (this.chatSending()) return;
-    this.readerHistoryOpen.set(false);
-    this.confirmDeleteReaderChatId.set('');
-    this.activateReaderChat(ch);
-    this.clearChatQueryParam();
-  }
-
-  async startNewReaderChat(sel: Record<string, unknown>, silent = false): Promise<void> {
-    if (this.creatingReaderChat() || this.chatSending()) return;
-    const sid = String(sel['id']);
-    const seq = ++this.readerChatSeq;
-    this.creatingReaderChat.set(true);
-    try {
-      const created = await this.api.client.POST('/api/chats', {
-        body: {
-          kind: 'reader',
-          title: `Reader: ${String(sel['title'] || sel['slug'] || sid)}`,
-          source_id: sid,
-          model: this.chatModel() || '',
-          thinking: this.chatThinking() || '',
-        },
-      });
-      if (seq !== this.readerChatSeq || this.loadedSourceId !== sid) return;
-      if (created.error || !created.data) {
-        this.toast.show(extractError(created.error, 'Could not start new chat'), 'error');
-        return;
-      }
-      const ch = created.data as Record<string, unknown>;
-      this.syncReaderChatInList(ch, true);
-      this.activateReaderChat(ch);
-      this.clearChatQueryParam();
-      this.readerHistoryOpen.set(false);
-      this.confirmDeleteReaderChatId.set('');
-      if (!silent) this.toast.show('Started new chat', 'info');
-    } catch {
-      if (seq === this.readerChatSeq) this.toast.show('Could not start new chat', 'error');
-    } finally {
-      if (seq === this.readerChatSeq) this.creatingReaderChat.set(false);
-    }
-  }
-
-  async deleteReaderChat(chatId: string, sel: Record<string, unknown>): Promise<void> {
-    if (!chatId || this.chatSending() || this.deletingReaderChatId()) return;
-    const sid = String(sel['id']);
-    this.deletingReaderChatId.set(chatId);
-    try {
-      const res = await this.api.client.DELETE('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-      });
-      if (res.error) {
-        this.toast.show('Could not delete chat', 'error');
-        return;
-      }
-      this.ws.clearChatQueue(chatId);
-      this.ws.setChatDraft(chatId, '');
-      this.ws.setChatError(chatId, '');
-      if (this.loadedSourceId !== sid) return;
-      this.confirmDeleteReaderChatId.set('');
-      const remaining = this.readerChats().filter((c) => String(c['id']) !== chatId);
-      this.readerChats.set(remaining);
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) {
-        if (remaining.length > 0) {
-          this.activateReaderChat(remaining[0]);
-        } else {
-          this.readerChat.set(null);
-          await this.startNewReaderChat(sel, true);
-        }
-      }
-      this.toast.show('Chat deleted', 'info');
-    } catch {
-      this.toast.show('Could not delete chat', 'error');
-    } finally {
-      if (this.deletingReaderChatId() === chatId) this.deletingReaderChatId.set('');
-    }
-  }
-
-  readerChatLabel(ch: Record<string, unknown>): string {
-    const msgs = (ch['messages'] as Record<string, unknown>[] | undefined) ?? [];
-    const firstUser = msgs.find((m) => m['role'] === 'user' && String(m['content'] ?? '').trim());
-    if (firstUser) {
-      return this.truncate(String(firstUser['content']).replace(/\s+/g, ' '), 46);
-    }
-    const title = String(ch['title'] ?? '').trim();
-    if (title && !title.startsWith('Reader:')) return this.truncate(title, 46);
-    return 'New chat';
-  }
-
-  readerChatMeta(ch: Record<string, unknown>): string {
-    const msgs = (ch['messages'] as Record<string, unknown>[] | undefined) ?? [];
-    const count = msgs.length;
-    const msgLabel = count === 0 ? 'Empty' : `${count} ${count === 1 ? 'msg' : 'msgs'}`;
-    const rawDate = String(ch['updated_at'] || ch['created_at'] || '');
-    if (!rawDate) return msgLabel;
-    const d = new Date(rawDate);
-    if (Number.isNaN(d.getTime())) return msgLabel;
-    const dt = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    return `${msgLabel} · ${dt}`;
-  }
-
-  private ensureReaderChat(sel: Record<string, unknown>, preferredChatId?: string): Promise<void> {
-    const sid = String(sel['id']);
-    const slug = String(sel['slug'] ?? sid);
-    const rawQueryChat = (this.queryParamMap()?.get('chat') ?? '').trim();
-    const queryKey = rawQueryChat ? `${slug}:${rawQueryChat}` : '';
-    const unconsumedQueryChat = queryKey && queryKey !== this.lastAppliedQueryChatKey ? rawQueryChat : '';
-    const wantId = (preferredChatId ?? unconsumedQueryChat).trim();
-    const cur = this.readerChat();
-    if (cur && String(cur['source_id']) === sid && (!wantId || String(cur['id']) === wantId)) {
-      if (wantId && queryKey) {
-        this.lastAppliedQueryChatKey = queryKey;
-        this.clearChatQueryParam();
-      }
-      return Promise.resolve();
-    }
-    const inFlight = this.ensureChatInFlight.get(sid);
-    if (inFlight && !wantId) return inFlight;
-    const seq = ++this.readerChatSeq;
-    let run!: Promise<void>;
-    run = (async () => {
-      try {
-        const list = await this.api.client.GET('/api/chats', {
-          params: { query: { kind: 'reader', source_id: sid } },
-        });
-        if (seq !== this.readerChatSeq || this.loadedSourceId !== sid) return;
-        const forSource = ((list.data as Record<string, unknown>[]) ?? []).filter((c) => String(c['source_id']) === sid);
-        this.readerChats.set(forSource);
-        const preferred = wantId ? forSource.find((c) => String(c['id']) === wantId) : undefined;
-        const existing = preferred ?? forSource[0];
-        if (existing) {
-          this.activateReaderChat(existing);
-          if (wantId) {
-            if (queryKey) this.lastAppliedQueryChatKey = queryKey;
-            this.clearChatQueryParam();
-          }
-          return;
-        }
-        const created = await this.api.client.POST('/api/chats', {
-          body: { kind: 'reader', title: `Reader: ${String(sel['title'])}`, source_id: sid, model: this.chatModel() || '', thinking: this.chatThinking() || '' },
-        });
-        if (seq !== this.readerChatSeq || this.loadedSourceId !== sid) return;
-        if (created.data) {
-          const ch = created.data as Record<string, unknown>;
-          this.readerChats.set([ch]);
-          this.activateReaderChat(ch);
-          if (wantId) {
-            if (queryKey) this.lastAppliedQueryChatKey = queryKey;
-            this.clearChatQueryParam();
-          }
-        }
-      } finally {
-        if (this.ensureChatInFlight.get(sid) === run) this.ensureChatInFlight.delete(sid);
-      }
-    })();
-    this.ensureChatInFlight.set(sid, run);
-    return run;
-  }
-
-  private applyReaderChatPatch(chatId: string, updated: Record<string, unknown>): void {
-    const cur = this.readerChat();
-    const isActive = Boolean(cur && String(cur['id']) === chatId);
-    const merged = isActive && this.chatSending() && cur
-      ? { ...cur, ...updated, messages: cur['messages'] }
-      : updated;
-    this.syncReaderChatInList(merged);
-    if (isActive) {
-      this.readerChat.set(merged);
-    }
-  }
-
-  async onChatModelChange(model: string): Promise<void> {
-    const ch = this.readerChat();
-    const prev = this.chatModel();
-    this.chatModel.set(model);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', { params: { path: { chat_id: chatId } }, body: { model } });
-    if (res.error) {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) this.chatModel.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update chat model'), 'error');
-      return;
-    }
-    if (res.data) this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-  }
-
-  async onChatThinkingChange(thinking: string): Promise<void> {
-    const ch = this.readerChat();
-    const prev = this.chatThinking();
-    this.chatThinking.set(thinking);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { thinking },
-    });
-    if (res.error) {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) this.chatThinking.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update thinking mode'), 'error');
-      return;
-    }
-    if (res.data) this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-  }
-
-  async onChatSearchLibraryChange(enabled: boolean): Promise<void> {
-    const ch = this.readerChat();
-    const prev = this.chatSearchLibrary();
-    this.chatSearchLibrary.set(enabled);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const curScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: { ...curScope, search_library: enabled } },
-    });
-    if (res.error) {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) this.chatSearchLibrary.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update library search setting'), 'error');
-      return;
-    }
-    if (res.data) this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-  }
-
-  async onChatLibraryScopeChange(sel: { collections: string[]; sources: string[] }): Promise<void> {
-    const ch = this.readerChat();
-    const prevCols = this.chatLibraryCollections();
-    const prevSrcs = this.chatLibrarySources();
-    this.chatLibraryCollections.set(sel.collections);
-    this.chatLibrarySources.set(sel.sources);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const curScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: { ...curScope, search_library: this.chatSearchLibrary(), collections: sel.collections, sources: sel.sources } },
-    });
-    if (res.error) {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) {
-        this.chatLibraryCollections.set(prevCols);
-        this.chatLibrarySources.set(prevSrcs);
-      }
-      this.toast.show(extractError(res.error, 'Could not update library scope'), 'error');
-      return;
-    }
-    if (res.data) this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-  }
-
-  async onChatLinkedRefsChange(refs: string[]): Promise<void> {
-    const ch = this.readerChat();
-    const prev = this.chatLinkedRefs();
-    this.chatLinkedRefs.set(refs);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const curScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: { ...curScope, linked_refs: refs } },
-    });
-    if (res.error) {
-      if (String(this.readerChat()?.['id'] ?? '') === chatId) this.chatLinkedRefs.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update linked references'), 'error');
-      return;
-    }
-    if (res.data) this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-  }
-
-  private buildReaderChatScope(base: Record<string, unknown>): Record<string, unknown> {
-    return {
-      ...base,
-      search_library: this.chatSearchLibrary(),
-      collections: this.chatLibraryCollections(),
-      sources: this.chatLibrarySources(),
-      linked_refs: this.chatLinkedRefs(),
-      include_current_page: this.chatIncludeCurrentPage(),
-      context_pages: this.chatContextPages(),
-      include_annotations: this.chatIncludeAnnotations(),
-    };
-  }
-
-  private async patchReaderChatScope(): Promise<void> {
-    const ch = this.readerChat();
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const curScope = (ch['scope'] as Record<string, unknown> | undefined) ?? {};
-    const nextScope = this.buildReaderChatScope(curScope);
-    // Optimistically update local scope so rapid consecutive toggles never overwrite each other.
-    this.readerChat.set({ ...ch, scope: nextScope });
-    try {
-      const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-        body: { scope: nextScope },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not save chat context'), 'error');
-        return;
-      }
-      if (res.data) {
-        this.applyReaderChatPatch(chatId, res.data as Record<string, unknown>);
-      }
-    } catch {
-      this.toast.show('Could not save chat context — network error', 'error');
-    }
-  }
-
-  onChatIncludeCurrentPageChange(enabled: boolean): void {
-    this.chatIncludeCurrentPage.set(enabled);
-    void this.patchReaderChatScope();
-  }
-
-  onChatContextPagesChange(pages: number[]): void {
-    this.chatContextPages.set(pages);
-    void this.patchReaderChatScope();
-  }
-
-  onChatIncludeAnnotationsChange(enabled: boolean): void {
-    this.chatIncludeAnnotations.set(enabled);
-    void this.patchReaderChatScope();
-  }
-
-  onReaderChatUpdated(updated: Record<string, unknown>): void {
-    const cid = String(updated['id'] ?? '');
-    if (!cid) return;
-    this.syncReaderChatInList(updated);
-    if (String(this.readerChat()?.['id'] ?? '') === cid) {
-      this.readerChat.set(updated);
-    }
+    void this.docChat.ensureChat(sel);
   }
 
   async onViewerAddPageToChat(ev: { sourceId: string; page: number | null }, sel: Record<string, unknown>): Promise<void> {
-    const sid = String(sel['id'] ?? '');
     this.panelOpen.set(true);
     this.readerTab.set('chat');
-    await this.ensureReaderChat(sel);
-    if (this.loadedSourceId !== sid) return;
-    if (ev.page !== null && ev.page >= 1) {
-      const cur = this.chatContextPages();
-      if (!cur.includes(ev.page)) {
-        if (cur.length >= 12) {
-          this.toast.show('Up to 12 whole pages can be pinned at once — remove one first.', 'info');
-          return;
-        }
-        const next = [...cur, ev.page].sort((a, b) => a - b);
-        this.onChatContextPagesChange(next);
-        this.toast.show(`Added ${formatPageRef(sel, ev.page)} to chat context`, 'info');
-      } else {
-        this.toast.show(`${formatPageRef(sel, ev.page)} is already in chat context`, 'info');
-      }
-    } else {
-      this.onChatIncludeCurrentPageChange(true);
-      this.toast.show('Document text added to chat context', 'info');
-    }
-  }
-
-  async sendReaderTurn(ev: ChatSendEvent, sel: Record<string, unknown>): Promise<void> {
-    const ch = this.readerChat();
-    if (!ch || this.chatSending()) return;
-    const chatId = String(ch['id']);
-    const seq = ++this.readerTurnSeq;
-    const prevMessages = (ch['messages'] as Record<string, unknown>[] | undefined) ?? [];
-    const selPassage = (ev.selection !== undefined ? ev.selection : this.pendingSelectionText()).trim();
-    if (ev.selection === undefined && selPassage) this.pendingSelectionText.set('');
-    const contentWithPassage = selPassage
-      ? `> ${selPassage.replace(/\r?\n/g, '\n> ')}\n\n${ev.content}`
-      : ev.content;
-    const effLinked = ev.searchLibrary
-      ? ev.linkedRefs
-      : ev.linkedRefs.filter((r) => /^viz:/i.test(r));
-    this.readerChat.set({ ...ch, messages: [...prevMessages, { role: 'user', content: contentWithPassage, stance: ev.stance || 'discuss' }] });
-    this.chatSending.set(true);
-    try {
-      const res = await this.api.client.POST('/api/chats/{chat_id}/turn', {
-        params: { path: { chat_id: chatId } },
-        body: {
-          content: contentWithPassage,
-          propose: ev.propose,
-          model: ev.model || null,
-          thinking: ev.thinking,
-          linked_refs: effLinked.length > 0 ? effLinked : null,
-          stance: ev.stance || 'discuss',
-          full_source: ev.fullSource,
-          search_library: ev.searchLibrary,
-          library_collections: ev.libraryCollections,
-          library_sources: ev.librarySources,
-          note_slug: null,
-          reader_context: {
-            page: Number(sel['pages'] ?? 0) > 0 ? this.page() : null,
-            section: '',
-            selection: selPassage,
-            include_current_page: ev.includeCurrentPage,
-            pages: ev.contextPages,
-            include_annotations: ev.includeAnnotations,
-            annotation_ids: ev.selectedAnnotationIds,
-          },
-        },
-      });
-      const stillActive = seq === this.readerTurnSeq && String(this.readerChat()?.['id'] ?? '') === chatId;
-      if (res.error) {
-        if (stillActive) this.readerChat.set(ch);
-        if (this.ws.queuedChatMessages(chatId).length > 0) this.ws.setChatQueuePaused(chatId, true);
-        const errMsg = extractError(res.error, 'Chat turn failed');
-        this.ws.setChatError(chatId, errMsg);
-        this.toast.show(errMsg, 'error');
-        return;
-      }
-      if (res.data && this.loadedSourceId === String(ch['source_id'] ?? '')) {
-        const updated = res.data as Record<string, unknown>;
-        this.syncReaderChatInList(updated, true);
-        if (stillActive) {
-          this.readerChat.set(updated);
-        }
-      }
-    } catch {
-      if (seq === this.readerTurnSeq && String(this.readerChat()?.['id'] ?? '') === chatId) {
-        this.readerChat.set(ch);
-      }
-      if (this.ws.queuedChatMessages(chatId).length > 0) this.ws.setChatQueuePaused(chatId, true);
-      this.ws.setChatError(chatId, 'Chat turn failed — network error');
-      this.toast.show('Chat turn failed — network error', 'error');
-    } finally {
-      this.ws.markChatInactive(chatId);
-      if (seq === this.readerTurnSeq) this.chatSending.set(false);
-    }
-  }
-
-  async stopReaderChat(): Promise<void> {
-    const ch = this.readerChat();
-    if (!ch) return;
-    try {
-      await this.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: String(ch['id']) } } });
-    } catch {
-      this.toast.show('Could not stop chat', 'error');
-    }
+    await this.docChat.addPageToChat(ev, sel, sel);
   }
 
   async appendTextToNote(text: string, sel: Record<string, unknown>): Promise<void> {
@@ -5850,10 +5031,10 @@ export class PapersComponent {
   async refineFigureInReaderChat(slug: string, sel: Record<string, unknown>): Promise<void> {
     const ref = `viz:${slug}`;
     this.readerTab.set('chat');
-    await this.ensureReaderChat(sel);
-    const cur = this.chatLinkedRefs();
+    await this.docChat.ensureChat(sel);
+    const cur = this.docChat.linkedRefs();
     if (!cur.includes(ref)) {
-      await this.onChatLinkedRefsChange([...cur, ref]);
+      await this.docChat.onLinkedRefsChange([...cur, ref]);
     }
     this.toast.show(`Linked ${ref} to Reader chat`, 'info');
   }
@@ -6141,13 +5322,13 @@ export class PapersComponent {
   }
 
   sourceFigures(sel: Record<string, unknown>): Record<string, unknown>[] { return (sel['figures'] as Record<string, unknown>[] | undefined) ?? []; }
-  sourceAuthors(src: Record<string, unknown>): string[] { return ((src['authors'] as unknown[] | undefined) ?? []).map((a) => String(a)).filter(Boolean); }
+  sourceAuthors(src: Record<string, unknown>): string[] { return parseAuthors(src['authors'], { arrayOnly: true }); }
   sourceCollections(src: Record<string, unknown>): string[] { return ((src['collections'] as unknown[] | undefined) ?? []).map((c) => String(c)).filter(Boolean); }
 
   sourceMetaLine(src: Record<string, unknown>): string {
     const parts: string[] = [];
-    const authors = this.sourceAuthors(src);
-    if (authors.length > 0) parts.push(authors.length > 2 ? `${authors[0]} et al.` : authors.join(', '));
+    const authors = formatAuthorsShort(src['authors'], { arrayOnly: true });
+    if (authors) parts.push(authors);
     if (src['year']) parts.push(String(src['year']));
     if (src['venue']) parts.push(String(src['venue']));
     const pages = Number(src['pages'] ?? 0);
@@ -6158,12 +5339,12 @@ export class PapersComponent {
 
   sourceShortSub(src: Record<string, unknown>): string {
     const parts: string[] = [];
-    const authors = this.sourceAuthors(src);
-    if (authors.length > 0) parts.push(authors.length > 1 ? `${authors[0]} et al.` : authors[0]);
+    const authors = formatAuthorsShort(src['authors'], { maxBeforeEtAl: 1, arrayOnly: true });
+    if (authors) parts.push(authors);
     if (src['year']) parts.push(String(src['year']));
     parts.push(String(src['slug'] ?? ''));
     return parts.filter(Boolean).join(' · ');
   }
 
-  truncate(s: string, max: number): string { const t = s.trim(); return t.length > max ? `${t.slice(0, max - 1)}…` : t; }
+  truncate(s: string, max: number): string { return truncateText(s, max, { trim: true }); }
 }

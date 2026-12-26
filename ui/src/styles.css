@@ -423,6 +423,17 @@ button.sm, .btn.sm {
   font-size: 0.82rem;
 }
 
+.danger-text { color: var(--danger-fg); }
+.end { justify-content: flex-end; }
+.mb-0 { margin-bottom: 0; }
+.mb-xs { margin-bottom: 0.35rem; }
+.mt-xs { margin-top: 0.45rem; }
+.mt-sm { margin-top: 0.75rem; }
+.ml-xs { margin-left: 0.45rem; }
+.tiny-btn { min-height: 22px; padding: 0.08rem 0.36rem; font-size: 0.72rem; }
+.abs-hl { background: var(--warn-bg); color: var(--text); padding: 0.04rem 0.16rem; border-radius: 3px; font-weight: 500; }
+.icon-close-btn { flex: 0 0 auto; min-width: 26px; min-height: 26px; padding: 0.1rem 0.35rem; font-size: 0.92rem; line-height: 1; }
+
 .retracted {
   text-decoration: line-through;
   opacity: 0.6;

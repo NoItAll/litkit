@@ -45,5 +45,7 @@ Your highlights hold working thoughts; notes default to working thoughts and can
   subagent without needing `Allow proposals`, renders figures inline, and uses 1-click **Apply** proposals for
   human-owned figures), or `/compact` (OpenCode session compaction). Follow-up messages can be enqueued while a turn runs.
 - Reader & Grading chats let you load the current page context (`Current page`), pin whole pages (`+ Pages` or
-  `p. N → Chat` from the viewer), and toggle or pick highlights (`Annotations`, automatically on by default). The
-  context size indicator stays visible in the toolbar with one-click **Compact** (`/api/chats/{id}/compact`).
+  `p. N → Chat` from the viewer), toggle full-source briefs (`Read full source` via `small-reader`, with a per-chat
+  **Secondary LLM** override shown as a `2nd` badge in the model menu), and toggle or pick highlights (`Annotations`,
+  automatically on by default). The context size indicator stays visible in the toolbar with one-click **Compact**
+  (`/api/chats/{id}/compact`).

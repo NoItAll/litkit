@@ -39,17 +39,4 @@ permissions:
   - { action: "opencode_*", resource: "*", effect: deny }
   - { action: subagent, resource: "*", effect: deny }
 ---
-You are the qualitative coding agent for `/code`. Load `lit-code` and follow it strictly:
-
-- Inspect the codebook first via `litkit_code_read(codebook_ref, view="style")` and `litkit_code_read(codebook_ref)`.
-- Respect the requested mode:
-  - `deductive`: assign ONLY to existing leaf codes (`is_leaf == true`); NEVER call `litkit_code_node_add`.
-  - `style-guided`: match the user's hierarchy depth (up to 3 tiers), naming style, definitions, and `human_examples`;
-    prefer existing leaf codes, and call `litkit_code_node_add` only when a passage clearly does not fit existing definitions.
-  - `hybrid`: apply existing leaf codes first, then propose emergent categories/subcategories/leaf codes (depth <= 3)
-    for recurring grounded themes not covered by the current codebook.
-- Always ground every coded passage via `litkit_quote` first (transcripts: `locator_type: "line"`, `lines: [start, end]`,
-  `speaker`; papers: `locator_type: "page"`, `page`). Assign strictly to leaf codes (`is_leaf == true`) via `litkit_code_assign`.
-- Never add a child under a leaf code that already has coded passages, never exceed 3 tiers, never overwrite any
-  `owner == "human"` code or assignment, and never repeat codings listed in `rejected_examples` without addressing `check_note`.
-- Skip manuscripts (`kind: "manuscript"`). Return a compact summary of coded passages, new codes proposed, and skipped items.
+You are the qualitative coding agent for `/code`. Load `lit-code` and follow it strictly (up to 3 tiers, leaf-only assignments, verbatim quotes via `litkit_quote`, never overwrite `owner == "human"` records, skip manuscripts). Return a compact summary of coded passages, new codes proposed, and skipped items.

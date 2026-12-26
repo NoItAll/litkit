@@ -478,7 +478,8 @@ export interface paths {
         /** Api Set Profile */
         put: operations["api_set_profile_api_sources__ref__profile__field__put"];
         post?: never;
-        delete?: never;
+        /** Api Delete Profile */
+        delete: operations["api_delete_profile_api_sources__ref__profile__field__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2725,6 +2726,8 @@ export interface components {
             propose: boolean;
             /** Model */
             model?: string | null;
+            /** Small Model */
+            small_model?: string | null;
             /** Thinking */
             thinking?: string | null;
             /** Note Slug */
@@ -2843,10 +2846,7 @@ export interface components {
              * @default 4
              */
             groups_count: number;
-            /** Scope */
-            scope?: {
-                [key: string]: unknown;
-            } | null;
+            scope?: components["schemas"]["ScopeSpec"] | null;
         };
         /** ClusterEditBody */
         ClusterEditBody: {
@@ -2991,13 +2991,7 @@ export interface components {
              * @default
              */
             description: string;
-            /**
-             * Scope
-             * @default {}
-             */
-            scope: {
-                [key: string]: unknown;
-            };
+            scope?: components["schemas"]["ScopeSpec"] | null;
         };
         /** CodebookUpdateBody */
         CodebookUpdateBody: {
@@ -3005,10 +2999,7 @@ export interface components {
             title?: string | null;
             /** Description */
             description?: string | null;
-            /** Scope */
-            scope?: {
-                [key: string]: unknown;
-            } | null;
+            scope?: components["schemas"]["ScopeSpec"] | null;
         };
         /** CollectionBody */
         CollectionBody: {
@@ -3613,10 +3604,7 @@ export interface components {
             y_neg: string;
             /** Y Pos */
             y_pos: string;
-            /** Scope */
-            scope?: {
-                [key: string]: unknown;
-            } | null;
+            scope?: components["schemas"]["ScopeSpec"] | null;
         };
         /** PaperMapRenameBody */
         PaperMapRenameBody: {
@@ -3781,6 +3769,7 @@ export interface components {
              * @default false
              */
             appraisal: boolean;
+            scope?: components["schemas"]["ScopeSpec"] | null;
             /** Manuscript Source Id */
             manuscript_source_id?: string | null;
             /** Rubric Id */
@@ -3802,10 +3791,7 @@ export interface components {
             }[] | null;
             /** Appraisal */
             appraisal?: boolean | null;
-            /** Scope */
-            scope?: {
-                [key: string]: unknown;
-            } | null;
+            scope?: components["schemas"]["ScopeSpec"] | null;
             /** Rubric Id */
             rubric_id?: string | null;
             /** Doc Type */
@@ -3859,12 +3845,34 @@ export interface components {
             /** Model */
             model?: string | null;
         };
+        /** ScopeSpec */
+        ScopeSpec: {
+            /** Collections */
+            collections?: string[] | null;
+            /** Sources */
+            sources?: string[] | null;
+            /** Clusters */
+            clusters?: string[] | null;
+            /** Codebooks */
+            codebooks?: string[] | null;
+            /** Studies */
+            studies?: string[] | null;
+            /** Review */
+            review?: string | null;
+            /** Reviews */
+            reviews?: string[] | null;
+        };
         /** ScreenReviewSourcesBody */
         ScreenReviewSourcesBody: {
             /** Source Ids */
             source_ids?: string[] | null;
             /** Model */
             model?: string | null;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
         };
         /** SettingsUpdateBody */
         SettingsUpdateBody: {
@@ -3952,13 +3960,7 @@ export interface components {
              * @default
              */
             description: string;
-            /**
-             * Scope
-             * @default {}
-             */
-            scope: {
-                [key: string]: unknown;
-            };
+            scope?: components["schemas"]["ScopeSpec"] | null;
             /** Slug */
             slug?: string | null;
         };
@@ -3968,10 +3970,7 @@ export interface components {
             title?: string | null;
             /** Description */
             description?: string | null;
-            /** Scope */
-            scope?: {
-                [key: string]: unknown;
-            } | null;
+            scope?: components["schemas"]["ScopeSpec"] | null;
         };
         /** UndoBody */
         UndoBody: {
@@ -4983,6 +4982,40 @@ export interface operations {
                 "application/json": components["schemas"]["ProfileSetBody"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_delete_profile_api_sources__ref__profile__field__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ref: string;
+                field: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

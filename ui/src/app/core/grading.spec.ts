@@ -1,6 +1,22 @@
 import '@angular/compiler';
-import { describe, expect, it } from 'vitest';
 import {
+  DestroyRef,
+  Injector,
+  runInInjectionContext,
+  ɵAfterRenderManager,
+  ɵChangeDetectionScheduler,
+  ɵEffectScheduler,
+} from '@angular/core';
+import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
+import { of } from 'rxjs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiService } from './api.service';
+import { CiteModalService } from './cite-modal.service';
+import { EventsService } from './events.service';
+import { ToastService } from './toast.service';
+import { WorkspaceStateService } from './workspace-state.service';
+import {
+  GradingComponent,
   buildRubricCriteriaFromRows,
   countRubricUsage,
   criterionRowStatus,
@@ -302,5 +318,383 @@ describe('Grading helpers', () => {
 
     // Returns null when quote is absent
     expect(findQuoteMatchInRows(rows, 'completely unrelated sentence here', null)).toBeNull();
+  });
+});
+
+describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
+  const OrigRequest = globalThis.Request;
+  const origFetch = globalThis.fetch;
+  const origES = globalThis.EventSource;
+
+  beforeEach(() => {
+    class RelativeRequest extends OrigRequest {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        const resolved =
+          typeof input === 'string' && input.startsWith('/') ? `http://127.0.0.1:8765${input}` : input;
+        super(resolved, init);
+      }
+    }
+    (globalThis as Record<string, unknown>)['Request'] = RelativeRequest;
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+  });
+
+  afterEach(() => {
+    (globalThis as Record<string, unknown>)['Request'] = OrigRequest;
+    globalThis.fetch = origFetch;
+    (globalThis as Record<string, unknown>)['EventSource'] = origES;
+    vi.restoreAllMocks();
+  });
+
+  function createGrading(
+    fetchImpl: (url: string, method: string, body: Record<string, unknown> | null) => Response | Promise<Response>,
+  ): {
+    comp: GradingComponent;
+    toast: ToastService;
+  } {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      let body: Record<string, unknown> | null = null;
+      if (req && method !== 'GET' && method !== 'DELETE') {
+        try {
+          body = (await req.clone().json()) as Record<string, unknown>;
+        } catch {
+          body = null;
+        }
+      } else if (typeof init?.body === 'string') {
+        try {
+          body = JSON.parse(init.body) as Record<string, unknown>;
+        } catch {
+          body = null;
+        }
+      }
+      return fetchImpl(url, method, body);
+    }) as unknown as typeof fetch;
+
+    const api = new ApiService();
+    const toast = new ToastService();
+    const cite = new CiteModalService();
+    const destroyRef = { onDestroy: () => () => {} };
+    const events = runInInjectionContext(
+      Injector.create({ providers: [{ provide: ApiService, useValue: api }] }),
+      () => new EventsService(),
+    );
+    const ws = runInInjectionContext(
+      Injector.create({
+        providers: [
+          { provide: DestroyRef, useValue: destroyRef },
+          { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+          { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+          { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
+          { provide: ApiService, useValue: api },
+          { provide: EventsService, useValue: events },
+          { provide: ToastService, useValue: toast },
+        ],
+      }),
+      () => new WorkspaceStateService(),
+    );
+    const injector = Injector.create({
+      providers: [
+        { provide: DestroyRef, useValue: destroyRef },
+        { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+        { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+        { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
+        { provide: ApiService, useValue: api },
+        { provide: EventsService, useValue: events },
+        { provide: ToastService, useValue: toast },
+        { provide: WorkspaceStateService, useValue: ws },
+        { provide: CiteModalService, useValue: cite },
+        {
+          provide: ActivatedRoute,
+          useValue: {
+            url: of([]),
+            paramMap: of(convertToParamMap({})),
+            queryParamMap: of(convertToParamMap({})),
+          },
+        },
+        { provide: Router, useValue: { navigate: vi.fn(), currentNavigation: () => null } },
+      ],
+    });
+    const comp = runInInjectionContext(injector, () => new GradingComponent());
+    return { comp, toast };
+  }
+
+  it('patches chatSmallModel optimistically and rolls back on error without clobbering concurrent messages', async () => {
+    let failNext = false;
+    const patchCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    const { comp, toast } = createGrading((url, method, body) => {
+      if (method === 'PATCH' && url.includes('/api/chats/')) {
+        patchCalls.push({ url, body });
+        if (failNext) {
+          failNext = false;
+          return new Response(JSON.stringify({ detail: 'Invalid secondary model' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'gchat-1',
+            source_id: 'ms-1',
+            scope: body?.['scope'] ?? {},
+            messages: [{ role: 'user', content: 'old message' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    const initialChat: Record<string, unknown> = {
+      id: 'gchat-1',
+      source_id: 'ms-1',
+      scope: { search_library: true },
+      messages: [
+        { role: 'user', content: 'old message' },
+        { role: 'assistant', content: 'fresh live reply' },
+      ],
+    };
+    comp.docChat.chats.set([initialChat]);
+    comp.docChat.chat.set(initialChat);
+
+    // 1. Successful update persists scope.small_model to active chat & list without wiping newer messages
+    await comp.docChat.onSmallModelChange('litellm/mock-fast');
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0].body?.['scope']).toEqual({ search_library: true, small_model: 'litellm/mock-fast' });
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    expect((comp.docChat.chats()[0]['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['messages'] as unknown[]).length).toBe(2);
+
+    // 2. Failed update rolls back smallModel & scope.small_model WITHOUT clobbering concurrent messages
+    failNext = true;
+    const errPromise = comp.docChat.onSmallModelChange('ollama/bad:cloud');
+    comp.docChat.chat.update((c) => ({
+      ...c!,
+      messages: [...(c!['messages'] as unknown[]), { role: 'user', content: 'concurrent message' }],
+    }));
+    await errPromise;
+
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['search_library']).toBe(true);
+    expect((comp.docChat.chat()?.['messages'] as unknown[]).length).toBe(3);
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('Invalid secondary model'))).toBe(true);
+  });
+
+  it('carries chatSmallModel forward on startNewGradingChat and persists across chat switching', async () => {
+    const postBodies: Array<Record<string, unknown> | null> = [];
+    const { comp } = createGrading((url, method, body) => {
+      if (method === 'POST' && url.endsWith('/api/chats')) {
+        postBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            id: `gchat-new-${postBodies.length}`,
+            source_id: 'ms-1',
+            model: body?.['model'] ?? '',
+            thinking: body?.['thinking'] ?? '',
+            scope: body?.['scope'] ?? {},
+            messages: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    comp.dossierData.set({ manuscript: { id: 'ms-1', slug: 'thesis-1', title: 'Thesis 1', has_body: true } });
+    comp.docChat.model.set('anthropic/claude-sonnet');
+    comp.docChat.smallModel.set('litellm/mock-fast');
+
+    // Creating a new chat carries chatSmallModel in scope
+    await comp.docChat.startNewChat(true);
+    expect(postBodies).toHaveLength(1);
+    expect(postBodies[0]).toMatchObject({
+      kind: 'manuscript',
+      source_id: 'ms-1',
+      model: 'anthropic/claude-sonnet',
+      scope: { small_model: 'litellm/mock-fast' },
+    });
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
+
+    // Switching chats restores each chat's persisted scope.small_model
+    const chatA: Record<string, unknown> = {
+      id: 'gchat-a',
+      source_id: 'ms-1',
+      scope: { small_model: 'litellm/fast-a' },
+      messages: [],
+    };
+    const chatB: Record<string, unknown> = {
+      id: 'gchat-b',
+      source_id: 'ms-1',
+      scope: { small_model: '' },
+      messages: [],
+    };
+    comp.docChat.chats.set([chatA, chatB]);
+    comp.docChat.selectChat(chatA);
+    expect(comp.docChat.smallModel()).toBe('litellm/fast-a');
+    comp.docChat.selectChat(chatB);
+    expect(comp.docChat.smallModel()).toBe('');
+    comp.docChat.selectChat(chatA);
+    expect(comp.docChat.smallModel()).toBe('litellm/fast-a');
+
+    // New chat with empty smallModel omits scope rather than sending empty small_model
+    comp.docChat.selectChat(chatB);
+    await comp.docChat.startNewChat(true);
+    expect(postBodies).toHaveLength(2);
+    expect(postBodies[1]?.['scope']).toBeUndefined();
+  });
+
+  it('forwards small_model as null when untouched, explicit model when overridden, and empty string when explicitly cleared mid-flight', async () => {
+    const turnBodies: Array<Record<string, unknown> | null> = [];
+    let releasePendingClearPatch: ((res: Response) => void) | null = null;
+    const { comp } = createGrading((url, method, body) => {
+      if (method === 'POST' && url.includes('/turn')) {
+        turnBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            id: 'gchat-1',
+            source_id: 'ms-1',
+            scope: {},
+            messages: [{ role: 'user', content: String(body?.['content'] ?? '') }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (method === 'PATCH' && url.includes('/api/chats/gchat-1')) {
+        return new Promise<Response>((resolve) => {
+          releasePendingClearPatch = resolve;
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    comp.dossierData.set({ manuscript: { id: 'ms-1', slug: 'thesis-1', title: 'Thesis 1', has_body: true, pages: 10 } });
+    const baseChat: Record<string, unknown> = {
+      id: 'gchat-1',
+      source_id: 'ms-1',
+      scope: { small_model: 'litellm/persisted' },
+      messages: [],
+    };
+    comp.docChat.chats.set([baseChat]);
+    comp.docChat.chat.set(baseChat);
+
+    const baseEv = {
+      content: 'Check methodology',
+      model: 'anthropic/claude-sonnet',
+      smallModel: '',
+      thinking: '',
+      stance: 'discuss',
+      propose: false,
+      fullSource: true,
+      searchLibrary: false,
+      libraryCollections: [] as string[],
+      librarySources: [] as string[],
+      linkedRefs: [] as string[],
+      includeCurrentPage: false,
+      contextPages: [] as number[],
+      includeAnnotations: true,
+      selectedAnnotationIds: null,
+    };
+
+    // 1. Untouched empty smallModel sends null (preserves server-side scope.small_model)
+    await comp.docChat.sendTurn(baseEv);
+    expect(turnBodies[0]?.['small_model']).toBeNull();
+
+    // 2. Explicit smallModel override forwards that model string
+    await comp.docChat.sendTurn({ ...baseEv, smallModel: 'openai/gpt-4o-mini' });
+    expect(turnBodies[1]?.['small_model']).toBe('openai/gpt-4o-mini');
+
+    // 3. Explicitly clearing smallModel while PATCH is still in flight sends '' to clear server-side value
+    comp.docChat.smallModel.set('litellm/persisted');
+    const clearPatch = comp.docChat.onSmallModelChange('');
+    await comp.docChat.sendTurn({ ...baseEv, smallModel: '' });
+    expect(turnBodies[2]?.['small_model']).toBe('');
+
+    releasePendingClearPatch?.(
+      new Response(JSON.stringify({ id: 'gchat-1', source_id: 'ms-1', scope: {}, messages: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await clearPatch;
+  });
+
+  it('preserves smallModelTouchedChatId when a superseded pick PATCH resolves before an in-flight reset PATCH (BUG-3)', async () => {
+    const patchResolvers: Array<(res: Response) => void> = [];
+    const turnBodies: Array<Record<string, unknown> | null> = [];
+    const { comp } = createGrading((url, method, body) => {
+      if (method === 'PATCH' && url.includes('/api/chats/gchat-race')) {
+        return new Promise<Response>((resolve) => {
+          patchResolvers.push(resolve);
+        });
+      }
+      if (method === 'POST' && url.includes('/api/chats/gchat-race/turn')) {
+        turnBodies.push(body);
+        return new Response(
+          JSON.stringify({ id: 'gchat-race', source_id: 'ms-1', scope: {}, messages: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    comp.dossierData.set({ manuscript: { id: 'ms-1', slug: 'thesis-1', title: 'Thesis 1', has_body: true, pages: 10 } });
+    const baseChat: Record<string, unknown> = {
+      id: 'gchat-race',
+      source_id: 'ms-1',
+      scope: { small_model: 'litellm/persisted' },
+      messages: [],
+    };
+    comp.docChat.chats.set([baseChat]);
+    comp.docChat.chat.set(baseChat);
+
+    const pPick = comp.docChat.onSmallModelChange('litellm/mock-fast');
+    const pReset = comp.docChat.onSmallModelChange('');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(patchResolvers).toHaveLength(2);
+
+    // Superseded pick PATCH resolves first -> must NOT clear smallModelTouchedChatId
+    patchResolvers[0](
+      new Response(JSON.stringify({ id: 'gchat-race', source_id: 'ms-1', scope: { small_model: 'litellm/mock-fast' }, messages: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await pPick;
+
+    const baseEv = {
+      content: 'Audit citations',
+      model: 'anthropic/claude-sonnet',
+      smallModel: '',
+      thinking: '',
+      stance: 'discuss',
+      propose: false,
+      fullSource: true,
+      searchLibrary: false,
+      libraryCollections: [] as string[],
+      librarySources: [] as string[],
+      linkedRefs: [] as string[],
+      includeCurrentPage: false,
+      contextPages: [] as number[],
+      includeAnnotations: true,
+      selectedAnnotationIds: null,
+    };
+
+    await comp.docChat.sendTurn(baseEv);
+    expect(turnBodies[0]?.['small_model']).toBe('');
+
+    // Once the reset PATCH commits as latest, smallModelTouchedChatId clears
+    patchResolvers[1](
+      new Response(JSON.stringify({ id: 'gchat-race', source_id: 'ms-1', scope: {}, messages: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await pReset;
+
+    await comp.docChat.sendTurn(baseEv);
+    expect(turnBodies[1]?.['small_model']).toBeNull();
   });
 });

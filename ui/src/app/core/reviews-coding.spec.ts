@@ -1,9 +1,13 @@
 import '@angular/compiler';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DestroyRef,
   ElementRef,
   Injector,
   runInInjectionContext,
+  signal,
   ɵAfterRenderManager,
   ɵChangeDetectionScheduler,
   ɵEffectScheduler,
@@ -29,23 +33,41 @@ import {
   filterCodeTreeNodes,
   matchesPassageFilters,
 } from '../features/coding/coding.component';
+import { PROFILE_FIELD_OPTIONS } from './ui-utils';
 import {
   COLUMN_PRESETS,
   OFFLINE_AGENT_TOOLTIP,
-  PROFILE_FIELD_OPTIONS,
-  ReviewsComponent,
+  buildBatchConfirmDetails,
+  buildReviewRqOptions,
   extractBlindData,
+  extractReviewScopeCollections,
+  filterCandidatesByCollections,
+  formatRqColumnLabel,
+  formatSourceAuthorsShort,
   getColumnPresetMeta,
+  mergeScopeCollections,
   parseCompareBlindResponse,
   parseReviewQuestions,
   parseStepParam,
   planScreeningAction,
   resolveScreeningReason,
   sortGridRows,
+  statusIconMeta,
   stepToParam,
   summarizeCellBadge,
   syncColumnsWithQuestions,
-} from '../features/reviews/reviews.component';
+} from '../features/reviews/review-helpers';
+import { ReviewsComponent } from '../features/reviews/reviews.component';
+import { ReviewsStore } from '../features/reviews/reviews.store';
+import { ReviewCellInspectorComponent } from '../features/reviews/review-cell-inspector.component';
+import { ReviewConfigFormComponent } from '../features/reviews/review-config-form.component';
+import { ReviewGridComponent } from '../features/reviews/review-grid.component';
+import { ReviewScreeningComponent } from '../features/reviews/review-screening.component';
+import { ReviewSynthesizeComponent } from '../features/reviews/review-synthesize.component';
+import { SourceCardComponent, extractSourceCardView } from '../shared/source-card.component';
+import { Location } from '@angular/common';
+import { SynthComponent } from '../features/synth/synth.component';
+import { UnsavedNotesService } from './unsaved-notes.service';
 
 describe('Reviews helpers', () => {
   it('never reuses AI inclusion reason when human clicks Exclude (U6-2)', () => {
@@ -100,7 +122,7 @@ describe('Reviews helpers', () => {
     ]);
   });
 
-  it('syncs RQ grid column headers when questions are edited while keeping non-RQ columns (U6-11)', () => {
+  it('syncs RQ grid column headers when questions are edited while preserving custom labels, removed columns, and resolved rq- IDs (U6-11 / FE-H1)', () => {
     const existing = [
       { key: 'population', label: 'Population', kind: 'profile' },
       { key: 'rq_1', label: 'RQ1: Old question', kind: 'finding' },
@@ -111,6 +133,28 @@ describe('Reviews helpers', () => {
     expect(updated[1].label).toBe('RQ1: Does diet improve mood?');
     expect(updated[2].label).toBe('RQ2: Does exercise improve mood?');
     expect(updated[3].label).toBe('RQ3: Long-term adherence?');
+
+    // Custom labels are preserved and explicitly removed rq_N columns are not resurrected
+    const withCustom = [
+      { key: 'population', label: 'Population', kind: 'profile' },
+      { key: 'rq_1', label: 'Primary efficacy', kind: 'finding' },
+    ];
+    const synced = syncColumnsWithQuestions(
+      withCustom,
+      ['Updated Q1', 'Q2 removed previously', 'Brand new Q3'],
+      {},
+      {
+        previousQuestions: ['Original Q1', 'Q2 removed previously'],
+        removedKeys: new Set(['rq_2']),
+      },
+    );
+    expect(synced.map((c) => c.key)).toEqual(['population', 'rq_1', 'rq_3']);
+    expect(synced[1].label).toBe('Primary efficacy');
+    expect(synced[2].label).toBe('RQ3: Brand new Q3');
+
+    // Workspace rq- IDs resolve to their statement text instead of raw IDs
+    const rqMap = new Map([['rq-a1b2c3d4', 'Does sleep restriction impair memory?']]);
+    expect(formatRqColumnLabel('rq-a1b2c3d4', 0, rqMap)).toBe('RQ1: Does sleep restriction impair mem…');
   });
 
   it('syncs step query params bidirectionally (U6-14)', () => {
@@ -462,7 +506,7 @@ describe('Coding helpers', () => {
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     try {
       const api = new ApiService();
-      const injector = Injector.create({
+      const baseInjector = Injector.create({
         providers: [
           { provide: ApiService, useValue: api },
           { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
@@ -475,12 +519,17 @@ describe('Coding helpers', () => {
           { provide: ToastService, useValue: { show: vi.fn() } },
           { provide: CheckService, useValue: {} },
           { provide: CiteModalService, useValue: { openSource: vi.fn() } },
-          { provide: WorkspaceStateService, useValue: { online: () => true } },
+          { provide: WorkspaceStateService, useValue: { online: () => true, settings: () => ({ default_model: 'litellm/main', small_model: 'litellm/small', second_reader_model: '' }) } },
           { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
         ],
       });
-      const comp = runInInjectionContext(injector, () => new ReviewsComponent());
-      comp.papers.set([
+      const store = runInInjectionContext(baseInjector, () => new ReviewsStore());
+      const injector = Injector.create({
+        parent: baseInjector,
+        providers: [{ provide: ReviewsStore, useValue: store }],
+      });
+      const screening = runInInjectionContext(injector, () => new ReviewScreeningComponent());
+      store.papers.set([
         { id: 's1', slug: 'p1', title: 'AI Teamwork' },
         { id: 's2', slug: 'p2', title: 'Already Decided' },
         { id: 's3', slug: 'p3', title: 'Qubits' },
@@ -498,34 +547,1282 @@ describe('Coding helpers', () => {
           },
         },
       };
-      comp.grid.set(gridData);
+      store.grid.set(gridData);
 
       // Only undecided s1 and s3 are screenable (s2 already decided by human)
-      expect(comp.screenableCandidates().map((s) => s['id'])).toEqual(['s1', 's3']);
+      expect(store.screenableCandidates().map((s) => s['id'])).toEqual(['s1', 's3']);
 
-      await comp.screenReviewAbstracts(gridData);
+      await store.screenReviewAbstracts(undefined, gridData);
       expect(screenCalls.map((c) => c.body?.['source_ids'])).toEqual([['s1'], ['s3']]);
 
-      // Annotated abstract preview highlights the verbatim reason inline and toggles full view
-      const prev = comp.candidateAbstractPreview('s1', 'We evaluate AI pair programming across 42 engineering teams.');
+      // Annotated abstract preview highlights the verbatim reason inline and is shown by default
+      const prev = screening.candidateAbstractPreview('s1', 'We evaluate AI pair programming across 42 engineering teams.');
       expect(prev.hasAbstract).toBe(true);
       expect(prev.hasMatch).toBe(true);
       expect(prev.snippetSegments.some((seg) => seg.highlight && seg.text.includes('42 engineering teams'))).toBe(true);
-      expect(comp.isAbstractExpanded('s1')).toBe(false);
-      comp.toggleAbstractExpanded('s1');
-      expect(comp.isAbstractExpanded('s1')).toBe(true);
+      expect(store.showAbstracts()).toBe(true);
+      expect(screening.isAbstractVisible('s1')).toBe(true);
+      screening.toggleAbstractVisible('s1');
+      expect(screening.isAbstractVisible('s1')).toBe(false);
+      expect(screening.collapsedAbstracts().has('s1')).toBe(true);
+      screening.toggleAbstractVisible('s1');
+      expect(screening.isAbstractVisible('s1')).toBe(true);
 
       // Navigating to another review mid-screening does not overwrite the newly opened review's grid
       const gridB = { review: { id: 'rev-2', slug: 'other-rev', title: 'Other Review' }, inclusions: [], rows: [], abstracts: {} };
-      comp.grid.set(gridB);
+      store.grid.set(gridB);
       const gridCallsBefore = fetchMock.mock.calls.filter(([u]) => String(u instanceof Request ? u.url : u).includes('/api/reviews/rev-1/grid')).length;
-      await comp.screenReviewAbstracts(gridData);
+      await store.screenReviewAbstracts(undefined, gridData);
       const gridCallsAfter = fetchMock.mock.calls.filter(([u]) => String(u instanceof Request ? u.url : u).includes('/api/reviews/rev-1/grid')).length;
       expect(gridCallsAfter).toBe(gridCallsBefore);
-      expect((comp.grid()?.['review'] as Record<string, unknown>)?.['id']).toBe('rev-2');
+      expect((store.grid()?.['review'] as Record<string, unknown>)?.['id']).toBe('rev-2');
     } finally {
       globalThis.fetch = origFetch;
       (globalThis as Record<string, unknown>)['Request'] = OrigReq;
     }
+  });
+});
+
+describe('Literature Reviews UI improvements', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const reviewsSrc = readFileSync(resolve(here, '../features/reviews/reviews.component.ts'), 'utf-8');
+  const reviewScreeningSrc = readFileSync(resolve(here, '../features/reviews/review-screening.component.ts'), 'utf-8');
+  const reviewInspectorSrc = readFileSync(resolve(here, '../features/reviews/review-cell-inspector.component.ts'), 'utf-8');
+  const batchConfirmSrc = readFileSync(resolve(here, '../features/reviews/batch-confirm-modal.component.ts'), 'utf-8');
+  const sourceCardSrc = readFileSync(resolve(here, '../shared/source-card.component.ts'), 'utf-8');
+
+  function makeReviewsComponent(
+    fetchImpl: (url: string, method: string, body: Record<string, unknown> | null) => Response | Promise<Response>,
+  ): {
+    comp: ReviewsComponent;
+    store: ReviewsStore;
+    injector: Injector;
+    toastShow: ReturnType<typeof vi.fn>;
+    cleanup: () => void;
+  } {
+    const origFetch = globalThis.fetch;
+    const OrigReq = globalThis.Request;
+    class RelRequest extends OrigReq {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        const resolved = typeof input === 'string' && input.startsWith('/') ? `http://127.0.0.1:8765${input}` : input;
+        super(resolved, init);
+      }
+    }
+    (globalThis as Record<string, unknown>)['Request'] = RelRequest;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      let body: Record<string, unknown> | null = null;
+      if (req && method !== 'GET' && method !== 'DELETE') {
+        try {
+          body = (await req.clone().json()) as Record<string, unknown>;
+        } catch {
+          body = null;
+        }
+      } else if (typeof init?.body === 'string') {
+        try {
+          body = JSON.parse(init.body) as Record<string, unknown>;
+        } catch {
+          body = null;
+        }
+      }
+      return fetchImpl(url, method, body);
+    }) as unknown as typeof fetch;
+
+    const toastShow = vi.fn();
+    const api = new ApiService();
+    const baseInjector = Injector.create({
+      providers: [
+        { provide: ApiService, useValue: api },
+        { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+        { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+        { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+        { provide: ɵAfterRenderManager, useValue: { execute: () => {}, impl: null } },
+        { provide: EventsService, useValue: { revision: () => 0, lastTables: () => [] } },
+        { provide: ActivatedRoute, useValue: { paramMap: of(convertToParamMap({})), queryParamMap: of(convertToParamMap({})) } },
+        { provide: Router, useValue: { navigate: vi.fn() } },
+        { provide: ToastService, useValue: { show: toastShow, copy: vi.fn() } },
+        { provide: CheckService, useValue: {} },
+        { provide: CiteModalService, useValue: { openSource: vi.fn(), state: () => null } },
+        { provide: WorkspaceStateService, useValue: { online: () => true, settings: () => ({ default_model: 'litellm/main', small_model: 'litellm/small', second_reader_model: '' }) } },
+        { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
+      ],
+    });
+    const store = runInInjectionContext(baseInjector, () => new ReviewsStore());
+    const injector = Injector.create({
+      parent: baseInjector,
+      providers: [{ provide: ReviewsStore, useValue: store }],
+    });
+    const comp = runInInjectionContext(injector, () => new ReviewsComponent());
+    return {
+      comp,
+      store,
+      injector,
+      toastShow,
+      cleanup: () => {
+        globalThis.fetch = origFetch;
+        (globalThis as Record<string, unknown>)['Request'] = OrigReq;
+      },
+    };
+  }
+
+  it('maps screening statuses to accessible icon glyphs, labels, and kinds', () => {
+    expect(statusIconMeta({ decision: '', owner: '', cssClass: 'undecided', label: 'Undecided' })).toEqual({
+      glyph: '○',
+      label: 'Undecided',
+      kind: 'undecided',
+    });
+    expect(statusIconMeta({ decision: 'include', owner: 'human', cssClass: 'included', label: 'Included' })).toEqual({
+      glyph: '✓',
+      label: 'Included',
+      kind: 'included',
+    });
+    expect(statusIconMeta({ decision: 'exclude', owner: 'human', cssClass: 'excluded', label: 'Excluded' })).toEqual({
+      glyph: '✗',
+      label: 'Excluded',
+      kind: 'excluded',
+    });
+    expect(statusIconMeta({ decision: 'include', owner: 'agent', cssClass: 'proposed', label: 'Proposed: include' })).toEqual({
+      glyph: '✓',
+      label: 'Proposed: include (AI)',
+      kind: 'proposed-include',
+    });
+    expect(statusIconMeta({ decision: 'exclude', owner: 'agent', cssClass: 'proposed', label: 'Proposed: exclude' })).toEqual({
+      glyph: '✗',
+      label: 'Proposed: exclude (AI)',
+      kind: 'proposed-exclude',
+    });
+    expect(statusIconMeta({ decision: 'maybe', owner: 'agent', cssClass: 'proposed', label: 'Proposed: maybe' })).toEqual({
+      glyph: '?',
+      label: 'Proposed: maybe (AI)',
+      kind: 'proposed-maybe',
+    });
+  });
+
+  it('renders Step 1 columns in Source | Reason | Status | Decision order with multi-line textarea, accessible controls, and honest Delete copy', () => {
+    // Parent wires all 6 extracted child components
+    expect(reviewsSrc).toContain('<lk-review-config-form');
+    expect(reviewsSrc).toContain('<lk-review-screening');
+    expect(reviewsSrc).toContain('<lk-review-grid');
+    expect(reviewsSrc).toContain('<lk-review-cell-inspector');
+    expect(reviewsSrc).toContain('<lk-review-synthesize');
+    expect(reviewsSrc).toContain('<lk-batch-confirm-modal');
+    expect(reviewsSrc).toContain('textarea[data-reason-src=');
+
+    // Step 1 Screening table & source card drawer live in ReviewScreeningComponent
+    const theadMatch = reviewScreeningSrc.match(
+      /<th>Source<\/th>\s*<th class="reason-col">Reason<\/th>\s*<th class="status-col">Status<\/th>\s*<th class="col-screen">Decision<\/th>/,
+    );
+    expect(theadMatch).not.toBeNull();
+    expect(reviewScreeningSrc).toMatch(/<textarea\b[^>]*\brows="3"[^>]*\bclass="inline-reason"/s);
+    expect(reviewScreeningSrc).toContain('<lk-source-card');
+    expect(reviewScreeningSrc).toContain('aria-live="polite"');
+
+    // Cell Inspector close button, rejection note, and honest Delete copy live in ReviewCellInspectorComponent
+    expect(reviewInspectorSrc).toContain('aria-label="Close cell inspector"');
+    expect(reviewInspectorSrc).toContain('class="ghost sm icon-close-btn"');
+    expect(reviewInspectorSrc).not.toContain('Delete entry from grid');
+    expect(reviewInspectorSrc).not.toContain('Reject & Delete');
+    expect(reviewInspectorSrc).toContain('Delete profile field from this paper (affects all reviews)?');
+    expect(reviewInspectorSrc).toContain('Delete finding everywhere?');
+    expect(reviewInspectorSrc).toContain("pcell['check_note']");
+    expect(reviewInspectorSrc).toContain("pcell['check_state'] === 'rejected' ? 'Rejection note:' : 'Note:'");
+
+    // Batch confirmation modal backdrop and autofocus cancel button live in BatchConfirmModalComponent
+    expect(batchConfirmSrc).toContain('background: var(--backdrop)');
+    expect(batchConfirmSrc).toMatch(/<button\b[^>]*\bdata-autofocus\b[^>]*\(click\)="cancel\.emit\(\)"/);
+  });
+
+  it('filters candidate papers by collection scope including nested sub-collections and preserves out-of-scope decisions', async () => {
+    const collections = [
+      { id: 'c-root', name: 'Medicine', path: 'Medicine', parent_id: null },
+      { id: 'c-child', name: 'Sleep', path: 'Medicine › Sleep', parent_id: 'c-root' },
+      { id: 'c-grand', name: 'Insomnia', path: 'Medicine › Sleep › Insomnia', parent_id: 'c-child' },
+      { id: 'c-other', name: 'Finance', path: 'Finance', parent_id: null },
+    ];
+    const papers = [
+      { id: 's1', slug: 'p-root', title: 'General Medicine', collections: ['Medicine'] },
+      { id: 's2', slug: 'p-child', title: 'Sleep Architecture', collections: ['Sleep'] },
+      { id: 's3', slug: 'p-grand', title: 'Insomnia CBT', collections: ['Insomnia'] },
+      { id: 's4', slug: 'p-other', title: 'Stock Markets', collections: ['Finance'] },
+    ];
+
+    expect(filterCandidatesByCollections(papers, [], collections).map((p) => p['id'])).toEqual(['s1', 's2', 's3', 's4']);
+    expect(filterCandidatesByCollections(papers, ['Medicine'], collections).map((p) => p['id'])).toEqual(['s1', 's2', 's3']);
+    expect(filterCandidatesByCollections(papers, ['Sleep'], collections).map((p) => p['id'])).toEqual(['s2', 's3']);
+    expect(filterCandidatesByCollections(papers, ['Finance'], collections).map((p) => p['id'])).toEqual(['s4']);
+
+    expect(mergeScopeCollections({ studies: ['cohort-1'] }, ['Medicine'])).toEqual({
+      studies: ['cohort-1'],
+      collections: ['Medicine'],
+    });
+    expect(mergeScopeCollections({ studies: ['cohort-1'], collections: ['Medicine'] }, [])).toEqual({
+      studies: ['cohort-1'],
+    });
+
+    const patchCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    const postCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    const { comp, store, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'PATCH' && url.includes('/api/reviews/rev-1')) {
+        patchCalls.push({ url, body });
+        return new Response(JSON.stringify({ id: 'rev-1', slug: 'r1', title: 'R1', scope: body?.['scope'] ?? {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'POST' && url.endsWith('/api/reviews')) {
+        postCalls.push({ url, body });
+        return new Response(JSON.stringify({ id: 'rev-new', slug: 'scoped-rev', title: 'Scoped Review' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    try {
+      store.collections.set(collections);
+      store.papers.set(papers);
+      const gridData = {
+        review: { id: 'rev-1', slug: 'r1', title: 'R1', scope: { studies: ['st-1'], collections: ['Sleep'] } },
+        inclusions: [
+          { source_id: 's4', decision: 'include', owner: 'human', reason: 'Kept from earlier' },
+        ],
+        rows: [],
+        abstracts: {},
+      };
+      store.grid.set(gridData);
+
+      expect(extractReviewScopeCollections(gridData)).toEqual(['Sleep']);
+      expect(store.scopedPapers().map((p) => p['id'])).toEqual(['s2', 's3']);
+      expect(store.screenableCandidates().map((p) => p['id'])).toEqual(['s2', 's3']);
+      expect(store.screeningStats()).toEqual({ included: 0, excluded: 0, proposed: 0, undecided: 2 });
+      expect(store.outOfScopeDecidedCount()).toBe(1);
+
+      // Toggling collection persists via PATCH while preserving other scope keys
+      await store.toggleReviewScopeCollection('Finance');
+      expect(patchCalls).toHaveLength(1);
+      expect(patchCalls[0].body).toEqual({ scope: { studies: ['st-1'], collections: ['Sleep', 'Finance'] } });
+      expect(store.scopedPapers().map((p) => p['id'])).toEqual(['s2', 's3', 's4']);
+      expect(store.outOfScopeDecidedCount()).toBe(0);
+
+      // Creating a new review with selected collections sends scope: { collections: [...] }
+      comp.newTitle = 'Scoped Review';
+      comp.newScopeCollections.set(['Medicine']);
+      await comp.createReview();
+      expect(postCalls).toHaveLength(1);
+      expect(postCalls[0].body?.['scope']).toEqual({ collections: ['Medicine'] });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('extracts and renders SourceCardComponent fields cleanly, filtering rejected items and without external anchors or unsafe HTML', () => {
+    const sampleSource: Record<string, unknown> = {
+      id: 'src-1',
+      slug: 'smith-2025-sleep',
+      title: 'Sleep Duration and Executive Control',
+      year: 2025,
+      authors: ['Smith, A.', 'Lee, B.'],
+      venue: 'Nature Neuroscience',
+      doi: '10.1038/s41593-025-0001-x',
+      study_name: 'Cohort Alpha',
+      collections: ['Medicine', 'Sleep', 'Medicine'],
+      types: [
+        { label: 'RCT', check_state: 'checked' },
+        { label: 'BadType', check_state: 'rejected' },
+        { label: 'RetractedType', retracted: true },
+        'Empirical',
+        'RCT',
+      ],
+      card: {
+        summary: 'Controlled trial measuring working memory after sleep restriction.',
+        main_result: 'Restricted sleep reduced accuracy by 14%.',
+        read_mode: 'full',
+      },
+      card_owner: 'human',
+      paper_questions: [
+        { id: 'pq-1', question: 'Does 5h sleep impair executive control?', owner: 'human', check_state: 'checked' },
+        { id: 'pq-2', question: 'Retracted aim', retracted: true },
+        { id: 'pq-3', question: 'Rejected aim', owner: 'agent', check_state: 'rejected' },
+      ],
+      profile: {
+        outcome: { value: 'Working memory accuracy', owner: 'human', check_state: 'checked' },
+        population: { value: 'Healthy adults (N=120)', owner: 'agent', check_state: 'unchecked' },
+        setting: { value: 'Rejected setting', owner: 'agent', check_state: 'rejected' },
+        time: { value: 'Retracted time', owner: 'agent', retracted: true },
+      },
+    };
+
+    const view = extractSourceCardView(sampleSource);
+    expect(view.slug).toBe('smith-2025-sleep');
+    expect(view.authors).toEqual(['Smith, A.', 'Lee, B.']);
+    expect(view.doi).toBe('10.1038/s41593-025-0001-x');
+    expect(view.studyName).toBe('Cohort Alpha');
+    expect(view.collections).toEqual(['Medicine', 'Sleep']);
+    expect(view.types).toEqual(['RCT', 'Empirical']);
+    expect(view.hasCardSummary).toBe(true);
+    expect(view.cardSummary).toContain('working memory');
+    expect(view.cardMainResult).toContain('14%');
+    expect(view.cardReadMode).toBe('full');
+    expect(view.cardOwner).toBe('human');
+    expect(view.paperQuestions.map((q) => q.question)).toEqual(['Does 5h sleep impair executive control?']);
+    // Canonical PICOTS ordering puts population before outcome and excludes rejected/retracted entries
+    expect(view.profileEntries.map((e) => e.key)).toEqual(['population', 'outcome']);
+
+    // Whitespace-only title falls back to slug then 'Untitled source'
+    expect(extractSourceCardView({ slug: 'fallback-slug', title: '   ' }).title).toBe('fallback-slug');
+    expect(extractSourceCardView({ title: '   ' }).title).toBe('Untitled source');
+
+    // Edge inputs: null/undefined, string authors (; and newlines), custom non-PICOTS sorting, main_result-only card
+    const emptyView = extractSourceCardView(null);
+    expect(emptyView.title).toBe('Untitled source');
+    expect(emptyView.authors).toEqual([]);
+    expect(emptyView.hasCardSummary).toBe(false);
+    expect(emptyView.profileEntries).toEqual([]);
+
+    const edgeView = extractSourceCardView({
+      title: 'Edge Paper',
+      authors: 'Ada Lovelace; Alan Turing\nGrace Hopper',
+      card: { summary: '   ', main_result: 'Accuracy improved by 9%.' },
+      profile: {
+        zeta_metric: { value: 'Zeta', owner: 'agent', check_state: 'unchecked' },
+        alpha_metric: 'Alpha plain string',
+        design: { value: 'Cohort', owner: 'human', check_state: 'checked' },
+        population: { value: 'Adults', owner: 'human', check_state: 'checked' },
+        rejected_custom: { value: 'Bad', owner: 'agent', check_state: 'rejected' },
+      },
+      types: [
+        { label: 'Cohort', check_state: 'checked' },
+        { name: 'RejectedKind', check_state: 'rejected' },
+      ],
+      paper_questions: [
+        { id: 'pq-ok', statement: 'Fallback statement text', owner: 'agent', check_state: 'unchecked' },
+        { id: 'pq-rej', question: 'Should be hidden', owner: 'agent', check_state: 'rejected' },
+      ],
+    });
+    expect(edgeView.authors).toEqual(['Ada Lovelace', 'Alan Turing', 'Grace Hopper']);
+    expect(edgeView.hasCardSummary).toBe(true);
+    expect(edgeView.cardSummary).toBe('');
+    expect(edgeView.cardMainResult).toBe('Accuracy improved by 9%.');
+    // Canonical PICOTS keys (population, design) precede custom keys sorted alphabetically (alpha_metric, zeta_metric)
+    expect(edgeView.profileEntries.map((e) => e.key)).toEqual(['population', 'design', 'alpha_metric', 'zeta_metric']);
+    expect(edgeView.types).toEqual(['Cohort']);
+    expect(edgeView.paperQuestions.map((q) => q.question)).toEqual(['Fallback statement text']);
+
+    // Verify template structure and copy-only DOI (no external anchors, href, or window.open)
+    expect(sourceCardSrc).toContain('aria-label="Close source card"');
+    expect(sourceCardSrc).toContain('Open in Reader →');
+    expect(sourceCardSrc).toContain('openLabel');
+    expect(sourceCardSrc).toContain('<mark class="abs-hl">');
+    expect(sourceCardSrc).not.toMatch(/<a[\s>]|href\s*=|window\.open/i);
+
+    // Instantiate SourceCardComponent in injection context and verify DOI copy helper
+    const copySpy = vi.fn();
+    const injector = Injector.create({
+      providers: [{ provide: ToastService, useValue: { copy: copySpy, show: vi.fn() } }],
+    });
+    const cardComp = runInInjectionContext(injector, () => new SourceCardComponent());
+    cardComp.copyDoi('10.1038/s41593-025-0001-x');
+    expect(copySpy).toHaveBeenCalledWith('10.1038/s41593-025-0001-x', 'DOI copied');
+    expect(cardComp.showStatusTag('agent', 'unchecked')).toBe(true);
+    expect(cardComp.showStatusTag('human', 'checked')).toBe(false);
+    expect(cardComp.statusTagText('agent', 'unchecked')).toBe('○ AI');
+  });
+
+  it('strictly separates ✗ Reject (verdict + required check_note) from explicit Delete (FE-H2)', async () => {
+    const requests: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
+    const { store, injector, cleanup } = makeReviewsComponent((url, method, body) => {
+      requests.push({ method, url, body });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const colPop = { key: 'population', label: 'Population', kind: 'profile' };
+      const gridData = {
+        review: { id: 'rev-1', slug: 'r1', title: 'R1', columns: [colPop] },
+        inclusions: [],
+        rows: [{ source_id: 'src-1', slug: 'p1', title: 'Paper 1', cells: {} }],
+        abstracts: {},
+      };
+      store.grid.set(gridData);
+      const inspector = runInInjectionContext(injector, () => new ReviewCellInspectorComponent());
+      store.selectCell(gridData.rows[0], colPop);
+
+      // Profile cell: reject requires a non-empty note and NEVER calls DELETE
+      inspector.openRejectTarget('profile:src-1:population');
+      inspector.rejectNote = '';
+      await inspector.executeReject('profile', '');
+      expect(requests).toHaveLength(0);
+
+      inspector.rejectNote = 'Wrong cohort';
+      await inspector.executeReject('profile', '');
+      expect(requests.some((r) => r.method === 'DELETE')).toBe(false);
+      const checkProfileReq = requests.find((r) => r.url.includes('/api/sources/src-1/profile/population/check'));
+      expect(checkProfileReq).toBeDefined();
+      expect(checkProfileReq?.method).toBe('POST');
+      expect(checkProfileReq?.body).toEqual({ verdict: 'reject', note: 'Wrong cohort' });
+
+      // Finding cell: reject requires a non-empty note and NEVER calls DELETE
+      inspector.openRejectTarget('item:fn-42');
+      inspector.rejectNote = '   ';
+      const beforeFindingRej = requests.length;
+      await inspector.executeReject('finding', 'fn-42');
+      expect(requests.length).toBe(beforeFindingRej);
+
+      inspector.rejectNote = 'Unsupported claim';
+      await inspector.executeReject('finding', 'fn-42');
+      expect(requests.some((r) => r.method === 'DELETE')).toBe(false);
+      const checkFindingReq = requests.find((r) => r.url.includes('/api/knowledge/items/fn-42/check'));
+      expect(checkFindingReq).toBeDefined();
+      expect(checkFindingReq?.body).toEqual({ verdict: 'reject', note: 'Unsupported claim' });
+
+      // Explicit delete methods perform hard DELETE separately
+      await store.deleteProfileCell('src-2', 'outcome');
+      expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/sources/src-2/profile/outcome'))).toBe(true);
+      await store.deleteFindingCell('fn-99');
+      expect(requests.some((r) => r.method === 'DELETE' && r.url.includes('/api/knowledge/items/fn-99'))).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('preserves custom column labels and removed rq_N columns on saveConfig and resolves workspace rq- IDs (FE-H1)', async () => {
+    const patchBodies: Array<Record<string, unknown> | null> = [];
+    const { store, injector, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'PATCH' && url.includes('/api/reviews/rev-1')) {
+        patchBodies.push(body);
+      }
+      return new Response(JSON.stringify({ id: 'rev-1', slug: 'r1', title: 'R1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      store.vaultItems.set([
+        { id: 'rq-111111', kind: 'question', statement: 'Does caffeine improve reaction time?', retracted: false, check_state: 'checked' },
+      ]);
+      const gridData = {
+        review: {
+          id: 'rev-1',
+          slug: 'r1',
+          title: 'Caffeine Review',
+          questions: ['rq-111111', 'What are side effects?'],
+          columns: [
+            { key: 'population', label: 'Population', kind: 'profile' },
+            { key: 'rq_1', label: 'RQ1: Does caffeine improve reaction…', kind: 'finding' },
+            { key: 'rq_2', label: 'RQ2: What are side effects?', kind: 'finding' },
+          ],
+        },
+        inclusions: [],
+        rows: [],
+      };
+      store.grid.set(gridData);
+
+      const cfg = runInInjectionContext(injector, () => new ReviewConfigFormComponent());
+      // Config textarea displays resolved statement text rather than raw rq- ID
+      expect(cfg.cfgQuestionsText).toBe('Does caffeine improve reaction time?\nWhat are side effects?');
+
+      // User renames rq_1 and removes rq_2
+      cfg.updateColLabel(1, 'Reaction Time Delta');
+      cfg.confirmRemoveCol('rq_2');
+      await cfg.saveConfig();
+
+      expect(patchBodies).toHaveLength(1);
+      expect(patchBodies[0]?.['columns']).toEqual([
+        { key: 'population', label: 'Population', kind: 'profile' },
+        { key: 'rq_1', label: 'Reaction Time Delta', kind: 'finding' },
+      ]);
+      // Unchanged resolved rq- question keeps its canonical rq- ID
+      expect(patchBodies[0]?.['questions']).toEqual(['rq-111111', 'What are side effects?']);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('guards openAddFindingForm against stale quote responses, checks proposal dismiss errors, and splits string authors (FE-H3 / FE-M4)', async () => {
+    expect(formatSourceAuthorsShort({ authors: 'Smith, A.; Lee, B.; Kim, C.' })).toBe('Smith, A. et al.');
+    expect(formatSourceAuthorsShort({ authors: 'Smith, A.\nLee, B.' })).toBe('Smith, A., Lee, B.');
+
+    let resolveFirstQuotes!: (res: Response) => void;
+    let resolveSecondQuotes!: (res: Response) => void;
+    const { comp, store, injector, toastShow, cleanup } = makeReviewsComponent((url, method) => {
+      if (method === 'GET' && url.includes('/api/quotes') && url.includes('source_id=s1')) {
+        return new Promise<Response>((r) => {
+          resolveFirstQuotes = r;
+        });
+      }
+      if (method === 'GET' && url.includes('/api/quotes') && url.includes('source_id=s2')) {
+        return new Promise<Response>((r) => {
+          resolveSecondQuotes = r;
+        });
+      }
+      if (method === 'POST' && url.includes('/api/proposals/prop-err/dismiss')) {
+        return new Response(JSON.stringify({ detail: 'Dismiss failed' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const gridData = {
+        review: {
+          id: 'rev-1',
+          slug: 'r1',
+          title: 'R1',
+          columns: [{ key: 'rq_1', label: 'RQ1', kind: 'finding' }],
+        },
+        inclusions: [],
+        rows: [
+          { source_id: 's1', slug: 'p1', title: 'Paper 1', cells: {} },
+          { source_id: 's2', slug: 'p2', title: 'Paper 2', cells: {} },
+        ],
+      };
+      store.grid.set(gridData);
+      store.inclusionProposals.set([
+        { id: 'prop-err', target_id: 'rev-1:s1', after: { decision: 'include', reason: 'AI' } },
+      ]);
+
+      // Proposal dismiss error is surfaced rather than silently ignored
+      await store.decideSource('s1', 'p1', 'exclude', 'prop-err');
+      expect(toastShow).toHaveBeenCalledWith('Dismiss failed', 'error');
+      expect(store.rowErrors()['s1']).toBe('Dismiss failed');
+
+      // Stale quote response from Paper 1 cannot overwrite Paper 2's add-finding dropdown
+      const inspector = runInInjectionContext(injector, () => new ReviewCellInspectorComponent());
+      store.selectCell(gridData.rows[0], gridData.review.columns[0]);
+      const p1Req = inspector.openAddFindingForm();
+      store.selectCell(gridData.rows[1], gridData.review.columns[0]);
+      const p2Req = inspector.openAddFindingForm();
+
+      resolveSecondQuotes(
+        new Response(JSON.stringify([{ id: 'q-p2', text: 'Quote from Paper 2' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await p2Req;
+      expect(inspector.cellSourceQuotes().map((q) => q['id'])).toEqual(['q-p2']);
+      expect(inspector.addFindingQuoteId).toBe('q-p2');
+
+      resolveFirstQuotes(
+        new Response(JSON.stringify([{ id: 'q-p1', text: 'Stale quote from Paper 1' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await p1Req;
+      expect(inspector.cellSourceQuotes().map((q) => q['id'])).toEqual(['q-p2']);
+      expect(inspector.addFindingQuoteId).toBe('q-p2');
+
+      // Escape cancels active inspector subform first, then closes inspector on second press
+      store.step.set('grid');
+      expect(inspector.addingFindingOpen()).toBe(true);
+      const fakeTextarea = { tagName: 'TEXTAREA', isContentEditable: false } as unknown as HTMLElement;
+      comp.onDocumentKeydown({ key: 'Escape', target: fakeTextarea, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(inspector.addingFindingOpen()).toBe(false);
+      expect(store.selectedCell()).not.toBeNull();
+      comp.onDocumentKeydown({ key: 'Escape', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(store.selectedCell()).toBeNull();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('resolves review_id, GRADE basis, and plain-text review RQs in SynthComponent.submitSynthesis (FE-M3)', async () => {
+    const postedItems: Array<Record<string, unknown>> = [];
+    let fetchedReviews = false;
+    const origFetch = globalThis.fetch;
+    const OrigReq = globalThis.Request;
+    class RelRequest extends OrigReq {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        const resolved = typeof input === 'string' && input.startsWith('/') ? `http://127.0.0.1:8765${input}` : input;
+        super(resolved, init);
+      }
+    }
+    (globalThis as Record<string, unknown>)['Request'] = RelRequest;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      let body: Record<string, unknown> | null = null;
+      if (req && method !== 'GET') {
+        try { body = (await req.clone().json()) as Record<string, unknown>; } catch { body = null; }
+      }
+      if (method === 'GET' && url.includes('/api/reviews')) {
+        fetchedReviews = true;
+        return new Response(
+          JSON.stringify([
+            { id: 'rev-42', slug: 'sleep-rev', title: 'Sleep Review', questions: ['Does sleep aid memory?'] },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (method === 'POST' && url.includes('/api/knowledge/items') && body) {
+        postedItems.push(body);
+        const id = body['kind'] === 'question' ? 'rq-synth1' : 'sf-synth1';
+        return new Response(JSON.stringify({ id, ...body }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    try {
+      const api = new ApiService();
+      const injector = Injector.create({
+        providers: [
+          { provide: ApiService, useValue: api },
+          { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+          { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+          { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+          { provide: ɵAfterRenderManager, useValue: { execute: () => {}, impl: null } },
+          { provide: EventsService, useValue: { revision: () => 0, lastTables: () => [] } },
+          { provide: ToastService, useValue: { show: vi.fn(), copy: vi.fn() } },
+          { provide: WorkspaceStateService, useValue: { online: () => true, settings: () => ({}), queuedChatMessages: () => [], activeChatStream: () => null } },
+          { provide: UnsavedNotesService, useValue: { lastSavedNote: () => null, has: () => false } },
+          { provide: CiteModalService, useValue: { openItem: vi.fn(), openSource: vi.fn() } },
+          {
+            provide: ActivatedRoute,
+            useValue: {
+              snapshot: { data: {}, paramMap: convertToParamMap({}) },
+              paramMap: of(convertToParamMap({})),
+              queryParamMap: of(convertToParamMap({})),
+            },
+          },
+          { provide: Router, useValue: { navigate: vi.fn() } },
+          { provide: Location, useValue: { replaceState: vi.fn(), go: vi.fn() } },
+          { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
+        ],
+      });
+      const synth = runInInjectionContext(injector, () => new SynthComponent());
+      synth.chats.set([{ id: 'ch-1', title: 'Review: sleep-rev', scope: { review: 'sleep-rev' } }]);
+      synth.activeChatId.set('ch-1');
+      // reviews() is empty initially — submitSynthesis must fetch /api/reviews rather than silently dropping review_id
+      synth.reviews.set([]);
+      synth.synthStatement = 'Sleep consolidates declarative memory.';
+      synth.synthGrade = 'moderate';
+      synth.synthGradeBasis = '4 empirical studies';
+      synth.synthRqId = 'review-q:0';
+
+      await synth.submitSynthesis();
+      expect(fetchedReviews).toBe(true);
+      expect(postedItems).toHaveLength(2);
+      expect(postedItems[0]).toMatchObject({
+        kind: 'question',
+        statement: 'Does sleep aid memory?',
+        review_id: 'rev-42',
+      });
+      expect(postedItems[1]).toMatchObject({
+        kind: 'synthesized',
+        statement: 'Sleep consolidates declarative memory.',
+        review_id: 'rev-42',
+        answers: ['rq-synth1'],
+        grade: { overall: 'moderate', basis: '4 empirical studies' },
+      });
+
+      // Scoped review RQs surface in synthRqOptions() once reviews() is hydrated
+      expect(synth.synthRqOptions().reviewOptions.map((o) => o.statement)).toEqual(['Does sleep aid memory?']);
+      expect(synth.synthRqOptions().reviewOptions[0].existingId).toBe('rq-synth1');
+
+      // Unresolvable scoped review slug aborts cleanly with an error toast and posts no item
+      const toastMock = injector.get(ToastService) as unknown as { show: ReturnType<typeof vi.fn> };
+      postedItems.length = 0;
+      synth.chats.set([{ id: 'ch-missing', title: 'Review: gone-rev', scope: { review: 'gone-rev' } }]);
+      synth.activeChatId.set('ch-missing');
+      synth.synthStatement = 'Should not be saved without review';
+      synth.synthRqId = '';
+      await synth.submitSynthesis();
+      expect(postedItems).toHaveLength(0);
+      expect(toastMock.show).toHaveBeenCalledWith(expect.stringContaining('gone-rev'), 'error');
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as Record<string, unknown>)['Request'] = OrigReq;
+    }
+  });
+
+  it('populates Step 3 Answers Research Question options from review RQs first and deduplicates against workspace rq- items (including Unicode)', () => {
+    const res = buildReviewRqOptions(
+      ['How does AI accelerate discovery?', 'What are the main bottlenecks?', 'rq-direct', 'Wie wirkt sich KI auf Forschung aus (Überblick)?', '人工知能は研究を加速するか？'],
+      [
+        { id: 'rq-match', kind: 'question', statement: 'How does AI accelerate discovery?', retracted: false, check_state: 'checked' },
+        { id: 'rq-direct', kind: 'question', statement: 'Direct ID question', retracted: false, check_state: 'checked' },
+        { id: 'rq-de', kind: 'question', statement: 'Wie wirkt sich KI auf Forschung aus — Überblick?', retracted: false, check_state: 'checked' },
+        { id: 'rq-jp', kind: 'question', statement: '人工知能は研究を加速するか', retracted: false, check_state: 'checked' },
+        { id: 'rq-other', kind: 'question', statement: 'Unrelated workspace question', retracted: false, check_state: 'unchecked' },
+        { id: 'rq-rej', kind: 'question', statement: 'Rejected question', retracted: false, check_state: 'rejected' },
+        { id: 'rq-ret', kind: 'question', statement: 'Retracted question', retracted: true, check_state: 'checked' },
+      ],
+    );
+    expect(res.reviewOptions.map((o) => ({ value: o.value, existingId: o.existingId, fromReview: o.fromReview }))).toEqual([
+      { value: 'rq-match', existingId: 'rq-match', fromReview: true },
+      { value: 'review-q:1', existingId: null, fromReview: true },
+      { value: 'rq-direct', existingId: 'rq-direct', fromReview: true },
+      { value: 'rq-de', existingId: 'rq-de', fromReview: true },
+      { value: 'rq-jp', existingId: 'rq-jp', fromReview: true },
+    ]);
+    expect(res.reviewOptions[1].statement).toBe('What are the main bottlenecks?');
+    expect(res.otherOptions.map((o) => o.value)).toEqual(['rq-other']);
+  });
+
+  it('auto-creates a workspace rq- item when saving a synthesized finding for a plain-text review RQ and handles SSE sync race', async () => {
+    const createdBodies: Array<Record<string, unknown>> = [];
+    const { store, injector, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'POST' && url.includes('/api/knowledge/items') && body) {
+        createdBodies.push(body);
+        const id = body['kind'] === 'question' ? 'rq-created1' : 'sf-created1';
+        return new Response(JSON.stringify({ id, ...body }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['How does AI help?'], columns: [] }, inclusions: [], rows: [], syntheses: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      store.grid.set({
+        review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['How does AI help?'], columns: [] },
+        inclusions: [],
+        rows: [],
+        syntheses: [],
+      });
+      store.vaultItems.set([]);
+      expect(store.synthRqOptions().reviewOptions).toHaveLength(1);
+      expect(store.synthRqOptions().reviewOptions[0].value).toBe('review-q:0');
+
+      const synth = runInInjectionContext(injector, () => new ReviewSynthesizeComponent());
+      synth.sfStatement = 'AI speeds up literature synthesis.';
+      synth.sfAnswerRqId = 'review-q:0';
+      synth.sfGradeLevel = 'moderate';
+      synth.sfGradeBasis = '4 empirical studies';
+      await synth.saveSynthFinding('rev-1');
+
+      expect(createdBodies).toHaveLength(2);
+      expect(createdBodies[0]).toMatchObject({ kind: 'question', statement: 'How does AI help?', review_id: 'rev-1' });
+      expect(createdBodies[1]).toMatchObject({
+        kind: 'synthesized',
+        statement: 'AI speeds up literature synthesis.',
+        review_id: 'rev-1',
+        answers: ['rq-created1'],
+        grade: { overall: 'moderate', basis: '4 empirical studies' },
+      });
+
+      // SSE race: vaultItems refreshes with matching rq- while sfAnswerRqId still holds 'review-q:0'
+      createdBodies.length = 0;
+      store.vaultItems.set([
+        { id: 'rq-synced', kind: 'question', statement: 'How does AI help?', retracted: false, check_state: 'checked' },
+      ]);
+      synth.sfStatement = 'Second synthesized finding.';
+      synth.sfAnswerRqId = 'review-q:0';
+      await synth.saveSynthFinding('rev-1');
+      expect(createdBodies).toHaveLength(1);
+      expect(createdBodies[0]).toMatchObject({
+        kind: 'synthesized',
+        statement: 'Second synthesized finding.',
+        answers: ['rq-synced'],
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('recovers cleanly in Step 3 saveSynthFinding when rq- creation succeeds but synthesized POST fails, or when rq- POST returns duplicate/error (TEST-M2)', async () => {
+    const createdBodies: Array<Record<string, unknown>> = [];
+    let failFirstSynth = true;
+    let rqPostMode: 'ok' | 'dup' | 'err' = 'ok';
+    const { store, injector, toastShow, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'POST' && url.includes('/api/knowledge/items') && body) {
+        createdBodies.push(body);
+        if (body['kind'] === 'question') {
+          if (rqPostMode === 'dup') {
+            return new Response(JSON.stringify({ detail: 'Duplicate question exists: rq-deadbeef' }), {
+              status: 409,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (rqPostMode === 'err') {
+            return new Response(JSON.stringify({ detail: 'Database busy' }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ id: 'rq-persisted1', ...body }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (failFirstSynth) {
+          failFirstSynth = false;
+          return new Response(JSON.stringify({ detail: 'Synthesis save failed' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ id: 'sf-saved1', ...body }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'GET' && url.includes('/grid')) {
+        return new Response(JSON.stringify({ review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['Q1?', 'Q2?', 'Q3?'], columns: [] }, inclusions: [], rows: [], syntheses: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      store.grid.set({
+        review: { id: 'rev-1', slug: 'ai-sci', title: 'AI', questions: ['Q1?', 'Q2?', 'Q3?'], columns: [] },
+        inclusions: [],
+        rows: [],
+        syntheses: [],
+      });
+      store.vaultItems.set([]);
+      const synth = runInInjectionContext(injector, () => new ReviewSynthesizeComponent());
+
+      // 1. rq- POST succeeds, synthesized POST fails -> rq- ID is stored optimistically in sfAnswerRqId & vaultItems
+      synth.sfStatement = 'Retried synthesis claim.';
+      synth.sfAnswerRqId = 'review-q:0';
+      await synth.saveSynthFinding('rev-1');
+      expect(synth.sfAnswerRqId).toBe('rq-persisted1');
+      expect(store.vaultItems().some((it) => it['id'] === 'rq-persisted1')).toBe(true);
+      expect(toastShow).toHaveBeenCalledWith('Synthesis save failed', 'error');
+
+      // Retrying skips re-creating rq- and posts synthesized finding directly with answers: ['rq-persisted1']
+      createdBodies.length = 0;
+      await synth.saveSynthFinding('rev-1');
+      expect(createdBodies).toHaveLength(1);
+      expect(createdBodies[0]).toMatchObject({
+        kind: 'synthesized',
+        statement: 'Retried synthesis claim.',
+        answers: ['rq-persisted1'],
+      });
+
+      // 2. Duplicate rq- error regex recovery reuses existing rq-deadbeef
+      createdBodies.length = 0;
+      rqPostMode = 'dup';
+      synth.sfStatement = 'Finding linked via dup recovery.';
+      synth.sfAnswerRqId = 'review-q:1';
+      await synth.saveSynthFinding('rev-1');
+      expect(createdBodies).toHaveLength(2);
+      expect(createdBodies[1]).toMatchObject({
+        kind: 'synthesized',
+        answers: ['rq-deadbeef'],
+      });
+
+      // 3. Non-duplicate rq- error aborts before posting synthesized finding
+      createdBodies.length = 0;
+      rqPostMode = 'err';
+      synth.sfStatement = 'Should abort on rq error.';
+      synth.sfAnswerRqId = 'review-q:2';
+      await synth.saveSynthFinding('rev-1');
+      expect(createdBodies).toHaveLength(1);
+      expect(createdBodies[0]['kind']).toBe('question');
+      expect(toastShow).toHaveBeenCalledWith('Database busy', 'error');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('gates batch review operations behind a cost confirmation dialog with accurate model and scope details', async () => {
+    const jobs: Array<Record<string, unknown>> = [];
+    const screenCalls: Array<Record<string, unknown>> = [];
+    const { store, cleanup } = makeReviewsComponent((url, method, body) => {
+      if (method === 'POST' && url.includes('/api/jobs') && body) {
+        jobs.push(body);
+        return new Response(JSON.stringify({ id: 'job-1', status: 'running' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'POST' && url.includes('/screen-sources') && body) {
+        screenCalls.push(body);
+        return new Response(JSON.stringify({ included: 1, excluded: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const fillDetails = buildBatchConfirmDetails({
+        kind: 'fill_cells',
+        paperCount: 5,
+        columnCount: 4,
+        emptyCellCount: 18,
+        totalCellCount: 20,
+        appraisal: true,
+        settings: { default_model: 'anthropic/sonnet', small_model: 'anthropic/haiku' },
+      });
+      expect(fillDetails.modelLabel).toContain('anthropic/sonnet');
+      expect(fillDetails.summary).toContain('5 included papers');
+      expect(fillDetails.summary).toContain('18 of 20 currently empty');
+      expect(fillDetails.notes.some((n) => n.includes('Include critique is enabled'))).toBe(true);
+
+      const blindDetails = buildBatchConfirmDetails({
+        kind: 'blind_second_reader',
+        paperCount: 3,
+        settings: { default_model: 'anthropic/sonnet', second_reader_model: 'openai/o3' },
+      });
+      expect(blindDetails.modelLabel).toContain('openai/o3');
+
+      const screenDetails = buildBatchConfirmDetails({
+        kind: 'screen_abstracts',
+        paperCount: 12,
+        online: true,
+        settings: { default_model: 'anthropic/sonnet', small_model: 'anthropic/haiku' },
+      });
+      expect(screenDetails.modelLabel).toContain('anthropic/haiku');
+
+      const screenOffline = buildBatchConfirmDetails({
+        kind: 'screen_abstracts',
+        paperCount: 4,
+        online: false,
+        settings: { default_model: 'anthropic/sonnet', small_model: 'anthropic/haiku' },
+      });
+      expect(screenOffline.modelLabel).toContain('Offline keyword heuristic');
+
+      const gridData = {
+        review: {
+          id: 'rev-1',
+          slug: 'ai-sci',
+          title: 'AI',
+          appraisal: true,
+          columns: [{ key: 'population', label: 'Population', kind: 'profile' }],
+        },
+        inclusions: [],
+        rows: [{ source_id: 's1', slug: 'p1', title: 'Paper 1', cells: { population: null } }],
+      };
+      store.grid.set(gridData);
+      store.papers.set([{ id: 's2', slug: 'p2', title: 'Undecided Paper' }]);
+
+      // Request + cancel does NOT launch job
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()?.kind).toBe('fill_cells');
+      store.cancelBatchConfirm();
+      expect(store.pendingBatchConfirm()).toBeNull();
+      expect(jobs).toHaveLength(0);
+
+      // Request + confirm launches /propose cells
+      store.requestBatchConfirm('fill_cells');
+      await store.confirmBatchAction();
+      expect(store.pendingBatchConfirm()).toBeNull();
+      expect(jobs).toEqual([{ cmd: 'propose', text: 'cells --review ai-sci' }]);
+
+      // Request + confirm blind_second_reader launches /verify --blind
+      store.requestBatchConfirm('blind_second_reader');
+      await store.confirmBatchAction();
+      expect(jobs[1]).toEqual({ cmd: 'verify', text: '--blind ai-sci' });
+
+      // Request + confirm screen_abstracts runs screening
+      store.requestBatchConfirm('screen_abstracts');
+      expect(store.pendingBatchConfirm()?.kind).toBe('screen_abstracts');
+      await store.confirmBatchAction();
+      expect(screenCalls).toEqual([{ source_ids: ['s2'] }]);
+
+      // Empty/offline guards in requestBatchConfirm and confirmBatchAction (TEST-M2)
+      store.papers.set([]);
+      store.requestBatchConfirm('screen_abstracts');
+      expect(store.pendingBatchConfirm()).toBeNull();
+
+      const emptyRowsGrid = { ...gridData, rows: [] };
+      store.grid.set(emptyRowsGrid);
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()).toBeNull();
+      store.requestBatchConfirm('blind_second_reader');
+      expect(store.pendingBatchConfirm()).toBeNull();
+
+      // Offline guard blocks fill_cells & blind_second_reader both at request and confirm time
+      store.grid.set(gridData);
+      const wsAny = (store as unknown as { wsState: { online: () => boolean } }).wsState;
+      wsAny.online = () => false;
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()).toBeNull();
+      store.requestBatchConfirm('blind_second_reader');
+      expect(store.pendingBatchConfirm()).toBeNull();
+
+      // If agent goes offline after modal opened, confirmBatchAction aborts without launching jobs
+      wsAny.online = () => true;
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()?.kind).toBe('fill_cells');
+      wsAny.online = () => false;
+      const jobsBeforeOffline = jobs.length;
+      await store.confirmBatchAction();
+      expect(jobs.length).toBe(jobsBeforeOffline);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('guards onDocumentKeydown against open modal dialogs and keeps 2-step Escape intact when grid cells bubble (UX-2)', () => {
+    const origDoc = globalThis.document;
+    let modalOpen = false;
+    (globalThis as Record<string, unknown>)['document'] = {
+      querySelector: vi.fn((sel: string) => (modalOpen && sel === '[role="dialog"][aria-modal="true"]' ? { role: 'dialog' } : null)),
+    };
+    const { comp, store, injector, cleanup } = makeReviewsComponent(() => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    try {
+      const gridData = {
+        review: {
+          id: 'rev-1',
+          slug: 'r1',
+          title: 'R1',
+          columns: [{ key: 'population', label: 'Population', kind: 'profile' }],
+        },
+        inclusions: [],
+        rows: [{ source_id: 's1', slug: 'p1', title: 'Paper 1', cells: { population: { value: 'Adults', check_state: 'rejected', check_note: 'Wrong cohort' } } }],
+      };
+      store.grid.set(gridData);
+      store.papers.set([{ id: 's1', slug: 'p1', title: 'Paper 1' }]);
+      store.step.set('grid');
+      const gridComp = runInInjectionContext(injector, () => new ReviewGridComponent());
+      const inspector = runInInjectionContext(injector, () => new ReviewCellInspectorComponent());
+      store.selectCell(gridData.rows[0], gridData.review.columns[0], 0, 0);
+      inspector.editingProfileCell.set(true);
+
+      // 1. When a global modal dialog (Settings / Search) is open, Escape and Step 1 hotkeys are ignored
+      modalOpen = true;
+      const tdTarget = { tagName: 'TD', isContentEditable: false } as unknown as HTMLElement;
+      comp.onDocumentKeydown({ key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(inspector.editingProfileCell()).toBe(true);
+      expect(store.selectedCell()).not.toBeNull();
+
+      store.step.set('scope');
+      store.focusedSourceId.set('');
+      comp.onDocumentKeydown({ key: 'j', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(store.focusedSourceId()).toBe('');
+
+      // Batch confirmation dialog Escape still works because pendingBatchConfirm is checked before the generic dialog guard
+      store.requestBatchConfirm('fill_cells');
+      expect(store.pendingBatchConfirm()).not.toBeNull();
+      comp.onDocumentKeydown({ key: 'Escape', target: { tagName: 'BODY' }, preventDefault: vi.fn() } as unknown as KeyboardEvent);
+      expect(store.pendingBatchConfirm()).toBeNull();
+
+      // 2. With no modal open and focus on a .grid-cell, Escape bubbling through onGridCellKeydown -> onDocumentKeydown
+      // cancels ONLY the subform on first press and closes the Cell Inspector on second press
+      modalOpen = false;
+      store.step.set('grid');
+      expect(inspector.editingProfileCell()).toBe(true);
+      expect(store.selectedCell()).not.toBeNull();
+
+      const escEv1 = { key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent;
+      gridComp.onGridCellKeydown(escEv1, 0, 0, gridData.rows[0], gridData.review.columns[0]);
+      comp.onDocumentKeydown(escEv1);
+      expect(inspector.editingProfileCell()).toBe(false);
+      expect(store.selectedCell()).not.toBeNull();
+
+      const escEv2 = { key: 'Escape', target: tdTarget, preventDefault: vi.fn() } as unknown as KeyboardEvent;
+      gridComp.onGridCellKeydown(escEv2, 0, 0, gridData.rows[0], gridData.review.columns[0]);
+      comp.onDocumentKeydown(escEv2);
+      expect(store.selectedCell()).toBeNull();
+    } finally {
+      (globalThis as Record<string, unknown>)['document'] = origDoc;
+      cleanup();
+    }
+  });
+});
+
+describe('Review child components', () => {
+  function makeChildStoreContext(): { store: ReviewsStore; injector: Injector } {
+    const baseInjector = Injector.create({
+      providers: [
+        { provide: ApiService, useValue: new ApiService() },
+        { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+        { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+        { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+        { provide: ɵAfterRenderManager, useValue: { execute: () => {}, impl: null } },
+        { provide: EventsService, useValue: { revision: () => 0, lastTables: () => [] } },
+        { provide: ActivatedRoute, useValue: { paramMap: of(convertToParamMap({})), queryParamMap: of(convertToParamMap({})) } },
+        { provide: Router, useValue: { navigate: vi.fn() } },
+        { provide: ToastService, useValue: { show: vi.fn(), copy: vi.fn() } },
+        { provide: CheckService, useValue: {} },
+        { provide: CiteModalService, useValue: { openSource: vi.fn(), openItem: vi.fn(), state: () => null } },
+        { provide: WorkspaceStateService, useValue: { online: () => true, settings: () => ({}) } },
+        { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
+      ],
+    });
+    const store = runInInjectionContext(baseInjector, () => new ReviewsStore());
+    const injector = Injector.create({
+      parent: baseInjector,
+      providers: [{ provide: ReviewsStore, useValue: store }],
+    });
+    return { store, injector };
+  }
+
+  it('ReviewConfigFormComponent filters profile fields and handles add/remove column flows', () => {
+    const { store, injector } = makeChildStoreContext();
+    store.grid.set({
+      review: {
+        id: 'rev-1',
+        slug: 'r1',
+        title: 'R1',
+        columns: [
+          { key: 'population', label: 'Population', kind: 'profile' },
+          { key: 'rq_1', label: 'RQ1', kind: 'finding' },
+        ],
+      },
+      rows: [
+        { source_id: 's1', cells: { population: { value: 'Adults' } } },
+        { source_id: 's2', cells: { population: { value: 'Youth' } } },
+      ],
+      inclusions: [],
+    });
+    const comp = runInInjectionContext(injector, () => new ReviewConfigFormComponent());
+
+    // Filters already-used profile fields out of resolvedProfileFields
+    expect(comp.resolvedProfileFields().some((f) => f.key === 'population')).toBe(false);
+    expect(comp.resolvedProfileFields().some((f) => f.key === 'outcome')).toBe(true);
+    expect(comp.columnFindingCount('population')).toBe(2);
+    expect(comp.columnFindingCount('missing')).toBe(0);
+
+    // Removing a populated column asks for confirmation first; removing an empty one removes immediately
+    comp.requestRemoveCol('population', 2);
+    expect(comp.pendingRemoveColKey()).toBe('population');
+    expect(comp.cfgColumns().map((c) => c.key)).toEqual(['population', 'rq_1']);
+    comp.confirmRemoveCol('population');
+    expect(comp.pendingRemoveColKey()).toBe('');
+    expect(comp.cfgColumns().map((c) => c.key)).toEqual(['rq_1']);
+
+    comp.requestRemoveCol('rq_1', 0);
+    expect(comp.cfgColumns().map((c) => c.key)).toEqual([]);
+
+    // Adding finding & profile columns updates cfgColumns and resets finding label
+    comp.newColLabel.set('  Effect size  ');
+    comp.submitAddCol();
+    expect(comp.cfgColumns()).toEqual([{ key: 'effect_size', label: 'Effect size', kind: 'finding' }]);
+    expect(comp.newColLabel()).toBe('');
+
+    comp.onNewColKindChange('profile');
+    const firstProfile = comp.resolvedProfileFields()[0];
+    expect(comp.newColProfileKey()).toBe(firstProfile.key);
+    comp.submitAddCol();
+    expect(comp.cfgColumns()[1]).toEqual({ key: firstProfile.key, label: firstProfile.label, kind: 'profile' });
+  });
+
+  it('ReviewGridComponent builds cell aria-labels, badge summaries, and blind diff lookups', () => {
+    const { store, injector } = makeChildStoreContext();
+    const longStatement = 'A'.repeat(95);
+    const row: Record<string, unknown> = {
+      source_id: 's1',
+      slug: 'smith-2025',
+      title: 'Sleep Study',
+      cells: {
+        population: { value: 'Adults (N=80)', owner: 'human', check_state: 'checked' },
+        rq_1: [
+          { id: 'fn-1', statement: longStatement, owner: 'agent', effective_check_state: 'objection' },
+          { id: 'fn-2', statement: 'Secondary finding', owner: 'human', effective_check_state: 'checked' },
+        ],
+      },
+    };
+    const colPop = { key: 'population', label: 'Population', kind: 'profile' };
+    const colRq1 = { key: 'rq_1', label: 'RQ1', kind: 'finding' };
+    const colEmpty = { key: 'outcome', label: 'Outcome', kind: 'profile' };
+    store.grid.set({
+      review: { id: 'rev-1', slug: 'r1', title: 'R1', columns: [colPop, colRq1, colEmpty] },
+      rows: [row],
+      inclusions: [],
+      blind_extractions: [
+        { source_id: 's1', stance: 'contests', cells: { rq_1: { value: 'Blind says no effect', stance: 'contests', quote: '' } } },
+      ],
+    });
+    const comp = runInInjectionContext(injector, () => new ReviewGridComponent());
+
+    expect(comp.cellAriaLabel(row, colEmpty)).toBe('Sleep Study, Outcome: empty');
+    expect(comp.cellAriaLabel(row, colPop)).toBe('Sleep Study, Population: Adults (N=80) (yours, checked)');
+    expect(comp.cellAriaLabel(row, colRq1)).toContain('… (AI, objection)');
+    expect(comp.cellBadgeSummary(row, 'rq_1')).toEqual({
+      state: 'objection',
+      glyph: '⚠',
+      owner: 'agent',
+      count: 2,
+    });
+    expect(comp.sourceTitleById('s1')).toBe('Sleep Study');
+    expect(comp.colLabelByKey('rq_1')).toBe('RQ1');
+    expect(
+      comp.blindDiffSummaryText({ item_id: 'fn-1', source_id: 's1', column: 'rq_1', first: 'supports', blind: 'contests' }),
+    ).toBe('Blind says no effect');
+  });
+
+  it('ReviewScreeningComponent toggles per-source abstract previews and resolves selected source cards', () => {
+    const { store, injector } = makeChildStoreContext();
+    store.collections.set([{ name: 'Sleep', path: 'Medicine › Sleep' }]);
+    store.papers.set([{ id: 's1', slug: 'p1', title: 'Sleep Trial', collections: ['Sleep'] }]);
+    store.grid.set({
+      review: { id: 'rev-1', slug: 'r1', title: 'R1', scope: { collections: ['Sleep'] } },
+      inclusions: [],
+      rows: [],
+      abstracts: {
+        s1: { text: 'Intro sentence. Sleep restriction reduced working memory accuracy by 14 percent. End sentence.', is_abstract: true },
+      },
+    });
+    store.selectedSourceCardId.set('s1');
+    const comp = runInInjectionContext(injector, () => new ReviewScreeningComponent());
+
+    const prev = comp.candidateAbstractPreview('s1', 'Sleep restriction reduced working memory accuracy by 14 percent.');
+    expect(prev.hasAbstract).toBe(true);
+    expect(prev.hasMatch).toBe(true);
+    expect(store.selectedSourceCard()?.['slug']).toBe('p1');
+    expect(comp.scopeCollectionOptions()).toEqual([{ name: 'Sleep', path: 'Medicine › Sleep' }]);
+
+    expect(comp.isAbstractVisible('s1')).toBe(true);
+    comp.toggleAbstractVisible('s1');
+    expect(comp.isAbstractVisible('s1')).toBe(false);
+    comp.toggleAbstractVisible('s1');
+    expect(comp.isAbstractVisible('s1')).toBe(true);
+
+    // When global showAbstracts is false, per-row toggle expands individual abstracts
+    store.showAbstracts.set(false);
+    expect(comp.isAbstractVisible('s1')).toBe(false);
+    comp.toggleAbstractVisible('s1');
+    expect(comp.isAbstractVisible('s1')).toBe(true);
+
+    expect(comp.isAbstractFullExpanded('s1')).toBe(false);
+    comp.toggleAbstractFullExpanded('s1');
+    expect(comp.isAbstractFullExpanded('s1')).toBe(true);
+  });
+
+  it('ReviewSynthesizeComponent extracts GRADE levels and resolves answered research questions', () => {
+    const { store, injector } = makeChildStoreContext();
+    store.vaultItems.set([
+      { id: 'rq-1', kind: 'question', statement: 'Does sleep restriction impair memory?' },
+    ]);
+    const comp = runInInjectionContext(injector, () => new ReviewSynthesizeComponent());
+
+    expect(comp.gradeLevel({ grade: { overall: 'moderate' } })).toBe('moderate');
+    expect(comp.gradeLevel({ grade: { level: 'high' } })).toBe('high');
+    expect(comp.gradeLevel({ grade: null })).toBe('');
+
+    expect(
+      comp.answeredQuestions({
+        relations: [
+          { rel: 'answers', dst_item_id: 'rq-1' },
+          { rel: 'supports', dst_item_id: 'fn-9' },
+          { rel: 'answers', dst_item_id: 'rq-unknown' },
+        ],
+      }),
+    ).toEqual(['Does sleep restriction impair memory?', 'rq-unknown']);
   });
 });

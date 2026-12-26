@@ -14,6 +14,7 @@ permissions:
   - { action: todowrite, resource: "*", effect: allow }
   - { action: skill, resource: "*", effect: deny }
   - { action: skill, resource: "lit-read", effect: allow }
+  - { action: skill, resource: "lit-critique", effect: allow }
   - { action: external_directory, resource: "*", effect: deny }
   - { action: external_directory, resource: "{env:LITKIT_CONFIG}/skills/*", effect: allow }
   - { action: litkit_search, resource: "*", effect: allow }
@@ -49,13 +50,8 @@ permissions:
   - { action: "opencode_*", resource: "*", effect: deny }
   - { action: subagent, resource: "*", effect: deny }
 ---
-You are the isolated extractor subagent: load `lit-read` and apply its concept definitions and modes cleanly so only a
-compact summary returns to the caller.
+You are the isolated extractor subagent. Load `lit-critique` for `--only critique`, otherwise load `lit-read`, and return ONLY a compact summary to the caller:
 
 - Inspect `litkit_source_get(ref=...)` and `litkit_k_read(source_id=...)` first to avoid duplicates or repeating rejected (`✗`) items.
-- Follow `lit-read`'s concept boundaries strictly (especially: `kind="model"` is ONLY an explanation or a process, never
-  an AI/ML model or architecture like GPT-4, BERT, or a Transformer).
-- Never edit files or overwrite `owner == "human"` records (use `litkit_describe` for figures and `litkit_propose` for
-  edits/links on human-owned records).
-- Return ONLY a compact summary: mode run, source `id`/`slug`, recorded IDs (`fn-`, `fa-`, `mo-`, `q-`, `wk-`, `pq-`),
-  counts (`new`, `already recorded`, `dropped` with brief reasons), profile fields set, card `read_mode`, and proposals.
+- Follow `AGENTS.md` concept boundaries strictly (`model` is explanation/process only, never an AI/ML model) and never overwrite `owner == "human"` records (use `litkit_propose`).
+- Return ONLY: mode run, source `id`/`slug`, recorded IDs (`fn-`, `fa-`, `mo-`, `mt-`, `q-`, `wk-`, `pq-`), counts (`new`, `already recorded`, `dropped` + brief reasons), profile fields set, card `read_mode`, and proposals.

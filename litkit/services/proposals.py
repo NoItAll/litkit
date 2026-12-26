@@ -270,6 +270,53 @@ def _validate_proposal(kind: str, target_type: str, target_id: str, after: Any) 
                     raise ValueError(f"cluster_label proposal {gkey!r} must be a string or integer")
 
 
+def _source_target_candidates(kind: str, target_type: str, target_id: str) -> list[str]:
+    candidates = [target_id]
+    if ":" in target_id:
+        left, right = target_id.split(":", 1)
+        candidates.append(left)
+        if kind == "inclusion" or target_type in ("inclusion", "review_inclusion"):
+            candidates.append(right)
+    return list(dict.fromkeys(c for c in candidates if c))
+
+
+def _resolve_viz_after(
+    vrow: Any, after: dict[str, Any], *, fallback_on_error: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+    old_spec = json.loads(vrow["spec_json"] or "{}")
+    try:
+        if isinstance(after.get("spec"), dict):
+            final_spec = viz_spec.normalize_spec(after["spec"])
+        elif isinstance(after.get("patch"), dict):
+            final_spec = viz_spec.patch_spec(old_spec, after["patch"])
+        else:
+            final_spec = old_spec
+    except ValueError:
+        if not fallback_on_error:
+            raise
+        final_spec = old_spec
+    title = str(after.get("title") or final_spec.get("title") or vrow["title"]).strip()
+    prompt = str(after.get("prompt") or "").strip() or str(vrow["prompt"] or "")
+    return old_spec, final_spec, title, prompt
+
+
+def _parse_refinement_target(tid: str, after: dict[str, Any]) -> tuple[str, str, str | None]:
+    src_id, block_id = tid.split(":", 1) if ":" in tid else (tid, str(after.get("block_id") or ""))
+    new_text = next((after[k] for k in ("new_text", "after", "text") if isinstance(after.get(k), str)), None)
+    return src_id, block_id, new_text
+
+
+def _parse_cluster_target(tid: str, after: dict[str, Any]) -> tuple[str, str, str]:
+    if ":" in tid:
+        cid, gref = tid.split(":", 1)
+    else:
+        cid = tid
+        raw_g = after.get("group_id") if after.get("group_id") is not None else after.get("group_index")
+        gref = "" if raw_g is None else str(raw_g)
+    label = str(after.get("label") or after.get("name") or "").strip()
+    return cid, gref, label
+
+
 def _by_source_id(ws: Workspace, kind: str, target_type: str, target_id: str) -> str:
     """Name the target's source by its ID, so that a rename keeps the proposal valid."""
     if kind == "inclusion":
@@ -312,13 +359,7 @@ def create_proposal(
     if actor == "agent":
         forbid_user_keys(after, "after")
         if target_type in _SOURCE_TARGET_TYPES or kind in ("inclusion", "refinement"):
-            candidates = [target_id]
-            if ":" in target_id:
-                left, right = target_id.split(":", 1)
-                candidates.append(left)
-                if kind == "inclusion" or target_type in ("inclusion", "review_inclusion"):
-                    candidates.append(right)
-            for cand in dict.fromkeys(c for c in candidates if c):
+            for cand in _source_target_candidates(kind, target_type, target_id):
                 srow = ws.db.conn.execute(
                     "SELECT id FROM sources WHERE id = ? OR slug = ?",
                     (cand, cand),
@@ -402,13 +443,7 @@ def _proposal_targets_manuscript(ws: Workspace, row: dict[str, Any]) -> bool:
     kind = str(row.get("kind") or "")
     ttype = str(row.get("target_type") or "")
     tid = str(row.get("target_id") or "")
-    candidates: list[str] = [tid]
-    if ":" in tid:
-        left, right = tid.split(":", 1)
-        candidates.append(left)
-        if kind == "inclusion" or ttype in ("inclusion", "review_inclusion"):
-            candidates.append(right)
-    for cand in dict.fromkeys(c for c in candidates if c):
+    for cand in _source_target_candidates(kind, ttype, tid):
         hit = ws.db.conn.execute(
             "SELECT 1 FROM sources WHERE (id = ? OR slug = ?) AND kind = 'manuscript'",
             (cand, cand),
@@ -722,7 +757,7 @@ def _enrich_proposal(ws: Workspace, row: dict[str, Any], *, include_manuscripts:
                 "reason": str(after.get("reason") or row.get("reason") or ""),
             }
     elif kind == "refinement":
-        src_id, block_id = tid.split(":", 1) if ":" in tid else (tid, str(after.get("block_id") or ""))
+        src_id, block_id, new_text = _parse_refinement_target(tid, after)
         src = ws.db.conn.execute(
             f"SELECT * FROM sources WHERE (id = ? OR slug = ?){ms_filter}",
             (src_id, src_id),
@@ -730,15 +765,6 @@ def _enrich_proposal(ws: Workspace, row: dict[str, Any], *, include_manuscripts:
         if src is not None:
             src_title = str(src["title"] or src["slug"])
             target_label = f"{src_title} · {block_id}" if block_id else src_title
-            new_text = (
-                after["new_text"]
-                if isinstance(after.get("new_text"), str)
-                else after["after"]
-                if isinstance(after.get("after"), str)
-                else after.get("text")
-                if isinstance(after.get("text"), str)
-                else None
-            )
             if block_id and new_text is not None:
                 blk = ws.db.conn.execute(
                     "SELECT text, speaker FROM source_blocks WHERE source_id = ? AND block_id = ?",
@@ -781,18 +807,7 @@ def _enrich_proposal(ws: Workspace, row: dict[str, Any], *, include_manuscripts:
     elif pair == ("edit", "viz"):
         vrow = ws.db.conn.execute("SELECT * FROM visualizations WHERE slug = ? OR id = ?", (tid, tid)).fetchone()
         if vrow is not None:
-            old_spec = json.loads(vrow["spec_json"] or "{}")
-            try:
-                new_spec = (
-                    viz_spec.normalize_spec(after["spec"])
-                    if isinstance(after.get("spec"), dict)
-                    else viz_spec.patch_spec(old_spec, after["patch"])
-                    if isinstance(after.get("patch"), dict)
-                    else old_spec
-                )
-            except ValueError:
-                new_spec = old_spec
-            new_title = str(after.get("title") or new_spec.get("title") or vrow["title"]).strip()
+            old_spec, new_spec, new_title, _ = _resolve_viz_after(vrow, after, fallback_on_error=True)
             target_label = f"{vrow['title']} ({vrow['slug']})"
             if before is None:
                 before = {"title": vrow["title"], "kind": old_spec.get("kind")}
@@ -880,14 +895,8 @@ def _enrich_proposal(ws: Workspace, row: dict[str, Any], *, include_manuscripts:
                 "after_note": str(after["note"]) if isinstance(after.get("note"), str) else None,
             }
     elif pair == ("cluster_label", "cluster"):
-        if ":" in tid:
-            cid, gref = tid.split(":", 1)
-        else:
-            cid = tid
-            raw_g = after.get("group_id") if after.get("group_id") is not None else after.get("group_index")
-            gref = "" if raw_g is None else str(raw_g)
+        cid, gref, new_label = _parse_cluster_target(tid, after)
         cl = ws.db.conn.execute("SELECT id, slug, title, groups_json FROM clusters WHERE id = ? OR slug = ?", (cid, cid)).fetchone()
-        new_label = str(after.get("label") or after.get("name") or "").strip()
         if cl is not None:
             cl_title = str(cl["title"] or cl["slug"])
             if gref:
@@ -1053,15 +1062,7 @@ def accept_proposal(
             vrow = tx.conn.execute("SELECT * FROM visualizations WHERE slug = ? OR id = ?", (tid, tid)).fetchone()
             if vrow is None:
                 raise LookupError(f"visualization not found: {tid}")
-            old_spec = json.loads(vrow["spec_json"] or "{}")
-            if isinstance(after.get("spec"), dict):
-                final_spec = viz_spec.normalize_spec(after["spec"])
-            elif isinstance(after.get("patch"), dict):
-                final_spec = viz_spec.patch_spec(old_spec, after["patch"])
-            else:
-                final_spec = old_spec
-            new_title = str(after.get("title") or final_spec.get("title") or vrow["title"]).strip()
-            new_prompt = str(after.get("prompt") or "").strip() or str(vrow["prompt"] or "")
+            _, final_spec, new_title, new_prompt = _resolve_viz_after(vrow, after)
             ts = now_iso()
             tx.update_row(
                 "visualizations",
@@ -1147,21 +1148,12 @@ def accept_proposal(
                 )
         elif pair in (("refinement", "source_block"), ("refinement", "source")):
             ts = now_iso()
-            src_id, block_id = tid.split(":", 1) if ":" in tid else (tid, str(after.get("block_id") or ""))
+            src_id, block_id, new_text = _parse_refinement_target(tid, after)
             src_row = tx.conn.execute("SELECT * FROM sources WHERE id = ? OR slug = ?", (src_id, src_id)).fetchone()
             if src_row is None:
                 raise LookupError(f"source not found for refinement: {tid}")
             sid = src_row["id"]
             require_non_manuscript(tx.conn, sid, what="refinement")
-            new_text = (
-                after["new_text"]
-                if isinstance(after.get("new_text"), str)
-                else after["after"]
-                if isinstance(after.get("after"), str)
-                else after.get("text")
-                if isinstance(after.get("text"), str)
-                else None
-            )
             if block_id and new_text is not None:
                 blk = tx.conn.execute(
                     "SELECT * FROM source_blocks WHERE source_id = ? AND block_id = ?",
@@ -1305,13 +1297,7 @@ def accept_proposal(
             move_assignment(ws, cid, qid, to_code, note=after.get("note"), actor="human")
         elif pair == ("cluster_label", "cluster"):
             ts = now_iso()
-            label = str(after.get("label") or after.get("name") or "").strip()
-            if ":" in tid:
-                cid, gref = tid.split(":", 1)
-            else:
-                cid = tid
-                raw_g = after.get("group_id") if after.get("group_id") is not None else after.get("group_index")
-                gref = "" if raw_g is None else str(raw_g)
+            cid, gref, label = _parse_cluster_target(tid, after)
             cl = tx.conn.execute("SELECT * FROM clusters WHERE id = ? OR slug = ?", (cid, cid)).fetchone()
             if cl is None:
                 raise LookupError(f"cluster not found: {cid}")
@@ -1357,14 +1343,7 @@ def preview_viz_proposal(ws: Workspace, proposal_id: str) -> dict[str, Any]:
     if vrow is None:
         raise LookupError(f"visualization not found: {row['target_id']}")
     after = json.loads(row["after_json"] or "{}")
-    old_spec = json.loads(vrow["spec_json"] or "{}")
-    if isinstance(after.get("spec"), dict):
-        final_spec = viz_spec.normalize_spec(after["spec"])
-    elif isinstance(after.get("patch"), dict):
-        final_spec = viz_spec.patch_spec(old_spec, after["patch"])
-    else:
-        final_spec = old_spec
-    proposed_title = str(after.get("title") or final_spec.get("title") or vrow["title"]).strip()
+    old_spec, final_spec, proposed_title, _ = _resolve_viz_after(vrow, after)
     summary = str(after.get("summary") or "").strip() or viz_diff_summary(
         old_spec,
         final_spec,
@@ -1410,15 +1389,7 @@ def apply_viz_proposal_as_copy(
         if vrow is None:
             raise LookupError(f"visualization not found: {prow['target_id']}")
         after = json.loads(prow["after_json"] or "{}")
-        old_spec = json.loads(vrow["spec_json"] or "{}")
-        if isinstance(after.get("spec"), dict):
-            final_spec = viz_spec.normalize_spec(after["spec"])
-        elif isinstance(after.get("patch"), dict):
-            final_spec = viz_spec.patch_spec(old_spec, after["patch"])
-        else:
-            final_spec = old_spec
-        proposed_title = str(after.get("title") or final_spec.get("title") or vrow["title"]).strip()
-        proposed_prompt = str(after.get("prompt") or "").strip() or str(vrow["prompt"] or "")
+        _, final_spec, proposed_title, proposed_prompt = _resolve_viz_after(vrow, after)
         if isinstance(slug, str) and slug.strip():
             new_slug = valid_slug(slug)
             if tx.conn.execute("SELECT 1 FROM visualizations WHERE slug = ?", (new_slug,)).fetchone() is not None:

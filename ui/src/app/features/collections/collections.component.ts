@@ -5,7 +5,7 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService } from '../../core/api.service';
 import { EventsService } from '../../core/events.service';
 import { ToastService } from '../../core/toast.service';
-import { extractError } from '../../core/ui-utils';
+import { extractError, formatAuthorsShort } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 
@@ -914,7 +914,6 @@ interface SuggestedNewCollection {
     }
     .virtual-row .tree-cnt { margin-left: auto; }
     .field-alert { padding: 0.35rem 0.55rem; font-size: 0.78rem; margin: 0; }
-    .mt-xs { margin-top: 0.45rem; }
     .tree-caret { width: 18px; flex: 0 0 18px; }
     .tree-caret-btn {
       width: 18px;
@@ -1044,7 +1043,6 @@ interface SuggestedNewCollection {
     .assign-title { font-size: 0.86rem; font-weight: 540; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .minw0 { min-width: 0; }
     .mb-xs { margin-bottom: 0.45rem; }
-    .mb-0 { margin-bottom: 0; }
     .bulk-bar {
       padding: 0.5rem 0.75rem;
       border-radius: var(--radius-sm);
@@ -1061,7 +1059,6 @@ interface SuggestedNewCollection {
     .direct-chip { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
     .assign-select { min-height: 28px; font-size: 0.78rem; max-width: 190px; }
     .tiny-txt { font-size: 0.74rem; }
-    .danger-text { color: var(--danger-fg); }
     .empty-stage {
       height: 100%;
       display: flex;
@@ -2122,9 +2119,7 @@ export class CollectionsComponent {
   }
 
   paperMeta(src: Record<string, unknown>): string {
-    const authors = (src['authors'] as string[] | undefined) ?? [];
-    const auth = authors.length > 2 ? `${authors[0]} et al.` : authors.join(', ');
-    return [auth, String(src['slug'] || '')].filter(Boolean).join(' · ');
+    return [formatAuthorsShort(src['authors'], { arrayOnly: true }), String(src['slug'] || '')].filter(Boolean).join(' · ');
   }
 
   venueYear(src: Record<string, unknown>): string {

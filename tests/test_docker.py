@@ -1141,12 +1141,16 @@ class Gate(unittest.TestCase):
         # 3. manuscript-chat rejects CODE_READ_TOOLS (code_read) and note tools
         ms_ok = [
             *deny_all,
-            {"action": "skill", "resource": "lit-verify", "effect": "allow"},
+            {"action": "skill", "resource": "lit-verify-manuscript", "effect": "allow"},
             {"action": "litkit_source_read", "resource": "*", "effect": "allow"},
             {"action": "litkit_eval_read", "resource": "*", "effect": "allow"},
             {"action": "litkit_manuscript_grep", "resource": "*", "effect": "allow"},
         ]
         self.assertIn(b"200 OK", _raw_http(gport, post("/api/session", {"agent": "manuscript-chat", "permissions": ms_ok})))
+        self.assertRegex(
+            _raw_http(gport, post("/api/session", {"agent": "manuscript-chat", "permissions": [*deny_all, {"action": "skill", "resource": "lit-verify", "effect": "allow"}, {"action": "litkit_source_read", "resource": "*", "effect": "allow"}]})),
+            rb"^HTTP/1\.1 403 ",
+        )
         ms_read = [{"action": "read", "resource": r, "effect": e} for r, e in (("sources/manuscripts/*", "allow"), (".*", "deny"), ("*/.*", "deny"), ("*.env*", "deny"))]
         self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "manuscript-chat", "permissions": [*ms_ok, *ms_read]})), rb"^HTTP/1\.1 403 ")
         for bad_tool in ("litkit_code_read", "litkit_note_read"):

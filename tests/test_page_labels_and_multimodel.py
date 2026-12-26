@@ -249,6 +249,197 @@ class MultiModelJobTests(unittest.TestCase):
             self.assertEqual(j_code1["model"], "anthropic/main")
             self.assertEqual(j_code2["model"], "openai/gpt-5")
 
+            # 5. /read --full stays on small_model (secondary LLM) while /verify uses primary model
+            runner.hub.set_model_policy.reset_mock()
+            j_full = runner.start_job(cmd="read", text="paper-b --only findings --full")
+            self.assertEqual(j_full["model"], "anthropic/small")
+            runner.hub.set_model_policy.assert_called_with(j_full["session_id"], agents={"extractor": "anthropic/small"})
+
+            j_verify = runner.start_job(cmd="verify", text="paper-b")
+            self.assertEqual(j_verify["model"], "anthropic/main")
+
+            # 6. BE-H2: /read --for and /read --only critique stay on default_model;
+            #    a slug containing "-critique" (smith-2024-critique) stays on small_model
+            runner.hub.set_model_policy.reset_mock()
+            j_for = runner.start_job(cmd="read", text="paper-c --for rq-12345678")
+            self.assertEqual(j_for["model"], "anthropic/main")
+            runner.hub.set_model_policy.assert_not_called()
+
+            j_crit = runner.start_job(cmd="read", text="paper-c --only critique")
+            self.assertEqual(j_crit["model"], "anthropic/main")
+            runner.hub.set_model_policy.assert_not_called()
+
+            j_slug = runner.start_job(cmd="read", text="smith-2024-critique")
+            self.assertEqual(j_slug["model"], "anthropic/small")
+            runner.hub.set_model_policy.assert_called_with(j_slug["session_id"], agents={"extractor": "anthropic/small"})
+
+            # 7. BE-H2: /verify --manuscript uses verifier_model when no explicit model is given,
+            #    explicit model still overrides it, and /verify forwards verifier_model & second_reader_model alongside small_model
+            runner.update_settings({
+                "default_model": "anthropic/main",
+                "small_model": "anthropic/small",
+                "verifier_model": "openai/verifier-1",
+                "second_reader_model": "openai/second-1",
+            })
+            runner.hub.set_model_policy.reset_mock()
+            oc.create_session.reset_mock()
+            j_ms_ver = runner.start_job(cmd="verify", text="--manuscript ms-1 --only citations")
+            self.assertEqual(j_ms_ver["model"], "openai/verifier-1")
+            self.assertEqual(oc.create_session.call_args.kwargs.get("model"), "openai/verifier-1")
+            runner.hub.set_model_policy.assert_called_with(
+                j_ms_ver["session_id"],
+                agents={
+                    "verifier": "openai/verifier-1",
+                    "point-checker": "openai/verifier-1",
+                    "second-reader": "openai/second-1",
+                    "blind-auditor": "openai/second-1",
+                },
+            )
+
+            oc.create_session.reset_mock()
+            j_ms_exp = runner.start_job(cmd="verify", text="--manuscript ms-1 --only citations", model="anthropic/custom")
+            self.assertEqual(j_ms_exp["model"], "anthropic/custom")
+            self.assertEqual(oc.create_session.call_args.kwargs.get("model"), "anthropic/custom")
+
+            runner.hub.set_model_policy.reset_mock()
+            oc.create_session.reset_mock()
+            j_ver_std = runner.start_job(cmd="verify", text="paper-d")
+            self.assertEqual(j_ver_std["model"], "anthropic/main")
+            self.assertEqual(oc.create_session.call_args.kwargs.get("model"), "anthropic/main")
+            runner.hub.set_model_policy.assert_called_with(
+                j_ver_std["session_id"],
+                agents={
+                    "verifier": "openai/verifier-1",
+                    "point-checker": "openai/verifier-1",
+                    "second-reader": "openai/second-1",
+                    "blind-auditor": "openai/second-1",
+                },
+            )
+
+    def test_per_chat_secondary_llm_persists_and_overrides_full_source_brief_model(self) -> None:
+        import json
+        import queue as _q
+
+        pdf = _make_pdf(self.root / "brief.pdf", ["Study text about neural scaling laws and dataset efficiency."])
+        src = ingest.ingest_pdf(self.ws, pdf, title="Scaling Study", actor="human")
+        ms_pdf = _make_pdf(self.root / "ms_brief.pdf", ["Manuscript draft evaluating neural scaling laws in section 2."])
+        dos = ingest.create_manuscript_dossier(self.ws, "Scaling Draft", doc_type="manuscript", actor="human")
+        ms = ingest.attach_manuscript_body(self.ws, dos["source"]["id"], ms_pdf, actor="human")
+
+        app = create_human_app(self.ws, token="tok-chat-sm")
+        client = TestClient(app, base_url="http://127.0.0.1:8765")
+        client.get("/?token=tok-chat-sm", follow_redirects=False)
+        hdrs = {"X-Litdesk": "1"}
+
+        # Remote-Ollama string specs and invalid specs rejected on POST /api/chats (_clean_chat_scope)
+        for bad_spec in ("ollama/llama3:cloud", "ollama/hf.co/org/model", "bad model spec!"):
+            r_cr_bad = client.post(
+                "/api/chats",
+                json={"kind": "reader", "source_id": src["id"], "title": "Bad", "scope": {"small_model": bad_spec}},
+                headers=hdrs,
+            )
+            self.assertEqual(r_cr_bad.status_code, 400, f"POST /api/chats should reject {bad_spec!r}")
+
+        # Create reader chat and configure scope.small_model via PATCH
+        cr = client.post("/api/chats", json={"kind": "reader", "source_id": src["id"], "title": "Reader"}, headers=hdrs)
+        self.assertEqual(cr.status_code, 200, cr.text)
+        chat_id = cr.json()["id"]
+
+        p1 = client.patch(f"/api/chats/{chat_id}", json={"scope": {"small_model": "openai/gpt-4o-mini"}}, headers=hdrs)
+        self.assertEqual(p1.status_code, 200, p1.text)
+        self.assertEqual(p1.json()["scope"].get("small_model"), "openai/gpt-4o-mini")
+
+        # Real string remote-Ollama specs, invalid specs, and non-string values rejected on PATCH /api/chats/{id}
+        for bad_val in ("ollama/llama3:cloud", "ollama/hf.co/org/model", "bad model spec!", ["ollama/llama3:cloud"]):
+            p_bad = client.patch(f"/api/chats/{chat_id}", json={"scope": {"small_model": bad_val}}, headers=hdrs)
+            self.assertEqual(p_bad.status_code, 400, f"PATCH /api/chats should reject {bad_val!r}")
+
+        # Real string remote-Ollama specs and invalid specs rejected on POST /api/chats/{id}/turn
+        cr_syn = client.post("/api/chats", json={"kind": "synth", "title": "Synth"}, headers=hdrs)
+        self.assertEqual(cr_syn.status_code, 200, cr_syn.text)
+        with mock.patch("litkit.api.agent_runner.require_sandbox"):
+            for target_cid in (chat_id, cr_syn.json()["id"]):
+                for bad_spec in ("ollama/llama3:cloud", "ollama/hf.co/org/model", "bad model spec!"):
+                    t_bad = client.post(
+                        f"/api/chats/{target_cid}/turn",
+                        json={"content": "hello", "small_model": bad_spec},
+                        headers=hdrs,
+                    )
+                    self.assertEqual(t_bad.status_code, 400, f"turn on {target_cid} should reject {bad_spec!r}")
+
+        # Empty string clears per-chat small_model override via PATCH
+        p_clr = client.patch(f"/api/chats/{chat_id}", json={"scope": {"small_model": ""}}, headers=hdrs)
+        self.assertEqual(p_clr.status_code, 200, p_clr.text)
+        self.assertNotIn("small_model", p_clr.json()["scope"])
+
+        # End-to-end chat_turn(..., full_source=True) for both reader & manuscript chats:
+        # persisted scope.small_model -> per-turn override -> "" clearing back to workspace small_model -> corrupt legacy scope_json fallback
+        runner, oc = self._make_runner()
+        runner.update_settings({"default_model": "anthropic/main", "small_model": "anthropic/small"})
+        helper_models: list[str | None] = []
+        sid_n = [0]
+
+        def _mk_session(title: str, **kw: object) -> str:
+            sid_n[0] += 1
+            if kw.get("agent") == "helper" and title.startswith("read-extract"):
+                helper_models.append(kw.get("model") if isinstance(kw.get("model"), str) else None)
+            return f"ses-turn-{sid_n[0]}"
+
+        def _fresh_queue(_sid: str) -> _q.Queue[dict[str, object]]:
+            ev_q: _q.Queue[dict[str, object]] = _q.Queue()
+            ev_q.put({"t": "idle"})
+            return ev_q
+
+        oc.create_session.side_effect = _mk_session
+        oc.prompt.return_value = None
+        oc.messages.return_value = [{"type": "assistant", "content": [{"type": "text", "text": "Brief or answer."}]}]
+        runner.hub.listen.side_effect = _fresh_queue
+
+        cr_ms = client.post(
+            "/api/chats",
+            json={"kind": "manuscript", "source_id": ms["id"], "title": "Grading", "scope": {"small_model": "openai/ms-persisted"}},
+            headers=hdrs,
+        )
+        self.assertEqual(cr_ms.status_code, 200, cr_ms.text)
+        ms_chat_id = cr_ms.json()["id"]
+
+        # Persist scope.small_model on reader chat
+        p_set = client.patch(f"/api/chats/{chat_id}", json={"scope": {"small_model": "openai/reader-persisted"}}, headers=hdrs)
+        self.assertEqual(p_set.status_code, 200, p_set.text)
+
+        with mock.patch("litkit.api.agent_runner.require_sandbox"):
+            for cid, persisted_m, override_m in (
+                (chat_id, "openai/reader-persisted", "openai/reader-override"),
+                (ms_chat_id, "openai/ms-persisted", "openai/ms-override"),
+            ):
+                helper_models.clear()
+                # 1. Uses persisted scope.small_model when small_model is omitted
+                runner.chat_turn(cid, content="Q1: summarize methods?", full_source=True)
+                self.assertEqual(helper_models[-1], persisted_m)
+
+                # 2. Per-turn override takes effect and persists to scope_json
+                runner.chat_turn(cid, content="Q2: summarize results?", full_source=True, small_model=override_m)
+                self.assertEqual(helper_models[-1], override_m)
+                row_after_ov = self.ws.db.conn.execute("SELECT scope_json FROM chats WHERE id = ?", (cid,)).fetchone()
+                self.assertEqual(json.loads(row_after_ov["scope_json"]).get("small_model"), override_m)
+
+                # 3. small_model="" clears persisted override and falls back to workspace small_model
+                runner.chat_turn(cid, content="Q3: summarize limits?", full_source=True, small_model="")
+                self.assertEqual(helper_models[-1], "anthropic/small")
+                row_after_clr = self.ws.db.conn.execute("SELECT scope_json FROM chats WHERE id = ?", (cid,)).fetchone()
+                self.assertNotIn("small_model", json.loads(row_after_clr["scope_json"]))
+
+                # 4. Corrupt legacy scope_json falls back gracefully to workspace small_model without failing turn
+                with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                    tx.update_row(
+                        "chats",
+                        {"id": cid},
+                        {"scope_json": json.dumps({"small_model": "ollama/llama3:cloud"})},
+                    )
+                with self.assertLogs("litkit.api.agent_runner", "WARNING"):
+                    runner.chat_turn(cid, content="Q4: corrupt legacy scope?", full_source=True)
+                self.assertEqual(helper_models[-1], "anthropic/small")
+
 
 if __name__ == "__main__":
     unittest.main()

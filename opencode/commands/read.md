@@ -3,4 +3,4 @@ description: Extract from a source (paper_rqs,findings,limitations by default; -
 agent: extractor
 subagent: true
 ---
-Load the `lit-read` skill and apply it to: $ARGUMENTS
+If `--only critique` is requested, load `lit-critique`; otherwise load `lit-read` and apply it to: $ARGUMENTS

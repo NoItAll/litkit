@@ -416,7 +416,6 @@ type DiffViewMode = 'unified' | 'split' | 'preview';
     .diff-stat { display: inline-flex; gap: 0.4rem; font-size: 0.75rem; }
     .stat-add { color: var(--ok-fg); font-weight: 600; }
     .stat-del { color: var(--danger-fg); font-weight: 600; }
-    .danger-text { color: var(--danger-fg); }
     .danger-text:hover:not(:disabled) { background: var(--danger-bg); }
 
     .ver-diff-pane {

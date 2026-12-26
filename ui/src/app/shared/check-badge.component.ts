@@ -1,12 +1,5 @@
 import { Component, input } from '@angular/core';
-
-const GLYPHS: Record<string, string> = {
-  unchecked: '○',
-  objection: '⚠',
-  checked: '✓',
-  rejected: '✗',
-  expired: '↻',
-};
+import { checkStateGlyph } from '../core/ui-utils';
 
 @Component({
   selector: 'lk-check-badge',
@@ -66,6 +59,6 @@ export class CheckBadgeComponent {
   readonly ungrounded = input<boolean>(false);
 
   glyph(): string {
-    return GLYPHS[this.state()] ?? '○';
+    return checkStateGlyph(this.state());
   }
 }

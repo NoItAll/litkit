@@ -254,6 +254,21 @@ class LinkReverseBody(StrictModel):
     dst_item_id: str
 
 
+# Keep class name `ScopeSpec` (all-optional `| None = None` HTTP body semantics vs models.common.ScopeSpec) for exact OpenAPI parity.
+class ScopeSpec(StrictModel):
+    collections: list[str] | None = None
+    sources: list[str] | None = None
+    clusters: list[str] | None = None
+    codebooks: list[str] | None = None
+    studies: list[str] | None = None
+    review: str | None = None
+    reviews: list[str] | None = None
+
+
+def _dump_scope(scope: ScopeSpec | None) -> dict[str, Any] | None:
+    return scope.model_dump(exclude_none=True) if scope is not None else None
+
+
 class ReviewCreateBody(StrictModel):
     slug: str
     title: str
@@ -261,6 +276,7 @@ class ReviewCreateBody(StrictModel):
     questions: list[str] = []
     columns: list[dict[str, Any]] | None = None
     appraisal: bool = False
+    scope: ScopeSpec | None = None
     manuscript_source_id: str | None = None
     rubric_id: str | None = None
 
@@ -276,7 +292,7 @@ class ClusterCreateBody(StrictModel):
     title: str = ""
     kind: Literal["claims", "quotes", "rqs"] = "claims"
     groups_count: int = 4
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
 
 
 class ClusterRenameBody(StrictModel):
@@ -290,7 +306,7 @@ class PaperMapCreateBody(StrictModel):
     x_pos: str
     y_neg: str
     y_pos: str
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
 
 
 class PaperMapRenameBody(StrictModel):
@@ -407,6 +423,7 @@ class ScanCollectionSourcesBody(StrictModel):
 class ScreenReviewSourcesBody(StrictModel):
     source_ids: list[str] | None = None
     model: str | None = None
+    force: bool = False
 
 
 class CollectionSourceReasonBody(StrictModel):
@@ -420,14 +437,14 @@ class ProposalAcceptBody(StrictModel):
 class SynthProjectCreateBody(StrictModel):
     title: str
     description: str = ""
-    scope: dict[str, Any] = {}
+    scope: ScopeSpec | None = None
     slug: str | None = None
 
 
 class SynthProjectUpdateBody(StrictModel):
     title: str | None = None
     description: str | None = None
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
 
 
 class SourceCollectionsBody(StrictModel):
@@ -510,13 +527,13 @@ class CodebookCreateBody(StrictModel):
     title: str
     slug: str | None = None
     description: str = ""
-    scope: dict[str, Any] = {}
+    scope: ScopeSpec | None = None
 
 
 class CodebookUpdateBody(StrictModel):
     title: str | None = None
     description: str | None = None
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
 
 
 class CodeNodeCreateBody(StrictModel):
@@ -578,7 +595,7 @@ class ReviewUpdateBody(StrictModel):
     criteria: dict[str, Any] | None = None
     columns: list[dict[str, Any]] | None = None
     appraisal: bool | None = None
-    scope: dict[str, Any] | None = None
+    scope: ScopeSpec | None = None
     rubric_id: str | None = None
     doc_type: Literal["expose", "manuscript", "thesis", "artifacts", "other"] | None = None
     draft_label: str | None = None
@@ -691,6 +708,7 @@ class ChatTurnBody(StrictModel):
     content: str
     propose: bool = False
     model: str | None = None
+    small_model: str | None = None
     thinking: str | None = None
     note_slug: str | None = None
     note_slugs: list[str] | None = None
@@ -771,13 +789,25 @@ def create_human_app(
     app.state.bus = bus
     app.state.runner = runner
 
-    @app.exception_handler(NotSandboxed)
-    async def _not_sandboxed(_: Request, exc: NotSandboxed) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=403)
+    def _register_simple_error_handler(exc_type: type[Exception], status_code: int) -> None:
+        @app.exception_handler(exc_type)
+        async def _handler(_: Request, exc: Exception) -> JSONResponse:
+            return JSONResponse({"error": str(exc)}, status_code=status_code)
 
-    @app.exception_handler(AgentDown)
-    async def _agent_down(_: Request, exc: AgentDown) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=503)
+    for _exc_type, _status in (
+        (NotSandboxed, 403),
+        (AgentDown, 503),
+        (LookupError, 404),
+        (FileNotFoundError, 404),
+        (PayloadTooLargeError, 413),
+        (ValueError, 400),
+        (sqlite3.IntegrityError, 400),
+        (AuthorityError, 403),
+        (ManuscriptError, 400),
+        (knowledge.OpenObjectionError, 409),
+        (TimeoutError, 504),
+    ):
+        _register_simple_error_handler(_exc_type, _status)
 
     @app.exception_handler(AgentHTTPError)
     async def _agent_http(_: Request, exc: AgentHTTPError) -> JSONResponse:
@@ -789,37 +819,9 @@ def create_human_app(
     async def _bad_key(_: Request, exc: KeyError) -> JSONResponse:
         return JSONResponse({"error": f"missing key: {exc}"}, status_code=400)
 
-    @app.exception_handler(LookupError)
-    async def _not_found(_: Request, exc: LookupError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=404)
-
-    @app.exception_handler(FileNotFoundError)
-    async def _file_not_found(_: Request, exc: FileNotFoundError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=404)
-
     @app.exception_handler(ingest.DuplicateSourceError)
     async def _duplicate_source(_: Request, exc: ingest.DuplicateSourceError) -> JSONResponse:
         return JSONResponse({"error": str(exc), "duplicate": True, "existing": exc.existing}, status_code=409)
-
-    @app.exception_handler(PayloadTooLargeError)
-    async def _too_large(_: Request, exc: PayloadTooLargeError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=413)
-
-    @app.exception_handler(ValueError)
-    async def _bad_value(_: Request, exc: ValueError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-    @app.exception_handler(sqlite3.IntegrityError)
-    async def _integrity_error(_: Request, exc: sqlite3.IntegrityError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-
-    @app.exception_handler(AuthorityError)
-    async def _forbidden(_: Request, exc: AuthorityError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=403)
-
-    @app.exception_handler(ManuscriptError)
-    async def _manuscript(_: Request, exc: ManuscriptError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=400)
 
     def _humanize_undo_error(raw: str) -> str:
         m = re.match(r"^Cannot undo:\s*human revision #\d+ modified ([a-z_]+)\s+(\{.*\})$", raw.strip())
@@ -856,10 +858,6 @@ def create_human_app(
     async def _undo_conflict(_: Request, exc: UndoConflictError) -> JSONResponse:
         return JSONResponse({"error": _humanize_undo_error(str(exc))}, status_code=409)
 
-    @app.exception_handler(knowledge.OpenObjectionError)
-    async def _open_objection(_: Request, exc: knowledge.OpenObjectionError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=409)
-
     @app.exception_handler(knowledge.StaleCheckError)
     async def _stale_check(_: Request, exc: knowledge.StaleCheckError) -> JSONResponse:
         return JSONResponse({"error": str(exc), "stale": True}, status_code=409)
@@ -867,10 +865,6 @@ def create_human_app(
     @app.exception_handler(notes_chats.NoteConflictError)
     async def _note_conflict(_: Request, exc: notes_chats.NoteConflictError) -> JSONResponse:
         return JSONResponse({"error": str(exc), "conflict": True}, status_code=409)
-
-    @app.exception_handler(TimeoutError)
-    async def _timeout(_: Request, exc: TimeoutError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=504)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -905,7 +899,7 @@ def create_human_app(
             "items": conn.execute("SELECT COUNT(*) FROM items").fetchone()[0],
             "codebooks": conn.execute("SELECT COUNT(*) FROM codebooks").fetchone()[0],
             "pending_ai_codings": coding.count_pending_ai_codings(ws),
-            "to_check": checking.check_queue(ws)["to_check"],
+            "to_check": checking.check_queue(ws, include_recent=False)["to_check"],
             "open_proposals": proposals.count_open(ws),
             "reviews": conn.execute("SELECT COUNT(*) FROM reviews WHERE kind = 'review' AND manuscript_source_id IS NULL").fetchone()[0],
             "evaluations": conn.execute("SELECT COUNT(*) FROM reviews WHERE kind = 'evaluation'").fetchone()[0],
@@ -1091,17 +1085,41 @@ def create_human_app(
         ).fetchall()
         return [(str(r["id"]), r["session_id"]) for r in rows]
 
+    def _require_dossier_manuscript(ref: str, *, msg: str = "dossier manuscript not found") -> dict[str, Any]:
+        ms = reviews.get_evaluation(ws, ref).get("manuscript")
+        if not ms:
+            raise LookupError(f"{msg}: {ref}")
+        return ms
+
     @app.delete("/api/dossiers/{ref}")
     def api_delete_dossier(ref: str) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if ms:
-            tied_chats = _chats_for_source_tree(ms["id"])
-            res = sources.delete_source(ws, ms["id"], actor="human")
-            for cid, sid in tied_chats:
-                runner.forget_chat(cid, session_id=sid, stop_session=True)
-            return res
-        raise LookupError(f"dossier not found: {ref}")
+        ms = _require_dossier_manuscript(ref, msg="dossier not found")
+        tied_chats = _chats_for_source_tree(ms["id"])
+        res = sources.delete_source(ws, ms["id"], actor="human")
+        for cid, sid in tied_chats:
+            runner.forget_chat(cid, session_id=sid, stop_session=True)
+        return res
+
+    async def _run_dossier_upload(
+        ref: str,
+        request: Request,
+        filename: str,
+        default_name: str,
+        action: Any,
+    ) -> dict[str, Any]:
+        limit = MAX_PDF_UPLOAD_BYTES if Path(filename).suffix.lower() == ".pdf" else MAX_TEXT_UPLOAD_BYTES
+        async with upload_sem:
+            data = await read_limited_body(request, limit)
+            safe_name = safe_download_filename(filename, default_name)
+
+            def _do_attach() -> dict[str, Any]:
+                ms = _require_dossier_manuscript(ref)
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = Path(tmp) / safe_name
+                    p.write_bytes(data)
+                    return action(ms["id"], p, safe_name)
+
+            return await asyncio.to_thread(_do_attach)
 
     @app.post("/api/dossiers/{ref}/body")
     async def api_upload_dossier_body(
@@ -1109,23 +1127,10 @@ def create_human_app(
         request: Request,
         filename: str = Query("manuscript.pdf"),
     ) -> dict[str, Any]:
-        ext = Path(filename).suffix.lower()
-        limit = MAX_PDF_UPLOAD_BYTES if ext == ".pdf" else MAX_TEXT_UPLOAD_BYTES
-        async with upload_sem:
-            data = await read_limited_body(request, limit)
-            safe_name = safe_download_filename(filename, "manuscript.pdf")
-
-            def _do_attach() -> dict[str, Any]:
-                ev = reviews.get_evaluation(ws, ref)
-                ms = ev.get("manuscript")
-                if not ms:
-                    raise LookupError(f"dossier manuscript not found: {ref}")
-                with tempfile.TemporaryDirectory() as tmp:
-                    p = Path(tmp) / safe_name
-                    p.write_bytes(data)
-                    return ingest.attach_manuscript_body(ws, ms["id"], p, filename=safe_name, actor="human")
-
-            return await asyncio.to_thread(_do_attach)
+        return await _run_dossier_upload(
+            ref, request, filename, "manuscript.pdf",
+            lambda ms_id, p, safe_name: ingest.attach_manuscript_body(ws, ms_id, p, filename=safe_name, actor="human"),
+        )
 
     @app.post("/api/dossiers/{ref}/attachments")
     async def api_upload_dossier_attachment(
@@ -1135,65 +1140,30 @@ def create_human_app(
         title: str = Query(""),
         resource_kind: Literal["transcript", "code", "table", "appendix", "data", "other"] = Query("transcript"),
     ) -> dict[str, Any]:
-        ext = Path(filename).suffix.lower()
-        limit = MAX_PDF_UPLOAD_BYTES if ext == ".pdf" else MAX_TEXT_UPLOAD_BYTES
-        async with upload_sem:
-            data = await read_limited_body(request, limit)
-            safe_name = safe_download_filename(filename, "attachment.txt")
-
-            def _do_attach() -> dict[str, Any]:
-                ev = reviews.get_evaluation(ws, ref)
-                ms = ev.get("manuscript")
-                if not ms:
-                    raise LookupError(f"dossier manuscript not found: {ref}")
-                with tempfile.TemporaryDirectory() as tmp:
-                    p = Path(tmp) / safe_name
-                    p.write_bytes(data)
-                    return ingest.ingest_manuscript_attachment(
-                        ws,
-                        ms["id"],
-                        p,
-                        title=title,
-                        resource_kind=resource_kind,
-                        filename=safe_name,
-                        actor="human",
-                    )
-
-            return await asyncio.to_thread(_do_attach)
+        return await _run_dossier_upload(
+            ref, request, filename, "attachment.txt",
+            lambda ms_id, p, safe_name: ingest.ingest_manuscript_attachment(
+                ws, ms_id, p, title=title, resource_kind=resource_kind, filename=safe_name, actor="human"
+            ),
+        )
 
     @app.get("/api/dossiers/{ref}/citations")
     def api_dossier_citations(ref: str) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if not ms:
-            raise LookupError(f"dossier manuscript not found: {ref}")
-        return citations.list_manuscript_citations(ws, ms["id"])
+        return citations.list_manuscript_citations(ws, _require_dossier_manuscript(ref)["id"])
 
     @app.post("/api/dossiers/{ref}/citations/scan")
     def api_scan_dossier_citations(ref: str) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if not ms:
-            raise LookupError(f"dossier manuscript not found: {ref}")
-        return citations.scan_manuscript_citations(ws, ms["id"])
+        return citations.scan_manuscript_citations(ws, _require_dossier_manuscript(ref)["id"])
 
     @app.post("/api/dossiers/{ref}/citations/rematch")
     def api_rematch_dossier_citations(ref: str) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if not ms:
-            raise LookupError(f"dossier manuscript not found: {ref}")
-        return citations.rematch_manuscript_citations(ws, ms["id"])
+        return citations.rematch_manuscript_citations(ws, _require_dossier_manuscript(ref)["id"])
 
     @app.post("/api/dossiers/{ref}/citations/select")
     def api_select_dossier_citations(ref: str, body: CitationSelectBody) -> dict[str, Any]:
-        ev = reviews.get_evaluation(ws, ref)
-        ms = ev.get("manuscript")
-        if not ms:
-            raise LookupError(f"dossier manuscript not found: {ref}")
         return citations.select_citation_preset(
             ws,
-            ms["id"],
+            _require_dossier_manuscript(ref)["id"],
             body.preset,
             count=body.count,
             section=body.section,
@@ -1278,6 +1248,10 @@ def create_human_app(
     def api_set_profile(ref: str, field: str, body: ProfileSetBody) -> dict[str, Any]:
         return sources.set_profile_field(ws, ref, field, body.value, quote_id=body.quote_id, actor="human")
 
+    @app.delete("/api/sources/{ref}/profile/{field}")
+    def api_delete_profile(ref: str, field: str) -> dict[str, Any]:
+        return sources.delete_profile_field(ws, ref, field, actor="human")
+
     @app.post("/api/sources/{ref}/profile/{field}/check")
     def api_check_profile(ref: str, field: str, body: CheckVerdictBody) -> dict[str, Any]:
         return sources.check_profile_field(ws, ref, field, body.verdict, note=body.note, actor="human")
@@ -1308,10 +1282,14 @@ def create_human_app(
             runner.forget_chat(cid, session_id=sid, stop_session=True)
         return res
 
-    @app.get("/api/sources/{ref}/page/{page}.png")
-    def api_page_png(ref: str, page: int, request: Request, q: str | None = None, dpi: int = 150) -> Response:
-        src = sources.get_source(ws, ref)
-        etag = _pdf_cache_etag(src, kind="png", page=page, dpi=dpi, quote=q)
+    def _pdf_not_modified(
+        src: dict[str, Any],
+        page: int,
+        request: Request,
+        etag: str,
+        *,
+        include_csp: bool = False,
+    ) -> Response | None:
         total_pages = int(src.get("pages") or 0)
         if (
             _etag_matches(request, etag)
@@ -1319,14 +1297,18 @@ def create_human_app(
             and 1 <= page <= total_pages
             and safe_child(ws.source_dir(src["id"], src["kind"]), "source.pdf").is_file()
         ):
-            return Response(
-                status_code=304,
-                headers={
-                    "ETag": etag,
-                    "Cache-Control": "private, no-cache",
-                    "Content-Security-Policy": PDF_CSP,
-                },
-            )
+            headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+            if include_csp:
+                headers["Content-Security-Policy"] = PDF_CSP
+            return Response(status_code=304, headers=headers)
+        return None
+
+    @app.get("/api/sources/{ref}/page/{page}.png")
+    def api_page_png(ref: str, page: int, request: Request, q: str | None = None, dpi: int = 150) -> Response:
+        src = sources.get_source(ws, ref)
+        etag = _pdf_cache_etag(src, kind="png", page=page, dpi=dpi, quote=q)
+        if (not_mod := _pdf_not_modified(src, page, request, etag, include_csp=True)) is not None:
+            return not_mod
         png, total, hits = ingest.render_page_png(ws, ref, page, quote=q, dpi=dpi)
         return Response(
             content=png,
@@ -1352,20 +1334,8 @@ def create_human_app(
     def api_page_words(ref: str, page: int, request: Request, response: Response) -> dict[str, Any]:
         src = sources.get_source(ws, ref)
         etag = _pdf_cache_etag(src, kind="words", page=page)
-        total_pages = int(src.get("pages") or 0)
-        if (
-            _etag_matches(request, etag)
-            and total_pages > 0
-            and 1 <= page <= total_pages
-            and safe_child(ws.source_dir(src["id"], src["kind"]), "source.pdf").is_file()
-        ):
-            return Response(
-                status_code=304,
-                headers={
-                    "ETag": etag,
-                    "Cache-Control": "private, no-cache",
-                },
-            )  # type: ignore[return-value]
+        if (not_mod := _pdf_not_modified(src, page, request, etag)) is not None:
+            return not_mod  # type: ignore[return-value]
         response.headers["ETag"] = etag
         response.headers["Cache-Control"] = "private, no-cache"
         return ingest.get_page_words(ws, ref, page)
@@ -1502,26 +1472,23 @@ def create_human_app(
         d["page_ref"] = sources.format_page_ref(d.get("page"), eff_labels) if d.get("page") else ""
         return d
 
+    _QUOTE_SELECT_SQL = (
+        "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
+        "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "
+        "FROM quotes q JOIN sources s ON s.id = q.source_id"
+    )
+
     @app.get("/api/quotes")
     def api_list_quotes(source_id: str | None = None) -> list[dict[str, Any]]:
         if source_id:
             ingest.ensure_source_page_labels(ws, source_id)
             rows = ws.db.conn.execute(
-                "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
-                "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "
-                "FROM quotes q JOIN sources s ON s.id = q.source_id "
-                "WHERE q.source_id = ? "
-                "ORDER BY q.page, q.created_at",
+                f"{_QUOTE_SELECT_SQL} WHERE q.source_id = ? ORDER BY q.page, q.created_at",
                 (source_id,),
             ).fetchall()
         else:
             ingest.ensure_workspace_pdf_page_labels(ws)
-            rows = ws.db.conn.execute(
-                "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
-                "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "
-                "FROM quotes q JOIN sources s ON s.id = q.source_id "
-                "ORDER BY q.page, q.created_at",
-            ).fetchall()
+            rows = ws.db.conn.execute(f"{_QUOTE_SELECT_SQL} ORDER BY q.page, q.created_at").fetchall()
         return [_hydrate_quote(r) for r in rows]
 
     @app.get("/api/quotes/{quote_id}")
@@ -1529,13 +1496,7 @@ def create_human_app(
         qmeta = ws.db.conn.execute("SELECT source_id FROM quotes WHERE id = ?", (quote_id,)).fetchone()
         if qmeta is not None and qmeta["source_id"]:
             ingest.ensure_source_page_labels(ws, qmeta["source_id"])
-        row = ws.db.conn.execute(
-            "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
-            "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "
-            "FROM quotes q JOIN sources s ON s.id = q.source_id "
-            "WHERE q.id = ?",
-            (quote_id,),
-        ).fetchone()
+        row = ws.db.conn.execute(f"{_QUOTE_SELECT_SQL} WHERE q.id = ?", (quote_id,)).fetchone()
         if row is None:
             raise LookupError(f"quote not found: {quote_id}")
         return _hydrate_quote(row)
@@ -1756,13 +1717,11 @@ def create_human_app(
     # --- Reviews & Evaluations ---
     @app.get("/api/reviews")
     def api_list_reviews(kind: str | None = None) -> list[dict[str, Any]]:
-        sql = "SELECT id FROM reviews" + (" WHERE kind = ?" if kind else "") + " ORDER BY created_at DESC"
-        rows = ws.db.conn.execute(sql, (kind,) if kind else ()).fetchall()
-        return [reviews.get_review(ws, r["id"]) for r in rows]
+        return reviews.list_reviews(ws, kind=kind or None)
 
     @app.post("/api/reviews")
     def api_create_review(body: ReviewCreateBody) -> dict[str, Any]:
-        return reviews.create_review(ws, body.slug, title=body.title, kind=body.kind, questions=body.questions, columns=body.columns, appraisal=body.appraisal, manuscript_source_id=body.manuscript_source_id, rubric_id=body.rubric_id, actor="human")
+        return reviews.create_review(ws, body.slug, title=body.title, kind=body.kind, questions=body.questions, columns=body.columns, appraisal=body.appraisal, scope=_dump_scope(body.scope), manuscript_source_id=body.manuscript_source_id, rubric_id=body.rubric_id, actor="human")
 
     @app.patch("/api/reviews/{ref}")
     def api_update_review(ref: str, body: ReviewUpdateBody) -> dict[str, Any]:
@@ -1788,7 +1747,7 @@ def create_human_app(
             criteria=body.criteria,
             columns=body.columns,
             appraisal=body.appraisal,
-            scope=body.scope,
+            scope=_dump_scope(body.scope),
             rubric_id=body.rubric_id,
             doc_type=body.doc_type,
             draft_label=body.draft_label,
@@ -1821,6 +1780,7 @@ def create_human_app(
             ref,
             source_ids=b.source_ids,
             model=b.model,
+            force=b.force,
         )
 
     @app.patch("/api/evaluations/{ref}")
@@ -1892,7 +1852,7 @@ def create_human_app(
 
     @app.post("/api/synthesis/clusters")
     def api_create_cluster(body: ClusterCreateBody) -> dict[str, Any]:
-        return synthesis.build_cluster(ws, body.slug, title=body.title, kind=body.kind, groups_count=body.groups_count, scope=body.scope, actor="human")
+        return synthesis.build_cluster(ws, body.slug, title=body.title, kind=body.kind, groups_count=body.groups_count, scope=_dump_scope(body.scope), actor="human")
 
     @app.get("/api/clusters/{ref}")
     def api_get_cluster(ref: str) -> dict[str, Any]:
@@ -1917,7 +1877,7 @@ def create_human_app(
 
     @app.post("/api/codebooks")
     def api_create_codebook(body: CodebookCreateBody) -> dict[str, Any]:
-        return coding.create_codebook(ws, body.title, slug=body.slug, description=body.description, scope=body.scope, actor="human")
+        return coding.create_codebook(ws, body.title, slug=body.slug, description=body.description, scope=_dump_scope(body.scope), actor="human")
 
     @app.get("/api/codebooks/{ref}")
     def api_get_codebook(ref: str, source_id: str | None = None, include_rejected: bool = True) -> dict[str, Any]:
@@ -1925,7 +1885,7 @@ def create_human_app(
 
     @app.patch("/api/codebooks/{ref}")
     def api_update_codebook(ref: str, body: CodebookUpdateBody) -> dict[str, Any]:
-        return coding.update_codebook(ws, ref, title=body.title, description=body.description, scope=body.scope, actor="human")
+        return coding.update_codebook(ws, ref, title=body.title, description=body.description, scope=_dump_scope(body.scope), actor="human")
 
     @app.delete("/api/codebooks/{ref}")
     def api_delete_codebook(ref: str) -> dict[str, Any]:
@@ -2017,7 +1977,7 @@ def create_human_app(
 
     @app.post("/api/synthesis/paper-maps")
     def api_create_paper_map(body: PaperMapCreateBody) -> dict[str, Any]:
-        return synthesis.save_paper_map(ws, body.slug, title=body.title, x_neg=body.x_neg, x_pos=body.x_pos, y_neg=body.y_neg, y_pos=body.y_pos, scope=body.scope, actor="human")
+        return synthesis.save_paper_map(ws, body.slug, title=body.title, x_neg=body.x_neg, x_pos=body.x_pos, y_neg=body.y_neg, y_pos=body.y_pos, scope=_dump_scope(body.scope), actor="human")
 
     @app.patch("/api/synthesis/paper-maps/{ref}")
     def api_rename_paper_map(ref: str, body: PaperMapRenameBody) -> dict[str, Any]:
@@ -2186,7 +2146,7 @@ def create_human_app(
             ws,
             title=body.title,
             description=body.description,
-            scope=body.scope,
+            scope=_dump_scope(body.scope),
             slug=body.slug,
             actor="human",
         )
@@ -2202,7 +2162,7 @@ def create_human_app(
             ref,
             title=body.title,
             description=body.description,
-            scope=body.scope,
+            scope=_dump_scope(body.scope),
             actor="human",
         )
 
@@ -2316,6 +2276,7 @@ def create_human_app(
             content=body.content,
             propose=body.propose,
             model=body.model,
+            small_model=body.small_model,
             thinking=body.thinking,
             note_slug=body.note_slug,
             note_slugs=body.note_slugs,

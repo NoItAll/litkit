@@ -1213,6 +1213,188 @@ class TestFullStackBackendE2E(unittest.TestCase):
             self.assertIn("INDEX.md", names)
             self.assertTrue(all(not n.startswith("/") and ".." not in Path(n).parts for n in names))
 
+    def test_review_collection_scope_profile_delete_synth_grid_and_desk_queue_e2e(self) -> None:
+        from litkit.services import sources
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1_pdf = _make_pdf(
+                Path(tmp) / "p1-scoped.pdf",
+                "Scoped Sleep Study\nSleep restriction reduced accuracy by 18 percent in healthy adults.",
+            )
+            p2_pdf = _make_pdf(
+                Path(tmp) / "p2-scoped.pdf",
+                "Scoped Memory Trial\nMemory recall dropped by 12 percent after fragmented sleep.",
+            )
+            p3_pdf = _make_pdf(
+                Path(tmp) / "p3-outside.pdf",
+                "Outside Solar Study\nSolar panels achieved 22 percent efficiency in arid climates.",
+            )
+            s1 = ingest.ingest_pdf(self.ws, p1_pdf, title="Scoped Sleep Study", slug="e2e-sleep-1", actor="human")
+            s2 = ingest.ingest_pdf(self.ws, p2_pdf, title="Scoped Memory Trial", slug="e2e-sleep-2", actor="human")
+            s3 = ingest.ingest_pdf(self.ws, p3_pdf, title="Outside Solar Study", slug="e2e-solar-out", actor="human")
+
+            sources.upsert_collection(self.ws, "e2e-sleep-col", description="Sleep studies")
+            sources.set_source_collections(self.ws, s1["id"], ["e2e-sleep-col"])
+            sources.set_source_collections(self.ws, s2["id"], ["e2e-sleep-col"])
+
+            q1 = knowledge.add_quote(
+                self.ws, s1["id"], "Sleep restriction reduced accuracy by 18 percent in healthy adults.", page=1, actor="agent", model="m/1"
+            )
+            q2 = knowledge.add_quote(
+                self.ws, s2["id"], "Memory recall dropped by 12 percent after fragmented sleep.", page=1, actor="agent", model="m/1"
+            )
+            sources.set_profile_field(self.ws, s1["id"], "population", "Healthy adults", quote_id=q1["id"], actor="agent", model="m/1")
+
+            # 1. Create collection-scoped review via HTTP API and screen sources
+            st, raw = self._api(
+                "POST",
+                "/api/reviews",
+                body={
+                    "slug": "e2e-sleep-rev",
+                    "title": "E2E Sleep Review",
+                    "questions": ["How does sleep restriction affect cognition?"],
+                    "columns": [
+                        {"key": "population", "label": "Population", "kind": "profile"},
+                        {"key": "rq_1", "label": "RQ1", "kind": "finding"},
+                    ],
+                    "scope": {"collections": ["e2e-sleep-col"]},
+                },
+            )
+            self.assertEqual(st, 200, raw)
+            rev = json.loads(raw)
+            self.assertEqual(json.loads(rev["scope_json"]), {"collections": ["e2e-sleep-col"]})
+
+            prev_oc = self.oc.answer
+            self.oc.answer = '{"decision": "include", "reason": "Sleep restriction reduced accuracy by 18 percent in healthy adults."}'
+            try:
+                st, raw = self._api("POST", f"/api/reviews/{rev['id']}/screen-sources", body={})
+            finally:
+                self.oc.answer = prev_oc
+            self.assertEqual(st, 200, raw)
+            screen_res = json.loads(raw)
+            screened_ids = {r["source_id"] for r in screen_res.get("results", [])}
+            self.assertIn(s1["id"], screened_ids)
+            self.assertIn(s2["id"], screened_ids)
+            self.assertNotIn(s3["id"], screened_ids)
+
+            # Confirm human inclusion for s1 & s2
+            for sid in (s1["id"], s2["id"]):
+                st, raw = self._api(
+                    "POST", f"/api/reviews/{rev['id']}/inclusion", body={"source_id": sid, "decision": "include", "reason": "In scope"}
+                )
+                self.assertEqual(st, 200, raw)
+
+            # 2. Delete PICOTS profile field via HTTP API and confirm audit-log / conflict-blocking revision delta was logged
+            st, raw = self._api("DELETE", f"/api/sources/{s1['id']}/profile/population")
+            self.assertEqual(st, 200, raw)
+            self.assertTrue(json.loads(raw)["deleted"])
+            self.assertNotIn("population", sources.get_source(self.ws, s1["id"])["profile"])
+            del_rev = self.ws.db.conn.execute(
+                "SELECT rev_id, deltas_json FROM revisions WHERE tool = 'profile_delete' ORDER BY rev_id DESC LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(del_rev)
+            deltas = json.loads(del_rev["deltas_json"])
+            self.assertEqual(len(deltas), 1)
+            self.assertEqual(deltas[0]["table"], "source_profile_fields")
+            self.assertEqual(deltas[0]["op"], "delete")
+            self.assertEqual(deltas[0]["before"]["value"], "Healthy adults")
+
+            # Add findings across both papers for the review
+            f1 = knowledge.create_item(
+                self.ws,
+                kind="finding",
+                statement="Accuracy dropped 18% under sleep restriction.",
+                source_id=s1["id"],
+                quote_ids=[q1["id"]],
+                review_id=rev["id"],
+                review_col="rq_1",
+                actor="agent",
+                model="m/1",
+            )
+            f2 = knowledge.create_item(
+                self.ws,
+                kind="finding",
+                statement="Recall dropped 12% after fragmented sleep.",
+                source_id=s2["id"],
+                quote_ids=[q2["id"]],
+                review_id=rev["id"],
+                review_col="rq_1",
+                actor="agent",
+                model="m/1",
+            )
+
+            # 3. Synth chat scoped to review: discover via workspace_list(kind="reviews"), read via review_grid, check <ask-scope>
+            st, raw = self._api("POST", "/api/chats", body={"kind": "synth", "title": "E2E Review Synth", "scope": {"review": rev["slug"]}})
+            self.assertEqual(st, 200, raw)
+            chat = json.loads(raw)
+
+            prev_oc_synth = self.oc.answer
+            self.oc.answer = "Both included sleep studies show cognitive decline."
+            try:
+                st, raw = self._api("POST", f"/api/chats/{chat['id']}/turn", body={"content": "Summarize the review grid.", "propose": True})
+            finally:
+                self.oc.answer = prev_oc_synth
+            self.assertEqual(st, 200, raw)
+            chat_row = self.ws.db.conn.execute("SELECT session_id FROM chats WHERE id = ?", (chat["id"],)).fetchone()
+            synth_sid = str(chat_row["session_id"])
+            user_msgs = [m["text"] for m in self.oc.messages[synth_sid] if m.get("type") == "user"]
+            self.assertTrue(user_msgs, f"expected user message in {synth_sid}")
+            last_prompt = user_msgs[0]
+            self.assertIn(f"review={rev['slug']}", str(last_prompt))
+            self.assertIn("litkit_review_grid", str(last_prompt))
+
+            rv_list = self._mcp_call("workspace_list", {"kind": "reviews"}, synth_sid)
+            self.assertFalse(rv_list.get("isError"), rv_list)
+            rv_payload = json.loads(rv_list["content"][0]["text"])
+            rv_items = rv_payload["items"] if isinstance(rv_payload, dict) else rv_payload
+            matched = [r for r in rv_items if r["slug"] == rev["slug"]]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["included_count"], 2)
+
+            rg = self._mcp_call("review_grid", {"review_ref": rev["slug"]}, synth_sid)
+            self.assertFalse(rg.get("isError"), rg)
+            rg_data = json.loads(rg["content"][0]["text"])
+            self.assertEqual(len(rg_data["rows"]), 2)
+
+            # Create one review-linked AI synthesis and one unlinked AI synthesis
+            sf_rev = knowledge.create_item(
+                self.ws,
+                kind="synthesized",
+                statement="Sleep loss impairs both accuracy and recall.",
+                review_id=rev["id"],
+                supports=[f1["id"], f2["id"]],
+                actor="agent",
+                model="m/1",
+            )
+            sf_free = knowledge.create_item(
+                self.ws,
+                kind="synthesized",
+                statement="Standalone AI synthesis awaiting check.",
+                supports=[f1["id"], f2["id"]],
+                actor="agent",
+                model="m/1",
+            )
+
+            # 4. Verify Desk check queue: paper-grouped ordering, source_count, review synth queued, recent_syntheses, recent dedup
+            st, raw = self._api("GET", "/api/check/queue")
+            self.assertEqual(st, 200, raw)
+            q_data = json.loads(raw)
+            rev_groups = [g for g in q_data["groups"] if g["kind"] == "review" and g["ref"] == rev["slug"]]
+            self.assertEqual(len(rev_groups), 1)
+            rg_entry = rev_groups[0]
+            self.assertEqual(rg_entry["source_count"], 2)
+            self.assertCountEqual(rg_entry["item_ids"], [f1["id"], f2["id"], sf_rev["id"]])
+            # Paper-backed findings come before source_id=None synthesis
+            self.assertEqual(rg_entry["item_ids"][-1], sf_rev["id"])
+
+            rs_ids = [s["id"] for s in q_data["recent_syntheses"]]
+            self.assertIn(sf_free["id"], rs_ids)
+            self.assertNotIn(sf_rev["id"], rs_ids)
+
+            recent_slugs = {r["slug"] for r in q_data["recent"]}
+            self.assertNotIn(s1["slug"], recent_slugs)
+            self.assertNotIn(s2["slug"], recent_slugs)
+
 
 class TestCLIAndUDSE2E(unittest.TestCase):
     """End-to-end CLI tests covering both standalone workspace commands and live CLISocketServer UDS proxying."""

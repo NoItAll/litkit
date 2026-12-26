@@ -4,15 +4,16 @@ from __future__ import annotations
 import itertools
 import json
 import re
-import secrets
 from collections import deque
-from pathlib import Path
 from typing import Any
 
-from .. import anchor, grounding
+from .. import grounding
 from ..db import (
     AuthorityError,
+    JSON_EACH_SQL,
+    ManuscriptError,
     delete_search_unit,
+    json_id_array,
     promote_record_to_human,
     require_non_manuscript,
     require_quote_writable,
@@ -27,8 +28,9 @@ from ..models import (
     now_iso,
     short_id,
 )
-from .sources import delete_item_rows, format_page_ref, get_source, resolve_page_labels
-from .workspace import Workspace, dump_json, safe_child
+from . import _passage
+from .sources import delete_item_rows, format_page_ref, get_source, open_basis_objection, resolve_page_labels
+from .workspace import Workspace, dump_json
 
 ITEM_PREFIX = {
     "cited": "fa",
@@ -52,27 +54,6 @@ class OpenObjectionError(ValueError):
 
 class StaleCheckError(ValueError):
     """Checking an item or quote whose content changed since it was loaded (409 conflict)."""
-
-
-def _split_raw_pages(raw_md: str) -> list[tuple[int, str]]:
-    """Split raw.md into [(page_no, text)] using <!-- page N --> markers."""
-    pages: list[tuple[int, str]] = []
-    cur_pg = 1
-    buf: list[str] = []
-    saw_marker = False
-    for line in raw_md.splitlines():
-        m = grounding.PAGE.match(line.strip())
-        if m and "<!-- page " in line:
-            if saw_marker or any(x.strip() for x in buf):
-                pages.append((cur_pg, "\n".join(buf)))
-            cur_pg = int(m.group(1))
-            buf = []
-            saw_marker = True
-        else:
-            buf.append(line)
-    if saw_marker or any(x.strip() for x in buf):
-        pages.append((cur_pg, "\n".join(buf)))
-    return pages
 
 
 def _match_dehyphenated_candidates(text: str, folded_haystacks: list[str]) -> str | None:
@@ -129,73 +110,18 @@ def _verify_quote_full(
     actor: Actor = "human",
 ) -> dict[str, Any]:
     """Verify verbatim quote against raw.md / tables/*.md / captions / refined blocks; resolve actual place & rects."""
-    if "<!--" in text or "-->" in text:
-        raise ValueError("quote text cannot contain HTML comment markers")
     is_transcript = src.get("kind") == "transcript"
-    needle = grounding.fold(text, lines=is_transcript)
-    if not needle or not any(ch.isalnum() for ch in needle):
-        raise ValueError("quote text has no verifiable content")
-
-    mdir = ws.source_dir(src["id"], src["kind"])
-    raw_path = safe_child(mdir, "raw.md")
-    raw_md = raw_path.read_text(encoding="utf-8") if raw_path.is_file() else ""
-    table_texts: list[tuple[str, str]] = []
-    tables_dir = safe_child(mdir, "tables")
-    if tables_dir.is_dir() and not tables_dir.is_symlink():
-        for tf in sorted(tables_dir.glob("*.md")):
-            tf_safe = safe_child(mdir, Path("tables") / tf.name)
-            if tf_safe.is_file():
-                table_texts.append((str(Path("tables") / tf.name), tf_safe.read_text(encoding="utf-8")))
-    fig_rows = [
-        dict(r)
-        for r in ws.db.conn.execute(
-            "SELECT page, caption, table_md_path FROM source_figures WHERE source_id = ?",
-            (src["id"],),
-        ).fetchall()
-    ]
-    block_rows = [
-        dict(r)
-        for r in ws.db.conn.execute(
-            "SELECT block_id, page, line_start, line_end, speaker, text FROM source_blocks WHERE source_id = ? ORDER BY COALESCE(line_start, page, 0), rowid",
-            (src["id"],),
-        ).fetchall()
-    ]
-
-    haystacks: list[str] = []
-    if raw_md:
-        haystacks.append(raw_md)
-    for _, ttxt in table_texts:
-        haystacks.append(ttxt)
-    for fig in fig_rows:
-        if fig.get("caption"):
-            haystacks.append(fig["caption"])
-    for br in block_rows:
-        if br.get("text"):
-            haystacks.append(br["text"])
-
-    if not haystacks:
-        raise ValueError(f"source {src['slug']} has no extracted text to verify verbatim quotes against")
-
-    folded_hays = [grounding.fold(h, lines=is_transcript) for h in haystacks]
-    matched_text = text
-    if not any(grounding.find(fh, needle) >= 0 for fh in folded_hays):
-        if not is_transcript:
-            dehyph_match = _match_dehyphenated_candidates(text, folded_hays)
-            if dehyph_match is not None:
-                matched_text = dehyph_match
-                needle = grounding.fold(matched_text, lines=False)
-            else:
-                raise ValueError(f"quote not found verbatim in source {src['slug']}")
-        else:
-            raise ValueError(f"quote not found verbatim in source {src['slug']}")
-
-    in_table = any(grounding.find(grounding.fold(ttxt, lines=is_transcript), needle) >= 0 for _, ttxt in table_texts)
-    matched_blocks = [
-        br for br in block_rows
-        if grounding.find(grounding.fold(br["text"] or "", lines=is_transcript), needle) >= 0
-    ]
-
-    resolved_page = page
+    loaded, matched_text, needle, in_table, matched_blocks = _passage.match_verbatim_haystacks(
+        ws,
+        src,
+        text,
+        line_mode=is_transcript,
+        kind_label="quote",
+        not_found_label="quote",
+        no_text_noun="quotes",
+        dehyphenate_fn=_match_dehyphenated_candidates,
+    )
+    raw_md = loaded["raw_md"]
     resolved_lines = lines
     resolved_speaker = speaker
     resolved_block_id = block_id
@@ -267,74 +193,14 @@ def _verify_quote_full(
                 f"quote is too short to serve as agent evidence (minimum {_MIN_AGENT_QUOTE_WORDS} words and {_MIN_AGENT_QUOTE_CHARS} characters)"
             )
 
-    matched_pages: list[int] = []
+    resolved_page, rects, matched_pages = _passage.resolve_pdf_page_and_rects(
+        loaded, src, matched_text, needle, page, matched_blocks, cross_page_refold=True
+    )
     if raw_md:
-        raw_pages = _split_raw_pages(raw_md)
-        folded_pages = [(pg_no, grounding.fold(ptxt, lines=False)) for pg_no, ptxt in raw_pages]
-        for pg_no, fpg in folded_pages:
-            if grounding.find(fpg, needle) >= 0:
-                matched_pages.append(pg_no)
-        # Check cross-page-break passages if not matched on any single page
-        if not matched_pages and len(raw_pages) >= 2:
-            for i in range(len(raw_pages) - 1):
-                p1, t1 = raw_pages[i]
-                _, t2 = raw_pages[i + 1]
-                _, f1 = folded_pages[i]
-                _, f2 = folded_pages[i + 1]
-                if (
-                    grounding.find(grounding.fold(f"{t1}\n{t2}", lines=False), needle) >= 0
-                    or grounding.find(f"{f1} {f2}", needle) >= 0
-                ):
-                    matched_pages.append(p1)
-        occ_count = max(
-            len(matched_pages),
-            _count_occurrences(grounding.fold(raw_md, lines=False), needle),
-        )
-    if not matched_pages and matched_blocks:
-        for br in matched_blocks:
-            if br["page"] is not None and int(br["page"]) not in matched_pages:
-                matched_pages.append(int(br["page"]))
+        occ_count = max(len(matched_pages), _count_occurrences(grounding.fold(raw_md, lines=False), needle))
+    elif matched_pages:
         occ_count = max(occ_count, len(matched_pages))
-    if not matched_pages:
-        for fig in fig_rows:
-            if fig.get("caption") and grounding.find(grounding.fold(fig["caption"]), needle) >= 0 and fig.get("page"):
-                if int(fig["page"]) not in matched_pages:
-                    matched_pages.append(int(fig["page"]))
-            elif fig.get("table_md_path") and fig.get("page"):
-                for rel_t, ttxt in table_texts:
-                    if rel_t == fig["table_md_path"] and grounding.find(grounding.fold(ttxt), needle) >= 0:
-                        if int(fig["page"]) not in matched_pages:
-                            matched_pages.append(int(fig["page"]))
-
-    pdf_path = safe_child(mdir, "source.pdf")
-    total_pages = int(src.get("pages") or 0)
-    if matched_pages:
-        if page is not None and page in matched_pages:
-            resolved_page = page
-        else:
-            resolved_page = matched_pages[0]
-        is_first_occurrence = resolved_page == matched_pages[0]
-    else:
-        # Matched only in an unpaged table file: keep page only if valid and in bounds
-        resolved_page = page if (page is not None and (total_pages <= 0 or 1 <= page <= total_pages)) else None
-
-    rects: list[list[float]] = []
-    if pdf_path.is_file() and resolved_page:
-        try:
-            rects = [list(r) for r in anchor.page_rects(pdf_path, resolved_page, matched_text)]
-        except Exception:
-            rects = []
-        if not rects and len(matched_pages) > 1 and page is None:
-            for alt_pg in matched_pages[1:]:
-                try:
-                    alt_rects = [list(r) for r in anchor.page_rects(pdf_path, alt_pg, matched_text)]
-                except Exception:
-                    alt_rects = []
-                if alt_rects:
-                    resolved_page = alt_pg
-                    is_first_occurrence = resolved_page == matched_pages[0]
-                    rects = alt_rects
-                    break
+    is_first_occurrence = (resolved_page == matched_pages[0]) if matched_pages else True
 
     return {
         "text": matched_text,
@@ -692,43 +558,38 @@ def _hydrate_items(ws: Workspace, rows: list[dict[str, Any]]) -> list[dict[str, 
     pqs_by_item: dict[str, list[dict[str, Any]]] = {iid: [] for iid in iids}
     quote_source_ids: set[str] = set()
 
-    chunk_size = 500
-    for i in range(0, len(iids), chunk_size):
-        chunk = iids[i : i + chunk_size]
-        ph = ", ".join("?" for _ in chunk)
-        for r in ws.db.conn.execute(
-            f"SELECT iq.item_id AS _hyd_item_id, q.* FROM item_quotes iq JOIN quotes q ON q.id = iq.quote_id "
-            f"WHERE iq.item_id IN ({ph}) ORDER BY iq.position, iq.quote_id",
-            chunk,
-        ).fetchall():
-            d = dict(r)
-            iid = d.pop("_hyd_item_id")
-            quotes_by_item[iid].append(d)
-            if d.get("source_id"):
-                quote_source_ids.add(d["source_id"])
-        for r in ws.db.conn.execute(
-            f"SELECT * FROM item_relations WHERE src_item_id IN ({ph}) ORDER BY rel, dst_item_id",
-            chunk,
-        ).fetchall():
-            d = dict(r)
-            rels_by_item[d["src_item_id"]].append(d)
-        for r in ws.db.conn.execute(
-            f"SELECT * FROM item_objections WHERE item_id IN ({ph}) ORDER BY created_at, id",
-            chunk,
-        ).fetchall():
-            d = dict(r)
-            objs_by_item[d["item_id"]].append(d)
+    iids_json = json_id_array(iids)
+    for r in ws.db.conn.execute(
+        f"SELECT iq.item_id AS _hyd_item_id, q.* FROM item_quotes iq JOIN quotes q ON q.id = iq.quote_id "
+        f"WHERE iq.item_id IN ({JSON_EACH_SQL}) ORDER BY iq.position, iq.quote_id",
+        (iids_json,),
+    ).fetchall():
+        d = dict(r)
+        iid = d.pop("_hyd_item_id")
+        quotes_by_item[iid].append(d)
+        if d.get("source_id"):
+            quote_source_ids.add(d["source_id"])
+    for r in ws.db.conn.execute(
+        f"SELECT * FROM item_relations WHERE src_item_id IN ({JSON_EACH_SQL}) ORDER BY rel, dst_item_id",
+        (iids_json,),
+    ).fetchall():
+        d = dict(r)
+        rels_by_item[d["src_item_id"]].append(d)
+    for r in ws.db.conn.execute(
+        f"SELECT * FROM item_objections WHERE item_id IN ({JSON_EACH_SQL}) ORDER BY created_at, id",
+        (iids_json,),
+    ).fetchall():
+        d = dict(r)
+        objs_by_item[d["item_id"]].append(d)
 
-    for i in range(0, len(finding_ids), chunk_size):
-        chunk = finding_ids[i : i + chunk_size]
-        ph = ", ".join("?" for _ in chunk)
+    if finding_ids:
         for r in ws.db.conn.execute(
             f"SELECT l.item_id AS _hyd_item_id, pq.id, pq.question, pq.check_state, l.owner, "
             f"q.text AS quote_text, q.page AS quote_page FROM item_paper_rqs l "
             f"JOIN source_paper_rqs pq ON pq.id = l.paper_rq_id "
             f"LEFT JOIN quotes q ON q.id = pq.quote_id "
-            f"WHERE l.item_id IN ({ph}) ORDER BY pq.created_at, pq.id",
-            chunk,
+            f"WHERE l.item_id IN ({JSON_EACH_SQL}) ORDER BY pq.created_at, pq.id",
+            (json_id_array(finding_ids),),
         ).fetchall():
             d = dict(r)
             iid = d.pop("_hyd_item_id")
@@ -736,20 +597,18 @@ def _hydrate_items(ws: Workspace, rows: list[dict[str, Any]]) -> list[dict[str, 
 
     critiques_by_src: dict[str, list[tuple[dict[str, Any], str]]] = {}
     labels_by_src: dict[str, list[str]] = {}
-    src_list = sorted(quote_source_ids)
-    for i in range(0, len(src_list), chunk_size):
-        chunk = src_list[i : i + chunk_size]
-        ph = ", ".join("?" for _ in chunk)
+    if quote_source_ids:
+        src_json = json_id_array(sorted(quote_source_ids))
         for sr in ws.db.conn.execute(
-            f"SELECT id, pages, page_labels_json, page_offset FROM sources WHERE id IN ({ph})",
-            chunk,
+            f"SELECT id, pages, page_labels_json, page_offset FROM sources WHERE id IN ({JSON_EACH_SQL})",
+            (src_json,),
         ).fetchall():
             raw_lbls = json.loads(sr["page_labels_json"]) if sr["page_labels_json"] else []
             labels_by_src[sr["id"]] = resolve_page_labels(int(sr["pages"] or 0), raw_lbls, sr["page_offset"])
         for r in ws.db.conn.execute(
             f"SELECT id, source_id, text, note, page, owner, check_state FROM quotes "
-            f"WHERE label = ? AND check_state != 'rejected' AND source_id IN ({ph}) ORDER BY created_at, id",
-            (CRITIQUE, *chunk),
+            f"WHERE label = ? AND check_state != 'rejected' AND source_id IN ({JSON_EACH_SQL}) ORDER BY created_at, id",
+            (CRITIQUE, src_json),
         ).fetchall():
             cd = dict(r)
             critiques_by_src.setdefault(cd["source_id"], []).append((cd, grounding.norm(cd["text"])))
@@ -817,7 +676,16 @@ def get_item(ws: Workspace, item_id: str) -> dict[str, Any]:
     return _hydrate_item(ws, dict(r))
 
 
-def list_items(ws: Workspace, *, kind: str | None = None, source_id: str | None = None, project_id: str | None = None, owner: Actor | None = None, active_only: bool = False) -> list[dict[str, Any]]:
+def list_items(
+    ws: Workspace,
+    *,
+    kind: str | None = None,
+    source_id: str | None = None,
+    review_id: str | None = None,
+    project_id: str | None = None,
+    owner: Actor | None = None,
+    active_only: bool = False,
+) -> list[dict[str, Any]]:
     clauses, params = [], []
     if kind:
         clauses.append("kind = ?")
@@ -825,6 +693,9 @@ def list_items(ws: Workspace, *, kind: str | None = None, source_id: str | None 
     if source_id:
         clauses.append("source_id = ?")
         params.append(source_id)
+    if review_id:
+        clauses.append("review_id = ?")
+        params.append(review_id)
     if project_id:
         clauses.append("project_id = ?")
         params.append(project_id)
@@ -968,6 +839,18 @@ def create_item(
         require_non_manuscript(ws.db.conn, source_id, what="knowledge items")
     if about_source_id:
         require_non_manuscript(ws.db.conn, about_source_id, what="knowledge items")
+    resolved_review_id: str | None = None
+    if review_id is not None and str(review_id).strip():
+        clean_rev_ref = str(review_id).strip()
+        rrow = ws.db.conn.execute(
+            "SELECT id, kind FROM reviews WHERE id = ? OR slug = ?",
+            (clean_rev_ref, clean_rev_ref),
+        ).fetchone()
+        if rrow is None:
+            raise LookupError(f"review not found: {clean_rev_ref}")
+        if rrow["kind"] != "review":
+            raise ManuscriptError(f"{clean_rev_ref} is a manuscript evaluation, not a literature review")
+        resolved_review_id = str(rrow["id"])
     if grade and kind not in DERIVED:
         raise ValueError("GRADE assessment is only valid on synthesized findings and models")
     qids = list(dict.fromkeys(quote_ids or []))
@@ -1029,7 +912,7 @@ def create_item(
                 "model_type": model_type if kind == "model" else "",
                 "expected_answer": expected_answer,
                 "study_id": study_id,
-                "review_id": review_id,
+                "review_id": resolved_review_id,
                 "review_col": review_col,
                 "project_id": project_id,
                 "from_note_id": from_note_id,
@@ -1057,13 +940,7 @@ def create_item(
                 {"src_item_id": iid, "rel": rel, "dst_item_id": dst},
             )
             if rel == "contests":
-                oid = short_id("obj", {"item": dst, "by": iid, "rel": "contests"})
-                if tx.fetch_one("item_objections", {"id": oid}) is None:
-                    tx.insert_row(
-                        "item_objections",
-                        {"id": oid, "item_id": dst, "who": "contests", "why": f"newly contested by {iid}", "ref": iid, "sig": "", "settled": 0, "created_at": prov.created_at},
-                        {"id": oid},
-                    )
+                _ensure_contest_objection(tx, iid, dst, prov.created_at)
         if paper_rq_ids:
             _write_paper_links(tx, {"id": iid, "kind": kind, "source_id": source_id}, paper_rq_ids, actor=actor, model=model)
         if actor == "human":
@@ -1071,6 +948,27 @@ def create_item(
             promote_record_to_human(tx, "items", {"id": iid}, check_sig=sig, cascade_quote_ids=qids, ts=prov.updated_at)
         _sync_item_search(tx, iid)
     return get_item(ws, iid)
+
+
+def _settle_basis_objections(tx: Any, item_id: str, why: str) -> None:
+    for r in tx.conn.execute(
+        "SELECT id FROM item_objections WHERE who = 'basis' AND ref = ? AND why = ? AND settled = 0",
+        (item_id, why),
+    ).fetchall():
+        tx.update_row("item_objections", {"id": r["id"]}, {"settled": 1})
+
+
+def _ensure_contest_objection(tx: Any, src_id: str, dst_id: str, ts: str, *, reopen: bool = False) -> None:
+    oid = short_id("obj", {"item": dst_id, "by": src_id, "rel": "contests"})
+    existing = tx.fetch_one("item_objections", {"id": oid})
+    if existing is None:
+        tx.insert_row(
+            "item_objections",
+            {"id": oid, "item_id": dst_id, "who": "contests", "why": f"newly contested by {src_id}", "ref": src_id, "sig": "", "settled": 0, "created_at": ts},
+            {"id": oid},
+        )
+    elif reopen and existing["settled"]:
+        tx.update_row("item_objections", {"id": oid}, {"settled": 0})
 
 
 def _flag_basis_change(tx: Any, item_id: str, change: str) -> None:
@@ -1081,13 +979,12 @@ def _flag_basis_change(tx: Any, item_id: str, change: str) -> None:
     ts, why = now_iso(), f"evidence {item_id} was {change}"
     rows = tx.conn.execute(
         "SELECT DISTINCT r.src_item_id FROM item_relations r JOIN items i ON i.id = r.src_item_id "
-        "WHERE r.dst_item_id = ? AND r.src_item_id != r.dst_item_id AND r.rel IN ('supports', 'contests') AND i.retracted = 0 AND i.check_state != 'rejected' "
-        "AND NOT EXISTS (SELECT 1 FROM item_objections o WHERE o.item_id = i.id AND o.who = 'basis' AND o.why = ? AND o.settled = 0)",
-        (item_id, why),
+        "WHERE r.dst_item_id = ? AND r.src_item_id != r.dst_item_id AND r.rel IN ('supports', 'contests') "
+        "AND i.retracted = 0 AND i.check_state != 'rejected'",
+        (item_id,),
     ).fetchall()
     for r in rows:
-        oid = short_id("obj", {"item": r["src_item_id"], "who": "basis", "why": why, "nonce": secrets.token_hex(4)})
-        tx.insert_row("item_objections", {"id": oid, "item_id": r["src_item_id"], "who": "basis", "why": why, "ref": item_id, "sig": "", "settled": 0, "created_at": ts}, {"id": oid})
+        open_basis_objection(tx, r["src_item_id"], why, item_id, ts)
 
 
 def update_item(
@@ -1174,11 +1071,7 @@ def update_item(
             else:
                 cur_q = [r["quote_id"] for r in tx.conn.execute("SELECT quote_id FROM item_quotes WHERE item_id = ?", (item_id,)).fetchall()]
                 promote_record_to_human(tx, "items", {"id": item_id}, check_sig=sig, cascade_quote_ids=cur_q, ts=updates["updated_at"])
-                for r in tx.conn.execute(
-                    "SELECT id FROM item_objections WHERE who = 'basis' AND ref = ? AND why = ? AND settled = 0",
-                    (item_id, f"evidence {item_id} was rejected"),
-                ).fetchall():
-                    tx.update_row("item_objections", {"id": r["id"]}, {"settled": 1})
+                _settle_basis_objections(tx, item_id, f"evidence {item_id} was rejected")
                 if existing["check_state"] == "rejected" and not bool(existing["retracted"]):
                     _reopen_contests_by(tx, item_id, updates["updated_at"])
         _sync_item_search(tx, item_id)
@@ -1191,17 +1084,7 @@ def _reopen_contests_by(tx: Any, item_id: str, ts: str) -> None:
         "SELECT dst_item_id FROM item_relations WHERE src_item_id = ? AND rel = 'contests'",
         (item_id,),
     ).fetchall():
-        dst_id = r["dst_item_id"]
-        oid = short_id("obj", {"item": dst_id, "by": item_id, "rel": "contests"})
-        existing = tx.fetch_one("item_objections", {"id": oid})
-        if existing is None:
-            tx.insert_row(
-                "item_objections",
-                {"id": oid, "item_id": dst_id, "who": "contests", "why": f"newly contested by {item_id}", "ref": item_id, "sig": "", "settled": 0, "created_at": ts},
-                {"id": oid},
-            )
-        elif existing["settled"]:
-            tx.update_row("item_objections", {"id": oid}, {"settled": 0})
+        _ensure_contest_objection(tx, item_id, r["dst_item_id"], ts, reopen=True)
 
 
 def check_item(
@@ -1237,10 +1120,7 @@ def check_item(
             for obj in open_objections:
                 tx.update_row("item_objections", {"id": obj["id"]}, {"settled": 1})
             promote_record_to_human(tx, "items", {"id": item_id}, check_sig=sig, check_note=note.strip(), cascade_quote_ids=it["quote_ids"])
-            for r in tx.conn.execute(
-                "SELECT id FROM item_objections WHERE who = 'basis' AND ref = ? AND why = ? AND settled = 0", (item_id, f"evidence {item_id} was rejected")
-            ).fetchall():
-                tx.update_row("item_objections", {"id": r["id"]}, {"settled": 1})  # accepted after all
+            _settle_basis_objections(tx, item_id, f"evidence {item_id} was rejected")
             if it["check_state"] == "rejected" and not bool(it["retracted"]):
                 _reopen_contests_by(tx, item_id, now_iso())
         else:
@@ -1293,11 +1173,7 @@ def retract_item(
             settle_contests_by(tx, item_id)
         else:
             tx.update_row("items", {"id": item_id}, {"retracted": 0, "retracted_at": None, "retracted_reason": "", "updated_at": ts})
-            for r in tx.conn.execute(
-                "SELECT id FROM item_objections WHERE who = 'basis' AND ref = ? AND why = ? AND settled = 0",
-                (item_id, f"evidence {item_id} was retracted"),
-            ).fetchall():
-                tx.update_row("item_objections", {"id": r["id"]}, {"settled": 1})
+            _settle_basis_objections(tx, item_id, f"evidence {item_id} was retracted")
             if it["check_state"] != "rejected":
                 _reopen_contests_by(tx, item_id, ts)
         _sync_item_search(tx, item_id)
@@ -1335,9 +1211,7 @@ def link_items(ws: Workspace, src_id: str, rel: str, dst_id: str, *, actor: Acto
             {"src_item_id": src_id, "rel": rel, "dst_item_id": dst_id},
         )
         if rel == "contests" and src_row is not None and src_row["check_state"] != "rejected" and not bool(src_row["retracted"]):
-            oid = short_id("obj", {"item": dst_id, "by": src_id, "rel": "contests"})
-            if tx.fetch_one("item_objections", {"id": oid}) is None:
-                tx.insert_row("item_objections", {"id": oid, "item_id": dst_id, "who": "contests", "why": f"newly contested by {src_id}", "ref": src_id, "sig": "", "settled": 0, "created_at": prov.created_at}, {"id": oid})
+            _ensure_contest_objection(tx, src_id, dst_id, prov.created_at)
         if rel in ("supports", "contests"):
             _flag_basis_change(tx, src_id, "edited")
         if keep_sig:
@@ -1504,13 +1378,30 @@ def impact_graph(ws: Workspace, item_id: str) -> dict[str, Any]:
     return {"root": item_id, "affected": nodes}
 
 
-def list_blind_claims(ws: Workspace, *, source_id: str | None = None) -> list[dict[str, Any]]:
+def list_blind_claims(
+    ws: Workspace,
+    *,
+    source_id: str | None = None,
+    source_ref: str | None = None,
+    item_id: str | None = None,
+) -> list[dict[str, Any]]:
     """Return bare claim statements stripped of quotes, objections, and attribution for blind-auditor."""
     clauses = ["retracted = 0", "check_state != 'rejected'", "kind IN ('cited', 'finding', 'synthesized', 'model')"]
     params: list[Any] = []
-    if source_id:
+    raw_src = source_ref if source_ref is not None else source_id
+    if raw_src is not None and str(raw_src).strip():
+        clean_src = str(raw_src).strip()
+        srow = ws.db.conn.execute(
+            "SELECT id, kind FROM sources WHERE id = ? OR slug = ?",
+            (clean_src, clean_src),
+        ).fetchone()
+        if srow is None or srow["kind"] == "manuscript":
+            return []
         clauses.append("source_id = ?")
-        params.append(source_id)
+        params.append(srow["id"])
+    if item_id is not None and str(item_id).strip():
+        clauses.append("id = ?")
+        params.append(str(item_id).strip())
     rows = ws.db.conn.execute(
         f"SELECT id, kind, statement, source_id FROM items WHERE {' AND '.join(clauses)} ORDER BY id",
         params,

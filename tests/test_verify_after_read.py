@@ -25,6 +25,7 @@ class TestVerifyAfterRead(unittest.TestCase):
         self.ws = Workspace(self.tmp / "ws")
         self.addCleanup(self.ws.close)
         self.commands: list[tuple[str, str]] = []
+        self.session_models: list[tuple[str, str | None]] = []
         self.wrote: list[str] = []
         self.running: list[int] = []
         self.fail_verify = False
@@ -39,9 +40,10 @@ class TestVerifyAfterRead(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _session(self, title: str, **_: object) -> str:
+    def _session(self, title: str, **kw: object) -> str:
         if self.fail_verify and title.startswith("/verify"):
             raise RuntimeError("agent down")
+        self.session_models.append((title, kw.get("model") if isinstance(kw.get("model"), str) else None))
         return f"s{len(self.ws.db.conn.execute('SELECT id FROM jobs').fetchall()) + 1}"
 
     def _command(self, sid: str, cmd: str, text: str) -> None:
@@ -113,6 +115,35 @@ class TestVerifyAfterRead(unittest.TestCase):
         self._paper("Beta")
         self._settle()
         self.assertEqual([c for c, _ in self.commands], ["read", "verify", "read", "verify"])
+
+    def test_verify_after_read_uses_default_model_not_small_or_read_override(self) -> None:
+        self.ws.update_settings({
+            "default_model": "anthropic/main",
+            "small_model": "anthropic/small",
+        })
+        src = self._paper("Alpha")
+
+        # 1. Default /read runs on small_model, but post-read /verify uses default_model (NOT small_model)
+        self.session_models.clear()
+        self._read(src)
+        verify_sessions = [(t, m) for t, m in self.session_models if t.startswith("/verify")]
+        self.assertEqual(len(verify_sessions), 1)
+        self.assertEqual(verify_sessions[0][1], "anthropic/main")
+        verify_job = next(j for j in self.runner.list_jobs() if j["cmd"] == "verify")
+        self.assertEqual(verify_job["model"], "anthropic/main")
+
+        # 2. Explicit /read model override is NOT forwarded into post-read /verify (no self-verification)
+        self.session_models.clear()
+        with mock.patch(f"{__name__}.LINES", tuple(f"{t[:-1]}" for t in LINES)):
+            job = self.runner.start_job(cmd="read", text=src, model="openai/fast-reader")
+            self._settle()
+        jobs_by_id = {j["id"]: j for j in self.runner.list_jobs()}
+        self.assertEqual(jobs_by_id[job["id"]]["model"], "openai/fast-reader")
+        verify_sessions2 = [(t, m) for t, m in self.session_models if t.startswith("/verify")]
+        self.assertEqual(len(verify_sessions2), 1)
+        self.assertEqual(verify_sessions2[0][1], "anthropic/main")
+        verify_jobs = [j for j in self.runner.list_jobs() if j["cmd"] == "verify"]
+        self.assertTrue(all(j["model"] == "anthropic/main" for j in verify_jobs))
 
 
 if __name__ == "__main__":

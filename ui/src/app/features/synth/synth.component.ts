@@ -15,11 +15,13 @@ import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../core/api.service';
+import { mergeChatMetadata } from '../../core/chat-scope';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService } from '../../core/events.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
+import { buildReviewRqOptions, reconcileReviewRqSelection, saveSynthesizedFinding } from '../../core/synthesis';
 import { ToastService } from '../../core/toast.service';
-import { extractError, kindLabel, slugify } from '../../core/ui-utils';
+import { extractError, kindLabel, slugify, truncateText } from '../../core/ui-utils';
 import { type VizPanel, toPanels } from '../../core/viz-model';
 import { UnsavedNotesService } from '../../core/unsaved-notes.service';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
@@ -1027,9 +1029,12 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                       ></textarea>
                       <div class="save-synth-fields">
                         <label class="field-col">
-                          <span class="muted">GRADE rating (optional)</span>
+                          <span
+                            class="muted"
+                            title="GRADE (Grading of Recommendations, Assessment, Development, and Evaluation) rates certainty in the combined body of evidence from High to Very low"
+                          >GRADE confidence (optional)</span>
                           <select [(ngModel)]="synthGrade" name="synthGrade">
-                            <option value="">None</option>
+                            <option value="">Not rated</option>
                             <option value="high">High</option>
                             <option value="moderate">Moderate</option>
                             <option value="low">Low</option>
@@ -1038,11 +1043,39 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                         </label>
 
                         <label class="field-col grow">
+                          <span class="muted">GRADE basis (optional)</span>
+                          <input
+                            type="text"
+                            [(ngModel)]="synthGradeBasis"
+                            name="synthGradeBasis"
+                            placeholder="e.g. 5 empirical studies, consistent results, small samples"
+                          />
+                        </label>
+
+                        <label class="field-col grow">
                           <span class="muted">Answers Research Question (optional)</span>
+                          @let rqOpts = synthRqOptions();
                           <select [(ngModel)]="synthRqId" name="synthRqId">
                             <option value="">None</option>
-                            @for (rq of researchQuestions(); track rq['id']) {
-                              <option [value]="String(rq['id'])">{{ rq['id'] }} · {{ snippetText(String(rq['statement'] || ''), 75) }}</option>
+                            @if (rqOpts.reviewOptions.length > 0) {
+                              <optgroup label="This review's research questions">
+                                @for (opt of rqOpts.reviewOptions; track opt.value) {
+                                  <option [value]="opt.value">{{ opt.label }}</option>
+                                }
+                              </optgroup>
+                            }
+                            @if (rqOpts.otherOptions.length > 0) {
+                              @if (rqOpts.reviewOptions.length > 0) {
+                                <optgroup label="Other workspace questions">
+                                  @for (opt of rqOpts.otherOptions; track opt.value) {
+                                    <option [value]="opt.value">{{ opt.label }}</option>
+                                  }
+                                </optgroup>
+                              } @else {
+                                @for (opt of rqOpts.otherOptions; track opt.value) {
+                                  <option [value]="opt.value">{{ opt.label }}</option>
+                                }
+                              }
                             }
                           </select>
                         </label>
@@ -1051,6 +1084,9 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
                           {{ savingSynth() ? 'Saving…' : 'Save sf- ✓' }}
                         </button>
                       </div>
+                      <p class="muted save-synth-help">
+                        <strong>GRADE</strong> rates your overall certainty in the combined evidence (High → Very low) based on study design, consistency, directness, and limitations. <em>Basis</em> is an optional short note explaining your rating.
+                      </p>
                     </form>
                   </section>
                 }
@@ -1505,7 +1541,6 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
       padding: 0.32rem;
     }
     .delete-confirm { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-    .tiny-btn { min-height: 22px; padding: 0.08rem 0.36rem; font-size: 0.72rem; }
 
     .outputs-rail-list { display: flex; flex-direction: column; gap: 0.35rem; }
     .out-card {
@@ -1738,8 +1773,9 @@ function serializeScope(s: ScopeState): Record<string, unknown> {
     .save-synth-form { display: flex; flex-direction: column; gap: 0.5rem; }
     .save-synth-fields { display: flex; align-items: flex-end; gap: 0.6rem; flex-wrap: wrap; }
     .field-col { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.78rem; min-width: 140px; }
-    .field-col select { min-height: 30px; font-size: 0.82rem; }
+    .field-col select, .field-col input { min-height: 30px; font-size: 0.82rem; }
     .save-synth-btn { min-height: 30px; }
+    .save-synth-help { margin: 0; font-size: 0.76rem; line-height: 1.4; }
 
     .chat-host {
       flex: 1 1 auto;
@@ -1920,6 +1956,7 @@ export class SynthComponent implements OnDestroy {
   readonly saveSynthOpen = signal(false);
   synthStatement = '';
   synthGrade = '';
+  synthGradeBasis = '';
   synthRqId = '';
   readonly savingSynth = signal(false);
 
@@ -1951,6 +1988,21 @@ export class SynthComponent implements OnDestroy {
   });
 
   readonly activeScope = computed<ScopeState>(() => parseScope(this.activeChat()?.['scope']));
+
+  readonly scopedReview = computed<Record<string, unknown> | null>(() => {
+    const ref = this.activeScope().review.trim();
+    if (!ref) return null;
+    return (
+      this.reviews().find((r) => String(r['slug'] ?? '') === ref || String(r['id'] ?? '') === ref) ??
+      null
+    );
+  });
+
+  readonly synthRqOptions = computed(() => {
+    const rev = this.scopedReview();
+    const revQs = ((rev?.['questions'] as string[] | undefined) ?? []);
+    return buildReviewRqOptions(revQs, this.researchQuestions());
+  });
 
   readonly hasPaperScope = computed(() => {
     const s = this.activeScope();
@@ -2166,7 +2218,7 @@ export class SynthComponent implements OnDestroy {
 
   constructor() {
     const routeDataView = this.route.snapshot.data['initialView'] as StageView | undefined;
-    const navState = (history.state ?? {}) as Record<string, unknown>;
+    const navState = ((typeof history !== 'undefined' ? history.state : null) ?? {}) as Record<string, unknown>;
     if (navState['stageView'] === 'split' || navState['stageView'] === 'note' || navState['stageView'] === 'chat') {
       this.stageView.set(navState['stageView'] as StageView);
     } else if (routeDataView) {
@@ -2285,6 +2337,10 @@ export class SynthComponent implements OnDestroy {
         panel.setDraft(prefill);
         this.pendingPrefill.set('');
       }
+    });
+
+    effect(() => {
+      this.synthRqId = reconcileReviewRqSelection(this.synthRqId, this.synthRqOptions().reviewOptions);
     });
 
     effect(() => {
@@ -3641,10 +3697,7 @@ export class SynthComponent implements OnDestroy {
             this.chats.update((list) =>
               list.map((c) => {
                 if (String(c['id']) !== chatId) return c;
-                if (this.sendingChatIds().has(chatId)) {
-                  return { ...c, ...updated, messages: c['messages'] };
-                }
-                return updated;
+                return this.sendingChatIds().has(chatId) ? mergeChatMetadata(c, updated) : updated;
               }),
             );
             if (this.activeChatId() === chatId) {
@@ -3966,6 +4019,7 @@ export class SynthComponent implements OnDestroy {
   openSaveSynthesis(text: string): void {
     this.synthStatement = text.trim();
     this.synthGrade = '';
+    this.synthGradeBasis = '';
     this.synthRqId = '';
     this.saveSynthOpen.set(true);
   }
@@ -3974,7 +4028,26 @@ export class SynthComponent implements OnDestroy {
     this.saveSynthOpen.set(false);
     this.synthStatement = '';
     this.synthGrade = '';
+    this.synthGradeBasis = '';
     this.synthRqId = '';
+  }
+
+  private async resolveScopedReviewId(scopeReview: string): Promise<string | null> {
+    const ref = scopeReview.trim();
+    if (!ref) return null;
+    const findMatch = (list: Record<string, unknown>[]) =>
+      list.find((r) => String(r['slug'] ?? '') === ref || String(r['id'] ?? '') === ref);
+    let matched = findMatch(this.reviews());
+    if (!matched) {
+      const revRes = await this.api.client.GET('/api/reviews', { params: { query: { kind: 'review' } } });
+      if (revRes.data) {
+        const list = revRes.data as Record<string, unknown>[];
+        this.reviews.set(list);
+        matched = findMatch(list);
+      }
+    }
+    if (matched?.['id']) return String(matched['id']);
+    return ref.startsWith('rev-') ? ref : null;
   }
 
   async submitSynthesis(): Promise<void> {
@@ -3982,33 +4055,50 @@ export class SynthComponent implements OnDestroy {
     if (!stmt || this.savingSynth()) return;
     this.savingSynth.set(true);
     try {
-      const body: Record<string, unknown> = {
-        kind: 'synthesized',
-        statement: stmt,
-        quote_ids: [],
-      };
-      if (this.activeProjectId()) body['project_id'] = this.activeProjectId();
-      if (this.synthGrade) body['grade'] = { overall: this.synthGrade };
-      if (this.synthRqId) body['answers'] = [this.synthRqId];
-      const res = await this.api.client.POST('/api/knowledge/items', {
-        body: body as never,
-      });
-      if (res.error || !res.data) {
-        this.toast.show(extractError(res.error, 'Could not save finding'), 'error');
+      const scopeReview = this.activeScope().review.trim();
+      const reviewId = scopeReview ? await this.resolveScopedReviewId(scopeReview) : null;
+      if (scopeReview && !reviewId) {
+        this.toast.show(`Could not resolve scoped review "${scopeReview}"`, 'error');
         return;
       }
-      const id = String((res.data as Record<string, unknown>)['id'] ?? '');
+
+      const result = await saveSynthesizedFinding(this.api, {
+        statement: stmt,
+        answerRqId: this.synthRqId,
+        reviewOptions: this.synthRqOptions().reviewOptions,
+        reviewId,
+        projectId: this.activeProjectId() || null,
+        gradeLevel: this.synthGrade,
+        gradeBasis: this.synthGradeBasis,
+        omitBlankBasis: true,
+        requireData: true,
+        saveErrorFallback: 'Could not save finding',
+        onRqResolved: (rqId, createdRq) => {
+          this.synthRqId = rqId;
+          if (createdRq) {
+            this.researchQuestions.update((list) =>
+              list.some((it) => String(it['id']) === rqId) ? list : [...list, createdRq],
+            );
+          }
+        },
+      });
+      if (!result.ok) {
+        this.toast.show(result.error, 'error');
+        return;
+      }
+      const id = String(result.data?.['id'] ?? '');
       this.toast.show(id ? `Saved synthesized finding ${id} ✓` : 'Saved synthesized finding ✓', 'success');
       if (this.activeProjectId()) void this.loadProjectDetail(this.activeProjectId());
       this.closeSaveSynthesis();
+    } catch (e) {
+      this.toast.show(extractError(e, 'Could not save finding'), 'error');
     } finally {
       this.savingSynth.set(false);
     }
   }
 
   snippetText(text: string, max = 180): string {
-    const clean = text.replace(/\s+/g, ' ').trim();
-    return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+    return truncateText(text, max, { collapseWhitespace: true });
   }
 
   formatShortDate(iso: string): string {

@@ -219,7 +219,6 @@ export interface ChatVizEvent {
       padding: 0.65rem;
       background: var(--surface);
     }
-    .mb-0 { margin-bottom: 0; }
   `],
 })
 export class ChatVizCardComponent {

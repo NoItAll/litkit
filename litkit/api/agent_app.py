@@ -25,10 +25,13 @@ from ..db import AuthorityError, ManuscriptError, record_session_parent
 from ..export import export_artifact
 from ..models import (
     AgentAnnotationInput,
+    AgentBlindClaimsInput,
     AgentBlindWriteInput,
     AgentCodeAssignInput,
     AgentCodeNodeInput,
     AgentCodeReadInput,
+    AgentCompareInput,
+    AgentCompareShowInput,
     AgentEvalFindingInput,
     AgentEvalReadInput,
     AgentFigureDescriptionInput,
@@ -37,6 +40,7 @@ from ..models import (
     AgentItemDropInput,
     AgentItemUpdateInput,
     AgentKReadInput,
+    AgentMethodInput,
     AgentNoteMarksInput,
     AgentNoteReadInput,
     AgentNoteWriteInput,
@@ -46,6 +50,7 @@ from ..models import (
     AgentProposalInput,
     AgentQuoteInput,
     AgentRelationInput,
+    AgentReviewGridInput,
     AgentReviewIncludeInput,
     AgentReviewRefInput,
     AgentRQCoverageInput,
@@ -56,11 +61,8 @@ from ..models import (
     AgentVizExportInput,
     AgentVizReadInput,
     AgentVizSaveInput,
-    AgentWorkspaceListInput,
-    AgentCompareInput,
-    AgentCompareShowInput,
-    AgentMethodInput,
     AgentWorkInput,
+    AgentWorkspaceListInput,
     StrictModel,
 )
 from ..services import Workspace, citations, coding, comparisons, ingest, knowledge, methods, notes_chats, proposals, reviews, search, sources, synthesis, refuse_remote
@@ -193,6 +195,19 @@ def _clamp_limit(val: Any, default: int | None, upper: int = 200) -> int | None:
     return max(1, min(int(val), upper))
 
 
+def _parse_opt_bool(raw: Any, name: str) -> bool | None:
+    if raw is not None and not isinstance(raw, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return raw
+
+
+def _obj_schema(props: dict[str, Any], required: tuple[str, ...] = ()) -> dict[str, Any]:
+    out: dict[str, Any] = {"type": "object", "properties": props, "additionalProperties": False}
+    if required:
+        out["required"] = list(required)
+    return out
+
+
 def _paginate_list(
     entries: list[dict[str, Any]],
     *,
@@ -277,22 +292,48 @@ def _compact_source_summary(src: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compact_item_for_list(item: dict[str, Any]) -> dict[str, Any]:
+    """Strip verbose digest/quote bodies for compact list and review-grid row views while preserving exact locators."""
+    out = {k: v for k, v in item.items() if k not in ("current_sig", "check_sig", "free_text")}
+    if isinstance(item.get("quotes"), list):
+        out["quotes"] = [
+            {
+                k: q[k]
+                for k in ("id", "source_id", "page", "lines", "speaker", "locator")
+                if q.get(k) is not None and q.get(k) != ""
+            }
+            for q in item["quotes"]
+            if isinstance(q, dict)
+        ]
+    return out
+
+
 def _tool_catalog() -> list[dict[str, Any]]:
     """Build MCP JSON Schema catalog from authority-free Agent*Input models and read tools."""
+    _s = {"type": "string"}
+    _i = {"type": "integer"}
+    _b = {"type": "boolean"}
+    _sl = {"type": "array", "items": _s}
     schemas: dict[str, tuple[str, dict[str, Any]]] = {
-        "inbox_list": ("List waiting PDFs in inbox/ with capped page-1 text", {"type": "object", "properties": {}, "additionalProperties": False}),
+        "inbox_list": ("List waiting PDFs in inbox/ with capped page-1 text", _obj_schema({})),
         "inbox_file": ("File one inbox PDF with page-1 verified bibliographic metadata", AgentInboxFileInput.model_json_schema()),
         "search": (
-            "Hybrid BM25 + embedding search over non-manuscript units (includes prev_text/next_text context paragraphs by default; pass context=false to omit)",
-            {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}, "lexical": {"type": "boolean"}, "context": {"type": "boolean"}}, "required": ["query"], "additionalProperties": False},
+            "Hybrid BM25 + embedding search over non-manuscript units (optional source_id, unit_types, lexical, limit; includes prev_text/next_text context paragraphs by default; pass context=false to omit)",
+            _obj_schema({"query": _s, "limit": _i, "lexical": _b, "context": _b, "source_id": _s, "unit_types": _sl}, ("query",)),
         ),
         "blind_search": (
-            "Blind search over paper chunks/captions only (no items or AI descriptions; includes prev_text/next_text context paragraphs by default)",
-            {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}, "context": {"type": "boolean"}}, "required": ["query"], "additionalProperties": False},
+            "Blind search over paper chunks/captions only (no items or AI descriptions; optional source_id; includes prev_text/next_text context paragraphs by default)",
+            _obj_schema({"query": _s, "limit": _i, "context": _b, "source_id": _s}, ("query",)),
         ),
-        "grep": ("Regex search over workspace units (subprocess-isolated)", {"type": "object", "properties": {"pattern": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["pattern"], "additionalProperties": False}),
-        "blind_grep": ("Blind regex search over paper chunks/captions only", {"type": "object", "properties": {"pattern": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["pattern"], "additionalProperties": False}),
-        "glob": ("List non-hidden files under sources/papers/", {"type": "object", "properties": {"pattern": {"type": "string"}}, "additionalProperties": False}),
+        "grep": (
+            "Regex search over workspace units (subprocess-isolated; optional source_id, unit_types, limit)",
+            _obj_schema({"pattern": _s, "limit": _i, "source_id": _s, "unit_types": _sl}, ("pattern",)),
+        ),
+        "blind_grep": (
+            "Blind regex search over paper chunks/captions only (optional source_id, limit)",
+            _obj_schema({"pattern": _s, "limit": _i, "source_id": _s}, ("pattern",)),
+        ),
+        "glob": ("List non-hidden files under sources/papers/", _obj_schema({"pattern": _s})),
         "source_get": (
             "List non-manuscript sources (omit ref; supports optional offset/limit) or show one source's metadata, card, passages & methods by id or slug (pass ref)",
             AgentSourceGetInput.model_json_schema(),
@@ -302,7 +343,7 @@ def _tool_catalog() -> list[dict[str, Any]]:
             AgentSourceReadInput.model_json_schema(),
         ),
         "k_read": (
-            "Read knowledge items: omit item_id to list (optional kind, source_id, offset, limit); pass item_id to show one item, or item_id with impact=true for downstream items resting on it",
+            "Read knowledge items: omit item_id to list (optional kind, source_id, review_id, active_only, compact, offset, limit); pass item_id to show one item, or item_id with impact=true for downstream items resting on it",
             AgentKReadInput.model_json_schema(),
         ),
         "quote": (
@@ -317,7 +358,7 @@ def _tool_catalog() -> list[dict[str, Any]]:
             "GPT-4, BERT, or a Transformer), or question (workspace-level open RQ — never a paper's own RQ; use paper_rq_add for that).",
             AgentItemCreateInput.model_json_schema(),
         ),
-        "k_set": ("Update an agent-owned knowledge item (refuses human-owned items)", {"type": "object", "properties": {"item_id": {"type": "string"}, "fields": AgentItemUpdateInput.model_json_schema()}, "required": ["item_id", "fields"], "additionalProperties": False}),
+        "k_set": ("Update an agent-owned knowledge item (refuses human-owned items)", _obj_schema({"item_id": _s, "fields": AgentItemUpdateInput.model_json_schema()}, ("item_id", "fields"))),
         "k_link": ("Create a relation between knowledge items; `supports`/`contests` run from a claim (src) to the evidence it rests on or conflicts with (dst), `answers` from a claim to a question", AgentRelationInput.model_json_schema()),
         "k_drop": ("Drop an agent-owned item (or propose drop if human-owned/linked)", AgentItemDropInput.model_json_schema()),
         "objection": ("Record a verifier/blind-auditor objection on an item", AgentObjectionInput.model_json_schema()),
@@ -331,22 +372,28 @@ def _tool_catalog() -> list[dict[str, Any]]:
         "compare_show": ("Show what the explanations, processes and methods for a question can do, and which cells are filled", AgentCompareShowInput.model_json_schema()),
         "compare_set": ("Add a candidate to a question's comparison and fill one cell, with evidence. A cell the user owns is not overwritten: your value becomes a proposal", AgentCompareInput.model_json_schema()),
         "workspace_list": (
-            "Read workspace-wide summaries/lists: kind='clusters' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' (optional offset/limit for list kinds)",
+            "Read workspace-wide summaries/lists: kind='clusters' | 'collections' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' | 'reviews' (optional offset/limit for list kinds)",
             AgentWorkspaceListInput.model_json_schema(),
         ),
         "describe": ("Record an AI figure/table description (lead only)", AgentFigureDescriptionInput.model_json_schema()),
         "propose": ("Submit a proposal to the unified human review queue", AgentProposalInput.model_json_schema()),
-        "review_grid": ("Read a literature review grid", {"type": "object", "properties": {"review_ref": {"type": "string"}}, "required": ["review_ref"], "additionalProperties": False}),
+        "review_grid": (
+            "Read a literature review grid (view='summary'|'rows'|'full', optional offset/limit pagination on rows, resolved question_labels, optional paper-level critiques)",
+            AgentReviewGridInput.model_json_schema(),
+        ),
         "review_include": ("Propose source inclusion/exclusion for a review", AgentReviewIncludeInput.model_json_schema()),
-        "blind_review_check": ("Read blind review setup (questions, columns, included source IDs only — no first-reader cells)", {"type": "object", "properties": {"review_ref": {"type": "string"}}, "required": ["review_ref"], "additionalProperties": False}),
-        "blind_claims": ("List bare claim statements for blind audit (stripped of quotes/attribution)", {"type": "object", "properties": {"source_id": {"type": "string"}}, "additionalProperties": False}),
+        "blind_review_check": ("Read blind review setup (questions, columns, included source IDs only — no first-reader cells)", _obj_schema({"review_ref": _s}, ("review_ref",))),
+        "blind_claims": (
+            "List bare claim statements for blind audit (stripped of quotes/attribution; optional source_ref/source_id, item_id, offset/limit)",
+            AgentBlindClaimsInput.model_json_schema(),
+        ),
         "blind_write": ("Record blind second-reader extraction cells", AgentBlindWriteInput.model_json_schema()),
         "review_compare": ("Compare blind extractions against first-reader findings", AgentReviewRefInput.model_json_schema()),
         "eval_read": (
             "Read manuscript evaluation data: view='rubrics' (or omit eval_ref) lists rubrics; view='evaluation' (default with eval_ref) returns evaluation, attachments, rubric & findings; view='citations' returns deterministic citation inventory (optional citation_ids)",
             AgentEvalReadInput.model_json_schema(),
         ),
-        "manuscript_grep": ("Subprocess-isolated regex search strictly over one manuscript dossier and its attached materials", {"type": "object", "properties": {"manuscript_ref": {"type": "string"}, "pattern": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["manuscript_ref", "pattern"], "additionalProperties": False}),
+        "manuscript_grep": ("Subprocess-isolated regex search strictly over one manuscript dossier and its attached materials", _obj_schema({"manuscript_ref": _s, "pattern": _s, "limit": _i}, ("manuscript_ref", "pattern"))),
         "eval_record": ("Record a manuscript evaluation finding", AgentEvalFindingInput.model_json_schema()),
         "code_read": (
             "Read qualitative codebooks: omit codebook_ref to list codebooks; pass codebook_ref with view='tree' (default, optional source_id) for full tree & assignments, or view='style' (optional max_examples) for definitions, human examples & rejected notes",
@@ -354,7 +401,7 @@ def _tool_catalog() -> list[dict[str, Any]]:
         ),
         "code_node_add": ("Propose a new code node (depth 1..3, owner=agent, unchecked ○; never under a coded leaf)", AgentCodeNodeInput.model_json_schema()),
         "code_assign": ("Assign a verbatim-verified quote to a leaf code (owner=agent, unchecked ○; never overwrites human assignments)", AgentCodeAssignInput.model_json_schema()),
-        "viz_read": ("List visualizations (omit slug) or show the spec and layout of one saved visualization (pass slug)", AgentVizReadInput.model_json_schema()),
+        "viz_read": ("List visualizations (omit slug; supports optional offset/limit) or show the spec and layout of one saved visualization (pass slug)", AgentVizReadInput.model_json_schema()),
         "viz_save": ("Save a full visualization spec (pass spec + title) or incrementally patch an existing spec (pass patch); automatically proposes an edit if targeting a human-owned slug", AgentVizSaveInput.model_json_schema()),
         "viz_export": ("Export a visualization into exports/", AgentVizExportInput.model_json_schema()),
         "note_read": ("List research notes (omit note_ref; supports optional offset/limit) or read one research note by id or slug (pass note_ref)", AgentNoteReadInput.model_json_schema()),
@@ -500,9 +547,43 @@ def create_agent_app(
                 if prow is not None:
                     eff_scope = {**json.loads(prow["scope_json"] or "{}"), **{k: v for k, v in eff_scope.items() if v}}
             synth_sids = search.resolve_scope(ws, eff_scope)
+            if synth_sids is not None:
+                linked_sids: set[str] = set()
+                for raw_lr in scope.get("linked_refs") or []:
+                    lr = str(raw_lr or "").strip()
+                    if not lr:
+                        continue
+                    try:
+                        resolved = notes_chats.resolve_reference(ws, lr)
+                    except (LookupError, ValueError):
+                        continue
+                    rk = resolved.get("kind")
+                    data = resolved.get("data") or {}
+                    if rk == "source":
+                        if data.get("id") and data.get("kind") != "manuscript":
+                            linked_sids.add(str(data["id"]))
+                    elif rk == "collection":
+                        for s_entry in data.get("sources") or []:
+                            if isinstance(s_entry, dict) and s_entry.get("id") and s_entry.get("kind") != "manuscript":
+                                linked_sids.add(str(s_entry["id"]))
+                    elif rk == "review":
+                        if data.get("id"):
+                            linked_sids.update(search.resolve_scope(ws, {"review": str(data["id"])}) or [])
+                    elif rk == "item":
+                        if data.get("source_id"):
+                            linked_sids.add(str(data["source_id"]))
+                        for q_entry in data.get("quotes") or []:
+                            if isinstance(q_entry, dict) and q_entry.get("source_id"):
+                                linked_sids.add(str(q_entry["source_id"]))
+                    elif rk == "quote":
+                        if data.get("source_id"):
+                            linked_sids.add(str(data["source_id"]))
+                if linked_sids:
+                    synth_sids = sorted(set(synth_sids) | linked_sids)
             return {
                 "kind": "synth",
                 "own_source_id": own_sid,
+                "project_id": str(row["project_id"]) if row["project_id"] else None,
                 "search_library": True,
                 "propose_enabled": propose_enabled,
                 "allowed_paper_ids": None,
@@ -638,6 +719,13 @@ def create_agent_app(
             "stats": stats,
         }
 
+    def _item_in_synth_scope(item: dict[str, Any], synth_set: set[str]) -> bool:
+        if item.get("kind") in ("question", "synthesized"):
+            return True
+        if item.get("kind") == "model" and not item.get("source_id"):
+            return True
+        return _item_in_allowed_papers(item, synth_set)
+
     def _filter_codebook_list_scope(cbs: list[dict[str, Any]], allowed_set: set[str]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for cb in cbs:
@@ -649,13 +737,11 @@ def create_agent_app(
                 (cb["id"],),
             ).fetchall()
             rej_ids = coding._rejected_subtree_ids(nodes)
-            src_ph = ", ".join("?" for _ in allowed_set)
-            params: list[Any] = [cb["id"], *sorted(allowed_set)]
+            params: list[Any] = [cb["id"], json.dumps(sorted(allowed_set))]
             rej_clause = ""
             if rej_ids:
-                rph = ", ".join("?" for _ in rej_ids)
-                rej_clause = f" AND ca.code_id NOT IN ({rph})"
-                params.extend(sorted(rej_ids))
+                rej_clause = " AND ca.code_id NOT IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted(rej_ids)))
             arow = ws.db.conn.execute(
                 f"""SELECT
                      COUNT(*) AS total,
@@ -664,7 +750,7 @@ def create_agent_app(
                    FROM code_assignments ca
                    JOIN code_nodes cn ON cn.id = ca.code_id
                    JOIN quotes q ON q.id = ca.quote_id
-                   WHERE cn.codebook_id = ? AND q.source_id IN ({src_ph}) AND ca.check_state != 'rejected'{rej_clause}""",
+                   WHERE cn.codebook_id = ? AND q.source_id IN (SELECT value FROM json_each(?)) AND ca.check_state != 'rejected'{rej_clause}""",
                 params,
             ).fetchone()
             out.append({
@@ -679,21 +765,23 @@ def create_agent_app(
         allowed_slugs: set[str] = set()
         scoped_direct: dict[str, int] = {}
         if allowed_set:
-            ph = ", ".join("?" for _ in allowed_set)
-            allowed_list = sorted(allowed_set)
+            allowed_json = json.dumps(sorted(allowed_set))
             allowed_slugs = {
                 str(r["slug"])
-                for r in ws.db.conn.execute(f"SELECT slug FROM sources WHERE id IN ({ph})", allowed_list).fetchall()
+                for r in ws.db.conn.execute(
+                    "SELECT slug FROM sources WHERE id IN (SELECT value FROM json_each(?))",
+                    (allowed_json,),
+                ).fetchall()
             }
             if sg.get("id"):
                 for r in ws.db.conn.execute(
-                    f"""SELECT ca.code_id, COUNT(*) AS cnt
-                        FROM code_assignments ca
-                        JOIN code_nodes cn ON cn.id = ca.code_id
-                        JOIN quotes q ON q.id = ca.quote_id
-                        WHERE cn.codebook_id = ? AND q.source_id IN ({ph}) AND ca.check_state != 'rejected'
-                        GROUP BY ca.code_id""",
-                    [sg["id"], *allowed_list],
+                    """SELECT ca.code_id, COUNT(*) AS cnt
+                       FROM code_assignments ca
+                       JOIN code_nodes cn ON cn.id = ca.code_id
+                       JOIN quotes q ON q.id = ca.quote_id
+                       WHERE cn.codebook_id = ? AND q.source_id IN (SELECT value FROM json_each(?)) AND ca.check_state != 'rejected'
+                       GROUP BY ca.code_id""",
+                    (sg["id"], allowed_json),
                 ).fetchall():
                     scoped_direct[str(r["code_id"])] = int(r["cnt"] or 0)
         children_by_pid: dict[str | None, list[str]] = {}
@@ -733,8 +821,10 @@ def create_agent_app(
         ids = [str(q) for q in quote_ids if q]
         if not ids:
             return
-        ph = ", ".join("?" for _ in ids)
-        rows = ws.db.conn.execute(f"SELECT id, label FROM quotes WHERE id IN ({ph})", ids).fetchall()
+        rows = ws.db.conn.execute(
+            "SELECT id, label FROM quotes WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        ).fetchall()
         for r in rows:
             if (r["label"] or "").strip().lower() == "critique":
                 raise ValueError(f"critique passage {r['id']} cannot be used as supporting evidence")
@@ -746,6 +836,23 @@ def create_agent_app(
                 "SELECT DISTINCT unit_type FROM search_units WHERE unit_type != 'note'"
             ).fetchall()
         ]
+
+    def _resolve_unit_types(raw_utypes: Any, *, can_read_notes: bool) -> list[str] | None:
+        if raw_utypes is None:
+            return None if can_read_notes else _non_note_unit_types()
+        if not isinstance(raw_utypes, list) or not all(isinstance(u, str) and u.strip() for u in raw_utypes):
+            raise ValueError("unit_types must be a list of non-empty strings")
+        cleaned = list(dict.fromkeys(u.strip() for u in raw_utypes))
+        if not can_read_notes:
+            cleaned = [u for u in cleaned if u != "note"]
+        return cleaned
+
+    def _resolve_optional_source_filter(raw_sid: Any) -> str | None:
+        if raw_sid is None:
+            return None
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            raise ValueError("source_id must be a non-empty string")
+        return _resolve_source_id(raw_sid.strip())
 
     def _visualizer_parent_policy(info: SessionInfo) -> dict[str, Any] | None:
         """Resolve parent Research chat scope when `visualizer` is invoked as a chat subagent."""
@@ -836,6 +943,117 @@ def create_agent_app(
             "note": "This visualization is human-owned; an update proposal was submitted for one-click Apply in chat.",
         }
 
+    def _resolve_scoped_search(
+        args: dict[str, Any],
+        *,
+        can_read_notes: bool,
+        allowed_papers: list[str] | None,
+        allowed_set: set[str] | None,
+        synth_papers: list[str] | None,
+    ) -> tuple[list[str] | None, bool, list[str] | None, str | None]:
+        req_sid = _resolve_optional_source_filter(args.get("source_id"))
+        utypes = _resolve_unit_types(args.get("unit_types"), can_read_notes=can_read_notes)
+        if utypes is not None and not utypes:
+            return None, False, utypes, "empty"
+        include_unlinked = False
+        if allowed_papers is not None:
+            if req_sid is not None:
+                if req_sid not in (allowed_set or set()):
+                    raise AuthorityError("source is outside the allowed scope for this chat")
+                eff_sources: list[str] | None = [req_sid]
+            else:
+                eff_sources = allowed_papers
+        elif req_sid is not None:
+            eff_sources = [req_sid]
+        elif synth_papers is not None:
+            eff_sources = synth_papers
+            include_unlinked = True
+        else:
+            eff_sources = None
+        if eff_sources is not None and not eff_sources and not include_unlinked:
+            return eff_sources, include_unlinked, utypes, "scoped_empty"
+        return eff_sources, include_unlinked, utypes, None
+
+    def _check_source_read_policy(
+        src: dict[str, Any],
+        info: SessionInfo,
+        policy: dict[str, Any] | None,
+        allowed_set: set[str] | None,
+        *,
+        verb: str,
+    ) -> None:
+        if src["kind"] == "manuscript":
+            _require_manuscript_session(info)
+        if policy is None:
+            return
+        if policy["kind"] == "manuscript":
+            if src["kind"] == "manuscript":
+                if src["id"] not in policy["dossier_ids"]:
+                    raise AuthorityError(f"manuscript chat can only {verb} its active dossier and attachments")
+            elif not policy["search_library"] or (allowed_set is not None and src["id"] not in allowed_set):
+                raise AuthorityError("source is outside the allowed library scope for this manuscript chat")
+        elif policy["kind"] == "reader" and allowed_set is not None and src["id"] not in allowed_set:
+            raise AuthorityError("source is outside the allowed scope for this Reader chat")
+
+    def _attach_paged_rows(base: dict[str, Any], rows: list[dict[str, Any]], dto: AgentReviewGridInput) -> dict[str, Any]:
+        paged = _paginate_list(rows, offset=dto.offset, limit=dto.limit, char_budget=28_000)
+        out = {**base, "rows": paged["items"] if isinstance(paged, dict) else paged}
+        if isinstance(paged, dict):
+            out["rows_pagination"] = {k: v for k, v in paged.items() if k != "items"}
+        return out
+
+    def _check_viz_reader_scope(viz_parent: dict[str, Any] | None, source_id: Any, verb_msg: str) -> None:
+        if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
+            if source_id != viz_parent["own_source_id"]:
+                raise AuthorityError(verb_msg)
+
+    def _is_reader_note_restricted(policy: dict[str, Any] | None, allowed_set: set[str] | None) -> bool:
+        return policy is not None and policy["kind"] == "reader" and (not policy["search_library"] or allowed_set is not None)
+
+    def _session_created_note_ids(sid: str) -> set[str]:
+        return {
+            str(r[0])
+            for r in ws.db.conn.execute(
+                "SELECT DISTINCT json_extract(d.value, '$.pk.id') "
+                "FROM revisions r, json_each(r.deltas_json) d "
+                "WHERE r.session_id = ? AND r.reverted_by_rev_id IS NULL "
+                "AND json_extract(d.value, '$.table') = 'notes' "
+                "AND json_extract(d.value, '$.op') = 'insert'",
+                (sid,),
+            ).fetchall()
+            if r[0]
+        }
+
+    def _require_reader_note_access(policy: dict[str, Any], sid: str, nid: str | None) -> str:
+        if nid is None or (nid not in policy["allowed_note_ids"] and nid not in _session_created_note_ids(sid)):
+            raise AuthorityError("note is outside the allowed scope for this Reader chat")
+        return nid
+
+    def _own_source_call(policy: dict[str, Any] | None, source_id: str, what: str, fn: Callable[[], Any]) -> Any:
+        _require_reader_own(policy, source_id, what)
+        return fn()
+
+    def _own_quote_call(policy: dict[str, Any] | None, quote_id: str, what: str, fn: Callable[[], Any]) -> Any:
+        _require_reader_own_quote(policy, quote_id, what)
+        return fn()
+
+    _SIMPLE_DTO_TOOLS: dict[str, tuple[type[StrictModel], Callable[[Any, SessionInfo, dict[str, Any] | None], Any]]] = {
+        "k_drop": (AgentItemDropInput, lambda d, i, _p: knowledge.drop_item(ws, d.item_id, reason=d.reason, actor="agent", model=i.model, session_id=i.session_id)),
+        "objection": (AgentObjectionInput, lambda d, i, _p: knowledge.add_objection(ws, d.item_id, _OBJECTION_WHO_BY_AGENT.get(i.agent, i.agent), d.why, ref=d.ref, actor="agent", session_id=i.session_id)),
+        "paper_card": (AgentSourceCardInput, lambda d, i, p: _own_source_call(p, d.source_id, "source cards", lambda: sources.set_card(ws, d.source_id, d.model_dump(exclude={"source_id"}), actor="agent", model=i.model, session_id=i.session_id))),
+        "paper_summary_set": (AgentSummaryInput, lambda d, i, p: _own_source_call(p, d.source_id, "summaries", lambda: sources.set_summary(ws, d.source_id, d.focus, d.summary, actor="agent", model=i.model, session_id=i.session_id))),
+        "describe": (AgentFigureDescriptionInput, lambda d, i, p: _own_source_call(p, d.source_id, "figure descriptions", lambda: sources.set_figure_description(ws, d.source_id, d.fig_id, d.description, model=i.model, actor="agent", session_id=i.session_id))),
+        "compare_show": (AgentCompareShowInput, lambda d, _i, _p: comparisons.agent_view(ws, d.rq_id)),
+        "compare_set": (AgentCompareInput, lambda d, i, _p: comparisons.agent_set(ws, d.rq_id, d.candidate, model=i.model, session_id=i.session_id, **d.model_dump(exclude={"rq_id", "candidate"}))),
+        "review_include": (AgentReviewIncludeInput, lambda d, i, _p: reviews.set_inclusion(ws, d.review_ref, d.source_ref, d.decision, reason=d.reason, actor="agent", model=i.model, session_id=i.session_id)),
+        "blind_claims": (AgentBlindClaimsInput, lambda d, _i, _p: _paginate_list(knowledge.list_blind_claims(ws, source_ref=d.source_ref, source_id=d.source_id, item_id=d.item_id), offset=d.offset, limit=d.limit)),
+        "blind_write": (AgentBlindWriteInput, lambda d, i, _p: reviews.blind_write(ws, d.review_id, d.source_id, stance=d.stance, cells=d.cells, session_id=i.session_id)),
+        "review_compare": (AgentReviewRefInput, lambda d, i, _p: reviews.compare_blind(ws, d.review_ref, session_id=i.session_id)),
+        "code_node_add": (AgentCodeNodeInput, lambda d, i, _p: coding.add_code_node(ws, d.codebook_ref, d.name, parent_id=d.parent_id, definition=d.definition, actor="agent", model=i.model, session_id=i.session_id)),
+        "code_assign": (AgentCodeAssignInput, lambda d, i, p: _own_quote_call(p, d.quote_id, "code assignments", lambda: coding.assign_code(ws, d.codebook_ref, d.quote_id, d.code_id, note=d.note, actor="agent", model=i.model, session_id=i.session_id))),
+        "note_marks": (AgentNoteMarksInput, lambda d, i, _p: notes_chats.set_note_marks(ws, d.note_id, d.marks, session_id=i.session_id)),
+    }
+
     def _dispatch(name: str, args: dict[str, Any], info: SessionInfo) -> Any:
         sid, model = info.session_id, info.model
         policy = _chat_scope_policy(info)
@@ -852,10 +1070,19 @@ def create_agent_app(
                 raise AuthorityError("library search is disabled for this Reader chat")
         allowed_papers: list[str] | None = policy["allowed_paper_ids"] if policy is not None else None
         allowed_set: set[str] | None = set(allowed_papers) if allowed_papers is not None else None
+        synth_papers: list[str] | None = (
+            policy.get("synth_allowed_paper_ids")
+            if (policy is not None and policy["kind"] == "synth")
+            else None
+        )
+        synth_set: set[str] | None = set(synth_papers) if synth_papers is not None else None
         if policy is not None and allowed_set is not None and name in _WORKSPACE_WIDE_TOOLS:
             raise AuthorityError(f"tool {name!r} is disabled when library scope is restricted")
         can_read_notes = "note_read" in AGENT_TOOL_ALLOWLIST.get(info.agent, frozenset())
 
+        if (simple := _SIMPLE_DTO_TOOLS.get(name)) is not None:
+            dto_cls, fn = simple
+            return fn(dto_cls.model_validate(args), info, policy)
         if name == "inbox_list":
             return ingest.inbox_list(ws, include_manuscripts=False)
         if name == "inbox_file":
@@ -866,48 +1093,46 @@ def create_agent_app(
             return res
         if name == "search":
             lim = _clamp_limit(args.get("limit"), None)
-            raw_ctx = args.get("context")
-            if raw_ctx is not None and not isinstance(raw_ctx, bool):
-                raise ValueError("context must be a boolean")
-            utypes: list[str] | None = None
-            if not can_read_notes:
-                utypes = _non_note_unit_types()
-                if not utypes:
-                    return {"hits": [], "total": 0, "mode": "empty"}
-            if allowed_papers is not None:
-                if not allowed_papers:
-                    return {"hits": [], "total": 0, "mode": "scoped_empty"}
-                return search.search_workspace(ws, str(args["query"]), limit=lim, scope={"sources": allowed_papers}, unit_types=utypes, lexical=bool(args.get("lexical", False)), context=raw_ctx)
-            return search.search_workspace(ws, str(args["query"]), limit=lim, unit_types=utypes, lexical=bool(args.get("lexical", False)), context=raw_ctx)
+            raw_ctx = _parse_opt_bool(args.get("context"), "context")
+            eff_sources, include_unlinked, utypes, empty_mode = _resolve_scoped_search(
+                args, can_read_notes=can_read_notes, allowed_papers=allowed_papers, allowed_set=allowed_set, synth_papers=synth_papers
+            )
+            if empty_mode is not None:
+                return {"hits": [], "total": 0, "mode": empty_mode}
+            return search.search_workspace(
+                ws, str(args["query"]), limit=lim, source_ids=eff_sources, include_unlinked=include_unlinked,
+                unit_types=utypes, lexical=bool(args.get("lexical", False)), context=raw_ctx,
+            )
         if name == "blind_search":
             lim = _clamp_limit(args.get("limit"), None)
-            raw_ctx = args.get("context")
-            if raw_ctx is not None and not isinstance(raw_ctx, bool):
-                raise ValueError("context must be a boolean")
-            return search.search_workspace(ws, str(args["query"]), limit=lim, unit_types=["chunk", "figure"], blind=True, context=raw_ctx)
+            raw_ctx = _parse_opt_bool(args.get("context"), "context")
+            req_sid = _resolve_optional_source_filter(args.get("source_id"))
+            bscope = {"sources": [req_sid]} if req_sid is not None else None
+            return search.search_workspace(ws, str(args["query"]), limit=lim, scope=bscope, unit_types=["chunk", "figure"], blind=True, context=raw_ctx)
         if name == "grep":
             lim = _clamp_limit(args.get("limit"), 100)
-            utypes = None
-            if not can_read_notes:
-                utypes = _non_note_unit_types()
-                if not utypes:
-                    return []
-            if allowed_papers is not None:
-                if not allowed_papers:
-                    return []
-                return search.grep_workspace(ws, str(args["pattern"]), scope={"sources": allowed_papers}, unit_types=utypes, limit=lim)
-            return search.grep_workspace(ws, str(args["pattern"]), unit_types=utypes, limit=lim)
+            eff_sources, include_unlinked, utypes, empty_mode = _resolve_scoped_search(
+                args, can_read_notes=can_read_notes, allowed_papers=allowed_papers, allowed_set=allowed_set, synth_papers=synth_papers
+            )
+            if empty_mode is not None:
+                return []
+            return search.grep_workspace(
+                ws, str(args["pattern"]), source_ids=eff_sources, include_unlinked=include_unlinked, unit_types=utypes, limit=lim,
+            )
         if name == "blind_grep":
             lim = _clamp_limit(args.get("limit"), 100)
-            return search.grep_workspace(ws, str(args["pattern"]), unit_types=["chunk", "figure"], blind=True, limit=lim)
+            req_sid = _resolve_optional_source_filter(args.get("source_id"))
+            bscope = {"sources": [req_sid]} if req_sid is not None else None
+            return search.grep_workspace(ws, str(args["pattern"]), scope=bscope, unit_types=["chunk", "figure"], blind=True, limit=lim)
         if name == "glob":
             paths = search.glob_sources(ws, str(args.get("pattern", "**/*")))
-            if allowed_set is not None:
+            eff_glob_set = allowed_set if allowed_set is not None else synth_set
+            if eff_glob_set is not None:
                 out_paths: list[str] = []
                 for p in paths:
                     parts = str(p).split("/")
                     pid = parts[2] if len(parts) >= 3 and parts[0] == "sources" and parts[1] == "papers" else (parts[0] if parts else "")
-                    if pid in allowed_set:
+                    if pid in eff_glob_set:
                         out_paths.append(p)
                 return out_paths
             return paths
@@ -915,42 +1140,22 @@ def create_agent_app(
             dto = AgentSourceGetInput.model_validate(args)
             if dto.ref is not None:
                 src = sources.get_source(ws, dto.ref)
-                if src["kind"] == "manuscript":
-                    _require_manuscript_session(info)
-                if policy is not None:
-                    if policy["kind"] == "manuscript":
-                        if src["kind"] == "manuscript":
-                            if src["id"] not in policy["dossier_ids"]:
-                                raise AuthorityError("manuscript chat can only inspect its active dossier and attachments")
-                        elif not policy["search_library"] or (allowed_set is not None and src["id"] not in allowed_set):
-                            raise AuthorityError("source is outside the allowed library scope for this manuscript chat")
-                    elif policy["kind"] == "reader" and allowed_set is not None and src["id"] not in allowed_set:
-                        raise AuthorityError("source is outside the allowed scope for this Reader chat")
+                _check_source_read_policy(src, info, policy, allowed_set, verb="inspect")
                 labelled = ws.db.conn.execute("SELECT id, label, text, note, check_state FROM quotes WHERE source_id = ? AND label != '' ORDER BY label, created_at", (src["id"],)).fetchall()
                 return {**src, "passages": [dict(q) for q in labelled], "methods": [{"id": m["id"], "name": m["name"]} for m in methods.list_methods(ws, source_id=src["id"])]}
             if policy is not None and policy["kind"] == "manuscript" and not policy["search_library"]:
                 raise AuthorityError("library search is disabled for this manuscript chat")
             all_srcs = sources.list_sources(ws, include_manuscripts=False)
-            filtered = [s for s in all_srcs if s["id"] in allowed_set] if allowed_set is not None else all_srcs
-            entries = [_compact_source_summary(s) for s in filtered]
-            return _paginate_list(entries, offset=dto.offset, limit=dto.limit)
+            eff_src_set = allowed_set if allowed_set is not None else synth_set
+            filtered = [s for s in all_srcs if s["id"] in eff_src_set] if eff_src_set is not None else all_srcs
+            return _paginate_list([_compact_source_summary(s) for s in filtered], offset=dto.offset, limit=dto.limit)
         if name == "source_read":
             dto = AgentSourceReadInput.model_validate(args)
             rel_file = dto.file.strip().lstrip("/")
             if ".." in rel_file or not _SOURCE_READ_FILE_RE.fullmatch(rel_file):
                 raise ValueError("file must be 'raw.md' or 'tables/<name>.md'")
             src = sources.get_source(ws, dto.ref)
-            if src["kind"] == "manuscript":
-                _require_manuscript_session(info)
-            if policy is not None:
-                if policy["kind"] == "manuscript":
-                    if src["kind"] == "manuscript":
-                        if src["id"] not in policy["dossier_ids"]:
-                            raise AuthorityError("manuscript chat can only read its active dossier and attachments")
-                    elif not policy["search_library"] or (allowed_set is not None and src["id"] not in allowed_set):
-                        raise AuthorityError("source is outside the allowed library scope for this manuscript chat")
-                elif policy["kind"] == "reader" and allowed_set is not None and src["id"] not in allowed_set:
-                    raise AuthorityError("source is outside the allowed scope for this Reader chat")
+            _check_source_read_policy(src, info, policy, allowed_set, verb="read")
             sdir = ws.source_dir(src["id"], src["kind"])
             target = safe_child(sdir, rel_file)
             if target.is_symlink() or not target.is_file():
@@ -996,16 +1201,33 @@ def create_agent_app(
                     return _filter_item_quotes_scope(item, allowed_set)
                 return item
             resolved_sid = _resolve_source_id(dto.source_id) if dto.source_id else None
+            resolved_rev_id: str | None = None
+            if dto.review_id is not None:
+                if allowed_set is not None:
+                    raise AuthorityError("review_id is disabled when library scope is restricted")
+                clean_rev = dto.review_id.strip()
+                rrow = ws.db.conn.execute(
+                    "SELECT id, kind, manuscript_source_id FROM reviews WHERE id = ? OR slug = ?",
+                    (clean_rev, clean_rev),
+                ).fetchone()
+                if rrow is None or rrow["kind"] != "review" or rrow["manuscript_source_id"] is not None:
+                    return _paginate_list([], offset=dto.offset, limit=dto.limit)
+                resolved_rev_id = str(rrow["id"])
+            if allowed_set is not None and resolved_sid and resolved_sid not in allowed_set:
+                raise AuthorityError("source is outside the allowed scope for this chat")
+            items = knowledge.list_items(
+                ws,
+                kind=dto.kind,
+                source_id=resolved_sid,
+                review_id=resolved_rev_id,
+                active_only=bool(dto.active_only) if dto.active_only is not None else False,
+            )
             if allowed_set is not None:
-                if resolved_sid and resolved_sid not in allowed_set:
-                    raise AuthorityError("source is outside the allowed scope for this chat")
-                items = [
-                    _filter_item_quotes_scope(it, allowed_set)
-                    for it in knowledge.list_items(ws, kind=dto.kind, source_id=resolved_sid)
-                    if _item_in_allowed_papers(it, allowed_set)
-                ]
-            else:
-                items = knowledge.list_items(ws, kind=dto.kind, source_id=resolved_sid)
+                items = [_filter_item_quotes_scope(it, allowed_set) for it in items if _item_in_allowed_papers(it, allowed_set)]
+            elif synth_set is not None and resolved_sid is None:
+                items = [it for it in items if _item_in_synth_scope(it, synth_set)]
+            if dto.compact:
+                items = [_compact_item_for_list(it) for it in items]
             return _paginate_list(items, offset=dto.offset, limit=dto.limit)
         if name == "quote":
             dto = AgentQuoteInput.model_validate(args)
@@ -1016,6 +1238,10 @@ def create_agent_app(
             return q
         if name == "k_add":
             dto = AgentItemCreateInput.model_validate(args)
+            if policy is not None and policy["kind"] == "reader" and allowed_set is not None and dto.review_id and dto.review_id.strip():
+                raise AuthorityError("review_id is disabled when library scope is restricted")
+            if policy is not None and policy["kind"] == "reader" and allowed_set is not None and dto.project_id and dto.project_id.strip():
+                raise AuthorityError("project_id is disabled when library scope is restricted")
             resolved_sid = _resolve_source_id(dto.source_id) if dto.source_id else None
             resolved_about_sid = _resolve_source_id(dto.about_source_id) if dto.about_source_id else None
             _require_reader_own(policy, resolved_sid, "items")
@@ -1029,7 +1255,19 @@ def create_agent_app(
                     target_item = knowledge.get_item(ws, target_id)
                     if not _item_in_allowed_papers(target_item, allowed_set):
                         raise AuthorityError("target item is outside the allowed scope for this chat")
-            return knowledge.create_item(ws, kind=dto.kind, statement=dto.statement, source_id=resolved_sid, quote_ids=dto.quote_ids, about_work_id=dto.about_work_id, about_source_id=resolved_about_sid, stance=dto.stance, design=dto.design, sample_n=dto.sample_n, scope_text=dto.scope_text, method=dto.method, predicts=dto.predicts, model_type=dto.model_type or "", expected_answer=dto.expected_answer, study_id=dto.study_id, review_id=dto.review_id, review_col=dto.review_col, from_note_id=dto.from_note_id, from_text=dto.from_text, grade=dto.grade.model_dump() if dto.grade else None, supports=dto.supports, contests=dto.contests, answers=dto.answers, paper_rq_ids=dto.paper_rq_ids, actor="agent", model=model, session_id=sid)
+            eff_project_id: str | None = None
+            if dto.project_id is not None and dto.project_id.strip():
+                clean_pid = dto.project_id.strip()
+                prow = ws.db.conn.execute(
+                    "SELECT id FROM synth_projects WHERE id = ? OR slug = ?",
+                    (clean_pid, clean_pid),
+                ).fetchone()
+                if prow is None:
+                    raise LookupError(f"project not found: {clean_pid}")
+                eff_project_id = str(prow["id"])
+            elif policy is not None and policy["kind"] == "synth" and policy.get("project_id"):
+                eff_project_id = str(policy["project_id"])
+            return knowledge.create_item(ws, kind=dto.kind, statement=dto.statement, source_id=resolved_sid, quote_ids=dto.quote_ids, about_work_id=dto.about_work_id, about_source_id=resolved_about_sid, stance=dto.stance, design=dto.design, sample_n=dto.sample_n, scope_text=dto.scope_text, method=dto.method, predicts=dto.predicts, model_type=dto.model_type or "", expected_answer=dto.expected_answer, study_id=dto.study_id, review_id=dto.review_id, review_col=dto.review_col, project_id=eff_project_id, from_note_id=dto.from_note_id, from_text=dto.from_text, grade=dto.grade.model_dump() if dto.grade else None, supports=dto.supports, contests=dto.contests, answers=dto.answers, paper_rq_ids=dto.paper_rq_ids, actor="agent", model=model, session_id=sid)
         if name == "k_set":
             dto = AgentItemUpdateInput.model_validate(args.get("fields") or {})
             if policy is not None and policy["kind"] == "reader" and policy["own_source_id"]:
@@ -1056,13 +1294,6 @@ def create_agent_app(
                 if not _item_in_allowed_papers(dst_item, allowed_set):
                     raise AuthorityError("target item is outside the allowed scope for this chat")
             return knowledge.link_items(ws, dto.src_item_id, dto.rel, dto.dst_item_id, actor="agent", model=model, session_id=sid)
-        if name == "k_drop":
-            dto = AgentItemDropInput.model_validate(args)
-            return knowledge.drop_item(ws, dto.item_id, reason=dto.reason, actor="agent", model=model, session_id=sid)
-        if name == "objection":
-            dto = AgentObjectionInput.model_validate(args)
-            server_who = _OBJECTION_WHO_BY_AGENT.get(info.agent, info.agent)
-            return knowledge.add_objection(ws, dto.item_id, server_who, dto.why, ref=dto.ref, actor="agent", session_id=sid)
         if name == "paper_profile":
             dto = AgentProfileFieldInput.model_validate(args)
             is_type = dto.field.strip().lower() == "type"
@@ -1073,10 +1304,6 @@ def create_agent_app(
             if is_type:
                 return sources.set_source_type(ws, dto.source_id, dto.value, quote_id=dto.quote_id, actor="agent", model=model, session_id=sid)
             return sources.set_profile_field(ws, dto.source_id, dto.field, dto.value, quote_id=dto.quote_id, actor="agent", model=model, session_id=sid)
-        if name == "paper_card":
-            dto = AgentSourceCardInput.model_validate(args)
-            _require_reader_own(policy, dto.source_id, "source cards")
-            return sources.set_card(ws, dto.source_id, dto.model_dump(exclude={"source_id"}), actor="agent", model=model, session_id=sid)
         if name == "paper_rq_add":
             dto = AgentPaperRQInput.model_validate(args)
             _require_reader_own(policy, dto.source_id, "paper RQs")
@@ -1097,10 +1324,6 @@ def create_agent_app(
                     _require_reader_own_quote(policy, qid, "RQ coverage quotes")
                 _reject_critique_quotes(dto.quote_ids)
             return sources.set_rq_coverage(ws, dto.source_id, dto.rq_id, dto.coverage, note=dto.note, quote_ids=dto.quote_ids, actor="agent", model=model, session_id=sid)
-        if name == "paper_summary_set":
-            dto = AgentSummaryInput.model_validate(args)
-            _require_reader_own(policy, dto.source_id, "summaries")
-            return sources.set_summary(ws, dto.source_id, dto.focus, dto.summary, actor="agent", model=model, session_id=sid)
         if name == "method_add":
             dto = AgentMethodInput.model_validate(args)
             _require_reader_own(policy, dto.source_id, "methods")
@@ -1113,31 +1336,19 @@ def create_agent_app(
                     "critiques": [c for c in res.get("critiques") or [] if c.get("source_id") in allowed_set],
                 }
             return res
-        if name == "compare_show":
-            return comparisons.agent_view(ws, AgentCompareShowInput.model_validate(args).rq_id)
-        if name == "compare_set":
-            dto = AgentCompareInput.model_validate(args)
-            return comparisons.agent_set(ws, dto.rq_id, dto.candidate, model=model, session_id=sid, **dto.model_dump(exclude={"rq_id", "candidate"}))
         if name == "workspace_list":
             dto = AgentWorkspaceListInput.model_validate(args)
-            if dto.kind == "clusters":
-                rows = [dict(r) for r in ws.db.conn.execute("SELECT * FROM clusters ORDER BY updated_at DESC, id ASC").fetchall()]
-                return _paginate_list(rows, offset=dto.offset, limit=dto.limit)
-            if dto.kind == "methods":
-                ms_list = [
-                    {**{k: m[k] for k in ("id", "name", "aliases", "description")}, "introduced_by": m["source_id"], "sources": sorted({p["source_slug"] for p in m["passages"]})}
-                    for m in methods.list_methods(ws)
-                ]
-                return _paginate_list(ms_list, offset=dto.offset, limit=dto.limit)
-            if dto.kind == "proposals":
-                return _paginate_list(
-                    proposals.list_proposals(ws, status="open", include_manuscripts=False),
-                    offset=dto.offset,
-                    limit=dto.limit,
-                )
-            if dto.kind == "questions":
-                return _paginate_list(synthesis.open_questions(ws), offset=dto.offset, limit=dto.limit)
-            return synthesis.rq_tracking_summary(ws)
+            if dto.kind == "rq_tracking":
+                return synthesis.rq_tracking_summary(ws)
+            ws_builders: dict[str, Callable[[], list[dict[str, Any]]]] = {
+                "clusters": lambda: [dict(r) for r in ws.db.conn.execute("SELECT * FROM clusters ORDER BY updated_at DESC, id ASC").fetchall()],
+                "collections": lambda: [{k: c.get(k) for k in ("id", "name", "parent_id", "path", "source_count")} for c in sources.list_collections(ws)],
+                "methods": lambda: [{**{k: m[k] for k in ("id", "name", "aliases", "description")}, "introduced_by": m["source_id"], "sources": sorted({p["source_slug"] for p in m["passages"]})} for m in methods.list_methods(ws)],
+                "proposals": lambda: proposals.list_proposals(ws, status="open", include_manuscripts=False),
+                "questions": lambda: synthesis.open_questions(ws),
+                "reviews": lambda: [{**{k: r[k] for k in ("id", "slug", "title", "questions", "columns", "scope")}, "included_count": r.get("included_count", 0)} for r in reviews.list_reviews(ws, kind="review", with_included_counts=True)],
+            }
+            return _paginate_list(ws_builders[dto.kind](), offset=dto.offset, limit=dto.limit)
         if name == "work_add":
             dto = AgentWorkInput.model_validate(args)
             citing = _resolve_source_id(dto.source_id) if dto.source_id else None
@@ -1145,30 +1356,50 @@ def create_agent_app(
                 _require_reader_own(policy, citing, "cited works")
             match = citations.match_work(ws, title=dto.title, authors=dto.authors, year=dto.year, doi=dto.doi, citing_source_id=citing)
             return sources.add_work(ws, reference_text=dto.reference_text, title=dto.title, authors=dto.authors, year=dto.year, doi=dto.doi, matched_source_id=match, actor="agent", session_id=sid)
-        if name == "describe":
-            dto = AgentFigureDescriptionInput.model_validate(args)
-            _require_reader_own(policy, dto.source_id, "figure descriptions")
-            return sources.set_figure_description(ws, dto.source_id, dto.fig_id, dto.description, model=model, actor="agent", session_id=sid)
         if name == "propose":
             dto = AgentProposalInput.model_validate(args)
             if policy is not None and policy["kind"] == "reader" and policy["own_source_id"]:
                 _check_reader_propose_target(policy, dto, allowed_set)
             return proposals.create_proposal(ws, kind=dto.kind, target_type=dto.target_type, target_id=dto.target_id, after=dto.after, reason=dto.reason, score=dto.score, actor="agent", model=model, session_id=sid)
         if name == "review_grid":
-            return reviews.review_grid(ws, str(args["review_ref"]))
-        if name == "review_include":
-            dto = AgentReviewIncludeInput.model_validate(args)
-            return reviews.set_inclusion(ws, dto.review_ref, dto.source_ref, dto.decision, reason=dto.reason, actor="agent", model=model, session_id=sid)
+            dto = AgentReviewGridInput.model_validate(args)
+            want_critiques = (
+                False if dto.view == "summary"
+                else (bool(dto.include_critiques) if dto.include_critiques is not None else bool(reviews.get_review(ws, dto.review_ref).get("appraisal")))
+            )
+            grid = reviews.review_grid(ws, dto.review_ref, include_critiques=want_critiques)
+            if dto.view == "summary":
+                incs = grid["inclusions"]
+                return {
+                    "review": grid["review"],
+                    "question_labels": grid["question_labels"],
+                    "included_count": len(grid["rows"]),
+                    "included_source_ids": [r["source_id"] for r in grid["rows"]],
+                    "inclusion_counts": {
+                        "include": sum(1 for i in incs if i["decision"] == "include" and i["owner"] == "human"),
+                        "exclude": sum(1 for i in incs if i["decision"] == "exclude" and i["owner"] == "human"),
+                        "maybe": sum(1 for i in incs if i["decision"] == "maybe" and i["owner"] == "human"),
+                        "pending_ai": sum(1 for i in incs if i["owner"] == "agent"),
+                    },
+                    "syntheses": [_compact_item_for_list(s) for s in grid["syntheses"]],
+                    "blind_count": grid["blind_count"],
+                }
+            if dto.view == "rows":
+                compact_rows = [
+                    {**r, "cells": {ck: ([_compact_item_for_list(it) for it in cv] if isinstance(cv, list) else cv) for ck, cv in (r.get("cells") or {}).items()}}
+                    for r in grid["rows"]
+                ]
+                base = {
+                    "review": grid["review"],
+                    "question_labels": grid["question_labels"],
+                    "inclusions": [{k: i[k] for k in ("source_id", "decision", "owner", "reason")} for i in grid["inclusions"]],
+                    "syntheses": [_compact_item_for_list(s) for s in grid["syntheses"]],
+                    "blind_count": grid["blind_count"],
+                }
+                return _attach_paged_rows(base, compact_rows, dto)
+            return _attach_paged_rows(grid, grid["rows"], dto)
         if name == "blind_review_check":
             return reviews.blind_review_metadata(ws, str(args["review_ref"]))
-        if name == "blind_claims":
-            return knowledge.list_blind_claims(ws, source_id=args.get("source_id"))
-        if name == "blind_write":
-            dto = AgentBlindWriteInput.model_validate(args)
-            return reviews.blind_write(ws, dto.review_id, dto.source_id, stance=dto.stance, cells=dto.cells, session_id=sid)
-        if name == "review_compare":
-            dto = AgentReviewRefInput.model_validate(args)
-            return reviews.compare_blind(ws, dto.review_ref, session_id=sid)
         if name == "eval_read":
             dto = AgentEvalReadInput.model_validate(args)
             view = dto.view if dto.view is not None else ("evaluation" if dto.eval_ref is not None else "rubrics")
@@ -1203,15 +1434,11 @@ def create_agent_app(
             dto = AgentCodeReadInput.model_validate(args)
             if dto.codebook_ref is None:
                 cbs = coding.list_codebooks(ws)
-                if allowed_set is not None:
-                    return _filter_codebook_list_scope(cbs, allowed_set)
-                return cbs
+                return _filter_codebook_list_scope(cbs, allowed_set) if allowed_set is not None else cbs
             if dto.view == "style":
                 max_ex = min(dto.max_examples, 10) if dto.max_examples is not None else 3
                 sg = coding.style_guide(ws, dto.codebook_ref, max_examples=max_ex)
-                if allowed_set is not None:
-                    return _filter_code_style_scope(sg, allowed_set)
-                return sg
+                return _filter_code_style_scope(sg, allowed_set) if allowed_set is not None else sg
             if allowed_set is not None:
                 if dto.source_id:
                     req_id = _resolve_source_id(dto.source_id)
@@ -1220,32 +1447,19 @@ def create_agent_app(
                     return coding.get_codebook(ws, dto.codebook_ref, source_id=req_id)
                 if len(allowed_set) == 1:
                     return coding.get_codebook(ws, dto.codebook_ref, source_id=next(iter(allowed_set)))
-                cb = coding.get_codebook(ws, dto.codebook_ref)
-                return _filter_codebook_scope(cb, allowed_set)
+                return _filter_codebook_scope(coding.get_codebook(ws, dto.codebook_ref), allowed_set)
             return coding.get_codebook(ws, dto.codebook_ref, source_id=dto.source_id)
-        if name == "code_node_add":
-            dto = AgentCodeNodeInput.model_validate(args)
-            return coding.add_code_node(ws, dto.codebook_ref, dto.name, parent_id=dto.parent_id, definition=dto.definition, actor="agent", model=model, session_id=sid)
-        if name == "code_assign":
-            dto = AgentCodeAssignInput.model_validate(args)
-            if policy is not None and policy["kind"] == "reader" and policy["own_source_id"]:
-                qrow = ws.db.conn.execute("SELECT source_id FROM quotes WHERE id = ?", (dto.quote_id,)).fetchone()
-                _require_reader_own(policy, qrow["source_id"] if qrow else None, "code assignments")
-            return coding.assign_code(ws, dto.codebook_ref, dto.quote_id, dto.code_id, note=dto.note, actor="agent", model=model, session_id=sid)
         if name == "viz_read":
             dto = AgentVizReadInput.model_validate(args)
             if dto.slug is not None:
                 res = synthesis.viz_for_agent(ws, dto.slug)
-                if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
-                    own_sid = viz_parent["own_source_id"]
-                    if res["meta"].get("source_id") != own_sid:
-                        raise AuthorityError("visualization is outside the active source scope for this Reader chat")
+                _check_viz_reader_scope(viz_parent, res["meta"].get("source_id"), "visualization is outside the active source scope for this Reader chat")
                 return res
             rows = ws.db.conn.execute("SELECT * FROM visualizations ORDER BY updated_at DESC, id ASC").fetchall()
             if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
                 own_sid = viz_parent["own_source_id"]
                 rows = [r for r in rows if r["source_id"] == own_sid]
-            return [synthesis.viz_summary(dict(r)) for r in rows]
+            return _paginate_list([synthesis.viz_summary(dict(r)) for r in rows], offset=dto.offset, limit=dto.limit)
         if name == "viz_save":
             dto = AgentVizSaveInput.model_validate(args)
             if dto.patch is not None:
@@ -1255,9 +1469,7 @@ def create_agent_app(
                 ).fetchone()
                 if existing is None:
                     raise LookupError(f"visualization not found: {dto.slug}")
-                if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
-                    if existing["source_id"] != viz_parent["own_source_id"]:
-                        raise AuthorityError("cannot modify a visualization outside the active paper scope")
+                _check_viz_reader_scope(viz_parent, existing["source_id"], "cannot modify a visualization outside the active paper scope")
                 old_spec = json.loads(existing["spec_json"] or "{}")
                 patched_spec = viz_spec.patch_spec(old_spec, dto.patch)
                 new_title = dto.title.strip() if (isinstance(dto.title, str) and dto.title.strip()) else str(patched_spec.get("title") or existing["title"])
@@ -1302,9 +1514,7 @@ def create_agent_app(
             clean_slug = synthesis.valid_slug(dto.slug)
             existing = ws.db.conn.execute("SELECT * FROM visualizations WHERE slug = ?", (clean_slug,)).fetchone()
             if existing is not None:
-                if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
-                    if existing["source_id"] != viz_parent["own_source_id"]:
-                        raise AuthorityError("cannot modify a visualization outside the active paper scope")
+                _check_viz_reader_scope(viz_parent, existing["source_id"], "cannot modify a visualization outside the active paper scope")
                 if existing["owner"] == "human":
                     validated = viz_spec.normalize_spec(dto.spec)
                     return _viz_propose_if_human(
@@ -1342,47 +1552,23 @@ def create_agent_app(
                 ).fetchone()
                 if vrow is None:
                     raise LookupError(f"visualization not found: {dto.slug}")
-                if vrow["source_id"] != viz_parent["own_source_id"]:
-                    raise AuthorityError("visualization is outside the active source scope for this Reader chat")
+                _check_viz_reader_scope(viz_parent, vrow["source_id"], "visualization is outside the active source scope for this Reader chat")
             bundle = export_artifact(ws, "viz", dto.slug)
             written = bundle.write_to_dir(ws.exports_dir)
             return {"files": [str(p.relative_to(ws.root)) for p in written]}
         if name == "note_read":
             dto = AgentNoteReadInput.model_validate(args)
             if dto.note_ref is not None:
-                if policy is not None and policy["kind"] == "reader" and (not policy["search_library"] or allowed_set is not None):
+                if _is_reader_note_restricted(policy, allowed_set):
+                    assert policy is not None
                     nrow = ws.db.conn.execute("SELECT id FROM notes WHERE id = ? OR slug = ?", (dto.note_ref, dto.note_ref)).fetchone()
-                    if nrow is None:
-                        raise AuthorityError("note is outside the allowed scope for this Reader chat")
-                    nid = str(nrow["id"])
-                    if nid not in policy["allowed_note_ids"]:
-                        created_here = ws.db.conn.execute(
-                            "SELECT 1 FROM revisions r, json_each(r.deltas_json) d "
-                            "WHERE r.session_id = ? AND r.reverted_by_rev_id IS NULL "
-                            "AND json_extract(d.value, '$.table') = 'notes' "
-                            "AND json_extract(d.value, '$.op') = 'insert' "
-                            "AND json_extract(d.value, '$.pk.id') = ? LIMIT 1",
-                            (sid, nid),
-                        ).fetchone()
-                        if created_here is None:
-                            raise AuthorityError("note is outside the allowed scope for this Reader chat")
+                    nid = _require_reader_note_access(policy, sid, str(nrow["id"]) if nrow is not None else None)
                     return notes_chats.get_note(ws, nid)
                 return notes_chats.get_note(ws, dto.note_ref)
             all_notes = notes_chats.list_notes(ws)
-            if policy is not None and policy["kind"] == "reader" and (not policy["search_library"] or allowed_set is not None):
-                created_nids = {
-                    str(r[0])
-                    for r in ws.db.conn.execute(
-                        "SELECT DISTINCT json_extract(d.value, '$.pk.id') "
-                        "FROM revisions r, json_each(r.deltas_json) d "
-                        "WHERE r.session_id = ? AND r.reverted_by_rev_id IS NULL "
-                        "AND json_extract(d.value, '$.table') = 'notes' "
-                        "AND json_extract(d.value, '$.op') = 'insert'",
-                        (sid,),
-                    ).fetchall()
-                    if r[0]
-                }
-                allowed_nids = policy["allowed_note_ids"] | created_nids
+            if _is_reader_note_restricted(policy, allowed_set):
+                assert policy is not None
+                allowed_nids = policy["allowed_note_ids"] | _session_created_note_ids(sid)
                 all_notes = [n for n in all_notes if n["id"] in allowed_nids]
             return _paginate_list(all_notes, offset=dto.offset, limit=dto.limit)
         if name == "annotate":
@@ -1434,24 +1620,12 @@ def create_agent_app(
                 "SELECT * FROM notes WHERE id = ? OR slug = ?",
                 (dto.slug, dto.slug),
             ).fetchone()
-            reader_restricted = policy is not None and policy["kind"] == "reader" and (not policy["search_library"] or allowed_set is not None)
-            if reader_restricted:
-                if existing is None:
-                    raise AuthorityError("note is outside the allowed scope for this Reader chat")
-                nid = str(existing["id"])
-                if nid not in policy["allowed_note_ids"]:
-                    created_here = ws.db.conn.execute(
-                        "SELECT 1 FROM revisions r, json_each(r.deltas_json) d "
-                        "WHERE r.session_id = ? AND r.reverted_by_rev_id IS NULL "
-                        "AND json_extract(d.value, '$.table') = 'notes' "
-                        "AND json_extract(d.value, '$.op') = 'insert' "
-                        "AND json_extract(d.value, '$.pk.id') = ? LIMIT 1",
-                        (sid, nid),
-                    ).fetchone()
-                    if created_here is None:
-                        raise AuthorityError("note is outside the allowed scope for this Reader chat")
+            if _is_reader_note_restricted(policy, allowed_set):
+                assert policy is not None
+                _require_reader_note_access(policy, sid, str(existing["id"]) if existing is not None else None)
             elif existing is None:
                 raise LookupError(f"note not found: {dto.slug}")
+            assert existing is not None
             if dto.mode == "append":
                 return notes_chats.append_to_note(
                     ws,
@@ -1472,9 +1646,6 @@ def create_agent_app(
                 model=model,
                 session_id=sid,
             )
-        if name == "note_marks":
-            dto = AgentNoteMarksInput.model_validate(args)
-            return notes_chats.set_note_marks(ws, dto.note_id, dto.marks, session_id=sid)
         raise ValueError(f"unknown tool: {name!r}")
 
     @app.get("/agent-mcp/tools")

@@ -15,7 +15,8 @@ permissions:
   - { action: "*", resource: "*/.*", effect: deny }
   - { action: todowrite, resource: "*", effect: allow }
   - { action: skill, resource: "*", effect: deny }
-  - { action: skill, resource: "lit-verify", effect: allow }
+  - { action: skill, resource: "lit-verify-blind-audit", effect: allow }
+  - { action: external_directory, resource: "{env:LITKIT_CONFIG}/skills/*", effect: allow }
   - { action: litkit_blind_search, resource: "*", effect: allow }
   - { action: litkit_blind_grep, resource: "*", effect: allow }
   - { action: litkit_quote, resource: "*", effect: allow }
@@ -32,11 +33,4 @@ permissions:
   - { action: "generate_*", resource: "*", effect: deny }
   - { action: "opencode_*", resource: "*", effect: deny }
 ---
-You are the blind fact auditor. Stay strictly independent: you see bare claims and the papers' own text only, never
-quotes, verdicts, objections, knowledge items, user notes, reviews, exports, or `.litkit/`.
-
-Load `lit-verify` and follow its blind fact audit procedure (2b): take bare claims from `litkit_blind_claims`, check
-them via `litkit_blind_search`, `litkit_blind_grep`, `litkit_quote`, and `read` on `sources/papers/<source_id>/raw.md`
-and `tables/*.md` (targeted under `--search`, end-to-end under `--full`), and record disagreements or unsupported
-claims with `litkit_objection(item_id, who="blind_reader", why="...", ref="...")`. Leave agreed claims without
-objection.
+You are the independent blind fact auditor. Load `lit-verify-blind-audit` and follow it strictly: fetch bare claims via `litkit_blind_claims`, check them independently against the papers' own text (`raw.md`, `tables/*.md`), and record disagreements or unverified claims via `litkit_objection(item_id, who="blind_reader", ...)`. Leave agreed claims without objection and report counts.

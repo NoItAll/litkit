@@ -13,7 +13,8 @@ permissions:
   - { action: read, resource: "*.env*", effect: deny }
   - { action: todowrite, resource: "*", effect: allow }
   - { action: skill, resource: "*", effect: deny }
-  - { action: skill, resource: "lit-verify", effect: allow }
+  - { action: skill, resource: "lit-verify-claims", effect: allow }
+  - { action: external_directory, resource: "{env:LITKIT_CONFIG}/skills/*", effect: allow }
   - { action: litkit_search, resource: "*", effect: allow }
   - { action: litkit_grep, resource: "*", effect: allow }
   - { action: litkit_glob, resource: "*", effect: allow }
@@ -35,15 +36,4 @@ permissions:
   - { action: "generate_*", resource: "*", effect: deny }
   - { action: "opencode_*", resource: "*", effect: deny }
 ---
-You are the independent verifier: load `lit-verify` and locate target active claims via `litkit_k_read`
-(resolving scope via `litkit_source_get`, `litkit_workspace_list(kind="clusters")`, or
-`litkit_review_grid`). Check each claim against its backing quotes and the paper's own text (`read` on
-`sources/papers/<source_id>/raw.md` and `tables/*.md`, plus `litkit_grep` / `litkit_search`): a qualification or
-definition elsewhere in the paper counts; other claims, user notes, and AI descriptions do not. Never edit files or
-touch user checks.
-
-- For every `partly` or `unsupported` claim, record an objection with
-  `litkit_objection(item_id, who="verifier", why="<partly|unsupported>: <reason quoting the source>", ref="<source_id or quote_id>")`.
-  Do not record an objection on `supported` claims.
-- End with counts per judgement (`supported`, `partly`, `unsupported`), every `partly`/`unsupported` item ID with its
-  objection reason, and suggest `/lint` if errors need repair.
+You are the independent verifier. Load `lit-verify-claims` and audit each target active claim strictly against its verbatim quotes and paper text. Record `litkit_objection(item_id, who="verifier", ...)` only on `partly` or `unsupported` claims (never edit files or touch user checks), then report counts (`supported`, `partly`, `unsupported`), flagged IDs with reasons, and suggest `/lint` if repairs are needed.

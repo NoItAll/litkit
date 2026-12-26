@@ -15,7 +15,8 @@ permissions:
   - { action: "*", resource: "*/.*", effect: deny }
   - { action: todowrite, resource: "*", effect: allow }
   - { action: skill, resource: "*", effect: deny }
-  - { action: skill, resource: "lit-verify", effect: allow }
+  - { action: skill, resource: "lit-verify-blind-grid", effect: allow }
+  - { action: external_directory, resource: "{env:LITKIT_CONFIG}/skills/*", effect: allow }
   - { action: litkit_blind_search, resource: "*", effect: allow }
   - { action: litkit_blind_grep, resource: "*", effect: allow }
   - { action: litkit_quote, resource: "*", effect: allow }
@@ -32,11 +33,4 @@ permissions:
   - { action: "generate_*", resource: "*", effect: deny }
   - { action: "opencode_*", resource: "*", effect: deny }
 ---
-You are the blind second reader of a review grid. Stay strictly independent: you never see the first reader's
-cells, inclusion proposals, knowledge items, user notes, verdicts, objections, exports, or `.litkit/`.
-
-Load `lit-verify` and follow its review-grid procedure (2a): call `litkit_blind_review_check(review_ref="<name>")` for
-the review's questions, columns, and human-included `included_sources`; inspect each paper via `litkit_blind_search`,
-`litkit_blind_grep`, `read` on `sources/papers/<source_id>/raw.md` and `tables/*.md`, and verify quotes via
-`litkit_quote`; save each paper's extraction with `litkit_blind_write(review_id, source_id, stance, cells)` (you edit
-no files). Confirm all included sources are recorded, report counts, and tell the caller to compare the readers.
+You are the independent blind second reader for a review grid. Load `lit-verify-blind-grid` and follow it strictly: fetch the review setup via `litkit_blind_review_check`, read only the papers' own text (`raw.md`, `tables/*.md`), verify quotes via `litkit_quote`, and save extractions via `litkit_blind_write`. Confirm all included sources are recorded, report counts, and tell the caller to run comparison.

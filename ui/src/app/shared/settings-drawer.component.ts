@@ -2,6 +2,7 @@ import { Component, ElementRef, HostListener, afterRenderEffect, computed, effec
 import { ApiService } from '../core/api.service';
 import { EventsService } from '../core/events.service';
 import { ToastService } from '../core/toast.service';
+import { shortModelName } from '../core/ui-utils';
 import { EmbeddingModelOption, WorkspaceStateService } from '../core/workspace-state.service';
 import { ModelPickerComponent } from './model-picker.component';
 
@@ -67,6 +68,7 @@ const FOCUSABLE_SELECTOR =
                     <lk-model-picker
                       [model]="String(cfg['default_model'] || '')"
                       [placeholder]="primaryPlaceholder()"
+                      ariaLabel="Primary LLM"
                       [syncRev]="modelSyncRev()"
                       (modelChange)="savePatch({ default_model: $event })"
                     />
@@ -74,27 +76,28 @@ const FOCUSABLE_SELECTOR =
                   @if (ws.isModelUnavailable(String(cfg['default_model'] || ''))) {
                     <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Configured model <code class="mono">{{ String(cfg['default_model']) }}</code> is not in OpenCode’s available models list.</p>
                   }
-                  <p class="field-hint muted">Used for chat, synthesis, analysis, and default jobs. Leave unset to use OpenCode’s own default.</p>
+                  <p class="field-hint muted">Used for chat, synthesis, analysis, review Fill cells, and automated verification / spot-checks (/verify, post-read checks, blind second-reader). Leave unset to use OpenCode’s own default.</p>
                 </div>
 
                 <div class="field-block">
                   <label class="field-row">
-                    <span>Small / Utility LLM</span>
+                    <span>Secondary LLM</span>
                     <lk-model-picker
-                      [model]="String(cfg['small_model'] || '')"
+                      [model]="ws.smallModel()"
                       placeholder="Use Primary LLM"
+                      ariaLabel="Secondary LLM"
                       [syncRev]="modelSyncRev()"
                       (modelChange)="savePatch({ small_model: $event })"
                     />
                   </label>
-                  @if (ws.isModelUnavailable(String(cfg['small_model'] || ''))) {
-                    <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Configured model <code class="mono">{{ String(cfg['small_model']) }}</code> is not in OpenCode’s available models list.</p>
+                  @if (ws.isModelUnavailable(ws.smallModel())) {
+                    <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Configured model <code class="mono">{{ ws.smallModel() }}</code> is not in OpenCode’s available models list.</p>
                   }
-                  <p class="field-hint muted">Runs the full-source reader, extraction, inbox naming, and auto-naming to keep primary chat context clean. On single-GPU Ollama setups, leave unset to avoid model swapping.</p>
+                  <p class="field-hint muted">Secondary LLM for /read extraction (both search and full mode, except --for and critique), full-source chat briefs (also configurable per chat), abstract screening, inbox, and auto-naming. Automated verification and spot-checks use the Primary LLM unless overridden below. On single-GPU Ollama setups, leave unset to avoid model swapping.</p>
                 </div>
 
                 <details class="adv-models">
-                  <summary class="muted">Verification model overrides</summary>
+                  <summary class="muted">Verification model overrides (defaults to Primary LLM)</summary>
                   <div class="adv-models-body">
                     <div class="field-block">
                       <label class="field-row">
@@ -102,6 +105,7 @@ const FOCUSABLE_SELECTOR =
                         <lk-model-picker
                           [model]="String(cfg['verifier_model'] || '')"
                           placeholder="Use Primary LLM"
+                          ariaLabel="Verifier model"
                           [syncRev]="modelSyncRev()"
                           (modelChange)="savePatch({ verifier_model: $event })"
                         />
@@ -116,6 +120,7 @@ const FOCUSABLE_SELECTOR =
                         <lk-model-picker
                           [model]="String(cfg['second_reader_model'] || '')"
                           placeholder="Use Primary LLM"
+                          ariaLabel="Second-reader model"
                           [syncRev]="modelSyncRev()"
                           (modelChange)="savePatch({ second_reader_model: $event })"
                         />
@@ -159,7 +164,7 @@ const FOCUSABLE_SELECTOR =
                     [checked]="Boolean(cfg['verify_after_read'])"
                     (change)="saveBoolSetting('verify_after_read', $event)"
                   />
-                  <span>Check new claims automatically after reading (uses extra model calls)</span>
+                  <span>Check new claims automatically after reading (uses Primary LLM / verifier override)</span>
                 </label>
               </div>
 
@@ -795,9 +800,7 @@ export class SettingsDrawerComponent {
   readonly primaryPlaceholder = computed(() => {
     const ocDef = this.ws.opencodeDefaultModel();
     if (!ocDef) return 'OpenCode default';
-    const idx = ocDef.lastIndexOf('/');
-    const short = idx >= 0 ? ocDef.slice(idx + 1) : ocDef;
-    return `OpenCode default (${short})`;
+    return `OpenCode default (${shortModelName(ocDef)})`;
   });
 
   async refreshModels(): Promise<void> {

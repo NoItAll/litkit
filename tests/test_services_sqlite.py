@@ -2083,6 +2083,102 @@ class TestPhase2Services(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_delete_profile_field_guards_and_undo(self) -> None:
+        import json
+        from litkit.db import UndoConflictError, undo_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p = Path(tmp) / "p.pdf"
+                _make_pdf(p, "Randomized trial of N = 120 adults showing 15 percent improvement.")
+                src = ingest.ingest_pdf(ws, p, title="Trial Paper", actor="human")
+                ms_p = Path(tmp) / "ms.pdf"
+                _make_pdf(ms_p, "Student draft manuscript.")
+                ms = ingest.ingest_pdf(ws, ms_p, title="Draft MS", kind="manuscript", actor="human")
+
+                q = knowledge.add_quote(ws, src["id"], "Randomized trial of N = 120 adults", page=1, actor="agent", model="m/1", session_id="ses-prof")
+                sources.set_profile_field(ws, src["id"], "population", "N = 120 adults", quote_id=q["id"], actor="agent", model="m/1", session_id="ses-prof")
+
+                # Agent cannot delete profile fields
+                with self.assertRaises(AuthorityError):
+                    sources.delete_profile_field(ws, src["id"], "population", actor="agent")
+                # Invalid field name -> ValueError
+                with self.assertRaises(ValueError):
+                    sources.delete_profile_field(ws, src["id"], "not_a_field", actor="human")
+                # Missing field -> LookupError
+                with self.assertRaises(LookupError):
+                    sources.delete_profile_field(ws, src["id"], "outcome", actor="human")
+                # Manuscript -> ManuscriptError
+                with self.assertRaises(ManuscriptError):
+                    sources.delete_profile_field(ws, ms["id"], "population", actor="human")
+
+                # Human delete succeeds and logs a revision delta in ws.db.transaction
+                res = sources.delete_profile_field(ws, src["id"], "population", actor="human")
+                self.assertEqual(res, {"deleted": True, "source_id": src["id"], "field": "population"})
+                self.assertNotIn("population", sources.get_source(ws, src["id"])["profile"])
+
+                rev = ws.db.conn.execute(
+                    "SELECT actor, tool, deltas_json FROM revisions WHERE tool = 'profile_delete' ORDER BY rev_id DESC LIMIT 1"
+                ).fetchone()
+                self.assertIsNotNone(rev)
+                self.assertEqual(rev["actor"], "human")
+                deltas = json.loads(rev["deltas_json"])
+                self.assertEqual(len(deltas), 1)
+                self.assertEqual(deltas[0]["table"], "source_profile_fields")
+                self.assertEqual(deltas[0]["op"], "delete")
+                self.assertEqual(deltas[0]["before"]["value"], "N = 120 adults")
+
+                # Subsequent agent undo cannot silently clobber the human deletion
+                with self.assertRaises(UndoConflictError):
+                    undo_session(ws.db, ["ses-prof"])
+
+                # Promoted owner=='human' profile field: human delete succeeds, agent delete blocked
+                sources.set_profile_field(ws, src["id"], "design", "Randomized trial", quote_id=q["id"], actor="agent", model="m/1")
+                promoted = sources.check_profile_field(ws, src["id"], "design", "accept", actor="human")
+                self.assertEqual(promoted["owner"], "human")
+                with self.assertRaises(AuthorityError):
+                    sources.delete_profile_field(ws, src["id"], "design", actor="agent")
+                del_prom = sources.delete_profile_field(ws, src["id"], "design", actor="human")
+                self.assertEqual(del_prom, {"deleted": True, "source_id": src["id"], "field": "design"})
+                self.assertNotIn("design", sources.get_source(ws, src["id"])["profile"])
+
+                # Rejected profile field: agent set_profile_field is blocked (BE-M5), human can update
+                sources.set_profile_field(ws, src["id"], "outcome", "Wrong outcome", quote_id=q["id"], actor="agent", model="m/1")
+                rejected = sources.check_profile_field(ws, src["id"], "outcome", "reject", note="misread table", actor="human")
+                self.assertEqual(rejected["check_state"], "rejected")
+                with self.assertRaises(AuthorityError):
+                    sources.set_profile_field(ws, src["id"], "outcome", "Overwritten by agent", quote_id=q["id"], actor="agent", model="m/1")
+                human_fix = sources.set_profile_field(ws, src["id"], "outcome", "15% improvement", quote_id=q["id"], actor="human")
+                self.assertEqual(human_fix["owner"], "human")
+                self.assertEqual(human_fix["check_state"], "checked")
+
+                # create_review returns hydrated fields (BE-M3) and list_reviews enforces kind & human included_count (BE-M6)
+                created_rev = reviews.create_review(
+                    ws,
+                    "hydrated-rev",
+                    title="Hydrated Review",
+                    scope={"collections": ["Core"]},
+                    criteria={"include": ["RCT"]},
+                    columns=[{"key": "population", "kind": "profile"}],
+                    questions=["Does it work?"],
+                    appraisal=True,
+                )
+                self.assertEqual(created_rev["scope"], {"collections": ["Core"]})
+                self.assertEqual(created_rev["criteria"], {"include": ["RCT"]})
+                self.assertEqual(created_rev["columns"], [{"key": "population", "kind": "profile"}])
+                self.assertEqual(created_rev["questions"], ["Does it work?"])
+                self.assertIs(created_rev["appraisal"], True)
+                self.assertEqual(json.loads(created_rev["scope_json"]), {"collections": ["Core"]})
+
+                reviews.create_review(ws, "eval-for-list", title="Eval", kind="evaluation", manuscript_source_id=ms["id"])
+                reviews.set_inclusion(ws, created_rev["id"], src["id"], "include", reason="fits", actor="human")
+                listed_revs = reviews.list_reviews(ws, kind="review", with_included_counts=True)
+                self.assertEqual([r["slug"] for r in listed_revs], ["hydrated-rev"])
+                self.assertEqual(listed_revs[0]["included_count"], 1)
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,12 +9,17 @@ import {
   ɵEffectScheduler,
 } from '@angular/core';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
-import { BehaviorSubject } from 'rxjs';
+import { BehaviorSubject, of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CheckComponent } from '../features/check/check.component';
+import { DeskComponent } from '../features/desk/desk.component';
+import { PapersComponent } from '../features/papers/papers.component';
 import { ChatPanelComponent, parsePageSelectionInput } from '../shared/chat-panel.component';
 import { computeExportMenuPosition } from '../shared/export-menu.component';
 import { ApiService } from './api.service';
+import { ChatScopePatcher, mergeChatMetadata } from './chat-scope';
+import { PROFILE_FIELD_OPTIONS } from './ui-utils';
+import { CheckService } from './check.service';
 import { CiteModalService } from './cite-modal.service';
 import { EventsService } from './events.service';
 import { ToastService } from './toast.service';
@@ -713,6 +718,309 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
     panel.onDocEscape({ stopPropagation: vi.fn() } as unknown as Event);
     expect(panel.pageContextMenuOpen()).toBe(false);
   });
+
+  it('surfaces per-chat Secondary LLM override state, workspace placeholder, and unavailability cleanly', () => {
+    const { panel, ws } = createChatPanel();
+    ws.agentStatus.set({
+      check: { ok: true, version: '2.5.1' },
+      models: [
+        { id: 'anthropic/claude-sonnet', name: 'Claude Sonnet', variants: [] },
+        { id: 'litellm/mock-fast', name: 'Mock Fast', variants: [] },
+      ],
+      default_model: { id: 'anthropic/claude-sonnet' },
+    });
+    ws.settings.set({ default_model: 'anthropic/claude-sonnet', small_model: 'litellm/mock-fast' });
+
+    const modeSig = signal<'reader' | 'synth' | 'manuscript'>('reader');
+    const modelSig = signal('');
+    const smallModelSig = signal('');
+    Object.defineProperty(panel, 'mode', { value: modeSig });
+    Object.defineProperty(panel, 'selectedModel', { value: modelSig });
+    Object.defineProperty(panel, 'smallModel', { value: smallModelSig });
+
+    // Workspace secondary default
+    expect(panel.hasSecondaryOverride()).toBe(false);
+    expect(panel.smallModelPlaceholder()).toBe('Default: Secondary (mock-fast)');
+    expect(panel.secondaryBriefModelLabel()).toBe('mock-fast');
+    expect(panel.modelTriggerTitle()).toBe('Model & thinking');
+    expect(panel.effectiveSmallModelUnavailable()).toBe(false);
+
+    // Explicit per-chat Secondary LLM override
+    smallModelSig.set('anthropic/claude-sonnet');
+    expect(panel.hasSecondaryOverride()).toBe(true);
+    expect(panel.secondaryBriefModelLabel()).toBe('claude-sonnet');
+    expect(panel.modelTriggerTitle()).toContain('claude-sonnet');
+    expect(panel.effectiveSmallModelUnavailable()).toBe(false);
+
+    // Unavailable per-chat override
+    smallModelSig.set('removed/stale-small');
+    expect(panel.effectiveSmallModelUnavailable()).toBe(true);
+
+    // Synth mode never reports a doc-chat secondary override
+    modeSig.set('synth');
+    expect(panel.isDocChat()).toBe(false);
+    expect(panel.hasSecondaryOverride()).toBe(false);
+    expect(panel.modelTriggerTitle()).toBe('Model & thinking');
+
+    // When workspace small_model is unset, placeholder falls back to Chat model and effectiveSmallModelId uses primary
+    modeSig.set('reader');
+    ws.settings.set({ default_model: 'anthropic/claude-sonnet', small_model: '' });
+    smallModelSig.set('');
+    expect(panel.smallModelPlaceholder()).toBe('Default: Chat model');
+    expect(panel.effectiveSmallModelId()).toBe('anthropic/claude-sonnet');
+    expect(panel.secondaryBriefModelLabel()).toBe('claude-sonnet');
+
+    // onSmallModelSelected emits smallModelChange and submit() emits smallModel in ChatSendEvent
+    const smallEmits: string[] = [];
+    const sentSmall: Array<string | undefined> = [];
+    panel.smallModelChange.subscribe((v) => smallEmits.push(v));
+    panel.send.subscribe((ev) => sentSmall.push(ev.smallModel));
+    panel.onSmallModelSelected('litellm/mock-fast');
+    expect(smallEmits).toEqual(['litellm/mock-fast']);
+
+    smallModelSig.set('litellm/mock-fast');
+    Object.defineProperty(panel, 'chat', { value: () => ({ id: 'chat-sm-1', messages: [] }) });
+    panel.onDraftInput('Summarize methods');
+    panel.submit();
+    expect(sentSmall).toEqual(['litellm/mock-fast']);
+  });
+});
+
+describe('PapersComponent — extractModelPlaceholder & Reader chat Secondary LLM (TEST-M2)', () => {
+  const origFetch = globalThis.fetch;
+  const origDoc = globalThis.document;
+  const origES = globalThis.EventSource;
+  let destroyRef: FakeDestroyRef;
+
+  beforeEach(() => {
+    installRelativeRequest();
+    destroyRef = new FakeDestroyRef();
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+    (globalThis as Record<string, unknown>)['document'] = {
+      hidden: false,
+      activeElement: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      querySelector: vi.fn(() => null),
+    };
+  });
+
+  afterEach(() => {
+    destroyRef.destroy();
+    restoreRequest();
+    globalThis.fetch = origFetch;
+    (globalThis as Record<string, unknown>)['document'] = origDoc;
+    (globalThis as Record<string, unknown>)['EventSource'] = origES;
+    vi.restoreAllMocks();
+  });
+
+  function createPapers(fetchImpl: typeof fetch): {
+    comp: PapersComponent;
+    ws: WorkspaceStateService;
+    toast: ToastService;
+  } {
+    globalThis.fetch = fetchImpl;
+    const api = new ApiService();
+    const toast = new ToastService();
+    const citeModal = new CiteModalService();
+    const events = runInInjectionContext(
+      Injector.create({ providers: [{ provide: ApiService, useValue: api }] }),
+      () => new EventsService(),
+    );
+    const ws = runInInjectionContext(
+      Injector.create({
+        providers: [
+          ...baseAngularProviders(destroyRef),
+          { provide: ApiService, useValue: api },
+          { provide: EventsService, useValue: events },
+          { provide: ToastService, useValue: toast },
+        ],
+      }),
+      () => new WorkspaceStateService(),
+    );
+    const router = { url: '/sources', navigate: vi.fn(async () => true), navigateByUrl: vi.fn(async () => true) };
+    const check = runInInjectionContext(
+      Injector.create({
+        providers: [
+          ...baseAngularProviders(destroyRef),
+          { provide: ApiService, useValue: api },
+          { provide: ToastService, useValue: toast },
+          { provide: Router, useValue: router },
+        ],
+      }),
+      () => new CheckService(),
+    );
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        { provide: ApiService, useValue: api },
+        { provide: EventsService, useValue: events },
+        { provide: ToastService, useValue: toast },
+        { provide: WorkspaceStateService, useValue: ws },
+        { provide: CiteModalService, useValue: citeModal },
+        { provide: CheckService, useValue: check },
+        { provide: Router, useValue: router },
+        {
+          provide: ActivatedRoute,
+          useValue: {
+            paramMap: of(convertToParamMap({})),
+            queryParamMap: of(convertToParamMap({})),
+          },
+        },
+      ],
+    });
+    const comp = runInInjectionContext(injector, () => new PapersComponent());
+    return { comp, ws, toast };
+  }
+
+  it('switches extractModelPlaceholder based on extractFor, critique, transcript kind, and default model fallbacks', () => {
+    const { comp, ws } = createPapers(vi.fn(async () => jsonResponse([])) as typeof fetch);
+    ws.settings.set({ default_model: 'anthropic/claude-sonnet', small_model: 'litellm/mock-fast' });
+    const paper = { id: 's1', slug: 'paper-1', kind: 'paper' };
+    const transcript = { id: 's2', slug: 'iv-1', kind: 'transcript' };
+
+    // Default extraction without critique uses Secondary LLM
+    comp.extractFor.set(false);
+    comp.extractOnly.set(new Set(['card', 'findings']));
+    expect(comp.extractModelPlaceholder(paper)).toBe('Secondary (mock-fast)');
+
+    // Enabling critique on a paper switches to Primary LLM
+    comp.extractOnly.set(new Set(['card', 'findings', 'critique']));
+    expect(comp.extractModelPlaceholder(paper)).toBe('Primary (claude-sonnet)');
+
+    // Transcripts strip critique from extractKeys(sel), so they remain on Secondary LLM
+    expect(comp.extractKeys(transcript)).not.toContain('critique');
+    expect(comp.extractModelPlaceholder(transcript)).toBe('Secondary (mock-fast)');
+
+    // For-a-question mode always uses Primary LLM even on transcripts without critique
+    comp.extractFor.set(true);
+    comp.extractOnly.set(new Set(['findings']));
+    expect(comp.extractModelPlaceholder(paper)).toBe('Primary (claude-sonnet)');
+    expect(comp.extractModelPlaceholder(transcript)).toBe('Primary (claude-sonnet)');
+
+    // Falls back to OpenCode default model when settings.default_model is blank
+    ws.settings.set({ default_model: '', small_model: '' });
+    ws.agentStatus.set({ check: { ok: true }, default_model: { id: 'openai/gpt-5' }, models: [] });
+    expect(comp.extractModelPlaceholder(paper)).toBe('Primary (gpt-5)');
+
+    ws.agentStatus.set({ check: { ok: true }, models: [] });
+    expect(comp.extractModelPlaceholder(paper)).toBe('Primary (OpenCode default)');
+  });
+
+  it('rolls back PapersComponent.onChatSmallModelChange on error without clobbering concurrent messages', async () => {
+    let failPatch = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      if (method === 'PATCH' && url.includes('/api/chats/rchat-1')) {
+        if (failPatch) {
+          failPatch = false;
+          return jsonResponse({ detail: 'Blocked remote ollama model' }, 400);
+        }
+        const body = req ? (await req.clone().json()) : JSON.parse(String(init?.body ?? '{}'));
+        return jsonResponse({ id: 'rchat-1', source_id: 's1', scope: body['scope'] ?? {}, messages: [] });
+      }
+      return jsonResponse([]);
+    }) as typeof fetch;
+
+    const { comp, toast } = createPapers(fetchMock);
+    const chat: Record<string, unknown> = {
+      id: 'rchat-1',
+      source_id: 's1',
+      scope: { search_library: true },
+      messages: [{ role: 'user', content: 'Initial question' }],
+    };
+    comp.docChat.chats.set([chat]);
+    comp.docChat.chat.set(chat);
+
+    await comp.docChat.onSmallModelChange('litellm/mock-fast');
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+
+    failPatch = true;
+    const pErr = comp.docChat.onSmallModelChange('ollama/llama3:cloud');
+    comp.docChat.chat.update((c) => ({
+      ...c!,
+      messages: [...(c!['messages'] as unknown[]), { role: 'assistant', content: 'Concurrent answer' }],
+    }));
+    await pErr;
+
+    expect(comp.docChat.smallModel()).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('litellm/mock-fast');
+    expect((comp.docChat.chat()?.['scope'] as Record<string, unknown>)['search_library']).toBe(true);
+    expect((comp.docChat.chat()?.['messages'] as unknown[]).length).toBe(2);
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('Blocked remote ollama model'))).toBe(true);
+  });
+
+  it('uses canonical PROFILE_FIELD_OPTIONS and preserves smallModelTouchedChatId during pick-then-reset race (SCOPE-2 / BUG-3)', async () => {
+    const patchResolvers: Array<(res: Response) => void> = [];
+    const turnBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      if (method === 'PATCH' && url.includes('/api/chats/rchat-race')) {
+        return new Promise<Response>((resolve) => {
+          patchResolvers.push(resolve);
+        });
+      }
+      if (method === 'POST' && url.includes('/api/chats/rchat-race/turn')) {
+        const body = req ? (await req.clone().json()) : JSON.parse(String(init?.body ?? '{}'));
+        turnBodies.push(body as Record<string, unknown>);
+        return jsonResponse({ id: 'rchat-race', source_id: 's1', scope: {}, messages: [] });
+      }
+      return jsonResponse([]);
+    }) as typeof fetch;
+
+    const { comp } = createPapers(fetchMock);
+    expect(comp.picotsFields).toBe(PROFILE_FIELD_OPTIONS);
+
+    const chat: Record<string, unknown> = {
+      id: 'rchat-race',
+      source_id: 's1',
+      scope: { small_model: 'litellm/initial' },
+      messages: [],
+    };
+    comp.docChat.chats.set([chat]);
+    comp.docChat.chat.set(chat);
+
+    // Rapid pick -> reset while both PATCHes are in flight
+    const pPick = comp.docChat.onSmallModelChange('litellm/mock-fast');
+    const pReset = comp.docChat.onSmallModelChange('');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(patchResolvers).toHaveLength(2);
+
+    // Superseded pick PATCH resolves first -> must NOT clear smallModelTouchedChatId
+    patchResolvers[0](jsonResponse({ id: 'rchat-race', source_id: 's1', scope: { small_model: 'litellm/mock-fast' }, messages: [] }));
+    await pPick;
+
+    const turnEv = {
+      content: 'Summarize',
+      model: 'anthropic/claude-sonnet',
+      smallModel: '',
+      thinking: '',
+      stance: 'discuss',
+      propose: false,
+      fullSource: true,
+      searchLibrary: false,
+      libraryCollections: [] as string[],
+      librarySources: [] as string[],
+      linkedRefs: [] as string[],
+      includeCurrentPage: false,
+      contextPages: [] as number[],
+      includeAnnotations: true,
+      selectedAnnotationIds: null,
+    };
+    await comp.docChat.sendTurn(turnEv, { id: 's1', pages: 5 });
+    expect(turnBodies[0]?.['small_model']).toBe('');
+
+    // Once the reset PATCH commits as latest, smallModelTouchedChatId clears and subsequent turns send null
+    patchResolvers[1](jsonResponse({ id: 'rchat-race', source_id: 's1', scope: {}, messages: [] }));
+    await pReset;
+    await comp.docChat.sendTurn(turnEv, { id: 's1', pages: 5 });
+    expect(turnBodies[1]?.['small_model']).toBeNull();
+  });
 });
 
 describe('CheckComponent — dialog guard, expected_sig 409 handling, and provenance', () => {
@@ -733,7 +1041,10 @@ describe('CheckComponent — dialog guard, expected_sig 409 handling, and proven
     vi.restoreAllMocks();
   });
 
-  function createCheck(fetchImpl: typeof fetch): {
+  function createCheck(
+    fetchImpl: typeof fetch,
+    queryParams: Record<string, string> = { items: 'fn-1,fn-2' },
+  ): {
     comp: CheckComponent;
     toast: ToastService;
     routerNavSpy: ReturnType<typeof vi.fn>;
@@ -747,7 +1058,7 @@ describe('CheckComponent — dialog guard, expected_sig 409 handling, and proven
       navigate: routerNavSpy,
       navigateByUrl: vi.fn(async () => true),
     };
-    const paramMap$ = new BehaviorSubject(convertToParamMap({ items: 'fn-1,fn-2' }));
+    const paramMap$ = new BehaviorSubject(convertToParamMap(queryParams));
     const route = { queryParamMap: paramMap$.asObservable() };
     const injector = Injector.create({
       providers: [
@@ -832,6 +1143,553 @@ describe('CheckComponent — dialog guard, expected_sig 409 handling, and proven
     expect(comp.sourceByline({ authors: ['Smith, A.', 'Jones, B.', 'Lee, C.'], year: 2022 })).toBe('Smith, A. et al., 2022');
     expect(comp.sourceByline({ authors: [], year: 2021 })).toBe('2021');
     expect(comp.sourceByline(null)).toBe('');
+  });
+
+  it('reads queue title, tracks multi-paper progress, renders queue groups, and jumps cleanly', async () => {
+    (globalThis as Record<string, unknown>)['document'] = {
+      querySelector: vi.fn(() => null),
+    };
+    const seenUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      const u = new URL(url, 'http://127.0.0.1:8765');
+      if (u.pathname === '/api/knowledge/items') {
+        return jsonResponse([
+          { id: 'fn-1', source_id: 'src-a', statement: 'Claim one in A', quotes: [] },
+          { id: 'fn-2', source_id: 'src-a', statement: 'Claim two in A', quotes: [] },
+          { id: 'fn-3', source_id: 'src-b', statement: 'Claim one in B', quotes: [] },
+        ]);
+      }
+      if (u.pathname === '/api/sources') {
+        return jsonResponse([
+          { id: 'src-a', slug: 'alpha-2024', title: 'Alpha Paper' },
+          { id: 'src-b', slug: 'beta-2025', title: 'Beta Paper' },
+        ]);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { comp, routerNavSpy } = createCheck(fetchMock, {
+      items: 'fn-1,fn-2,fn-3',
+      title: 'Review: AI and Science',
+    });
+
+    expect(comp.queueTitle()).toBe('Review: AI and Science');
+    await comp.loadQueueMeta();
+
+    // FE-H4: loadQueueMeta narrows fetches to active items and non-manuscript sources
+    expect(seenUrls.some((u) => u.includes('/api/knowledge/items') && u.includes('active_only=true'))).toBe(true);
+    expect(seenUrls.some((u) => u.includes('/api/sources') && u.includes('include_manuscripts=false'))).toBe(true);
+
+    expect(comp.paperCount()).toBe(2);
+    expect(comp.currentPaperNumber()).toBe(1);
+    expect(comp.paperClaimPos()).toBe('claim 1 of 2 in this paper');
+    expect(comp.queueGroups().map((g) => ({ title: g.sourceTitle, count: g.entries.length }))).toEqual([
+      { title: 'Alpha Paper', count: 2 },
+      { title: 'Beta Paper', count: 1 },
+    ]);
+
+    // Outcome badges reflect current claim and recorded outcomes
+    comp.outcomes.set({ 'fn-2': 'approved' });
+    const entries = comp.queueEntries();
+    expect(comp.entryBadgeSymbol(entries[0])).toBe('●');
+    expect(comp.entryBadgeSymbol(entries[1])).toBe('✓');
+    expect(comp.entryBadgeSymbol(entries[2])).toBe('○');
+
+    // FE-M2: while Queue popover is open, claim shortcuts (a/s/r/e/p) are blocked; Escape closes it
+    comp.item.set({ id: 'fn-1', statement: 'Claim one in A', current_sig: 's1', objections: [] });
+    const approveSpy = vi.spyOn(comp, 'approve').mockResolvedValue();
+    comp.toggleQueue({ stopPropagation: vi.fn() } as unknown as Event);
+    expect(comp.queueOpen()).toBe(true);
+    comp.onKey({
+      key: 'a',
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      repeat: false,
+      isComposing: false,
+      keyCode: 65,
+      target: null,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent);
+    expect(approveSpy).not.toHaveBeenCalled();
+    expect(comp.queueOpen()).toBe(true);
+
+    comp.onKey({
+      key: 'Escape',
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      repeat: false,
+      isComposing: false,
+      keyCode: 27,
+      target: null,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent);
+    expect(comp.queueOpen()).toBe(false);
+
+    comp.toggleQueue({ stopPropagation: vi.fn() } as unknown as Event);
+    comp.goToIndex(2);
+    expect(comp.queueOpen()).toBe(false);
+    expect(comp.index()).toBe(2);
+    expect(comp.currentPaperNumber()).toBe(2);
+    expect(comp.paperClaimPos()).toBe('');
+    expect(routerNavSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({ queryParams: { at: 2 }, queryParamsHandling: 'merge', replaceUrl: true }),
+    );
+  });
+
+  it('preserves terminal outcomes on Skip, updates queue metadata on edit, handles 404 as missing, clamps title, and guards leave()', async () => {
+    (globalThis as Record<string, unknown>)['document'] = {
+      querySelector: vi.fn(() => null),
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const req = input instanceof Request ? input : null;
+      const method = req?.method ?? init?.method ?? 'GET';
+      const u = new URL(url, 'http://127.0.0.1:8765');
+      if (u.pathname === '/api/knowledge/items/fn-1' && method === 'PATCH') {
+        return jsonResponse({ id: 'fn-1', statement: 'Edited statement', current_sig: 'sig-v2' });
+      }
+      if (u.pathname === '/api/knowledge/items/fn-1/check' && method === 'POST') {
+        return jsonResponse({ ok: true });
+      }
+      if (u.pathname === '/api/knowledge/items/fn-404' && method === 'GET') {
+        return jsonResponse({ error: 'Not found' }, 404);
+      }
+      return jsonResponse([]);
+    }) as typeof fetch;
+
+    const longTitle = 'T'.repeat(160);
+    const { comp } = createCheck(fetchMock, {
+      items: 'fn-1,fn-404,fn-3',
+      title: longTitle,
+      back: '//evil.example/phish',
+    });
+
+    // Title is clamped to 120 chars
+    expect(comp.queueTitle().length).toBeLessThanOrEqual(120);
+    expect(comp.queueTitle().endsWith('…')).toBe(true);
+
+    // saveEdit updates queueMetaById statement immediately and records 'edited'
+    comp.item.set({ id: 'fn-1', statement: 'Old statement', current_sig: 'sig-v1', objections: [] });
+    comp.draft = 'Edited statement';
+    await comp.saveEdit();
+    expect(comp.outcomes()['fn-1']).toBe('edited');
+    expect(comp.queueEntries().find((e) => e.id === 'fn-1')?.statement).toBe('Edited statement');
+
+    // Revisiting an already-edited/approved claim and pressing Skip preserves the terminal outcome
+    comp.goToIndex(0);
+    comp.next('skipped');
+    expect(comp.outcomes()['fn-1']).toBe('edited');
+
+    // 404 during load marks entry as 'missing' under Unavailable rather than unchecked under No paper attached
+    await (comp as unknown as { load: (id: string) => Promise<void> }).load('fn-404');
+    expect(comp.outcomes()['fn-404']).toBe('missing');
+    const missingGroup = comp.queueGroups().find((g) => g.entries.some((e) => e.id === 'fn-404'));
+    expect(missingGroup?.sourceTitle).toBe('Unavailable');
+    expect(comp.entryBadgeSymbol(missingGroup!.entries[0])).toBe('–');
+    expect(comp.summary()).toContain('1 edited');
+    expect(comp.summary()).toContain('1 missing');
+
+    // leave() rejects protocol-relative //evil.example URLs
+    const router = (comp as unknown as { router: { navigateByUrl: ReturnType<typeof vi.fn> } }).router;
+    comp.leave();
+    expect(router.navigateByUrl).toHaveBeenCalledWith('/desk');
+  });
+
+  it('groups unlinked items under No paper attached, excludes them from paperCount, handles loadQueueMeta errors, and closes popover on document click (TEST-M2)', async () => {
+    (globalThis as Record<string, unknown>)['document'] = {
+      querySelector: vi.fn(() => null),
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(url, 'http://127.0.0.1:8765');
+      if (u.pathname === '/api/knowledge/items') {
+        return jsonResponse([
+          { id: 'sf-1', source_id: null, statement: 'Cross-paper synthesis claim', quotes: [] },
+          { id: 'fn-2', source_id: 'src-a', statement: 'Paper-linked finding', quotes: [] },
+        ]);
+      }
+      if (u.pathname === '/api/sources') {
+        return jsonResponse([{ id: 'src-a', slug: 'alpha-2024', title: 'Alpha Paper' }]);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { comp } = createCheck(fetchMock, { items: 'sf-1,fn-2' });
+    await comp.loadQueueMeta();
+
+    // Unlinked item appears under 'No paper attached' and is excluded from paperCount() / currentPaperNumber()
+    expect(comp.paperCount()).toBe(1);
+    expect(comp.currentPaperNumber()).toBe(0); // index 0 is unlinked sf-1
+    expect(comp.queueGroups().map((g) => ({ key: g.sourceKey, title: g.sourceTitle, ids: g.entries.map((e) => e.id) }))).toEqual([
+      { key: '__unlinked__', title: 'No paper attached', ids: ['sf-1'] },
+      { key: 'src-a', title: 'Alpha Paper', ids: ['fn-2'] },
+    ]);
+
+    // onDocClick closes open queue popover
+    comp.toggleQueue({ stopPropagation: vi.fn() } as unknown as Event);
+    expect(comp.queueOpen()).toBe(true);
+    comp.onDocClick();
+    expect(comp.queueOpen()).toBe(false);
+
+    // loadQueueMeta network failure degrades gracefully without throwing
+    const failingCheck = createCheck(
+      vi.fn(async () => {
+        throw new Error('network down');
+      }) as typeof fetch,
+      { items: 'sf-1,fn-2' },
+    );
+    await expect(failingCheck.comp.loadQueueMeta()).resolves.toBeUndefined();
+    expect(failingCheck.comp.queueEntries().map((e) => e.id)).toEqual(['sf-1', 'fn-2']);
+    expect(failingCheck.comp.queueGroups()[0]?.sourceTitle).toBe('No paper attached');
+  });
+});
+
+describe('ChatScopePatcher — sequenced optimistic scope updates & safe rollbacks', () => {
+  const origFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    installRelativeRequest();
+  });
+
+  afterEach(() => {
+    restoreRequest();
+    globalThis.fetch = origFetch;
+    vi.restoreAllMocks();
+  });
+
+  it('prevents A -> B out-of-order races, syncs chat list, preserves messages post-turn, and rolls back only patched keys', async () => {
+    const pending: Array<{ url: string; body: Record<string, unknown>; resolve: (res: Response) => void }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const req = input instanceof Request ? input : null;
+      const text = req ? await req.clone().text() : String(init?.body ?? '{}');
+      return new Promise<Response>((resolve) => {
+        pending.push({ url, body: JSON.parse(text) as Record<string, unknown>, resolve });
+      });
+    }) as typeof fetch;
+
+    const api = new ApiService();
+    const toast = new ToastService();
+    const activeChat = signal<Record<string, unknown> | null>({
+      id: 'c1',
+      scope: { search_library: false },
+      messages: [{ role: 'user', content: 'm1' }],
+    });
+    const chatList = signal<Record<string, unknown>[]>([
+      activeChat()!,
+      { id: 'c2', scope: {}, messages: [] },
+    ]);
+    const smallModelSig = signal('');
+
+    const patcher = new ChatScopePatcher({
+      api,
+      toast,
+      getChat: () => activeChat(),
+      setChat: (next) => activeChat.set(next),
+      updateChatList: (chatId, updater) =>
+        chatList.update((list) => list.map((c) => (String(c['id']) === chatId ? updater(c) : c))),
+    });
+
+    // Rapid A -> B picks on small_model
+    smallModelSig.set('provider/model-a');
+    const pA = patcher.patchScope({
+      patch: { small_model: 'provider/model-a' },
+      errorMessage: 'Could not save secondary model',
+      rollbackSignals: () => smallModelSig.set(''),
+    });
+    smallModelSig.set('provider/model-b');
+    const pB = patcher.patchScope({
+      patch: { small_model: 'provider/model-b' },
+      errorMessage: 'Could not save secondary model',
+      rollbackSignals: () => smallModelSig.set('provider/model-a'),
+    });
+
+    // Optimistically synced to BOTH activeChat and chatList immediately
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-b');
+    expect((chatList()[0]['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-b');
+
+    // Simulate a fast chat turn completing while PATCH B is still in flight
+    activeChat.update((c) => ({
+      ...c!,
+      messages: [...(c!['messages'] as unknown[]), { role: 'assistant', content: 'reply-1' }],
+    }));
+
+    // Wait for async fetch calls to enqueue
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(2);
+
+    // Resolve B first, then resolve stale A out of order
+    pending[1].resolve(
+      jsonResponse({
+        id: 'c1',
+        scope: { search_library: false, small_model: 'provider/model-b' },
+        messages: [{ role: 'user', content: 'm1' }], // stale server messages
+      }),
+    );
+    expect(await pB).toBe(true);
+
+    // Post-turn messages are NOT clobbered by PATCH response
+    expect((activeChat()?.['messages'] as unknown[]).length).toBe(2);
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-b');
+
+    // Stale A resolves (or fails) later -> returns false and is completely ignored!
+    pending[0].resolve(jsonResponse({ error: 'stale failure' }, 500));
+    expect(await pA).toBe(false);
+    expect(smallModelSig()).toBe('provider/model-b');
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-b');
+    expect(toast.toasts()).toHaveLength(0);
+
+    // Superseded 200 OK response also returns false (BUG-3)
+    const pC = patcher.patchScope({ patch: { small_model: 'provider/model-c' }, errorMessage: 'err' });
+    const pD = patcher.patchScope({ patch: { small_model: 'provider/model-d' }, errorMessage: 'err' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(4);
+    pending[2].resolve(jsonResponse({ id: 'c1', scope: { search_library: false, small_model: 'provider/model-c' } }));
+    expect(await pC).toBe(false);
+    pending[3].resolve(jsonResponse({ id: 'c1', scope: { search_library: false, small_model: 'provider/model-d' } }));
+    expect(await pD).toBe(true);
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-d');
+
+    // Now test error rollback on a latest PATCH: preserves concurrent messages AND other scope keys
+    const pErr = patcher.patchScope({
+      patch: { small_model: 'bad/model' },
+      errorMessage: 'Could not save secondary model',
+      rollbackSignals: () => smallModelSig.set('provider/model-b'),
+    });
+    activeChat.update((c) => ({
+      ...c!,
+      scope: { ...(c!['scope'] as Record<string, unknown>), search_library: true },
+      messages: [...(c!['messages'] as unknown[]), { role: 'user', content: 'm2' }],
+    }));
+    await new Promise((r) => setTimeout(r, 0));
+    pending[4].resolve(jsonResponse({ error: 'invalid model' }, 400));
+    expect(await pErr).toBe(false);
+
+    expect(smallModelSig()).toBe('provider/model-b');
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-d');
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['search_library']).toBe(true);
+    expect((activeChat()?.['messages'] as unknown[]).length).toBe(3);
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('invalid model'))).toBe(true);
+
+    // mergeChatMetadata preserves live messages
+    const merged = mergeChatMetadata(
+      { id: 'c1', model: 'old', messages: [{ role: 'user', content: 'keep' }] },
+      { id: 'c1', model: 'new', messages: [] },
+    );
+    expect(merged['model']).toBe('new');
+    expect(merged['messages']).toEqual([{ role: 'user', content: 'keep' }]);
+  });
+});
+
+describe('CheckService & DeskComponent — queue titles, paper counts, and New from synthesis', () => {
+  const origFetch = globalThis.fetch;
+  const origES = globalThis.EventSource;
+  let destroyRef: FakeDestroyRef;
+
+  beforeEach(() => {
+    installRelativeRequest();
+    destroyRef = new FakeDestroyRef();
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+  });
+
+  afterEach(() => {
+    destroyRef.destroy();
+    restoreRequest();
+    globalThis.fetch = origFetch;
+    (globalThis as Record<string, unknown>)['EventSource'] = origES;
+    vi.restoreAllMocks();
+  });
+
+  it('CheckService.open passes title query param when provided and omits it otherwise', async () => {
+    globalThis.fetch = vi.fn(async () => jsonResponse({})) as typeof fetch;
+    const navSpy = vi.fn(async () => true);
+    const router = { url: '/desk', navigate: navSpy };
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        ApiService,
+        ToastService,
+        { provide: Router, useValue: router },
+        CheckService,
+      ],
+    });
+    const svc = injector.get(CheckService);
+
+    await svc.open(['fn-1', 'fn-2'], 'Review: AI and Science');
+    expect(navSpy).toHaveBeenLastCalledWith(['/check'], {
+      queryParams: { items: 'fn-1,fn-2', back: '/desk', title: 'Review: AI and Science' },
+    });
+
+    await svc.open(['fn-3']);
+    expect(navSpy).toHaveBeenLastCalledWith(['/check'], {
+      queryParams: { items: 'fn-3', back: '/desk' },
+    });
+  });
+
+  it('DeskComponent loads recent_syntheses & total, surfaces synthesis count in subtitle, and passes Random spot-check title', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/proposals')) return jsonResponse([]);
+      if (url.includes('/api/sources')) return jsonResponse([{ id: 's1', slug: 'alpha-2024', title: 'Alpha' }]);
+      if (url.includes('/api/check/sample')) return jsonResponse(['fn-10', 'fn-11']);
+      if (url.includes('/api/check/queue')) {
+        return jsonResponse({
+          groups: [
+            {
+              kind: 'review',
+              ref: 'ai-and-science',
+              title: 'Review AI and Science',
+              item_ids: Array.from({ length: 36 }, (_, i) => `fn-${i}`),
+              objections: 0,
+              expired: 0,
+              source_count: 12,
+            },
+          ],
+          recent: [],
+          recent_syntheses: [
+            { id: 'sf-1', kind: 'synthesized', statement: 'LLMs speed up literature triage', support_count: 3, effective_check_state: 'objection' },
+            { id: 'mo-2', kind: 'model', statement: 'Iterative human-in-the-loop verification loop', support_count: 1, effective_check_state: 'unchecked' },
+          ],
+          recent_syntheses_total: 24,
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const navSpy = vi.fn(async () => true);
+    const router = { url: '/desk', navigate: navSpy };
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        ApiService,
+        EventsService,
+        ToastService,
+        CiteModalService,
+        WorkspaceStateService,
+        { provide: Router, useValue: router },
+        CheckService,
+      ],
+    });
+    const desk = runInInjectionContext(injector, () => new DeskComponent());
+
+    await desk.loadWorkspaceData();
+
+    expect(desk.recentSyntheses()).toHaveLength(2);
+    expect(desk.recentSynthesesTotal()).toBe(24);
+    expect(desk.recentSynthesisIds()).toEqual(['sf-1', 'mo-2']);
+    expect(desk.synthesisKindLabel(desk.recentSyntheses()[0])).toBe('Synthesis');
+    expect(desk.synthesisKindLabel(desk.recentSyntheses()[1])).toBe('Explanation or process');
+    expect(desk.synthesisSupportText(desk.recentSyntheses()[0])).toBe('based on 3 claims');
+    expect(desk.synthesisSupportText(desk.recentSyntheses()[1])).toBe('based on 1 claim');
+    expect(desk.synthesisSupportText({ id: 'sf-3', support_count: 0 })).toBe('');
+
+    // Subtitle surfaces both to_check and new syntheses counts
+    desk.ws.summary.set({ sources: 1, items: 5, open_proposals: 0, to_check: 0, reviews: 1 });
+    expect(desk.summarySubtitle()).toContain('0 to check · 24 new syntheses');
+
+    // checkSample opens Check with 'Random spot-check' title
+    await desk.checkSample();
+    expect(navSpy).toHaveBeenLastCalledWith(['/check'], {
+      queryParams: { items: 'fn-10,fn-11', back: '/desk', title: 'Random spot-check' },
+    });
+
+    const revGroup = desk.checkGroups()[0];
+    expect(desk.groupWhy(revGroup)).toBe('36 unchecked · 12 papers');
+    expect(desk.groupCheckTitle(revGroup)).toBe('Review: Review AI and Science');
+    expect(desk.groupCheckTitle({ kind: 'changed', ref: '', title: '' })).toBe('Your changed claims');
+    expect(desk.groupCheckTitle({ kind: 'note', ref: 'n1', title: 'Methods memo' })).toBe('Note: Methods memo');
+    expect(desk.groupWhy({ item_ids: ['fn-1'], objections: 0, expired: 0, source_count: 1 })).toBe('1 unchecked');
+  });
+
+  it('suppresses empty-workspace banner and formats summary subtitle when only recentSyntheses exist with to_check == 0 (TEST-M2)', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/proposals')) return jsonResponse([]);
+      if (url.includes('/api/sources')) return jsonResponse([{ id: 's1', slug: 'alpha-2024', title: 'Alpha' }]);
+      if (url.includes('/api/check/queue')) {
+        return jsonResponse({
+          groups: [],
+          recent: [],
+          recent_syntheses: [
+            { id: 'sf-solo', kind: 'synthesized', statement: 'Only synthesis waiting', support_count: 2, effective_check_state: 'unchecked' },
+          ],
+          recent_syntheses_total: 1,
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        ApiService,
+        EventsService,
+        ToastService,
+        CiteModalService,
+        WorkspaceStateService,
+        { provide: Router, useValue: { url: '/desk', navigate: vi.fn(async () => true) } },
+        CheckService,
+      ],
+    });
+    const desk = runInInjectionContext(injector, () => new DeskComponent());
+
+    await desk.loadWorkspaceData();
+    desk.ws.summary.set({ sources: 1, items: 1, open_proposals: 0, to_check: 0, reviews: 0 });
+
+    // Empty-workspace banner predicate is false because recentSyntheses is non-empty
+    expect(desk.loaded()).toBe(true);
+    expect(desk.checkGroups()).toHaveLength(0);
+    expect(desk.proposals()).toHaveLength(0);
+    expect(desk.recent()).toHaveLength(0);
+    expect(desk.recentSyntheses()).toHaveLength(1);
+    const isNothingWaiting =
+      desk.checkGroups().length + desk.proposals().length + desk.recent().length + desk.recentSyntheses().length === 0;
+    expect(isNothingWaiting).toBe(false);
+
+    // Subtitle uses singular '1 new synthesis' alongside '0 to check'
+    expect(desk.summarySubtitle()).toBe('1 source · 1 claim · 0 open proposals · 0 to check · 1 new synthesis · 0 reviews');
+
+    // UX-3: overflow queryParams & label adapt dynamically to kinds and check states
+    expect(desk.recentSynthesesOverflowQuery()).toEqual({ check: 'unchecked', kind: 'synthesized' });
+    expect(desk.recentSynthesesOverflowLabel()).toBe('unchecked syntheses');
+
+    desk.recentSyntheses.set([
+      { id: 'mo-1', kind: 'model', effective_check_state: 'unchecked' },
+    ]);
+    expect(desk.recentSynthesesOverflowQuery()).toEqual({ check: 'unchecked', kind: 'model' });
+    expect(desk.recentSynthesesOverflowLabel()).toBe('models to check');
+
+    desk.recentSyntheses.set([
+      { id: 'sf-1', kind: 'synthesized', effective_check_state: 'unchecked' },
+      { id: 'mo-1', kind: 'model', effective_check_state: 'unchecked' },
+    ]);
+    expect(desk.recentSynthesesOverflowQuery()).toEqual({ check: 'unchecked' });
+    expect(desk.recentSynthesesOverflowLabel()).toBe('syntheses & models to check');
+
+    desk.recentSyntheses.set([
+      { id: 'sf-1', kind: 'synthesized', effective_check_state: 'objection' },
+      { id: 'sf-2', kind: 'synthesized', effective_check_state: 'unchecked' },
+    ]);
+    expect(desk.recentSynthesesOverflowQuery()).toEqual({ owner: 'agent', sort: 'check', dir: 'asc', kind: 'synthesized' });
+    expect(desk.recentSynthesesOverflowLabel()).toBe('syntheses to check');
+
+    desk.recentSyntheses.set([
+      { id: 'sf-1', kind: 'synthesized', effective_check_state: 'objection' },
+      { id: 'mo-1', kind: 'model', effective_check_state: 'unchecked' },
+    ]);
+    expect(desk.recentSynthesesOverflowQuery()).toEqual({ owner: 'agent', sort: 'check', dir: 'asc' });
+    expect(desk.recentSynthesesOverflowLabel()).toBe('syntheses & models to check');
+
+    desk.recentSyntheses.set([
+      { id: 'mo-1', kind: 'model', effective_check_state: 'objection' },
+    ]);
+    expect(desk.recentSynthesesOverflowQuery()).toEqual({ owner: 'agent', sort: 'check', dir: 'asc', kind: 'model' });
+    expect(desk.recentSynthesesOverflowLabel()).toBe('models to check');
   });
 });
 

@@ -1,0 +1,160 @@
+import { ApiService } from './api.service';
+import { ToastService } from './toast.service';
+import { asRecord, extractError } from './ui-utils';
+
+export type ChatRecord = Record<string, unknown>;
+
+export interface ChatScopePatcherOptions {
+  api: ApiService;
+  toast: ToastService;
+  getChat: () => ChatRecord | null;
+  setChat: (next: ChatRecord) => void;
+  updateChatList: (chatId: string, updater: (chat: ChatRecord) => ChatRecord) => void;
+  /** Optional context key (e.g. active sourceId or dossier slug) captured at call time to guard against cross-context races. */
+  getContextKey?: () => string;
+}
+
+export interface ChatScopePatchRequest {
+  /** Keys to merge into chat.scope. Passing `undefined` deletes the key from scope. */
+  patch: Record<string, unknown>;
+  /** Fallback toast message on API or network error. */
+  errorMessage: string;
+  /** Invoked on rollback only when this request is still the latest for the chat and the chat is active. */
+  rollbackSignals?: () => void;
+}
+
+export function applyScopePatch(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) delete next[key];
+    else next[key] = value;
+  }
+  return next;
+}
+
+/**
+ * Merges non-message chat metadata returned by PATCH /api/chats/{chat_id} into a live
+ * chat record without ever overwriting `messages` (preventing post-turn clobbering).
+ */
+export function mergeChatMetadata(
+  live: ChatRecord,
+  serverData: ChatRecord,
+): ChatRecord {
+  const merged: ChatRecord = { ...live, ...serverData };
+  if (Array.isArray(live['messages'])) {
+    merged['messages'] = live['messages'];
+  }
+  return merged;
+}
+
+/**
+ * Sequenced optimistic scope patcher shared by PapersComponent and GradingComponent.
+ *
+ * - Maintains a monotonic sequence counter per chat ID so rapid A -> B updates cannot race out of order.
+ * - Optimistically updates both the active chat signal and the corresponding chat list entry.
+ * - Merges only `scope` (and `updated_at`) on resolve, never clobbering `messages`.
+ * - Rolls back only the patched `scope` keys on error, never restoring a stale full-chat snapshot.
+ */
+export class ChatScopePatcher {
+  private readonly seqByChat = new Map<string, number>();
+
+  constructor(private readonly opts: ChatScopePatcherOptions) {}
+
+  async patchScope(req: ChatScopePatchRequest): Promise<boolean> {
+    const ch = this.opts.getChat();
+    if (!ch) return false;
+    const chatId = String(ch['id'] ?? '').trim();
+    if (!chatId) return false;
+    const startContextKey = this.opts.getContextKey ? this.opts.getContextKey() : '';
+
+    const prevScope = asRecord(ch['scope']) ?? {};
+    const patchedKeys = Object.keys(req.patch);
+    const prevValues: Record<string, { existed: boolean; value: unknown }> = {};
+    for (const key of patchedKeys) {
+      prevValues[key] = {
+        existed: Object.prototype.hasOwnProperty.call(prevScope, key),
+        value: prevScope[key],
+      };
+    }
+
+    const nextScope = applyScopePatch(prevScope, req.patch);
+    const seq = (this.seqByChat.get(chatId) ?? 0) + 1;
+    this.seqByChat.set(chatId, seq);
+
+    const applyOptimistic = (target: ChatRecord): ChatRecord => ({
+      ...target,
+      scope: applyScopePatch(asRecord(target['scope']) ?? {}, req.patch),
+    });
+
+    this.opts.setChat(applyOptimistic(ch));
+    this.opts.updateChatList(chatId, applyOptimistic);
+
+    const rollback = (toastMessage: string): false => {
+      if (this.seqByChat.get(chatId) !== seq) return false;
+      const revertScope = (target: ChatRecord): ChatRecord => {
+        const curScope = { ...(asRecord(target['scope']) ?? {}) };
+        for (const key of patchedKeys) {
+          const prev = prevValues[key];
+          if (prev.existed) curScope[key] = prev.value;
+          else delete curScope[key];
+        }
+        return { ...target, scope: curScope };
+      };
+      const contextStillActive = !this.opts.getContextKey || this.opts.getContextKey() === startContextKey;
+      if (contextStillActive) {
+        this.opts.updateChatList(chatId, revertScope);
+      }
+      const curActive = this.opts.getChat();
+      const stillActive =
+        contextStillActive &&
+        Boolean(curActive && String(curActive['id'] ?? '') === chatId);
+      if (stillActive && curActive) {
+        this.opts.setChat(revertScope(curActive));
+        req.rollbackSignals?.();
+      }
+      this.opts.toast.show(toastMessage, 'error');
+      return false;
+    };
+
+    try {
+      const res = await this.opts.api.client.PATCH('/api/chats/{chat_id}', {
+        params: { path: { chat_id: chatId } },
+        body: { scope: nextScope },
+      });
+      if (res.error) {
+        return rollback(extractError(res.error, req.errorMessage));
+      }
+      if (this.seqByChat.get(chatId) !== seq) {
+        return false;
+      }
+      if (res.data) {
+        const serverData = res.data as ChatRecord;
+        const serverScope = asRecord(serverData['scope']) ?? {};
+        const mergeScope = (target: ChatRecord): ChatRecord => {
+          const next: ChatRecord = { ...target, scope: serverScope };
+          if (serverData['updated_at'] !== undefined) {
+            next['updated_at'] = serverData['updated_at'];
+          }
+          return next;
+        };
+        const contextStillActive = !this.opts.getContextKey || this.opts.getContextKey() === startContextKey;
+        if (contextStillActive) {
+          this.opts.updateChatList(chatId, mergeScope);
+        }
+        const curActive = this.opts.getChat();
+        const stillActive =
+          contextStillActive &&
+          Boolean(curActive && String(curActive['id'] ?? '') === chatId);
+        if (stillActive && curActive) {
+          this.opts.setChat(mergeScope(curActive));
+        }
+      }
+      return true;
+    } catch {
+      return rollback(`${req.errorMessage} — network error`);
+    }
+  }
+}

@@ -4,6 +4,7 @@ import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { ApiService, UploadError } from '../../core/api.service';
 import { CiteModalService } from '../../core/cite-modal.service';
+import { DocChatController, toDocChatTarget } from '../../core/doc-chat';
 import { EventsService } from '../../core/events.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
 import {
@@ -15,13 +16,12 @@ import {
 } from '../../core/page-labels';
 import { ToastService } from '../../core/toast.service';
 import {
-  READER_SPLIT_MAX_PCT,
-  READER_SPLIT_MIN_PCT,
-  clampSplitPct,
+  asRecord,
+  asStringList,
   extractError,
   readSplitPct,
   slugify,
-  writeSplitPct,
+  truncateText,
 } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import {
@@ -29,8 +29,8 @@ import {
   buildAnnotationJumpTarget,
   hasAnnotationComment,
 } from '../../shared/annotations-overview.component';
-import { ChatPanelComponent, ChatSendEvent } from '../../shared/chat-panel.component';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
+import { DocChatPaneComponent } from '../../shared/doc-chat-pane.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 import {
@@ -38,6 +38,7 @@ import {
   SourceSelectionEvent,
   SourceViewerComponent,
 } from '../../shared/source-viewer.component';
+import { SplitHandleComponent } from '../../shared/split-handle.component';
 
 type DocType = 'expose' | 'manuscript' | 'thesis' | 'artifacts' | 'other';
 type WorkbenchTab = 'overview' | 'citations' | 'findings' | 'highlights' | 'grade' | 'chat';
@@ -416,7 +417,8 @@ const CATEGORY_LABELS: Record<string, string> = {
     OwnerBadgeComponent,
     CheckBadgeComponent,
     ExportMenuComponent,
-    ChatPanelComponent,
+    DocChatPaneComponent,
+    SplitHandleComponent,
     SourceViewerComponent,
     AnnotationsOverviewComponent,
   ],
@@ -1131,7 +1133,6 @@ const CATEGORY_LABELS: Record<string, string> = {
           }
 
           <div
-            #readerBodyEl
             class="reader-body"
             [class.split-dragging]="splitDragging()"
             [style.--reader-left-pct]="leftPanePct() + '%'"
@@ -1166,21 +1167,14 @@ const CATEGORY_LABELS: Record<string, string> = {
 
             <!-- RIGHT PANE: 5 Focused Grading Tabs -->
             @if (panelOpen()) {
-              <div
-                class="split-handle"
-                [class.active]="splitDragging()"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize document and grading panel"
-                tabindex="0"
-                [attr.aria-valuenow]="Math.round(leftPanePct())"
-                [attr.aria-valuemin]="splitMinPct"
-                [attr.aria-valuemax]="splitMaxPct"
-                title="Drag to resize · Double-click to reset"
-                (pointerdown)="onSplitPointerDown($event)"
-                (dblclick)="resetSplit()"
-                (keydown)="onSplitKeydown($event)"
-              ></div>
+              <lk-split-handle
+                [pct]="leftPanePct()"
+                [storageKey]="splitStorageKey"
+                [defaultPct]="splitDefaultPct"
+                ariaLabel="Resize document and grading panel"
+                (pctChange)="leftPanePct.set($event)"
+                (draggingChange)="splitDragging.set($event)"
+              />
               <aside class="reader-right" aria-label="Grading companion panel">
                 <div class="panel-head">
                   <nav class="panel-tabs" role="tablist" aria-label="Grading companion views">
@@ -1470,7 +1464,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                             <span class="muted tiny-note">{{ selectedVerifiableIds().length }} selected</span>
                           </div>
                           <div class="row preset-row">
-                            <button type="button" class="pill" (click)="applyCitationPreset('spot_check', 10)">Spot-check 10</button>
+                            <button type="button" class="pill" title="Select 10 stratified citations to verify with the Primary LLM (or verifier override)" (click)="applyCitationPreset('spot_check', 10)">Spot-check 10</button>
                             <button type="button" class="pill" (click)="applyCitationPreset('high_risk', 15)">High-risk (numbers/quotes)</button>
                             <button type="button" class="pill" (click)="applyCitationPreset('core_refs', 15)">Core refs</button>
                             <button type="button" class="pill" (click)="applyCitationPreset('all_in_library', 50)">All in library</button>
@@ -2064,170 +2058,15 @@ const CATEGORY_LABELS: Record<string, string> = {
 
                   <!-- TAB 6: MANUSCRIPT CHAT -->
                   @if (tab() === 'chat') {
-                    <div class="chat-tab-wrap">
-                      <div class="grading-chat-bar row between">
-                        <div class="grading-hist-anchor">
-                          <button
-                            type="button"
-                            class="ghost sm grading-hist-btn"
-                            [class.active-btn]="gradingHistoryOpen()"
-                            [attr.aria-expanded]="gradingHistoryOpen()"
-                            (click)="toggleGradingHistory($event)"
-                            title="Browse and switch past chats for this dossier"
-                          >
-                            <span class="grading-hist-lbl">{{ gradingChat() ? gradingChatLabel(gradingChat()!) : 'Chats' }}</span>
-                            <span class="mono muted">({{ gradingChats().length }}) ▾</span>
-                          </button>
-
-                          @if (gradingHistoryOpen()) {
-                            <div class="grading-hist-pop" role="region" aria-label="Past dossier chats" (click)="$event.stopPropagation()">
-                              <div class="row between grading-hist-head">
-                                <span class="pop-title">Chat History ({{ gradingChats().length }})</span>
-                                <button
-                                  type="button"
-                                  class="primary sm"
-                                  [disabled]="gradingChatBusy()"
-                                  (click)="startNewGradingChat()"
-                                >
-                                  {{ creatingGradingChat() ? 'Starting…' : '+ New chat' }}
-                                </button>
-                              </div>
-                              @if (gradingChats().length === 0) {
-                                <div class="muted grading-hist-empty">No past chats yet.</div>
-                              } @else {
-                                <div class="grading-hist-list" role="list" aria-label="Past dossier chats">
-                                  @for (ch of gradingChats(); track String(ch['id'])) {
-                                    <div
-                                      class="grading-hist-item"
-                                      role="listitem"
-                                      [class.active]="String(gradingChat()?.['id'] || '') === String(ch['id'])"
-                                    >
-                                      <button
-                                        type="button"
-                                        class="grading-hist-select"
-                                        [disabled]="gradingChatBusy()"
-                                        [attr.aria-current]="String(gradingChat()?.['id'] || '') === String(ch['id']) ? 'true' : null"
-                                        (click)="selectGradingChat(ch)"
-                                      >
-                                        <span class="grading-hist-title">{{ gradingChatLabel(ch) }}</span>
-                                        <span class="grading-hist-meta muted">{{ gradingChatMeta(ch) }}</span>
-                                      </button>
-                                      @if (confirmDeleteGradingChatId() === String(ch['id'])) {
-                                        <div class="row grading-hist-del-confirm">
-                                          <button
-                                            type="button"
-                                            class="danger sm tiny-btn"
-                                            [disabled]="gradingChatBusy()"
-                                            (click)="deleteGradingChat(String(ch['id']))"
-                                          >
-                                            {{ deletingGradingChatId() === String(ch['id']) ? '…' : 'Del' }}
-                                          </button>
-                                          <button
-                                            type="button"
-                                            class="ghost sm tiny-btn"
-                                            [disabled]="deletingGradingChatId() !== ''"
-                                            (click)="confirmDeleteGradingChatId.set('')"
-                                          >
-                                            ✕
-                                          </button>
-                                        </div>
-                                      } @else {
-                                        <button
-                                          type="button"
-                                          class="ghost sm grading-hist-del"
-                                          [disabled]="gradingChatBusy()"
-                                          (click)="confirmDeleteGradingChatId.set(String(ch['id']))"
-                                          aria-label="Delete chat"
-                                          title="Delete chat"
-                                        >
-                                          ×
-                                        </button>
-                                      }
-                                    </div>
-                                  }
-                                </div>
-                              }
-                            </div>
-                          }
-                        </div>
-
-                        <div class="row nowrap chat-bar-actions">
-                          @if (gradingChat(); as gch) {
-                            <lk-export-menu kind="chat" [entityId]="String(gch['id'])" [compact]="true" />
-                          }
-                          <button
-                            type="button"
-                            class="sm new-chat-btn"
-                            [disabled]="gradingChatBusy()"
-                            (click)="startNewGradingChat()"
-                            title="Start a new chat session on this dossier"
-                          >
-                            {{ creatingGradingChat() ? 'Starting…' : '+ New chat' }}
-                          </button>
-                        </div>
-                      </div>
-
-                      @if (chatSelection()) {
-                        <div class="sel-ctx-bar row between">
-                          <span class="chip sel-ctx-chip" [title]="chatSelection()">
-                            <span class="sel-ctx-txt">Selection: “{{ chatSelection().length > 56 ? chatSelection().slice(0, 55) + '…' : chatSelection() }}”</span>
-                            <button
-                              type="button"
-                              class="chip-x"
-                              (click)="chatSelection.set('')"
-                              aria-label="Remove attached passage"
-                              title="Remove attached passage"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        </div>
-                      }
-
-                      <div class="chat-panel-box">
-                        <lk-chat-panel
-                          mode="manuscript"
-                          [chat]="gradingChat()"
-                          [selectedModel]="chatModel()"
-                          [thinking]="chatThinking()"
-                          [stance]="chatStance()"
-                          [propose]="chatPropose()"
-                          [fullSource]="chatFullSource()"
-                          [searchLibrary]="chatSearchLibrary()"
-                          [libraryCollections]="chatLibraryCollections()"
-                          [librarySources]="chatLibrarySources()"
-                          [sending]="chatSending()"
-                          [contextChips]="chatContextChips()"
-                          [linkedRefs]="chatLinkedRefs()"
-                          [selection]="chatSelection()"
-                          [currentPage]="activeDoc() && Number(activeDoc()!['pages'] || 0) > 0 ? viewerPage() : null"
-                          [totalPages]="activeDoc() ? Number(activeDoc()!['pages'] || 0) : 0"
-                          [pageLabels]="activeDocPageLabels()"
-                          [annotations]="annotations()"
-                          [includeCurrentPage]="chatIncludeCurrentPage()"
-                          [contextPages]="activeChatContextPages()"
-                          [includeAnnotations]="chatIncludeAnnotations()"
-                          [selectedAnnotationIds]="chatSelectedAnnotationIds()"
-                          emptyHint="Ask about this dossier and its attached materials (enable Allow annotations or Search library in chat options)."
-                          (modelChange)="onChatModelChange($event)"
-                          (thinkingChange)="onChatThinkingChange($event)"
-                          (stanceChange)="chatStance.set($event)"
-                          (proposeChange)="chatPropose.set($event)"
-                          (fullSourceChange)="chatFullSource.set($event)"
-                          (searchLibraryChange)="onChatSearchLibraryChange($event)"
-                          (libraryScopeChange)="onChatLibraryScopeChange($event)"
-                          (linkedRefsChange)="onChatLinkedRefsChange($event)"
-                          (includeCurrentPageChange)="onChatIncludeCurrentPageChange($event)"
-                          (contextPagesChange)="onChatContextPagesChange($event)"
-                          (includeAnnotationsChange)="onChatIncludeAnnotationsChange($event)"
-                          (selectedAnnotationIdsChange)="chatSelectedAnnotationIds.set($event)"
-                          (chatUpdated)="onGradingChatUpdated($event)"
-                          (selectionConsumed)="chatSelection.set('')"
-                          (send)="sendGradingChatTurn($event)"
-                          (stop)="stopGradingChat()"
-                        />
-                      </div>
-                    </div>
+                    <lk-doc-chat-pane
+                      [ctrl]="docChat"
+                      [contextChips]="chatContextChips()"
+                      [currentPage]="activeDoc() && Number(activeDoc()!['pages'] || 0) > 0 ? viewerPage() : null"
+                      [totalPages]="activeDoc() ? Number(activeDoc()!['pages'] || 0) : 0"
+                      [pageLabels]="activeDocPageLabels()"
+                      [annotations]="annotations()"
+                      emptyHint="Ask about this dossier and its attached materials (enable Allow annotations or Search library in chat options)."
+                    />
                   }
                 </div>
               </aside>
@@ -2344,11 +2183,8 @@ const CATEGORY_LABELS: Record<string, string> = {
     .sub-line { margin: 0; font-size: 0.88rem; }
     .sub-meta { font-size: 0.78rem; margin-top: 0.2rem; display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
     .sub-hint { font-size: 0.82rem; }
-    .mb-0 { margin-bottom: 0; }
     .mb-xs { margin-bottom: 0.4rem; }
     .mb-sm { margin-bottom: 0.65rem; }
-    .mt-xs { margin-top: 0.45rem; }
-    .end { justify-content: flex-end; }
     .nowrap { flex-wrap: nowrap; }
     .stack-xs { display: flex; flex-direction: column; gap: 0.45rem; }
     .form-grid { display: flex; gap: 0.75rem; flex-wrap: wrap; }
@@ -2360,7 +2196,6 @@ const CATEGORY_LABELS: Record<string, string> = {
     .search-input { width: 260px; }
     .col-act { width: 1%; white-space: nowrap; text-align: right; }
     .title-link { font-size: 0.94rem; }
-    .danger-text { color: var(--danger-fg); }
     .warn-chip { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-fg); }
     .ok-chip { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-fg); }
     .danger-chip { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger); }
@@ -2455,32 +2290,6 @@ const CATEGORY_LABELS: Record<string, string> = {
       background: var(--bg);
     }
     .reader-left.full-width { flex: 1 1 100%; }
-    .split-handle {
-      position: relative;
-      flex: 0 0 7px;
-      width: 7px;
-      cursor: col-resize;
-      background: transparent;
-      touch-action: none;
-      user-select: none;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      z-index: 5;
-    }
-    .split-handle::before {
-      content: '';
-      width: 1px;
-      height: 100%;
-      background: var(--border);
-      transition: width 100ms ease, background-color 100ms ease;
-    }
-    .split-handle:hover::before,
-    .split-handle:focus-visible::before,
-    .split-handle.active::before {
-      width: 3px;
-      background: var(--accent);
-    }
     .doc-strip {
       flex: 1 1 auto;
       min-width: 108px;
@@ -2575,50 +2384,6 @@ const CATEGORY_LABELS: Record<string, string> = {
     .check-pop-list button { justify-content: flex-start; width: 100%; }
     .panel-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
     .panel-scroll { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0.9rem 1rem 1.5rem; }
-    .chat-tab-wrap { flex: 1 1 auto; min-height: 0; padding: 0.6rem; display: flex; flex-direction: column; gap: 0.45rem; }
-    .grading-chat-bar { position: relative; flex: 0 0 auto; flex-wrap: nowrap; gap: 0.4rem; padding-bottom: 0.25rem; border-bottom: 1px solid var(--border); }
-    .chat-bar-actions { gap: 0.3rem; flex: 0 0 auto; }
-    .new-chat-btn { flex: 0 0 auto; }
-    .sel-ctx-bar { flex: 0 0 auto; }
-    .sel-ctx-chip { display: inline-flex; align-items: center; gap: 0.35rem; max-width: 100%; background: var(--accent-soft); color: var(--accent); border-color: transparent; }
-    .sel-ctx-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .chip-x { border: 0; background: transparent; color: inherit; min-height: 0; padding: 0 0.15rem; font-size: 0.9rem; line-height: 1; }
-    .grading-hist-anchor { position: static; min-width: 0; flex: 1 1 auto; }
-    .grading-hist-btn { max-width: 100%; justify-content: flex-start; gap: 0.35rem; font-size: 0.8rem; }
-    .grading-hist-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; font-weight: 560; }
-    .grading-hist-pop {
-      position: absolute;
-      left: 0;
-      top: calc(100% + 4px);
-      z-index: 45;
-      width: min(330px, 100%);
-      max-height: 320px;
-      display: flex;
-      flex-direction: column;
-      background: var(--surface);
-      border: 1px solid var(--border-strong);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow-md);
-      overflow: hidden;
-    }
-    .grading-hist-head { padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--border); background: var(--surface-2); }
-    .pop-title { font-size: 0.8rem; font-weight: 600; color: var(--text); }
-    .grading-hist-empty { padding: 0.75rem; font-size: 0.82rem; text-align: center; }
-    .grading-hist-list { overflow-y: auto; padding: 0.3rem; display: flex; flex-direction: column; gap: 2px; }
-    .grading-hist-item { display: flex; align-items: center; gap: 0.2rem; border-radius: var(--radius-sm); border: 1px solid transparent; padding: 0.08rem 0.16rem 0.08rem 0.08rem; }
-    .grading-hist-item:hover { background: var(--hover); }
-    .grading-hist-item.active { background: var(--accent-soft); border-color: var(--border); }
-    .grading-hist-select { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 0.1rem; padding: 0.3rem 0.4rem; border: 0; background: transparent; text-align: left; white-space: normal; }
-    .grading-hist-select:hover { background: transparent; }
-    .grading-hist-title { font-size: 0.82rem; font-weight: 560; color: var(--text); width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .grading-hist-item.active .grading-hist-title { color: var(--accent); }
-    .grading-hist-meta { font-size: 0.71rem; }
-    .grading-hist-del { flex: 0 0 auto; min-width: 22px; min-height: 22px; padding: 0; font-size: 0.9rem; color: var(--muted); }
-    .grading-hist-item:hover .grading-hist-del, .grading-hist-del:focus-visible { color: var(--text); }
-    .grading-hist-del:hover { color: var(--danger-fg); background: var(--danger-bg); }
-    .grading-hist-del-confirm { gap: 2px; flex: 0 0 auto; }
-    .tiny-btn { min-height: 22px; padding: 0.08rem 0.36rem; font-size: 0.72rem; }
-    .chat-panel-box { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 
     .sub-card {
       padding: 0.8rem 0.9rem;
@@ -2827,8 +2592,8 @@ export class GradingComponent {
   readonly String = String;
   readonly Number = Number;
   readonly Math = Math;
-  readonly splitMinPct = READER_SPLIT_MIN_PCT;
-  readonly splitMaxPct = READER_SPLIT_MAX_PCT;
+  readonly splitStorageKey = GRADING_SPLIT_STORAGE_KEY;
+  readonly splitDefaultPct = GRADING_SPLIT_DEFAULT_PCT;
 
   private readonly paramMap = toSignal(this.route.paramMap);
   private readonly urlSegs = toSignal(this.route.url);
@@ -2837,7 +2602,6 @@ export class GradingComponent {
   readonly activeSlug = computed(() => (this.isRubricsRoute() ? '' : (this.paramMap()?.get('slug') ?? '')));
 
   readonly rubricFormCard = viewChild<ElementRef<HTMLElement>>('rubricFormCard');
-  readonly readerBodyEl = viewChild<ElementRef<HTMLElement>>('readerBodyEl');
   readonly quickRubricSelect = viewChild<ElementRef<HTMLSelectElement>>('quickRubricSelect');
 
   // List & Rubric state
@@ -2913,7 +2677,6 @@ export class GradingComponent {
   readonly panelOpen = signal(true);
   readonly leftPanePct = signal<number>(readSplitPct(GRADING_SPLIT_STORAGE_KEY, GRADING_SPLIT_DEFAULT_PCT));
   readonly splitDragging = signal(false);
-  private splitCleanup: (() => void) | null = null;
   readonly tab = signal<WorkbenchTab>('overview');
   readonly activeDocId = signal('');
   readonly annotations = signal<Record<string, unknown>[]>([]);
@@ -2984,46 +2747,41 @@ export class GradingComponent {
   readonly savingFindingNote = signal(false);
   editingFindingNote = '';
 
-  // Chat tab
+  // Chat tab (stateful controller owned by GradingComponent so tab switches never wipe chat state)
   readonly checkMenuOpen = signal(false);
-  readonly gradingChats = signal<Record<string, unknown>[]>([]);
-  readonly gradingChat = signal<Record<string, unknown> | null>(null);
-  readonly gradingHistoryOpen = signal(false);
-  readonly creatingGradingChat = signal(false);
-  readonly deletingGradingChatId = signal('');
-  readonly confirmDeleteGradingChatId = signal('');
-  readonly chatModel = signal('');
-  readonly chatThinking = signal('');
-  readonly chatLinkedRefs = signal<string[]>([]);
-  readonly chatSearchLibrary = signal(false);
-  readonly chatLibraryCollections = signal<string[]>([]);
-  readonly chatLibrarySources = signal<string[]>([]);
-  readonly chatStance = signal('discuss');
-  readonly chatPropose = signal(false);
-  readonly chatFullSource = signal(false);
-  readonly chatIncludeCurrentPage = signal(false);
-  readonly chatContextPagesByDoc = signal<Record<string, number[]>>({});
-  readonly chatIncludeAnnotations = signal(true);
-  readonly chatSelectedAnnotationIds = signal<string[] | null>(null);
-  readonly chatSending = signal(false);
-  readonly chatSelection = signal('');
-  readonly gradingChatBusy = computed(() => {
-    if (this.chatSending() || this.creatingGradingChat() || this.deletingGradingChatId() !== '') return true;
-    const ch = this.gradingChat();
-    if (!ch) return false;
-    const cid = String(ch['id'] ?? '');
-    return Boolean(ch['running']) || (cid !== '' && this.ws.activeChatIds().includes(cid));
+  readonly docChat = new DocChatController({
+    mode: 'manuscript',
+    titlePrefix: 'Grading:',
+    api: this.api,
+    toast: this.toast,
+    ws: this.ws,
+    getContextKey: () => this.activeSlug(),
+    getTargetSource: () => toDocChatTarget(this.asRecord(this.dossierData()?.['manuscript'])),
+    getActiveDocId: () => String(this.activeDoc()?.['id'] ?? ''),
+    getReaderContext: () => {
+      const doc = this.activeDoc();
+      return {
+        sourceId: doc ? String(doc['id'] || '') : '',
+        page: doc && Number(doc['pages'] || 0) > 0 ? this.viewerPage() : null,
+        section: doc ? String(doc['title'] || doc['slug']) : '',
+      };
+    },
+    quoteSelectionInContent: false,
+    linkedRefsWhenLibraryOff: 'null',
+    contextPagesMode: 'byDoc',
+    turnErrorFallback: 'Chat failed',
+    onHistoryToggle: () => this.checkMenuOpen.set(false),
+    clearSelectionOnNewChat: true,
+    useFullBusyGuard: true,
+    trimLabelEnd: true,
   });
 
   private jumpSeq = 0;
   private dossierLoadSeq = 0;
   private citationsLoadSeq = 0;
   private citationPresetSeq = 0;
-  private gradingChatSeq = 0;
-  private gradingTurnSeq = 0;
   private pendingRestorePageSlug = '';
   private shouldRestoreLastDossier = false;
-  private readonly ensureChatInFlight = new Map<string, Promise<void>>();
 
   readonly gradedDossiersCount = computed(
     () => this.dossiers().filter((d) => Boolean(String(d['overall_grade'] ?? '').trim())).length,
@@ -3152,12 +2910,6 @@ export class GradingComponent {
     return Array.isArray(raw) ? (raw as unknown[]).map(String) : [];
   });
 
-  readonly activeChatContextPages = computed<number[]>(() => {
-    const doc = this.activeDoc();
-    const did = String(doc?.['id'] ?? '');
-    return did ? (this.chatContextPagesByDoc()[did] ?? []) : [];
-  });
-
   readonly chatContextChips = computed(() => {
     const chips: string[] = [];
     const doc = this.activeDoc();
@@ -3204,18 +2956,7 @@ export class GradingComponent {
       ++this.dossierLoadSeq;
       ++this.citationsLoadSeq;
       ++this.citationPresetSeq;
-      ++this.gradingChatSeq;
-      ++this.gradingTurnSeq;
-      this.chatSending.set(false);
-      this.chatModel.set('');
-      this.chatThinking.set('');
-      this.chatStance.set('discuss');
-      this.chatPropose.set(false);
-      this.chatFullSource.set(false);
-      this.chatLinkedRefs.set([]);
-      this.chatSearchLibrary.set(false);
-      this.chatLibraryCollections.set([]);
-      this.chatLibrarySources.set([]);
+      this.docChat.reset();
       this.citBusy.set(false);
       this.scanVerifyBusy.set(false);
       this.checkStarting.set(false);
@@ -3240,7 +2981,6 @@ export class GradingComponent {
       this.newCommentText = '';
       this.editingFindingId.set('');
       this.editingFindingNote = '';
-      this.chatSelection.set('');
       this.citFilter.set('');
       this.presetSection.set('');
       this.findingFilter.set('all');
@@ -3260,12 +3000,6 @@ export class GradingComponent {
       this.hydratedDossierSlug = '';
       this.dossierData.set(null);
       this.citationsData.set(null);
-      this.gradingChats.set([]);
-      this.gradingChat.set(null);
-      this.gradingHistoryOpen.set(false);
-      this.creatingGradingChat.set(false);
-      this.deletingGradingChatId.set('');
-      this.confirmDeleteGradingChatId.set('');
       this.selectedCitationIds.set(new Set());
       if (!slug) {
         this.loading.set(false);
@@ -3288,10 +3022,9 @@ export class GradingComponent {
       const doc = this.activeDoc();
       untracked(() => {
         if (!doc) this.annotations.set([]);
-        this.chatSelectedAnnotationIds.set(null);
+        this.docChat.selectedAnnotationIds.set(null);
       });
     });
-    this.destroyRef.onDestroy(() => this.stopSplitDrag());
     afterRenderEffect(() => {
       const el = this.quickRubricSelect()?.nativeElement;
       const rubrics = this.rubrics();
@@ -3300,74 +3033,6 @@ export class GradingComponent {
       const valid = wanted && rubrics.some((r) => String(r['id'] ?? '') === wanted) ? wanted : '';
       if (el.value !== valid) el.value = valid;
     });
-  }
-
-  onSplitPointerDown(ev: PointerEvent): void {
-    if (ev.button !== 0) return;
-    const body = this.readerBodyEl()?.nativeElement;
-    if (!body) return;
-    this.stopSplitDrag();
-    this.splitDragging.set(true);
-    const pointerId = ev.pointerId;
-    const prevUserSelect = typeof document !== 'undefined' ? document.body.style.userSelect : '';
-    if (typeof document !== 'undefined') document.body.style.userSelect = 'none';
-    let moved = false;
-    const onMove = (me: PointerEvent) => {
-      if (me.pointerId !== pointerId) return;
-      const rect = body.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      moved = true;
-      me.preventDefault();
-      const pct = ((me.clientX - rect.left) / rect.width) * 100;
-      this.leftPanePct.set(clampSplitPct(pct, GRADING_SPLIT_DEFAULT_PCT));
-    };
-    const finish = () => {
-      this.stopSplitDrag();
-      if (moved) writeSplitPct(GRADING_SPLIT_STORAGE_KEY, this.leftPanePct());
-    };
-    const onUp = (ue: PointerEvent) => {
-      if (ue.pointerId !== pointerId) return;
-      finish();
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-    window.addEventListener('blur', finish);
-    this.splitCleanup = () => {
-      if (typeof document !== 'undefined') document.body.style.userSelect = prevUserSelect;
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-      window.removeEventListener('blur', finish);
-    };
-  }
-
-  onSplitKeydown(ev: KeyboardEvent): void {
-    const step = ev.shiftKey ? 5 : 2;
-    let next: number | null = null;
-    if (ev.key === 'ArrowLeft') next = this.leftPanePct() - step;
-    else if (ev.key === 'ArrowRight') next = this.leftPanePct() + step;
-    else if (ev.key === 'Home') next = READER_SPLIT_MIN_PCT;
-    else if (ev.key === 'End') next = READER_SPLIT_MAX_PCT;
-    else if (ev.key === 'Enter' || ev.key === '0') next = GRADING_SPLIT_DEFAULT_PCT;
-    if (next === null) return;
-    ev.preventDefault();
-    const clamped = clampSplitPct(next, GRADING_SPLIT_DEFAULT_PCT);
-    this.leftPanePct.set(clamped);
-    writeSplitPct(GRADING_SPLIT_STORAGE_KEY, clamped);
-  }
-
-  resetSplit(): void {
-    this.leftPanePct.set(GRADING_SPLIT_DEFAULT_PCT);
-    writeSplitPct(GRADING_SPLIT_STORAGE_KEY, GRADING_SPLIT_DEFAULT_PCT);
-  }
-
-  private stopSplitDrag(): void {
-    this.splitDragging.set(false);
-    if (this.splitCleanup) {
-      this.splitCleanup();
-      this.splitCleanup = null;
-    }
   }
 
   @HostListener('window:beforeunload', ['$event'])
@@ -3380,10 +3045,7 @@ export class GradingComponent {
   @HostListener('document:click')
   onDocumentClick(): void {
     if (this.checkMenuOpen()) this.checkMenuOpen.set(false);
-    if (this.gradingHistoryOpen()) {
-      this.gradingHistoryOpen.set(false);
-      this.confirmDeleteGradingChatId.set('');
-    }
+    if (this.docChat.historyOpen()) this.docChat.closeHistory();
   }
 
   @HostListener('document:keydown.escape', ['$event'])
@@ -3393,17 +3055,15 @@ export class GradingComponent {
       this.checkMenuOpen.set(false);
       return;
     }
-    if (this.gradingHistoryOpen()) {
+    if (this.docChat.historyOpen()) {
       ev?.stopPropagation();
-      this.gradingHistoryOpen.set(false);
-      this.confirmDeleteGradingChatId.set('');
+      this.docChat.closeHistory();
     }
   }
 
   toggleCheckMenu(ev: Event): void {
     ev.stopPropagation();
-    this.gradingHistoryOpen.set(false);
-    this.confirmDeleteGradingChatId.set('');
+    this.docChat.closeHistory();
     this.checkMenuOpen.set(!this.checkMenuOpen());
   }
 
@@ -3579,7 +3239,7 @@ export class GradingComponent {
           this.citationsData.set(null);
         }
         if (this.tab() === 'chat') {
-          void this.ensureGradingChat();
+          void this.docChat.ensureChat();
         }
       }
     } finally {
@@ -4724,7 +4384,7 @@ export class GradingComponent {
   }
 
   onDiscussSelection(sel: SourceSelectionEvent): void {
-    this.chatSelection.set(sel.text);
+    this.docChat.selection.set(sel.text);
     this.panelOpen.set(true);
     this.openChatTab();
   }
@@ -4780,7 +4440,7 @@ export class GradingComponent {
         this.toast.show(`Citation ${String(hit['ref_key'])} is not in your Research library — upload its PDF first to verify`, 'info');
       }
     } else {
-      this.chatSelection.set(sel.text);
+      this.docChat.selection.set(sel.text);
       this.panelOpen.set(true);
       this.openChatTab();
       this.toast.show('Passed selection to Grading Chat to check citation', 'info');
@@ -5280,503 +4940,22 @@ export class GradingComponent {
   // ==================== GRADING CHAT ====================
   openChatTab(): void {
     this.setActiveTab('chat');
-    void this.ensureGradingChat();
-  }
-
-  toggleGradingHistory(ev: Event): void {
-    ev.stopPropagation();
-    this.checkMenuOpen.set(false);
-    const next = !this.gradingHistoryOpen();
-    this.gradingHistoryOpen.set(next);
-    if (!next) this.confirmDeleteGradingChatId.set('');
-  }
-
-  private activateGradingChat(ch: Record<string, unknown>): void {
-    const prevId = String(this.gradingChat()?.['id'] ?? '');
-    const nextId = String(ch['id'] ?? '');
-    this.gradingChat.set(ch);
-    this.chatModel.set(String(ch['model'] ?? '').trim());
-    this.chatThinking.set(String(ch['thinking'] ?? '').trim());
-    if (nextId !== prevId) {
-      this.chatStance.set('discuss');
-      this.chatPropose.set(false);
-      this.chatFullSource.set(false);
-    }
-    const sc = this.asRecord(ch['scope']);
-    this.chatLinkedRefs.set(this.stringList(sc['linked_refs']));
-    this.chatSearchLibrary.set(Boolean(sc['search_library']));
-    this.chatLibraryCollections.set(this.stringList(sc['collections']));
-    this.chatLibrarySources.set(this.stringList(sc['sources']));
-    this.chatIncludeCurrentPage.set(Boolean(sc['include_current_page']));
-    this.chatIncludeAnnotations.set(sc['include_annotations'] !== false);
-    this.chatSelectedAnnotationIds.set(null);
-    const rawPagesMap = sc['context_pages_by_doc'];
-    if (rawPagesMap && typeof rawPagesMap === 'object' && !Array.isArray(rawPagesMap)) {
-      const cleanMap: Record<string, number[]> = {};
-      for (const [k, v] of Object.entries(rawPagesMap as Record<string, unknown>)) {
-        if (Array.isArray(v)) {
-          cleanMap[k] = v.map(Number).filter((p) => Number.isInteger(p) && p >= 1);
-        }
-      }
-      this.chatContextPagesByDoc.set(cleanMap);
-    } else if (nextId !== prevId) {
-      this.chatContextPagesByDoc.set({});
-    }
-  }
-
-  private syncGradingChatInList(updated: Record<string, unknown>, moveToTop = false): void {
-    const cid = String(updated['id'] ?? '');
-    if (!cid) return;
-    this.gradingChats.update((list) => {
-      const rest = list.filter((c) => String(c['id']) !== cid);
-      if (moveToTop || rest.length === list.length) {
-        return [updated, ...rest];
-      }
-      return list.map((c) => (String(c['id']) === cid ? updated : c));
-    });
-  }
-
-  selectGradingChat(ch: Record<string, unknown>): void {
-    if (this.gradingChatBusy()) return;
-    this.gradingHistoryOpen.set(false);
-    this.confirmDeleteGradingChatId.set('');
-    this.activateGradingChat(ch);
-  }
-
-  async startNewGradingChat(silent = false, allowDuringDelete = false): Promise<void> {
-    if (this.creatingGradingChat() || this.chatSending()) return;
-    if (!allowDuringDelete && this.gradingChatBusy()) return;
-    const ms = this.asRecord(this.dossierData()?.['manuscript']);
-    const sid = String(ms['id'] ?? '');
-    if (!sid) return;
-    const seq = ++this.gradingChatSeq;
-    this.creatingGradingChat.set(true);
-    try {
-      const created = await this.api.client.POST('/api/chats', {
-        body: {
-          kind: 'manuscript',
-          title: `Grading: ${String(ms['title'] ?? sid)}`,
-          source_id: sid,
-          model: this.chatModel() || '',
-          thinking: this.chatThinking() || '',
-        },
-      });
-      if (seq !== this.gradingChatSeq || String(this.asRecord(this.dossierData()?.['manuscript'])['id'] ?? '') !== sid) return;
-      if (created.error || !created.data) {
-        this.toast.show(extractError(created.error, 'Could not start new chat'), 'error');
-        return;
-      }
-      const ch = created.data as Record<string, unknown>;
-      this.syncGradingChatInList(ch, true);
-      this.activateGradingChat(ch);
-      this.chatSelection.set('');
-      this.gradingHistoryOpen.set(false);
-      this.confirmDeleteGradingChatId.set('');
-      if (!silent) this.toast.show('Started new chat', 'info');
-    } catch {
-      if (seq === this.gradingChatSeq) this.toast.show('Could not start new chat', 'error');
-    } finally {
-      if (seq === this.gradingChatSeq) this.creatingGradingChat.set(false);
-    }
-  }
-
-  async deleteGradingChat(chatId: string): Promise<void> {
-    if (!chatId || this.gradingChatBusy()) return;
-    const slug = this.activeSlug();
-    this.deletingGradingChatId.set(chatId);
-    try {
-      const res = await this.api.client.DELETE('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-      });
-      if (res.error) {
-        this.toast.show('Could not delete chat', 'error');
-        return;
-      }
-      this.ws.clearChatQueue(chatId);
-      this.ws.setChatDraft(chatId, '');
-      this.ws.setChatError(chatId, '');
-      if (this.activeSlug() !== slug) return;
-      this.confirmDeleteGradingChatId.set('');
-      const remaining = this.gradingChats().filter((c) => String(c['id']) !== chatId);
-      this.gradingChats.set(remaining);
-      if (String(this.gradingChat()?.['id'] ?? '') === chatId) {
-        if (remaining.length > 0) {
-          this.activateGradingChat(remaining[0]);
-        } else {
-          this.gradingChat.set(null);
-          await this.startNewGradingChat(true, true);
-        }
-      }
-      this.toast.show('Chat deleted', 'info');
-    } catch {
-      this.toast.show('Could not delete chat', 'error');
-    } finally {
-      if (this.deletingGradingChatId() === chatId) this.deletingGradingChatId.set('');
-    }
-  }
-
-  gradingChatLabel(ch: Record<string, unknown>): string {
-    const msgs = (ch['messages'] as Record<string, unknown>[] | undefined) ?? [];
-    const firstUser = msgs.find((m) => m['role'] === 'user' && String(m['content'] ?? '').trim());
-    if (firstUser) {
-      const clean = String(firstUser['content']).replace(/\s+/g, ' ').trim();
-      return clean.length > 46 ? `${clean.slice(0, 45).trimEnd()}…` : clean;
-    }
-    const title = String(ch['title'] ?? '').trim();
-    if (title && !title.startsWith('Grading:')) {
-      return title.length > 46 ? `${title.slice(0, 45).trimEnd()}…` : title;
-    }
-    return 'New chat';
-  }
-
-  gradingChatMeta(ch: Record<string, unknown>): string {
-    const msgs = (ch['messages'] as Record<string, unknown>[] | undefined) ?? [];
-    const count = msgs.length;
-    const msgLabel = count === 0 ? 'Empty' : `${count} ${count === 1 ? 'msg' : 'msgs'}`;
-    const rawDate = String(ch['updated_at'] || ch['created_at'] || '');
-    if (!rawDate) return msgLabel;
-    const d = new Date(rawDate);
-    if (Number.isNaN(d.getTime())) return msgLabel;
-    const dt = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    return `${msgLabel} · ${dt}`;
-  }
-
-  private ensureGradingChat(): Promise<void> {
-    const ms = this.asRecord(this.dossierData()?.['manuscript']);
-    const sid = String(ms['id'] ?? '');
-    if (!sid) return Promise.resolve();
-    const cur = this.gradingChat();
-    if (cur && String(cur['source_id']) === sid) return Promise.resolve();
-    const inFlight = this.ensureChatInFlight.get(sid);
-    if (inFlight) return inFlight;
-    const seq = ++this.gradingChatSeq;
-    const run = (async () => {
-      try {
-        const list = await this.api.client.GET('/api/chats', { params: { query: { kind: 'manuscript', source_id: sid } } });
-        if (seq !== this.gradingChatSeq || String(this.asRecord(this.dossierData()?.['manuscript'])['id'] ?? '') !== sid) return;
-        const forDossier = ((list.data as Record<string, unknown>[]) ?? []).filter((c) => String(c['source_id']) === sid);
-        this.gradingChats.set(forDossier);
-        const existing = forDossier[0];
-        if (existing) {
-          this.activateGradingChat(existing);
-          return;
-        }
-        const created = await this.api.client.POST('/api/chats', {
-          body: { kind: 'manuscript', title: `Grading: ${String(ms['title'] ?? sid)}`, source_id: sid, model: this.chatModel() || '', thinking: this.chatThinking() || '' },
-        });
-        if (seq !== this.gradingChatSeq || String(this.asRecord(this.dossierData()?.['manuscript'])['id'] ?? '') !== sid) return;
-        if (created.data) {
-          const ch = created.data as Record<string, unknown>;
-          this.gradingChats.set([ch]);
-          this.activateGradingChat(ch);
-        }
-      } finally {
-        this.ensureChatInFlight.delete(sid);
-      }
-    })();
-    this.ensureChatInFlight.set(sid, run);
-    return run;
-  }
-
-  private applyGradingChatPatch(slug: string, chatId: string, updated: Record<string, unknown>): void {
-    if (this.activeSlug() !== slug) return;
-    const cur = this.gradingChat();
-    const isActive = Boolean(cur && String(cur['id']) === chatId);
-    const merged = isActive && this.chatSending() && cur
-      ? { ...cur, ...updated, messages: cur['messages'] }
-      : updated;
-    this.syncGradingChatInList(merged);
-    if (isActive) {
-      this.gradingChat.set(merged);
-    }
-  }
-
-  async onChatModelChange(model: string): Promise<void> {
-    const ch = this.gradingChat();
-    const prev = this.chatModel();
-    this.chatModel.set(model);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { model },
-    });
-    if (res.error) {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) this.chatModel.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update chat model'), 'error');
-      return;
-    }
-    if (res.data) this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-  }
-
-  async onChatThinkingChange(thinking: string): Promise<void> {
-    const ch = this.gradingChat();
-    const prev = this.chatThinking();
-    this.chatThinking.set(thinking);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { thinking },
-    });
-    if (res.error) {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) this.chatThinking.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update thinking mode'), 'error');
-      return;
-    }
-    if (res.data) this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-  }
-
-  async onChatSearchLibraryChange(enabled: boolean): Promise<void> {
-    const ch = this.gradingChat();
-    const prev = this.chatSearchLibrary();
-    this.chatSearchLibrary.set(enabled);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const sc = { ...this.asRecord(ch['scope']), search_library: enabled };
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: sc },
-    });
-    if (res.error) {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) this.chatSearchLibrary.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update library search setting'), 'error');
-      return;
-    }
-    if (res.data) this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-  }
-
-  async onChatLibraryScopeChange(sel: { collections: string[]; sources: string[] }): Promise<void> {
-    const ch = this.gradingChat();
-    const prevCols = this.chatLibraryCollections();
-    const prevSrcs = this.chatLibrarySources();
-    this.chatLibraryCollections.set(sel.collections);
-    this.chatLibrarySources.set(sel.sources);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const sc = {
-      ...this.asRecord(ch['scope']),
-      search_library: this.chatSearchLibrary(),
-      collections: sel.collections,
-      sources: sel.sources,
-    };
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: sc },
-    });
-    if (res.error) {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) {
-        this.chatLibraryCollections.set(prevCols);
-        this.chatLibrarySources.set(prevSrcs);
-      }
-      this.toast.show(extractError(res.error, 'Could not update library scope'), 'error');
-      return;
-    }
-    if (res.data) this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-  }
-
-  async onChatLinkedRefsChange(refs: string[]): Promise<void> {
-    const ch = this.gradingChat();
-    const prev = this.chatLinkedRefs();
-    this.chatLinkedRefs.set(refs);
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const sc = { ...this.asRecord(ch['scope']), linked_refs: refs };
-    const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: { scope: sc },
-    });
-    if (res.error) {
-      if (this.activeSlug() === slug && String(this.gradingChat()?.['id'] ?? '') === chatId) this.chatLinkedRefs.set(prev);
-      this.toast.show(extractError(res.error, 'Could not update linked references'), 'error');
-      return;
-    }
-    if (res.data) this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-  }
-
-  private buildGradingChatScope(base: Record<string, unknown>): Record<string, unknown> {
-    return {
-      ...base,
-      search_library: this.chatSearchLibrary(),
-      collections: this.chatLibraryCollections(),
-      sources: this.chatLibrarySources(),
-      linked_refs: this.chatLinkedRefs(),
-      include_current_page: this.chatIncludeCurrentPage(),
-      context_pages_by_doc: this.chatContextPagesByDoc(),
-      include_annotations: this.chatIncludeAnnotations(),
-    };
-  }
-
-  private async patchGradingChatScope(): Promise<void> {
-    const ch = this.gradingChat();
-    if (!ch) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const sc = this.buildGradingChatScope(this.asRecord(ch['scope']));
-    this.gradingChat.set({ ...ch, scope: sc });
-    try {
-      const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-        body: { scope: sc },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not save chat context'), 'error');
-        return;
-      }
-      if (res.data) {
-        this.applyGradingChatPatch(slug, chatId, res.data as Record<string, unknown>);
-      }
-    } catch {
-      this.toast.show('Could not save chat context — network error', 'error');
-    }
-  }
-
-  onChatIncludeCurrentPageChange(enabled: boolean): void {
-    this.chatIncludeCurrentPage.set(enabled);
-    void this.patchGradingChatScope();
-  }
-
-  onChatContextPagesChange(pages: number[]): void {
-    const did = String(this.activeDoc()?.['id'] ?? '');
-    if (!did) return;
-    const nextMap = { ...this.chatContextPagesByDoc(), [did]: pages };
-    this.chatContextPagesByDoc.set(nextMap);
-    void this.patchGradingChatScope();
-  }
-
-  onChatIncludeAnnotationsChange(enabled: boolean): void {
-    this.chatIncludeAnnotations.set(enabled);
-    void this.patchGradingChatScope();
-  }
-
-  onGradingChatUpdated(updated: Record<string, unknown>): void {
-    const cid = String(updated['id'] ?? '');
-    if (!cid) return;
-    this.syncGradingChatInList(updated);
-    if (String(this.gradingChat()?.['id'] ?? '') === cid) {
-      this.gradingChat.set(updated);
-    }
+    void this.docChat.ensureChat();
   }
 
   async onViewerAddPageToChat(ev: { sourceId: string; page: number | null }): Promise<void> {
-    const slug = this.activeSlug();
     this.panelOpen.set(true);
     this.setActiveTab('chat');
-    await this.ensureGradingChat();
-    if (this.activeSlug() !== slug) return;
-    const doc = this.activeDoc();
-    if (ev.page !== null && ev.page >= 1 && ev.sourceId) {
-      const cur = this.chatContextPagesByDoc()[ev.sourceId] ?? [];
-      if (!cur.includes(ev.page)) {
-        if (cur.length >= 12) {
-          this.toast.show('Up to 12 whole pages can be pinned at once — remove one first.', 'info');
-          return;
-        }
-        const next = [...cur, ev.page].sort((a, b) => a - b);
-        const nextMap = { ...this.chatContextPagesByDoc(), [ev.sourceId]: next };
-        this.chatContextPagesByDoc.set(nextMap);
-        void this.patchGradingChatScope();
-        const lbl = doc ? formatPageRef(doc, ev.page) : `p. ${ev.page}`;
-        this.toast.show(`Added ${lbl} to chat context`, 'info');
-      } else {
-        const lbl = doc ? formatPageRef(doc, ev.page) : `p. ${ev.page}`;
-        this.toast.show(`${lbl} is already in chat context`, 'info');
-      }
-    } else {
-      this.onChatIncludeCurrentPageChange(true);
-      this.toast.show('Document text added to chat context', 'info');
-    }
-  }
-
-  async sendGradingChatTurn(ev: ChatSendEvent): Promise<void> {
-    const ch = this.gradingChat();
-    if (!ch || this.chatSending()) return;
-    const chatId = String(ch['id']);
-    const slug = this.activeSlug();
-    const seq = ++this.gradingTurnSeq;
-    const prevMsgs = (ch['messages'] as Record<string, unknown>[] | undefined) ?? [];
-    const selText = (ev.selection !== undefined ? ev.selection : this.chatSelection()).trim();
-    if (ev.selection === undefined && selText) this.chatSelection.set('');
-    this.gradingChat.set({ ...ch, messages: [...prevMsgs, { role: 'user', content: ev.content, stance: ev.stance }] });
-    this.chatSending.set(true);
-    try {
-      const doc = this.activeDoc();
-      const res = await this.api.client.POST('/api/chats/{chat_id}/turn', {
-        params: { path: { chat_id: chatId } },
-        body: {
-          content: ev.content,
-          propose: ev.propose,
-          model: ev.model || null,
-          thinking: ev.thinking,
-          linked_refs: ev.searchLibrary && ev.linkedRefs.length > 0 ? ev.linkedRefs : null,
-          stance: ev.stance || 'discuss',
-          full_source: ev.fullSource,
-          search_library: ev.searchLibrary,
-          library_collections: ev.libraryCollections,
-          library_sources: ev.librarySources,
-          reader_context: {
-            source_id: doc ? String(doc['id'] || '') : '',
-            page: doc && Number(doc['pages'] || 0) > 0 ? this.viewerPage() : null,
-            section: doc ? String(doc['title'] || doc['slug']) : '',
-            selection: selText,
-            include_current_page: ev.includeCurrentPage,
-            pages: ev.contextPages,
-            include_annotations: ev.includeAnnotations,
-            annotation_ids: ev.selectedAnnotationIds,
-          },
-        },
-      });
-      const stillActive = seq === this.gradingTurnSeq && String(this.gradingChat()?.['id'] ?? '') === chatId;
-      if (res.error) {
-        if (stillActive) this.gradingChat.set(ch);
-        if (this.ws.queuedChatMessages(chatId).length > 0) this.ws.setChatQueuePaused(chatId, true);
-        const errMsg = extractError(res.error, 'Chat failed');
-        this.ws.setChatError(chatId, errMsg);
-        this.toast.show(errMsg, 'error');
-        return;
-      }
-      if (res.data && this.activeSlug() === slug) {
-        const updated = res.data as Record<string, unknown>;
-        this.syncGradingChatInList(updated, true);
-        if (stillActive) this.gradingChat.set(updated);
-      }
-    } catch {
-      if (seq === this.gradingTurnSeq && String(this.gradingChat()?.['id'] ?? '') === chatId) {
-        this.gradingChat.set(ch);
-      }
-      if (this.ws.queuedChatMessages(chatId).length > 0) this.ws.setChatQueuePaused(chatId, true);
-      this.ws.setChatError(chatId, 'Chat failed — network error');
-      this.toast.show('Chat failed — network error', 'error');
-    } finally {
-      this.ws.markChatInactive(chatId);
-      if (seq === this.gradingTurnSeq) this.chatSending.set(false);
-    }
-  }
-
-  async stopGradingChat(): Promise<void> {
-    const ch = this.gradingChat();
-    if (!ch) return;
-    const cid = String(ch['id']);
-    try {
-      await this.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: cid } } });
-    } catch {
-      this.toast.show('Could not stop chat', 'error');
-    }
+    await this.docChat.addPageToChat(ev, this.activeDoc());
   }
 
   // ==================== HELPERS ====================
   asRecord(v: unknown): Record<string, unknown> {
-    return v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+    return asRecord(v, { allowArray: true }) ?? {};
   }
 
-  stringList(v: unknown): string[] {
-    return Array.isArray(v) ? v.map(String) : [];
-  }
+  readonly stringList = asStringList;
+  readonly truncate = truncateText;
 
   docTypeLabel(t: unknown): string {
     return DOC_TYPE_LABELS[String(t ?? 'manuscript')] ?? String(t ?? 'Manuscript');

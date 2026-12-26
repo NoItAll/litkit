@@ -1011,7 +1011,6 @@ function readAutoModeDefault(): AutoSelectMode {
     }
     .ann-pop-textarea { width: 100%; min-height: 82px; font-size: 0.85rem; line-height: 1.5; resize: vertical; }
     .ann-pop-foot { padding-top: 0.25rem; border-top: 1px solid var(--border); }
-    .danger-text { color: var(--danger-fg); }
 
     .pdf-scroll {
       flex: 1 1 auto;
