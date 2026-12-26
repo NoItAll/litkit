@@ -21,7 +21,7 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 JSON_ESC = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
 _UNJSON = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 PROMPT_TAG_RE = re.compile(
-    r"<(/?(?:system|user-question|user|assistant|tool|reader-context|manuscript-context|source-extract|source-page|source-page-note|detached-page|reader-annotations|detached-annotations|paper-text|papers|paper|inbox-text|full-source|current-note|attached-notes|attached-context|detached-note|detached-context|note|spar-stance|ask-scope|library-scope|propose-mode|recent-chat|chat-history|collections|collection|sources|existing-collections|review)[^>]*)>",
+    r"<(/?(?:system|user-question|user|assistant|tool|reader-context|manuscript-context|source-extract|source-page|source-page-note|detached-page|reader-annotations|detached-annotations|paper-text|papers|paper|inbox-text|full-source|current-note|attached-notes|attached-context|detached-note|detached-context|note|spar-stance|ask-scope|library-scope|propose-mode|viz-request|recent-chat|chat-history|collections|collection|sources|existing-collections|review)[^>]*)>",
     re.I,
 )
 _EXTRACT_DEFAULTS_ALLOWLIST = frozenset({
@@ -179,16 +179,18 @@ def safe_child(base: Path, rel: str | Path) -> Path:
     """Resolve `rel` strictly inside `base`, refusing symlinks and path traversal."""
     base_real = base.resolve()
     p = Path(rel)
-    if p.is_absolute() or ".." in p.parts:
+    if p.is_absolute() or not p.parts or ".." in p.parts:
         raise ValueError(f"unsafe relative path: {rel!r}")
     cur = base_real
     for part in p.parts:
-        if not part or part in (".", "..") or part.startswith(".") or any(ord(c) < 32 for c in part):
+        if not part or part in (".", "..") or part.startswith(".") or any(ord(c) < 32 or ord(c) == 127 for c in part):
             raise ValueError(f"unsafe path segment {part!r} in {rel!r}")
         cur = cur / part
         if cur.is_symlink():
             raise ValueError(f"refusing symlink in path: {cur}")
     resolved = cur.resolve()
+    if resolved == base_real:
+        raise ValueError(f"unsafe relative path: {rel!r}")
     try:
         resolved.relative_to(base_real)
     except ValueError as e:

@@ -23,7 +23,7 @@ from .api.routes._shared import delete_source_and_forget_chats, guard_undo_activ
 from .export import export_artifact, export_scoped_bundle, export_workspace_bundle, supported_kinds
 from .services import Workspace, coding, ingest, knowledge, notes_chats, search, sources
 
-SID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+SID_RE = re.compile(r"\A(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

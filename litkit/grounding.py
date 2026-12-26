@@ -36,8 +36,6 @@ def norm(text, lines=False, fold=False):
     """Forgive layout (line wraps, hyphenation, emphasis marks), never wording or numbers. `lines`: a transcript's
     text (lined), where a hyphen at a line end is speech ("the first day-"), never hyphenation. This form is what ids
     hash (blocks, quotes, items, findings) and never changes; `fold` (see fold()) is for matching only."""
-    if fold:
-        text = text.translate(SUPERS)
     text = unicodedata.normalize("NFKC", text).replace("­", "")
     text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
     if not lines:
@@ -68,16 +66,30 @@ def has_num(k, have):
 
 def find(hay, q, start=0):
     """Offset of the first word-bounded occurrence of normalised `q` in normalised `hay` (from `start`), or -1: a
-    match never cuts a word or number in half (5.1 inside 15.1, 5.1 inside -5.1, "significant" inside
-    "non-significant": a hyphen between letters joins a word; fold() spaces an em-dash, so it never joins)."""
+    match never cuts a word or number in half (5.1 inside 15.1, 5.1 inside -5.1, 45 inside .45, .5 inside 12.5,
+    "significant" or "-significant" inside "non-significant": a hyphen between letters joins a word; fold() spaces an
+    em-dash, so it never joins)."""
     if not q:
         return -1
     i, n = hay.find(q, start), len(q)
     while i >= 0:
         pre, post = hay[max(i - 2, 0):i], hay[i + n:i + n + 2]  # the two characters before / after the match
-        dash = pre[-1:] == "-" and (pre[-2:-1].isalpha() or hay[i].isdigit() and not pre[-2:-1].isalnum())
-        if not (hay[i].isalnum() and pre and (pre[-1].isalnum() or dash or re.search(r"\d[.,]$", pre))
-                or hay[i + n - 1].isalnum() and post and (post[0].isalnum() or re.match(r"[.,]\d|-[^\W\d_]", post))):
+        c0, c1 = hay[i], hay[i + n - 1]
+        dash = pre[-1:] == "-" and (pre[-2:-1].isalpha() or c0.isdigit() and not pre[-2:-1].isalnum())
+        bad_left = (
+            c0.isalnum() and bool(pre) and (
+                pre[-1].isalnum() or dash or bool(re.search(r"\d[.,]$", pre)) or (c0.isdigit() and pre[-1:] == ".")
+            )
+            or (c0 in ".," and hay[i + 1:i + 2].isdigit() and pre[-1:].isdigit())
+            or (c0 == "." and hay[i + 1:i + 2].isdigit() and pre[-1:] == "-" and not pre[-2:-1].isalnum())
+            or (c0 == "-" and hay[i + 1:i + 2].isalpha() and pre[-1:].isalpha())
+        )
+        bad_right = (
+            c1.isalnum() and bool(post) and (post[0].isalnum() or bool(re.match(r"[.,]\d|-[^\W\d_]", post)))
+            or (c1 in ".," and hay[max(i + n - 2, 0):i + n - 1].isdigit() and post[:1].isdigit())
+            or (c1 == "-" and hay[max(i + n - 2, 0):i + n - 1].isalpha() and post[:1].isalpha())
+        )
+        if not (bad_left or bad_right):
             return i
         i = hay.find(q, i + 1)
     return -1
@@ -93,10 +105,13 @@ def support(text, sources):
     """Problems of `text` (a claim) against `sources` (the paper's own words it cites: blocks, captions,
     tables; never AI descriptions), [] if none. Links/cites in `text` are ignored. Every number and
     every "quoted span" (3+ words) must occur in a source, and text must share a content word."""
-    t = fold(LIST.sub("", re.sub(r"\[\[[^\]]*\]\]|\[@[^\]]*\]|(?<!\S)\^[\w-]+", " ", text).strip(), count=1))
+    t_raw = LIST.sub("", re.sub(r"\[\[[^\]]*\]\]|\[@[^\]]*\]|(?<!\S)\^[\w-]+", " ", text).strip(), count=1)
+    t_num = fold(t_raw.translate(SUPERS))
+    t = fold(t_raw)
+    src_num = [fold(s.translate(SUPERS)) for s in sources if s]
     src = [fold(s) for s in sources if s]
-    have = {num_key(n) for s in src for n in SRC_NUM.findall(s)}  # whole numbers only: 4.8 is not in 74.8
-    out = [f"number {n} not in the cited source" for n in dict.fromkeys(NUM.findall(t)) if not has_num(num_key(n), have)]
+    have = {num_key(n) for s in src_num for n in SRC_NUM.findall(s)}  # whole numbers only: 4.8 is not in 74.8
+    out = [f"number {n} not in the cited source" for n in dict.fromkeys(NUM.findall(t_num)) if not has_num(num_key(n), have)]
     for q in re.findall(r'"([^"]+)"', t):
         parts = [p.strip(" .,;:") for p in re.split(r"\[?\.\.\.\]?", q)]  # elisions: each part must occur
         if len(q.split()) >= 3 and not all(any(find(s, p) >= 0 for s in src) for p in parts if p):
@@ -110,9 +125,9 @@ def support(text, sources):
 # remote or reference-style images, loading HTML tags/attributes, MathJax \style/\bbox/\mmlToken/\require,
 # and non-code drawn fences (e.g. mermaid). Clickable plain links [x](https://...) are fine.
 IMAGE = re.compile(r"!\[(?:[^\[\]\\]|\\.|\[(?:[^\[\]\\]|\\.)*\])*\]\(\s*(<[^<>\n]*>|[^\s)]*)", re.S)
-MD_LINK = re.compile(r"(?<!!)\[(?:[^\[\]\\]|\\.|\[(?:[^\[\]\\]|\\.)*\])*\]\(\s*(<[^<>\n]*>|[^\s)]*)", re.S)
+MD_LINK = re.compile(r"\]\(\s*(<[^<>\n]*>|[^\s)]*)", re.S)
 REF_LINK = re.compile(
-    r"^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?\[(?:[^\[\]\\]|\\.)+\]:[ \t]*(?:\r?\n[ \t>]*)?(<[^<>\r\n]*>|[^\s]+)",
+    r"^[ \t]*(?:(?:>|[-*+]|\d+[.)])[ \t]*)*\[(?:[^\[\]\\]|\\.)+\]:[ \t]*(?:\r?\n[ \t>]*)?(<[^<>\r\n]*>|[^\s]+)",
     re.M,
 )
 AUTOLINK = re.compile(r"<([^<>\s\r\n][^<>\r\n]*)>")
@@ -120,12 +135,13 @@ LOADS = re.compile(r"<(?:img|image|picture|source|svg|video|audio|track|iframe|f
                    r"|meta|base|form)(?![^\s/>])", re.I)
 _ON_EVENT = (
     r"on(?:abort|after|anim|aux|before|begin|blur|bounce|cancel|canplay|change|click|close|command|composition|"
-    r"content|context|copy|cue|cut|dbl|drag|drop|duration|emptied|end|error|finish|focus|form|fullscreen|"
-    r"gotpointer|hash|input|invalid|key|language|load|lostpointer|message|mouse|offline|online|open|page|paste|"
+    r"content|context|copy|cue|cut|dbl|drag|drop|duration|emptied|encrypted|end|error|finish|focus|form|fullscreen|"
+    r"gotpointer|hash|input|invalid|key|language|load|lostpointer|message|mouse|offline|online|open|overscroll|page|paste|"
     r"pause|play|pointer|popstate|progress|ratechange|ready|rejection|repeat|reset|resize|scroll|search|security|"
     r"seek|select|show|slot|stalled|start|storage|submit|suspend|time|toggle|touch|transition|unhandled|unload|"
     r"volume|waiting|webkit|wheel)[a-z]*"
 )
+_ANY_ON_ATTR = re.compile(r"(?<![\w-])on[a-z]{3,}\s*=", re.I)
 ATTR = re.compile(
     rf"(?<![\w-])(?:(?:src|srcset|background|poster|lowsrc|dynsrc|ping|formaction|xlink:href|{_ON_EVENT})\s*=|"
     r"style\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]*)|"
@@ -135,7 +151,7 @@ ATTR = re.compile(
 CSS = re.compile(r"\\|@import|(?:url|src|image|image-set|cross-fade|element)\s*\(", re.I)
 HREF_BAD = re.compile(r"^(?:javascript|vbscript|data):", re.I)
 TEX = re.compile(
-    r"(?<!\\)(\\+)(?:style|bbox|mmltoken|require|href|url|htmlstyle|htmlclass|htmlid|htmldata|includegraphics)(?![a-z])",
+    r"(?<!\\)(\\+)(?:style|bbox|mmltoken|require|href|url|htmlstyle|htmlclass|htmlid|htmldata|includegraphics|csname|class|cssid|unicode|input)(?![a-z])",
     re.I,
 )
 FENCE = re.compile(r"(?:`{3,}|~{3,})([^`\r\n]*)")
@@ -160,7 +176,36 @@ def _bad_href(target):
 
 def _plain(info):
     """Does a fence with this info string show as plain code?"""
-    return info.startswith(WJ) or bool(m := PLAIN.fullmatch(info)) and m.group(1).lower() in CODE
+    return bool(m := PLAIN.fullmatch(info)) and m.group(1).lower() in CODE
+
+
+def _tag_mask(text):
+    """Return a bytearray where nonzero bytes lie inside some HTML open tag `<[a-z]...>` (strictly O(N))."""
+    n = len(text)
+    mask = bytearray(n)
+    for m in re.finditer(r"<[a-z]", text, re.I):
+        i, q, after_eq = m.start() + 2, "", False
+        while i < n:
+            bit = 4 if q == '"' else (8 if q == "'" else (2 if after_eq else 1))
+            if mask[i] & bit:
+                break
+            mask[i] |= bit
+            ch = text[i]
+            if q:
+                if ch == q:
+                    q = ""
+            elif ch == "=":
+                after_eq = True
+            elif ch in " \t\r\n\f":
+                pass
+            elif after_eq and ch in ('"', "'"):
+                q, after_eq = ch, False
+            elif ch == ">":
+                break
+            else:
+                after_eq = False
+            i += 1
+    return mask
 
 
 def _attr_hits(text, tags):
@@ -168,21 +213,26 @@ def _attr_hits(text, tags):
     if not tags:
         return []
     first_tag = tags[0]
-    hits = []
+    hits: set[int] = set()
     for m in ATTR.finditer(text):
         if m.start() <= first_tag:
             continue
         style_val, href_val = m.group(1), m.group(2)
         if style_val is not None:
             if CSS.search(html.unescape(style_val)):
-                hits.append(m.start())
+                hits.add(m.start())
         elif href_val is not None:
             cleaned = re.sub(r"[\x00-\x20\x7f]+", "", html.unescape(href_val.strip("\"'")))
             if HREF_BAD.match(cleaned):
-                hits.append(m.start())
+                hits.add(m.start())
         else:
-            hits.append(m.start())
-    return hits
+            hits.add(m.start())
+    if _ANY_ON_ATTR.search(text, first_tag + 2):
+        mask = _tag_mask(text)
+        for m in _ANY_ON_ATTR.finditer(text, first_tag + 2):
+            if mask[m.start()]:
+                hits.add(m.start())
+    return sorted(hits)
 
 
 def _embeds(text, drawn=True):

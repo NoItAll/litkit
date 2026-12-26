@@ -3031,12 +3031,17 @@ export class PapersComponent {
       this.autoNameInspectMore.set(Boolean(cfg['auto_name_inspect_more']));
     });
 
+    let lastLibRev = 0;
     effect(() => {
       const rev = this.events.revision();
-      const tables = untracked(() => this.events.lastTables());
-      if (rev > 0 && this.loadedSourceId && tables.some((t) => READER_PANEL_TABLES.has(t))) void this.refreshReaderPanels(this.loadedSourceId);
-      if (this.inboxLoadedOnce && tables.length > 0 && tables.every((t) => t === 'chats' || t === 'jobs')) return;
-      const shouldReloadInbox = !this.inboxLoadedOnce || (rev > 0 && tables.includes('sources') && untracked(() => this.inbox().length > 0));
+      const prevRev = lastLibRev;
+      lastLibRev = rev;
+      const tables = untracked(() => (rev > 0 ? this.events.tablesSince(prevRev) : null));
+      if (rev > 0 && this.loadedSourceId && (tables === null || tables.some((t) => READER_PANEL_TABLES.has(t)))) {
+        void this.refreshReaderPanels(this.loadedSourceId);
+      }
+      if (this.inboxLoadedOnce && tables !== null && tables.length > 0 && tables.every((t) => t === 'chats' || t === 'jobs')) return;
+      const shouldReloadInbox = !this.inboxLoadedOnce || (rev > 0 && (tables === null || tables.includes('sources')) && untracked(() => this.inbox().length > 0));
       void this.loadLibrary(shouldReloadInbox);
     });
 

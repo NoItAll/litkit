@@ -76,6 +76,7 @@ def _register_exception_handlers(app: FastAPI, ws: Workspace) -> None:
         (FileNotFoundError, 404),
         (PayloadTooLargeError, 413),
         (ValueError, 400),
+        (OverflowError, 400),
         (sqlite3.IntegrityError, 400),
         (AuthorityError, 403),
         (ManuscriptError, 400),

@@ -518,7 +518,7 @@ def _opencode_body(method, path, payload):
         with _SID_LOCK:
             allowed = sid in _PROMPT_SIDS and _SESSION_AGENTS.get(sid) in ("litdesk-chat", "analyst", "analyst-propose", "manuscript-chat")
         ok = allowed and not data
-    elif "/form/" in path:   # {answer: {q<i>: text | [text, …]}}
+    elif re.fullmatch(rf"{FORM}/reply", path):   # {answer: {q<i>: text | [text, …]}}
         ans = data.get("answer")
         ok = set(data) == {"answer"} and isinstance(ans, dict) and len(ans) <= 20 and all(
             re.fullmatch(r"q[0-9]{1,2}", k) and _answer(v) for k, v in ans.items())

@@ -926,7 +926,10 @@ def _run_grep_worker(
     limit: int = 100,
     timeout_sec: float = GREP_TIMEOUT_SEC,
 ) -> list[dict[str, Any]]:
-    payload = json.dumps({"pattern": pattern, "ignore_case": ignore_case, "limit": limit, "units": units}, ensure_ascii=False)
+    eff_limit = min(int(limit), 500)
+    if eff_limit <= 0:
+        return []
+    payload = json.dumps({"pattern": pattern, "ignore_case": ignore_case, "limit": eff_limit, "units": units}, ensure_ascii=False)
     if not _GREP_SEM.acquire(timeout=timeout_sec):
         raise TimeoutError("grep worker pool busy")
     proc: subprocess.Popen[str] | None = None

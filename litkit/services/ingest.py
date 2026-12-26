@@ -933,6 +933,8 @@ def ingest_transcript(
         if prow["parent_source_id"]:
             raise ValueError("cannot attach a child to a source that already has a parent (max nesting depth is 1)")
     p = Path(text_path)
+    if p.stat().st_size > TEXT_CAP:
+        raise ValueError(f"text file exceeds {TEXT_CAP} byte cap")
     raw_bytes = p.read_bytes()
     if len(raw_bytes) > TEXT_CAP:
         raise ValueError(f"text file exceeds {TEXT_CAP} byte cap")
@@ -1062,13 +1064,16 @@ def _csv_bytes_to_markdown(raw_bytes: bytes) -> tuple[str, int]:
             dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
         except csv.Error:
             pass
-    rows = list(csv.reader(io.StringIO(raw_text), dialect=dialect))
+    try:
+        rows = list(csv.reader(io.StringIO(raw_text, newline=""), dialect=dialect))
+    except csv.Error as exc:
+        raise ValueError(f"invalid CSV attachment: {exc}") from exc
     if not rows:
         return "", 0
     md_lines: list[str] = []
     width = max(len(r) for r in rows)
     def _fmt_row(vals: list[str]) -> str:
-        padded = [str(v).replace("\n", " ").replace("|", "\\|").replace("<!--", "&lt;!--").strip() for v in vals]
+        padded = [re.sub(r"[\r\n]+", " ", str(v)).replace("|", "\\|").replace("<!--", "&lt;!--").strip() for v in vals]
         padded.extend([""] * (width - len(padded)))
         return "| " + " | ".join(padded) + " |"
     md_lines.append("<!-- line 1 -->\n" + _fmt_row(rows[0]))
@@ -1206,6 +1211,8 @@ def _write_manuscript_media(
         hashes = {"source.pdf": pdf_hash, "raw.md": hashlib.sha256(raw_md.encode()).hexdigest()}
         return raw_md, pages, 0, extractor, hashes, blocks, figures, page_labels
 
+    if file_path.stat().st_size > TEXT_CAP:
+        raise ValueError(f"text file exceeds {TEXT_CAP} byte cap")
     raw_bytes = file_path.read_bytes()
     if len(raw_bytes) > TEXT_CAP:
         raise ValueError(f"text file exceeds {TEXT_CAP} byte cap")
@@ -1276,133 +1283,134 @@ def attach_manuscript_body(
     prev_hashes = dict(src.get("media_hashes") or {})
     mdir = ws.source_dir(sid, "manuscript")
     mdir.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = mdir.parent / f".stage-{sid}-{secrets.token_hex(4)}"
-    backup_dir: Path | None = None
-    try:
-        new_raw_md, pages, lines_cnt, extractor, hashes, blocks, figures, page_labels = _write_manuscript_media(
-            ws, sid, p, filename=filename or p.name, dest_dir=stage_dir
-        )
-        used_table_files: set[str] = set()
-        table_paths: list[str | None] = []
-        for fig in figures:
-            table_md_path: str | None = None
-            if fig.get("table_md"):
-                tdir = safe_child(stage_dir, "tables")
-                tdir.mkdir(parents=True, exist_ok=True)
-                base_tname = slugify(fig["fig_id"], 40)
-                tname = f"{base_tname}.md"
-                n = 2
-                while tname in used_table_files or (tdir / tname).exists():
-                    tname = f"{base_tname}-{n}.md"
-                    n += 1
-                used_table_files.add(tname)
-                tfile = safe_child(stage_dir, Path("tables") / tname)
-                tfile.write_text(str(fig["table_md"]), encoding="utf-8")
-                table_md_path = str(tfile.relative_to(stage_dir))
-            table_paths.append(table_md_path)
-        if mdir.exists():
-            backup_dir = mdir.parent / f".backup-{sid}-{secrets.token_hex(4)}"
-            os.replace(mdir, backup_dir)
-        os.replace(stage_dir, mdir)
-    except BaseException:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        if backup_dir is not None and backup_dir.exists() and not mdir.exists():
-            os.replace(backup_dir, mdir)
-        raise
-
-    ts = now_iso()
-    try:
-        with ws.db.transaction(actor="human", tool="manuscript_body", summary=f"body {src['slug']}") as tx:
-            tx.conn.execute("DELETE FROM source_blocks WHERE source_id = ?", (sid,))
-            tx.conn.execute("DELETE FROM source_figures WHERE source_id = ?", (sid,))
-            tx.update_row(
-                "sources",
-                {"id": sid},
-                {
-                    "pages": pages,
-                    "page_labels_json": dump_json(page_labels),
-                    "page_offset": None,
-                    "lines": lines_cnt,
-                    "extractor": extractor,
-                    "media_hashes_json": dump_json(hashes),
-                    "updated_at": ts,
-                },
+    with _INGEST_LOCK:
+        stage_dir = mdir.parent / f".stage-{sid}-{secrets.token_hex(4)}"
+        backup_dir: Path | None = None
+        try:
+            new_raw_md, pages, lines_cnt, extractor, hashes, blocks, figures, page_labels = _write_manuscript_media(
+                ws, sid, p, filename=filename or p.name, dest_dir=stage_dir
             )
-            seen_bids: set[str] = set()
-            for b in blocks:
-                bid = b["block_id"]
-                if bid in seen_bids:
-                    bid = f"{bid}-{len(seen_bids)}"
-                seen_bids.add(bid)
-                tx.insert_row(
-                    "source_blocks",
+            used_table_files: set[str] = set()
+            table_paths: list[str | None] = []
+            for fig in figures:
+                table_md_path: str | None = None
+                if fig.get("table_md"):
+                    tdir = safe_child(stage_dir, "tables")
+                    tdir.mkdir(parents=True, exist_ok=True)
+                    base_tname = slugify(fig["fig_id"], 40)
+                    tname = f"{base_tname}.md"
+                    n = 2
+                    while tname in used_table_files or (tdir / tname).exists():
+                        tname = f"{base_tname}-{n}.md"
+                        n += 1
+                    used_table_files.add(tname)
+                    tfile = safe_child(stage_dir, Path("tables") / tname)
+                    tfile.write_text(str(fig["table_md"]), encoding="utf-8")
+                    table_md_path = str(tfile.relative_to(stage_dir))
+                table_paths.append(table_md_path)
+            if mdir.exists():
+                backup_dir = mdir.parent / f".backup-{sid}-{secrets.token_hex(4)}"
+                os.replace(mdir, backup_dir)
+            os.replace(stage_dir, mdir)
+        except BaseException:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            if backup_dir is not None and backup_dir.exists() and not mdir.exists():
+                os.replace(backup_dir, mdir)
+            raise
+
+        ts = now_iso()
+        try:
+            with ws.db.transaction(actor="human", tool="manuscript_body", summary=f"body {src['slug']}") as tx:
+                tx.conn.execute("DELETE FROM source_blocks WHERE source_id = ?", (sid,))
+                tx.conn.execute("DELETE FROM source_figures WHERE source_id = ?", (sid,))
+                tx.update_row(
+                    "sources",
+                    {"id": sid},
                     {
-                        "source_id": sid,
-                        "block_id": bid,
-                        "page": b["page"],
-                        "line_start": b["line_start"],
-                        "line_end": b["line_end"],
-                        "section": b["section"],
-                        "speaker": "",
-                        "text": b["text"],
-                        "kind": b["kind"],
+                        "pages": pages,
+                        "page_labels_json": dump_json(page_labels),
+                        "page_offset": None,
+                        "lines": lines_cnt,
+                        "extractor": extractor,
+                        "media_hashes_json": dump_json(hashes),
+                        "updated_at": ts,
                     },
-                    {"source_id": sid, "block_id": bid},
                 )
-            for fig, table_md_path in zip(figures, table_paths):
-                tx.insert_row(
-                    "source_figures",
-                    {
-                        "source_id": sid,
-                        "fig_id": fig["fig_id"],
-                        "kind": fig["kind"],
-                        "label": fig["label"],
-                        "page": fig["page"],
-                        "caption": fig["caption"],
-                        "image_path": None,
-                        "table_md_path": table_md_path,
-                        "ai_description": None,
-                        "description_model": None,
-                        "mentions_json": "[]",
-                    },
-                    {"source_id": sid, "fig_id": fig["fig_id"]},
-                )
-            # B1-25: expire confirmed evaluation findings whose quoted passage is no longer in the replaced body
-            if had_prev_body and hashes.get("raw.md") != prev_hashes.get("raw.md"):
-                is_line_body = pages == 0 and lines_cnt > 0
-                new_folded = grounding.fold(new_raw_md, lines=is_line_body)
-                ev_rows = tx.conn.execute(
-                    "SELECT ef.id, ef.payload_json FROM evaluation_findings ef "
-                    "JOIN reviews r ON r.id = ef.review_id "
-                    "WHERE r.kind = 'evaluation' AND r.manuscript_source_id = ? AND ef.check_state = 'checked'",
-                    (sid,),
-                ).fetchall()
-                for ef in ev_rows:
-                    try:
-                        payload = json.loads(ef["payload_json"] or "{}")
-                    except Exception:
-                        payload = {}
-                    q_text = str(payload.get("claim_quote") or payload.get("thesis_quote") or "").strip()
-                    if q_text:
-                        needle = grounding.fold(q_text, lines=is_line_body)
-                        still_present = bool(needle and grounding.find(new_folded, needle) >= 0)
-                    else:
-                        still_present = False
-                    if not still_present:
-                        tx.update_row(
-                            "evaluation_findings",
-                            {"id": ef["id"]},
-                            {"check_state": "expired", "updated_at": ts},
-                        )
-    except BaseException:
+                seen_bids: set[str] = set()
+                for b in blocks:
+                    bid = b["block_id"]
+                    if bid in seen_bids:
+                        bid = f"{bid}-{len(seen_bids)}"
+                    seen_bids.add(bid)
+                    tx.insert_row(
+                        "source_blocks",
+                        {
+                            "source_id": sid,
+                            "block_id": bid,
+                            "page": b["page"],
+                            "line_start": b["line_start"],
+                            "line_end": b["line_end"],
+                            "section": b["section"],
+                            "speaker": "",
+                            "text": b["text"],
+                            "kind": b["kind"],
+                        },
+                        {"source_id": sid, "block_id": bid},
+                    )
+                for fig, table_md_path in zip(figures, table_paths):
+                    tx.insert_row(
+                        "source_figures",
+                        {
+                            "source_id": sid,
+                            "fig_id": fig["fig_id"],
+                            "kind": fig["kind"],
+                            "label": fig["label"],
+                            "page": fig["page"],
+                            "caption": fig["caption"],
+                            "image_path": None,
+                            "table_md_path": table_md_path,
+                            "ai_description": None,
+                            "description_model": None,
+                            "mentions_json": "[]",
+                        },
+                        {"source_id": sid, "fig_id": fig["fig_id"]},
+                    )
+                # B1-25: expire confirmed evaluation findings whose quoted passage is no longer in the replaced body
+                if had_prev_body and hashes.get("raw.md") != prev_hashes.get("raw.md"):
+                    is_line_body = pages == 0 and lines_cnt > 0
+                    new_folded = grounding.fold(new_raw_md, lines=is_line_body)
+                    ev_rows = tx.conn.execute(
+                        "SELECT ef.id, ef.payload_json FROM evaluation_findings ef "
+                        "JOIN reviews r ON r.id = ef.review_id "
+                        "WHERE r.kind = 'evaluation' AND r.manuscript_source_id = ? AND ef.check_state = 'checked'",
+                        (sid,),
+                    ).fetchall()
+                    for ef in ev_rows:
+                        try:
+                            payload = json.loads(ef["payload_json"] or "{}")
+                        except Exception:
+                            payload = {}
+                        q_text = str(payload.get("claim_quote") or payload.get("thesis_quote") or "").strip()
+                        if q_text:
+                            needle = grounding.fold(q_text, lines=is_line_body)
+                            still_present = bool(needle and grounding.find(new_folded, needle) >= 0)
+                        else:
+                            still_present = False
+                        if not still_present:
+                            tx.update_row(
+                                "evaluation_findings",
+                                {"id": ef["id"]},
+                                {"check_state": "expired", "updated_at": ts},
+                            )
+        except BaseException:
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(mdir, ignore_errors=True)
+                os.replace(backup_dir, mdir)
+            elif backup_dir is None and mdir.exists():
+                shutil.rmtree(mdir, ignore_errors=True)
+            raise
         if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(mdir, ignore_errors=True)
-            os.replace(backup_dir, mdir)
-        elif backup_dir is None and mdir.exists():
-            shutil.rmtree(mdir, ignore_errors=True)
-        raise
-    if backup_dir is not None and backup_dir.exists():
-        shutil.rmtree(backup_dir, ignore_errors=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
     ws.embeddings.evict_manuscript(sid)
     if scan_citations:
         citations_svc.scan_manuscript_citations(ws, sid)
@@ -1545,15 +1553,19 @@ def ingest_manuscript_attachment(
     return get_source(ws, sid)
 
 
-def _norm_page1_tokens(text: str) -> list[str]:
-    """De-hyphenate line breaks, strip glued footnote digits, fold diacritics/punctuation, return word tokens."""
+_STRICT_DOI_RE = re.compile(r"\A10\.\d{4,9}/\S+\Z")
+
+
+def _norm_page1_tokens(text: str, *, is_haystack: bool = True) -> list[str]:
+    """De-hyphenate line breaks, strip haystack footnote markers, fold diacritics, return Unicode word tokens."""
     t = cleanup.chars(str(text or ""))
     t = re.sub(r"[-\u2010\u2011\u2012\u2043]\s*\n\s*", "", t)
-    t = t.translate(_SUPERSCRIPT_TRANS)
-    t = _GLUED_FOOTNOTE_RE.sub(r"\1", t)
+    if is_haystack:
+        t = t.translate(_SUPERSCRIPT_TRANS)
+        t = _GLUED_FOOTNOTE_RE.sub(r"\1", t)
     t = unicodedata.normalize("NFKD", t)
     t = "".join(ch for ch in t if not unicodedata.combining(ch))
-    return re.findall(r"[a-z0-9]+", t.lower())
+    return re.findall(r"[^\W_]+", t.casefold(), flags=re.UNICODE)
 
 
 def _tokens_match(needle: list[str], hay: list[str]) -> bool:
@@ -1590,6 +1602,8 @@ def _verify_printed_on_page1(value: str, page1_text: str) -> bool:
     clean = " ".join(str(value or "").split())
     if not clean or not page1_text or "<!--" in clean or "-->" in clean:
         return False
+    if any(ord(ch) in grounding.SUPERS or ord(ch) in _SUPERSCRIPT_TRANS for ch in clean):
+        return False
     dehyph = re.sub(r"[-\u2010\u2011\u2012\u2043]\s*\n\s*", "", str(page1_text))
     # Direct word-bounded folded match (covers DOIs, punctuation-heavy titles, exact printed strings; never empty fold)
     folded_val = grounding.fold(clean)
@@ -1597,8 +1611,14 @@ def _verify_printed_on_page1(value: str, page1_text: str) -> bool:
         return False
     if grounding.find(grounding.fold(dehyph), folded_val) >= 0:
         return True
-    val_tokens = _norm_page1_tokens(clean)
-    page_tokens = _norm_page1_tokens(page1_text)
+    # Reject symbol/control-character stuffing or excessive punctuation padding on fallback token matching
+    if any(unicodedata.category(ch) in ("Cc", "Cf", "Co", "Cs", "So") for ch in clean):
+        return False
+    non_space = [ch for ch in clean if not ch.isspace()]
+    if non_space and sum(1 for ch in non_space if not ch.isalnum()) * 2 > len(non_space):
+        return False
+    val_tokens = _norm_page1_tokens(clean, is_haystack=False)
+    page_tokens = _norm_page1_tokens(page1_text, is_haystack=True)
     if not val_tokens or not page_tokens:
         return False
     if _tokens_match(val_tokens, page_tokens):
@@ -1607,7 +1627,7 @@ def _verify_printed_on_page1(value: str, page1_text: str) -> bool:
     if "," in clean:
         parts = [p.strip() for p in clean.split(",", 1)]
         if parts[0] and parts[1]:
-            flipped = _norm_page1_tokens(f"{parts[1]} {parts[0]}")
+            flipped = _norm_page1_tokens(f"{parts[1]} {parts[0]}", is_haystack=False)
             if flipped and _tokens_match(flipped, page_tokens):
                 return True
     return False
@@ -1966,7 +1986,9 @@ def _read_inbox_page1_checked(p: Path) -> tuple[str, dict[str, Any], str]:
         except Exception:
             return "", {}, f"{p.name} could not be read"
     try:
-        return p.read_text(encoding="utf-8", errors="replace")[:INBOX_PAGE1_CAP], {}, ""
+        with p.open("rb") as fh:
+            raw = fh.read(INBOX_PAGE1_CAP * 4)
+        return raw.decode("utf-8", errors="replace")[:INBOX_PAGE1_CAP], {}, ""
     except Exception:
         return "", {}, f"{p.name} could not be read"
 
@@ -2192,7 +2214,10 @@ def file_inbox_item(
             elif receipt_title:
                 final_title = receipt_title
             else:
-                p1_txt = _decode_transcript_bytes(target.read_bytes())[:INBOX_PAGE1_CAP]
+                if target.stat().st_size > TEXT_CAP:
+                    raise ValueError(f"text file exceeds {TEXT_CAP} byte cap")
+                with target.open("rb") as fh:
+                    p1_txt = _decode_transcript_bytes(fh.read(INBOX_PAGE1_CAP * 4))[:INBOX_PAGE1_CAP]
                 final_title = eff_title_in if _verify_printed_on_page1(eff_title_in, p1_txt) else target.stem
             src = ingest_transcript(
                 ws,
@@ -2246,7 +2271,8 @@ def file_inbox_item(
                     checked_venue = norm_v if (p1_canon and norm_v and p1_canon.lower() == norm_v.lower()) else ""
                 else:
                     checked_venue = ""
-                checked_doi = doi.strip() if _verify_printed_on_page1(doi, p1) else ""
+                raw_doi = doi.strip()
+                checked_doi = raw_doi if (_STRICT_DOI_RE.match(raw_doi) and _verify_printed_on_page1(raw_doi, p1)) else ""
 
             try:
                 src = ingest_pdf(

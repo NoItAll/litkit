@@ -165,7 +165,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
             kind="edit",
             target_type="item",
             target_id=sf["id"],
-            after={"grade": {"overall": "low", "notes": "Single study so far"}},
+            after={"grade": {"overall": "low", "notes": {"imprecision": "Single study so far"}}},
             reason="Initial GRADE",
             actor="agent",
             model="m/1",

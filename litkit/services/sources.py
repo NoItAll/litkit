@@ -1003,8 +1003,14 @@ def _rewrite_collection_refs(
         changed = False
         if r["target_type"] == "collections":
             for key in ("add", "remove", "collections"):
-                if isinstance(after.get(key), list):
-                    updated_vals, did_change = rewrite_list(after[key])
+                val = after.get(key)
+                if isinstance(val, list):
+                    updated_vals, did_change = rewrite_list(val)
+                    if did_change:
+                        after[key] = updated_vals
+                        changed = True
+                elif isinstance(val, str):
+                    updated_vals, did_change = rewrite_list([val])
                     if did_change:
                         after[key] = updated_vals
                         changed = True
@@ -1013,7 +1019,9 @@ def _rewrite_collection_refs(
             if changed:
                 upd: dict[str, Any] = {"after_json": dump_json(after)}
                 if dismiss_empty_ts is not None and not any(
-                    isinstance(after.get(k), list) and len(after[k]) > 0 for k in ("add", "remove", "collections")
+                    (isinstance(after.get(k), list) and len(after[k]) > 0)
+                    or (isinstance(after.get(k), str) and bool(after[k].strip()))
+                    for k in ("add", "remove", "collections")
                 ):
                     upd["status"] = "dismissed"
                     upd["resolved_at"] = dismiss_empty_ts
@@ -2436,12 +2444,13 @@ def delete_source(ws: Workspace, ref: str, *, delete_item_ids: list[str] | None 
 
         for s_id in owned_list:
             delete_search_units_for_source(tx, s_id)
-            ws.embeddings.evict_manuscript(s_id)
         _delete_orphaned_embeddings(ws, tx, removed_hashes)
         _delete_orphaned_proposals(tx, source_refs, del_id_set, deleted_quote_id_set)
         for c in reversed(children):
             tx.delete_row("sources", {"id": c["id"]})
         tx.delete_row("sources", {"id": sid})
+    for s_id in owned_list:
+        ws.embeddings.evict_manuscript(s_id)
     for mdir in media_dirs:
         if mdir.exists():
             shutil.rmtree(mdir, ignore_errors=True)

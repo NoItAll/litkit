@@ -324,9 +324,19 @@ def undo_session(
 
         target_ids = {r["rev_id"] for r in targets}
         first_touch: dict[tuple[str, tuple[tuple[str, Any], ...]], int] = {}
+        target_ops: dict[tuple[str, tuple[tuple[str, Any], ...]], set[str]] = {}
+        target_update_cols: dict[tuple[str, tuple[tuple[str, Any], ...]], set[str]] = {}
         for rev in targets:  # newest first, so the oldest revision of each row wins
             for d in rev["deltas"]:
-                first_touch[_pk_key(d["table"], d["pk"])] = rev["rev_id"]
+                k = _pk_key(d["table"], d["pk"])
+                first_touch[k] = rev["rev_id"]
+                op = str(d.get("op") or "")
+                target_ops.setdefault(k, set()).add(op)
+                if op == "update":
+                    before_row = d.get("before") or {}
+                    after_row = d.get("after") or {}
+                    changed = {col for col in before_row if before_row.get(col) != after_row.get(col)}
+                    target_update_cols.setdefault(k, set()).update(changed)
 
         # Whatever others changed since. An earlier Undo is logged as human but only restored older values.
         later = [
@@ -345,6 +355,16 @@ def undo_session(
             key = _pk_key(d["table"], d["pk"])
             if key not in first_touch or rev_id < first_touch[key]:
                 continue
+            if d.get("fk_set_null"):
+                ops = target_ops.get(key, set())
+                if "delete" not in ops:
+                    if "insert" in ops:
+                        continue
+                    before_row = d.get("before") or {}
+                    after_row = d.get("after") or {}
+                    later_cols = {col for col in after_row if before_row.get(col) != after_row.get(col)}
+                    if not (later_cols & target_update_cols.get(key, set())):
+                        continue
             if by == "human":
                 raise UndoConflictError(f"Cannot undo: human revision #{rev_id} modified {d['table']} {d['pk']}")
             if d["table"] in pks:
@@ -431,9 +451,11 @@ def undo_session(
             row = tx.fetch_one("sources", {"id": sid})
             if row is None:
                 delete_search_units_for_source(tx, sid)
+                esc_sid = sid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 tx.conn.execute(
-                    "DELETE FROM search_fts WHERE unit_id = ? OR unit_id LIKE ? OR unit_id LIKE ?",
-                    (f"source:{sid}", f"chunk:{sid}:%", f"figure:{sid}:%"),
+                    "DELETE FROM search_fts WHERE unit_id = ? "
+                    "OR unit_id LIKE ? ESCAPE '\\' OR unit_id LIKE ? ESCAPE '\\'",
+                    (f"source:{sid}", f"chunk:{esc_sid}:%", f"figure:{esc_sid}:%"),
                 )
                 tx.touched_tables.add("search_fts")
             elif row.get("kind") != "manuscript":

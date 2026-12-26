@@ -186,15 +186,16 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         fmt: Literal["md", "zip", "csv", "svg", "graphml", "json", "pdf"] = "md",
         include_text: bool = False,
     ) -> Response:
-        if fmt == "pdf":
-            if kind not in ("paper", "resource", "manuscript") or entity_id == "_":
-                raise ValueError(f"unsupported export format {fmt!r} for {kind}")
+        if kind in ("paper", "transcript", "resource", "manuscript") and entity_id != "_":
             src = sources.get_source(ws, entity_id)
             if kind == "resource":
                 if src["kind"] != "manuscript" or not (src.get("parent_source_id") or src.get("resource_kind")):
                     raise LookupError(f"{kind} not found: {entity_id}")
             elif src["kind"] != kind:
                 raise LookupError(f"{kind} not found: {entity_id}")
+        if fmt == "pdf":
+            if kind not in ("paper", "resource", "manuscript") or entity_id == "_":
+                raise ValueError(f"unsupported export format {fmt!r} for {kind}")
             data, filename = ingest.export_annotated_pdf(ws, src["id"])
             resp = export_response(filename, data, "application/pdf")
             resp.headers["Cache-Control"] = "no-store"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sqlite3
 import threading
 import time
@@ -452,17 +453,54 @@ def create_agent_app(
         if info.allowed_tools is not None and tool_name not in info.allowed_tools:
             raise AuthorityError(f"session {info.session_id!r} permissions do not allow tool {tool_name!r}")
 
-    def _require_manuscript_session(info: SessionInfo) -> None:
+    def _parse_verify_manuscript_ref(args_text: str) -> str:
+        try:
+            tokens = shlex.split(args_text or "")
+        except ValueError:
+            tokens = (args_text or "").split()
+        for idx, tok in enumerate(tokens):
+            if tok == "--manuscript":
+                return tokens[idx + 1].strip() if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-") else ""
+            if tok.startswith("--manuscript="):
+                return tok.split("=", 1)[1].strip()
+        return ""
+
+    def _require_manuscript_session(info: SessionInfo) -> set[str] | None:
         if info.agent == "manuscript-chat":
-            return
+            return None
         if info.agent != "verify":
             raise ManuscriptError("manuscripts are restricted to verify --manuscript / manuscript-chat")
         jrow = ws.db.conn.execute(
             "SELECT args_text FROM jobs WHERE session_id = ? AND cmd = 'verify' LIMIT 1",
             (info.session_id,),
         ).fetchone()
-        if jrow is not None and not re.search(r"(?:^|\s)--manuscript(?:\s|=|\Z)", jrow["args_text"] or ""):
+        if jrow is None:
             raise ManuscriptError("manuscript access requires /verify --manuscript")
+        ref = _parse_verify_manuscript_ref(str(jrow["args_text"] or ""))
+        if not ref:
+            raise ManuscriptError("manuscript access requires /verify --manuscript <dossier>")
+        ms_id: str | None = None
+        try:
+            ev_row = reviews._resolve_evaluation_row(ws, ref)
+            ms_id = str(ev_row["manuscript_source_id"]) if ev_row.get("manuscript_source_id") else None
+        except LookupError:
+            pass
+        if not ms_id:
+            srow = ws.db.conn.execute(
+                "SELECT id, kind, parent_source_id FROM sources WHERE id = ? OR slug = ?",
+                (ref, ref),
+            ).fetchone()
+            if srow is not None and srow["kind"] == "manuscript":
+                ms_id = str(srow["parent_source_id"] or srow["id"])
+        if not ms_id:
+            raise ManuscriptError(f"verify --manuscript target dossier not found: {ref}")
+        return {
+            str(r["id"])
+            for r in ws.db.conn.execute(
+                "SELECT id FROM sources WHERE id = ? OR parent_source_id = ?",
+                (ms_id, ms_id),
+            ).fetchall()
+        }
 
     _CHAT_AGENT_KIND = {
         "litdesk-chat": "reader",
@@ -868,9 +906,11 @@ def create_agent_app(
         return _resolve_source_id(raw_sid.strip())
 
     def _visualizer_parent_policy(info: SessionInfo) -> dict[str, Any] | None:
-        """Resolve parent Research chat scope when `visualizer` is invoked as a chat subagent."""
-        if info.agent != "visualizer" or not info.parent_id:
+        """Resolve parent Research chat scope when `visualizer` is invoked as a chat subagent (fail-closed)."""
+        if info.agent != "visualizer":
             return None
+        if not info.parent_id:
+            raise AuthorityError("visualizer subagent must be bound to an active Research chat")
         cur_sid: str | None = info.parent_id
         seen: set[str] = set()
         row = None
@@ -888,7 +928,7 @@ def create_agent_app(
             ).fetchone()
             cur_sid = str(prow["parent_id"]) if prow is not None and prow["parent_id"] else None
         if row is None:
-            return None
+            raise AuthorityError("visualizer subagent is not bound to an active Research chat")
         if row["kind"] == "manuscript":
             raise AuthorityError("visualizations are disabled in Grading / manuscript chats")
         scope = json.loads(row["scope_json"] or "{}")
@@ -1009,7 +1049,9 @@ def create_agent_app(
         verb: str,
     ) -> None:
         if src["kind"] == "manuscript":
-            _require_manuscript_session(info)
+            verify_ids = _require_manuscript_session(info)
+            if verify_ids is not None and src["id"] not in verify_ids:
+                raise ManuscriptError(f"verify --manuscript can only {verb} its target dossier and attachments")
         if policy is None:
             return
         if policy["kind"] == "manuscript":
@@ -1405,10 +1447,20 @@ def create_agent_app(
         if name == "work_add":
             dto = AgentWorkInput.model_validate(args)
             citing = _resolve_source_id(dto.source_id) if dto.source_id else None
-            if citing:
-                _require_reader_own(policy, citing, "cited works")
-            match = citations.match_work(ws, title=dto.title, authors=dto.authors, year=dto.year, doi=dto.doi, citing_source_id=citing)
-            return sources.add_work(ws, reference_text=dto.reference_text, title=dto.title, authors=dto.authors, year=dto.year, doi=dto.doi, matched_source_id=match, actor="agent", session_id=sid)
+            match_lib: list[dict[str, Any]] | None = None
+            is_reader = policy is not None and policy["kind"] == "reader"
+            if is_reader:
+                _require_reader_own(policy, citing or "", "cited works")
+                if not policy["search_library"]:
+                    match_lib = []
+                elif allowed_set is not None:
+                    match_lib = [s for s in citations._load_library_index(ws) if s["id"] in allowed_set]
+            match = citations.match_work(ws, title=dto.title, authors=dto.authors, year=dto.year, doi=dto.doi, citing_source_id=citing, lib=match_lib)
+            res = sources.add_work(ws, reference_text=dto.reference_text, title=dto.title, authors=dto.authors, year=dto.year, doi=dto.doi, matched_source_id=match, actor="agent", session_id=sid)
+            if is_reader and res.get("matched_source_id") is not None:
+                if not policy["search_library"] or (allowed_set is not None and res["matched_source_id"] not in allowed_set):
+                    res = {**res, "matched_source_id": None}
+            return res
         if name == "propose":
             dto = AgentProposalInput.model_validate(args)
             if policy is not None and policy["kind"] == "reader" and policy["own_source_id"]:
@@ -1459,9 +1511,11 @@ def create_agent_app(
             if view == "rubrics":
                 return reviews.list_rubrics(ws)
             assert dto.eval_ref is not None
-            _require_manuscript_session(info)
+            verify_ids = _require_manuscript_session(info)
             ev = reviews.get_evaluation(ws, dto.eval_ref)
             ms = ev.get("manuscript")
+            if verify_ids is not None and (not ms or ms.get("id") not in verify_ids):
+                raise ManuscriptError("verify --manuscript can only inspect its target dossier")
             if view == "evaluation":
                 if policy is not None and policy["kind"] == "manuscript" and (not ms or ms.get("id") not in policy["dossier_ids"]):
                     raise AuthorityError("manuscript chat can only inspect its active dossier")
@@ -1472,7 +1526,11 @@ def create_agent_app(
                 raise AuthorityError("manuscript chat can only inspect its active dossier")
             return citations.list_manuscript_citations(ws, ms["id"], citation_ids=dto.citation_ids)
         if name == "manuscript_grep":
-            _require_manuscript_session(info)
+            verify_ids = _require_manuscript_session(info)
+            if verify_ids is not None:
+                ms_src = sources.get_source(ws, str(args["manuscript_ref"]))
+                if ms_src["id"] not in verify_ids:
+                    raise ManuscriptError("verify --manuscript can only grep its target dossier and attachments")
             if policy is not None and policy["kind"] == "manuscript":
                 ms_src = sources.get_source(ws, str(args["manuscript_ref"]))
                 if ms_src["id"] not in policy["dossier_ids"]:
@@ -1480,8 +1538,12 @@ def create_agent_app(
             lim = _clamp_limit(args.get("limit"), 100)
             return search.grep_manuscript(ws, str(args["manuscript_ref"]), str(args["pattern"]), limit=lim)
         if name == "eval_record":
-            _require_manuscript_session(info)
+            verify_ids = _require_manuscript_session(info)
             dto = AgentEvalFindingInput.model_validate(args)
+            if verify_ids is not None:
+                ev_row = reviews._resolve_evaluation_row(ws, dto.review_id)
+                if not ev_row.get("manuscript_source_id") or ev_row["manuscript_source_id"] not in verify_ids:
+                    raise ManuscriptError("verify --manuscript can only record findings for its target dossier")
             if policy is not None and policy["kind"] == "manuscript":
                 ev_row = reviews._resolve_evaluation_row(ws, dto.review_id)
                 if not ev_row.get("manuscript_source_id") or ev_row["manuscript_source_id"] != policy["own_source_id"]:

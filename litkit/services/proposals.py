@@ -7,16 +7,17 @@ from typing import Any
 from .. import grounding, viz_engine, viz_spec
 from ..db import (
     AuthorityError,
+    ManuscriptError,
     index_block,
     index_source,
     promote_record_to_human,
     reindex_source_title,
     require_non_manuscript,
 )
-from ..models import Actor, forbid_user_keys, now_iso, short_id
+from ..models import Actor, GradeAssessment, forbid_user_keys, now_iso, short_id
 from .coding import delete_code_node, move_assignment, unassign_code, update_code_node
 from .comparisons import VALUES as COMPARE_VALUES, describe_cell, set_cell
-from .knowledge import drop_item, link_items, unlink_items, update_item
+from .knowledge import _flag_basis_change, drop_item, link_items, unlink_items, update_item
 from .sources import (
     add_to_collection,
     list_collections,
@@ -189,6 +190,21 @@ def _validate_proposal(kind: str, target_type: str, target_id: str, after: Any) 
             qids = after["quote_ids"]
             if not isinstance(qids, list) or not all(isinstance(q, str) for q in qids):
                 raise ValueError("item edit proposal 'quote_ids' must be a list of strings")
+        for sf in ("statement", "design", "sample_n", "scope_text", "method", "predicts", "model_type", "expected_answer", "free_text"):
+            if sf in after and not isinstance(after[sf], str):
+                raise ValueError(f"item edit proposal {sf!r} must be a string")
+        for nf in ("about_work_id", "about_source_id", "stance"):
+            if nf in after and after[nf] is not None and not isinstance(after[nf], str):
+                raise ValueError(f"item edit proposal {nf!r} must be a string or null")
+        if after.get("stance") is not None and after["stance"] not in ("supports", "contests", "mixed"):
+            raise ValueError(f"item edit proposal invalid 'stance': {after['stance']!r}")
+        if "model_type" in after and after["model_type"] not in ("", "explanation", "process"):
+            raise ValueError(f"item edit proposal invalid 'model_type': {after['model_type']!r}")
+        if "grade" in after and after["grade"] is not None:
+            if not isinstance(after["grade"], dict):
+                raise ValueError("item edit proposal 'grade' must be an object or null")
+            if after["grade"]:
+                GradeAssessment.model_validate(after["grade"])
     elif pair == ("edit", "profile"):
         if "value" not in after or not isinstance(after["value"], str):
             raise ValueError("profile proposal requires string 'value' in 'after'")
@@ -197,6 +213,15 @@ def _validate_proposal(kind: str, target_type: str, target_id: str, after: Any) 
     elif pair == ("edit", "card"):
         if not after:
             raise ValueError("card edit proposal requires at least one field in 'after'")
+        if "summary" in after and not isinstance(after["summary"], str):
+            raise ValueError("card edit proposal 'summary' must be a string")
+        if "main_result" in after and after["main_result"] is not None and not isinstance(after["main_result"], str):
+            raise ValueError("card edit proposal 'main_result' must be a string or null")
+        if "read_mode" in after and (not isinstance(after["read_mode"], str) or after["read_mode"] not in ("card", "full")):
+            raise ValueError(f"card edit proposal invalid 'read_mode': {after['read_mode']!r}")
+        for lf in ("touches_collections", "touches_questions"):
+            if lf in after and (not isinstance(after[lf], list) or not all(isinstance(x, str) for x in after[lf])):
+                raise ValueError(f"card edit proposal {lf!r} must be a list of strings")
     elif pair == ("edit", "collections"):
         add_list = _validate_str_or_str_list(after.get("add"), "collections proposal 'add'")
         rem_list = _validate_str_or_str_list(after.get("remove"), "collections proposal 'remove'")
@@ -391,6 +416,14 @@ def create_proposal(
                 ).fetchone()
                 if srow is not None:
                     require_non_manuscript(ws.db.conn, srow["id"], what="proposal")
+            if kind == "inclusion" and ":" in target_id:
+                rev_ref = target_id.split(":", 1)[0].strip()
+                rrow = ws.db.conn.execute(
+                    "SELECT slug, kind FROM reviews WHERE id = ? OR slug = ?",
+                    (rev_ref, rev_ref),
+                ).fetchone()
+                if rrow is not None and rrow["kind"] != "review":
+                    raise ManuscriptError(f"{rrow['slug']} is a manuscript evaluation and cannot be used in inclusion proposals")
     _validate_proposal(kind, target_type, target_id, after)
     if (kind, target_type) == ("edit", "viz") and isinstance(after.get("patch"), dict) and "spec" not in after:
         vrow = ws.db.conn.execute("SELECT spec_json FROM visualizations WHERE slug = ? OR id = ?", (target_id, target_id)).fetchone()
@@ -474,6 +507,13 @@ def _proposal_targets_manuscript(ws: Workspace, row: dict[str, Any]) -> bool:
             (cand, cand),
         ).fetchone()
         if hit is not None:
+            return True
+    if kind == "inclusion" and ":" in tid:
+        rev_ref = tid.split(":", 1)[0].strip()
+        if rev_ref and ws.db.conn.execute(
+            "SELECT 1 FROM reviews WHERE (id = ? OR slug = ?) AND kind != 'review'",
+            (rev_ref, rev_ref),
+        ).fetchone() is not None:
             return True
     if ttype == "item" and tid:
         hit = ws.db.conn.execute(
@@ -987,7 +1027,7 @@ def _target_exists(ws: Workspace, row: dict[str, Any]) -> bool:
         cl = ws.db.conn.execute("SELECT groups_json FROM clusters WHERE ? IN (id, slug)", (cid,)).fetchone()
         return cl is not None and (not gref or _find_cluster_group(json.loads(cl["groups_json"] or "[]"), gref) is not None)
     if kind == "inclusion":
-        return has("reviews", "? IN (id, slug)", head) and has("sources", "? IN (id, slug)", rest)
+        return has("reviews", "? IN (id, slug) AND kind = 'review'", head) and has("sources", "? IN (id, slug)", rest)
     if ttype == "item":
         return has("items", "id = ?", tid)
     if ttype == "code_node":
@@ -1238,6 +1278,7 @@ def accept_proposal(
                     ).fetchall():
                         if ir["check_state"] == "checked":
                             tx.update_row("items", {"id": ir["id"]}, {"check_state": "expired", "updated_at": ts})
+                            _flag_basis_change(tx, ir["id"], "edited")
                     for tbl, pk_cols in (
                         ("source_profile_fields", ("source_id", "field")),
                         ("source_types", ("source_id", "label")),

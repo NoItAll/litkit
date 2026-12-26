@@ -1807,11 +1807,12 @@ export class SourceViewerComponent implements OnDestroy {
     effect(() => {
       const rev = this.events.revision();
       if (rev <= 0 || rev === lastAnnRev) return;
+      const prevRev = lastAnnRev;
       lastAnnRev = rev;
       untracked(() => {
-        const tables = this.events.lastTables();
+        const tables = this.events.tablesSince(prevRev);
         const sid = String(this.source()?.['id'] ?? '');
-        if (sid && tables.includes('annotations')) {
+        if (sid && (tables === null || tables.includes('annotations'))) {
           void this.refreshAnnotationsOnly(sid);
         }
       });

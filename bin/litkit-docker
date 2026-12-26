@@ -245,7 +245,7 @@ running_port() {
 open_url() {
   need_running
   _do_open="$1"
-  url="$(docker logs "$NAME" 2>&1 | grep -oE 'http://127\.0\.0\.1:[0-9]+/\?token=[A-Za-z0-9_-]*' | tail -n 1 || true)"
+  url="$(docker logs "$NAME" 2>/dev/null | grep -Ex '[[:space:]]*http://127\.0\.0\.1:[0-9]+/\?token=[A-Za-z0-9_-]+[[:space:]]*' | head -n 1 | tr -d ' \t\r' || true)"
   [ -n "$url" ] || die "cannot find the litdesk URL in container logs (try: bin/litkit-docker logs)"
   _port="$(running_port)"
   url="http://127.0.0.1:$_port/${url#http://127.0.0.1:*/}"
@@ -516,7 +516,7 @@ up() {
   docker network connect --alias host.docker.internal "$NET" "$GATE" ||
     { docker rm -f "$GATE" "$NAME" > /dev/null 2>&1 || true; die "cannot connect the gate to $NET"; }
   i=0
-  until url="$(docker logs "$NAME" 2>&1 | grep -oE 'http://127\.0\.0\.1:[0-9]+/\?token=[A-Za-z0-9_-]*' | head -n 1)" && [ -n "$url" ]; do
+  until url="$(docker logs "$NAME" 2>/dev/null | grep -Ex '[[:space:]]*http://127\.0\.0\.1:[0-9]+/\?token=[A-Za-z0-9_-]+[[:space:]]*' | head -n 1 | tr -d ' \t\r')" && [ -n "$url" ]; do
     i=$((i + 1))
     if ! running || [ "$i" -ge 120 ]; then docker logs "$NAME" >&2; die "litdesk did not start (its output above)"; fi
     sleep 1

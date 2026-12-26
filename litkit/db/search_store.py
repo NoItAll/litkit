@@ -303,7 +303,6 @@ def upsert_search_unit(tx: Tx, unit: dict[str, Any]) -> None:
         require_non_manuscript(tx.conn, source_id, what="search index")
     uid = unit["unit_id"]
     ehash = unit.get("embed_hash") or text_hash(unit["embed_text"])
-    existed = tx.conn.execute("SELECT 1 FROM search_units WHERE unit_id = ?", (uid,)).fetchone() is not None
     tx.conn.execute(
         """INSERT OR REPLACE INTO search_units
            (unit_id, unit_type, unit_kind, source_id, ref_id, page, section, text, embed_text, embed_hash, is_blind, is_active)
@@ -323,8 +322,7 @@ def upsert_search_unit(tx: Tx, unit: dict[str, Any]) -> None:
             1 if unit.get("is_active", True) else 0,
         ),
     )
-    if existed:
-        tx.conn.execute("DELETE FROM search_fts WHERE unit_id = ?", (uid,))
+    tx.conn.execute("DELETE FROM search_fts WHERE unit_id = ?", (uid,))
     fts_body = _norm_search_text(unit.get("embed_text") or unit["text"])
     tx.conn.execute("INSERT INTO search_fts(unit_id, text) VALUES (?, ?)", (uid, fts_body))
     tx.touched_tables.update({"search_units", "search_fts"})
@@ -547,8 +545,8 @@ class EmbeddingStore:
                 batch_dim = int(arr.size)
             elif int(arr.size) != batch_dim:
                 raise ValueError(f"dimension mismatch for {provider}/{model}: expected {batch_dim}, got {arr.size}")
-            norm = float(np.linalg.norm(arr))
-            unit_vec = (arr / max(norm, 1e-12)).astype("<f4", copy=False)
+            norm = float(np.linalg.norm(arr.astype(np.float64)))
+            unit_vec = (arr.astype(np.float64) / max(norm, 1e-12)).astype("<f4", copy=False)
             rows_to_insert.append((key, provider, model, batch_dim, unit_vec.tobytes(), stamp))
         assert batch_dim is not None
         existing_dims = [
@@ -605,42 +603,48 @@ class EmbeddingStore:
                 self._cache.pop(cache_key)
                 self._cache[cache_key] = cached
                 return cached[0], cached[1], cached[2]
-            with self._db._lock:
-                emb_epoch = self._db.embeddings_epoch
-                rows = self._db.conn.execute(
-                    "SELECT key, dim, vec FROM embeddings WHERE provider = ? AND model = ?",
-                    (provider, model),
-                ).fetchall()
+        # Never acquire _db._lock while holding _cache_lock (prevents AB-BA deadlock).
+        with self._db._lock:
+            emb_epoch = self._db.embeddings_epoch
+            rows = self._db.conn.execute(
+                "SELECT key, dim, vec FROM embeddings WHERE provider = ? AND model = ?",
+                (provider, model),
+            ).fetchall()
+        if not rows:
+            idx_map: dict[str, int] = {}
+            mat = np.zeros((0, 0), dtype=np.float32)
+        else:
+            dims = {int(r["dim"]) for r in rows}
+            if len(dims) > 1:
+                raise ValueError(f"mixed embedding dimensions for {provider}/{model}: {sorted(dims)}")
+            dim = next(iter(dims))
+            expected_bytes = dim * 4
+            idx_map = {}
+            mat = np.empty((len(rows), dim), dtype=np.float32)
+            for i, r in enumerate(rows):
+                blob = r["vec"]
+                if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != expected_bytes:
+                    raise ValueError(
+                        f"corrupted embedding vector for {provider}/{model}: expected {expected_bytes} bytes"
+                    )
+                idx_map[r["key"]] = i
+                mat[i] = np.frombuffer(blob, dtype="<f4")
+            if not np.all(np.isfinite(mat)):
+                raise ValueError(f"corrupted non-finite embedding vector for {provider}/{model}")
+        with self._cache_lock:
+            if self._db.embeddings_epoch != emb_epoch:
+                return emb_epoch, idx_map, mat
             # Evict stale-epoch cache entries so switching models frees memory
             for ck in [k for k, v in self._cache.items() if v[0] != emb_epoch]:
                 del self._cache[ck]
             for ek in [k for k, v in self._ehash_cache.items() if v[0] != emb_epoch]:
                 del self._ehash_cache[ek]
             # Bound cache to at most _MAX_CACHED_MODELS (evicting least-recently-used models)
-            while len(self._cache) >= _MAX_CACHED_MODELS:
+            while len(self._cache) >= _MAX_CACHED_MODELS and cache_key not in self._cache:
                 evicted_ck = next(iter(self._cache))
                 del self._cache[evicted_ck]
                 for ek in [k for k in self._ehash_cache if k[:2] == evicted_ck]:
                     del self._ehash_cache[ek]
-            if not rows:
-                empty = np.zeros((0, 0), dtype=np.float32)
-                self._cache[cache_key] = (emb_epoch, {}, empty)
-                return emb_epoch, {}, empty
-            dims = {int(r["dim"]) for r in rows}
-            if len(dims) > 1:
-                raise ValueError(f"mixed embedding dimensions for {provider}/{model}: {sorted(dims)}")
-            dim = next(iter(dims))
-            expected_bytes = dim * 4
-            idx_map: dict[str, int] = {}
-            mat = np.empty((len(rows), dim), dtype=np.float32)
-            for i, r in enumerate(rows):
-                blob = r["vec"]
-                if len(blob) != expected_bytes:
-                    raise ValueError(
-                        f"corrupted embedding vector for {provider}/{model}: expected {expected_bytes} bytes, got {len(blob)}"
-                    )
-                idx_map[r["key"]] = i
-                mat[i] = np.frombuffer(blob, dtype="<f4")
             self._cache[cache_key] = (emb_epoch, idx_map, mat)
             return emb_epoch, idx_map, mat
 
@@ -652,10 +656,10 @@ class EmbeddingStore:
         embed_hashes: list[str],
     ) -> tuple[np.ndarray, list[int]]:
         """Map unit embed_hashes to cached matrix row indices (-1 when missing), caching hashes per embeddings_epoch."""
+        emb_epoch, idx_map, mat = self._load_model_matrix(provider, model)
+        if mat.size == 0 or not embed_hashes:
+            return mat, [-1] * len(embed_hashes)
         with self._cache_lock:
-            emb_epoch, idx_map, mat = self._load_model_matrix(provider, model)
-            if mat.size == 0 or not embed_hashes:
-                return mat, [-1] * len(embed_hashes)
             ek = (provider, model, doc_prefix)
             eh_entry = self._ehash_cache.get(ek)
             if eh_entry is None or eh_entry[0] != emb_epoch:
@@ -872,7 +876,7 @@ class EmbeddingStore:
                 return _format_lexical_hits(fb_hits), "lexical"
             return _format_lexical_hits(lex_by_uid[uids[idx]] for idx in lex_order[:eff_limit]), "lexical"
 
-        q = q / max(float(np.linalg.norm(q)), 1e-12)
+        q = (q.astype(np.float64) / max(float(np.linalg.norm(q.astype(np.float64))), 1e-12)).astype(np.float32)
         if q.size != mat.shape[1]:
             raise ValueError(f"query vector dim {q.size} != index dim {mat.shape[1]}")
 

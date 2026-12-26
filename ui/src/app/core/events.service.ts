@@ -57,7 +57,37 @@ export class EventsService implements OnDestroy {
   private reconnectAttempt = 0;
   private chatSeq = 0;
   private jobSeq = 0;
+  private readonly revHistory: Array<{ rev: number; tables: string[] | null }> = [];
   private readonly onVisibilityChange = (): void => this.handleVisibilityChange();
+
+  /**
+   * Tables touched strictly after `prevRev` up to the current revision.
+   * Returns `null` when a wildcard refresh (reconnect, resync, settings, inbox, or history overflow) occurred.
+   */
+  tablesSince(prevRev: number): string[] | null {
+    const cur = this.revision();
+    if (cur <= prevRev) return [];
+    if (this.revHistory.length === 0 || this.revHistory[0].rev > prevRev + 1) {
+      return null;
+    }
+    const merged = new Set<string>();
+    for (const entry of this.revHistory) {
+      if (entry.rev <= prevRev) continue;
+      if (entry.tables === null) return null;
+      for (const t of entry.tables) merged.add(t);
+    }
+    return Array.from(merged);
+  }
+
+  private bumpRevision(tables: string[] | null): void {
+    const nextRev = this.revision() + 1;
+    this.lastTables.set(tables ? [...tables] : []);
+    this.revHistory.push({ rev: nextRev, tables: tables && tables.length > 0 ? [...tables] : null });
+    if (this.revHistory.length > 128) {
+      this.revHistory.splice(0, this.revHistory.length - 128);
+    }
+    this.revision.set(nextRev);
+  }
 
   constructor() {
     this.wasHidden = this.isDocumentHidden();
@@ -179,9 +209,8 @@ export class EventsService implements OnDestroy {
       this.connected.set(true);
       this.connectionLost.set(false);
       if ((this.hasOpenedOnce || this.wasHidden) && wasDown) {
-        this.lastTables.set([]);
         this.reconnectRevision.update((v) => v + 1);
-        this.revision.update((v) => v + 1);
+        this.bumpRevision(null);
         this.inboxRevision.update((v) => v + 1);
         this.jobsRevision.update((v) => v + 1);
       }
@@ -220,13 +249,11 @@ export class EventsService implements OnDestroy {
             this.agentEvents$.next({ online: Boolean(msg.online) });
             break;
           case 'change':
-            this.lastTables.set(msg.tables ?? []);
-            this.revision.update((v) => v + 1);
+            this.bumpRevision(msg.tables && msg.tables.length > 0 ? msg.tables : null);
             break;
           case 'inbox':
-            this.lastTables.set([]);
             this.inboxRevision.update((v) => v + 1);
-            this.revision.update((v) => v + 1);
+            this.bumpRevision(null);
             break;
           case 'job':
             this.jobsRevision.update((v) => v + 1);
@@ -257,13 +284,11 @@ export class EventsService implements OnDestroy {
           case 'permission-done':
           case 'question-done':
           case 'settings':
-            this.lastTables.set([]);
             this.jobsRevision.update((v) => v + 1);
-            this.revision.update((v) => v + 1);
+            this.bumpRevision(null);
             break;
           case 'resync':
-            this.lastTables.set(msg.tables ?? []);
-            this.revision.update((v) => v + 1);
+            this.bumpRevision(msg.tables && msg.tables.length > 0 ? msg.tables : null);
             this.inboxRevision.update((v) => v + 1);
             this.jobsRevision.update((v) => v + 1);
             break;

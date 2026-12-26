@@ -118,6 +118,7 @@ class Tx:
         actor: Actor,
         *,
         flush_fn: Callable[[Tx, bool], int | None] | None = None,
+        fk_delete_graph: dict[str, list[tuple[str, tuple[tuple[str, str], ...], str, tuple[str, ...]]]] | None = None,
     ) -> None:
         self.conn = conn
         self.actor = actor
@@ -125,6 +126,8 @@ class Tx:
         self.touched_tables: set[str] = set()
         self.rev_id: int | None = None
         self._flush_fn = flush_fn
+        self._fk_delete_graph = fk_delete_graph or {}
+        self._deleting: set[tuple[str, tuple[tuple[str, Any], ...]]] = set()
 
     def flush_revision(self, *, force: bool = False) -> int | None:
         """Persist (or update) this transaction's revision row now and populate `self.rev_id`."""
@@ -149,7 +152,14 @@ class Tx:
             self.deltas.append({"op": "insert", "table": table, "pk": dict(pk), "before": None, "after": after})
         return after
 
-    def update_row(self, table: str, pk: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+    def update_row(
+        self,
+        table: str,
+        pk: dict[str, Any],
+        updates: dict[str, Any],
+        *,
+        _fk_set_null: bool = False,
+    ) -> dict[str, Any]:
         before = self.fetch_one(table, pk)
         if before is None:
             raise LookupError(f"{table} row not found for {pk}")
@@ -163,19 +173,48 @@ class Tx:
         assert after is not None
         self.touched_tables.add(table)
         if table not in _UNLOGGED_TABLES and before != after:
-            self.deltas.append({"op": "update", "table": table, "pk": dict(pk), "before": before, "after": after})
+            delta: dict[str, Any] = {"op": "update", "table": table, "pk": dict(pk), "before": before, "after": after}
+            if _fk_set_null:
+                delta["fk_set_null"] = True
+            self.deltas.append(delta)
         return after
 
     def delete_row(self, table: str, pk: dict[str, Any]) -> dict[str, Any]:
         before = self.fetch_one(table, pk)
         if before is None:
             raise LookupError(f"{table} row not found for {pk}")
-        where, wvals = _where_clause(pk)
-        self.conn.execute(f'DELETE FROM "{table}" WHERE {where}', wvals)
-        self.touched_tables.add(table)
-        if table not in _UNLOGGED_TABLES:
-            self.deltas.append({"op": "delete", "table": table, "pk": dict(pk), "before": before, "after": None})
-        return before
+        key = (table, tuple(sorted(pk.items())))
+        self._deleting.add(key)
+        try:
+            for child_table, col_pairs, on_delete, child_pks in self._fk_delete_graph.get(table, ()):
+                parent_vals = [before.get(pcol) for _, pcol in col_pairs]
+                if any(v is None for v in parent_vals):
+                    continue
+                child_where = " AND ".join(f'"{ccol}" = ?' for ccol, _ in col_pairs)
+                children = self.conn.execute(
+                    f'SELECT * FROM "{child_table}" WHERE {child_where}',
+                    parent_vals,
+                ).fetchall()
+                for crow in children:
+                    child_pk = {c: crow[c] for c in child_pks}
+                    child_key = (child_table, tuple(sorted(child_pk.items())))
+                    if child_key == key:
+                        continue
+                    if on_delete == "CASCADE":
+                        if child_key not in self._deleting and self.fetch_one(child_table, child_pk) is not None:
+                            self.delete_row(child_table, child_pk)
+                    elif on_delete == "SET NULL":
+                        null_upd = {ccol: None for ccol, _ in col_pairs if crow[ccol] is not None}
+                        if null_upd and self.fetch_one(child_table, child_pk) is not None:
+                            self.update_row(child_table, child_pk, null_upd, _fk_set_null=True)
+            where, wvals = _where_clause(pk)
+            self.conn.execute(f'DELETE FROM "{table}" WHERE {where}', wvals)
+            self.touched_tables.add(table)
+            if table not in _UNLOGGED_TABLES:
+                self.deltas.append({"op": "delete", "table": table, "pk": dict(pk), "before": before, "after": None})
+            return before
+        finally:
+            self._deleting.discard(key)
 
 
 class Database:
@@ -194,9 +233,10 @@ class Database:
         self._conn = self._open()
         self._locked_conn = _LockedConnection(self._conn, self._lock)
         self._tx_depth = 0
-        self._tx_stack: list[tuple[Tx, bool]] = []
+        self._tx_stack: list[tuple[Tx, bool, Actor, str | None]] = []
         self._embeddings_epoch = 0
         self._listeners: list[Callable[[int, set[str]], None]] = []
+        self._fk_delete_graph: dict[str, list[tuple[str, tuple[tuple[str, str], ...], str, tuple[str, ...]]]] = {}
         self._init_schema()
 
     def _open(self) -> sqlite3.Connection:
@@ -228,6 +268,41 @@ class Database:
                     "INSERT OR REPLACE INTO meta_schema(version, applied_at) VALUES (?, ?)",
                     (SCHEMA_VERSION, now_iso()),
                 )
+            self._fk_delete_graph = self._build_fk_delete_graph()
+
+    def _build_fk_delete_graph(self) -> dict[str, list[tuple[str, tuple[tuple[str, str], ...], str, tuple[str, ...]]]]:
+        """Map parent tables to logged FK children with ON DELETE CASCADE or SET NULL."""
+        tables = [
+            t for (t,) in self._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            if t not in _UNLOGGED_TABLES
+        ]
+        pks: dict[str, tuple[str, ...]] = {}
+        for t in tables:
+            cols = self._conn.execute(f'PRAGMA table_info("{t}")').fetchall()
+            pks[t] = tuple(c["name"] for c in sorted(cols, key=lambda c: c["pk"]) if c["pk"])
+        graph: dict[str, list[tuple[str, tuple[tuple[str, str], ...], str, tuple[str, ...]]]] = {}
+        for t in tables:
+            if not pks[t]:
+                continue
+            grouped: dict[int, list[Any]] = {}
+            for fk in self._conn.execute(f'PRAGMA foreign_key_list("{t}")').fetchall():
+                grouped.setdefault(fk["id"], []).append(fk)
+            for fk_rows in grouped.values():
+                fk_rows.sort(key=lambda r: r["seq"])
+                on_del = str(fk_rows[0]["on_delete"] or "").upper()
+                if on_del not in ("CASCADE", "SET NULL"):
+                    continue
+                parent = str(fk_rows[0]["table"])
+                parent_pks = pks.get(parent, ())
+                col_pairs = tuple(
+                    (
+                        str(r["from"]),
+                        str(r["to"] or (parent_pks[r["seq"]] if r["seq"] < len(parent_pks) else "id")),
+                    )
+                    for r in fk_rows
+                )
+                graph.setdefault(parent, []).append((t, col_pairs, on_del, pks[t]))
+        return graph
 
     def _relabel_appraisals(self) -> None:
         """`appraisal/<kind>` passages become `critique`; one that also backs a claim is split, as a critique is never evidence."""
@@ -517,8 +592,8 @@ class Database:
                     )
                 return tx_obj.rev_id
 
-            tx = Tx(self._locked_conn, actor, flush_fn=_flush_rev)
-            self._tx_stack.append((tx, record_revision))
+            tx = Tx(self._locked_conn, actor, flush_fn=_flush_rev, fk_delete_graph=self._fk_delete_graph)
+            self._tx_stack.append((tx, record_revision, actor, session_id))
             rev_id = 0
             committed_tables: set[str] = set()
             try:
@@ -530,11 +605,11 @@ class Database:
                     self._conn.execute("COMMIT")
                     committed_tables = set(tx.touched_tables)
                 else:
-                    parent_tx, parent_record = self._tx_stack[-2]
+                    parent_tx, parent_record, parent_actor, parent_session = self._tx_stack[-2]
                     if tx.rev_id is not None:
                         _flush_rev(tx, True)
                     elif record_revision and tx.deltas:
-                        if parent_record:
+                        if parent_record and parent_actor == actor and parent_session == session_id:
                             parent_tx.deltas.extend(tx.deltas)
                         else:
                             _flush_rev(tx, False)

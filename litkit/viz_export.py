@@ -4,7 +4,7 @@ Tier 2 module: turns computed visualization dicts from `viz_engine` into standal
 strings (all 6 kinds, 8 diagram shapes, containers, 10 chart types) or NetworkX GraphML XML
 (`graph`, `hierarchy`, `flow`). Reads/writes no files.
 """
-import json, math
+import json, math, re
 from collections import defaultdict
 from xml.sax.saxutils import escape
 
@@ -12,9 +12,11 @@ import networkx as nx
 
 from . import viz_engine as ve
 
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+
 
 def _esc(s):
-    return escape(str(s or ""), {'"': "&quot;", "'": "&apos;"})
+    return escape(_XML_ILLEGAL_RE.sub("", str(s or "")), {'"': "&quot;", "'": "&apos;"})
 
 
 def _col(c, fallback="#64748b"):

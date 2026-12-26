@@ -116,6 +116,8 @@ def promote_record_to_human(
     Preserves immutable origin_actor and origin_model while promoting owner='human' and
     cascading human ownership to any directly cited backing quotes.
     """
+    if getattr(tx, "actor", None) != "human":
+        raise AuthorityError("ownership promotion is human-only")
     if table not in OWNED_TABLES:
         raise ValueError(f"table {table!r} does not support ownership promotion")
     stamp = ts or now_iso()

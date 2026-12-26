@@ -3165,6 +3165,16 @@ export class GradingComponent {
     return false;
   }
 
+  private bypassDeactivateConfirm = false;
+
+  canDeactivate(): boolean {
+    if (this.bypassDeactivateConfirm) {
+      this.bypassDeactivateConfirm = false;
+      return true;
+    }
+    return this.confirmLeaveIfDirty();
+  }
+
   private confirmLeaveIfDirty(): boolean {
     if (!this.hasUnsavedChanges()) return true;
     if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true;
@@ -3603,22 +3613,33 @@ export class GradingComponent {
   }
 
   openDossier(slug: string, skipConfirm = false): void {
-    if (!skipConfirm && this.activeSlug() && this.activeSlug() !== slug && !this.confirmLeaveIfDirty()) {
-      return;
-    }
-    this.tab.set('overview');
-    void this.router.navigate(['/grading', slug]);
+    if (skipConfirm) this.bypassDeactivateConfirm = true;
+    void this.router
+      .navigate(['/grading', slug])
+      .then((navigated) => {
+        if (navigated) this.tab.set('overview');
+      })
+      .finally(() => {
+        this.bypassDeactivateConfirm = false;
+      });
   }
 
   backToDossiers(skipConfirm = false): void {
-    if (!skipConfirm && !this.confirmLeaveIfDirty()) return;
-    const s = readGradingSession();
-    writeGradingSession({ ...s, lastSlug: '' });
-    void this.router.navigate(['/grading']);
+    if (skipConfirm) this.bypassDeactivateConfirm = true;
+    void this.router
+      .navigate(['/grading'])
+      .then((navigated) => {
+        if (navigated) {
+          const s = readGradingSession();
+          writeGradingSession({ ...s, lastSlug: '' });
+        }
+      })
+      .finally(() => {
+        this.bypassDeactivateConfirm = false;
+      });
   }
 
   openRubricsPage(): void {
-    if (!this.confirmLeaveIfDirty()) return;
     void this.router.navigate(['/grading/rubrics']);
   }
 

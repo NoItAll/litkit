@@ -19,7 +19,7 @@ CHART_TYPES = ("bar", "grouped_bar", "stacked_bar", "line", "area", "scatter", "
 SCALES, MATRIX_SORTS, HIER_MODES = ("sequential", "diverging", "categorical"), ("none", "sum", "spectral", "cluster"), ("horizontal", "vertical", "radial")
 PALETTE = ("#3346D3", "#0D9488", "#D97706", "#DC2626", "#7C3AED", "#2563EB", "#059669", "#DB2777", "#EA580C", "#4F46E5")
 FORGED_KEYS = frozenset(cluster_tree.FORGED_FM)
-COLOR_RE, CTRL_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"), re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+COLOR_RE, CTRL_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"), re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
 MAX_NODES, MAX_EDGES, MAX_SERIES, MAX_POINTS, MAX_MATRIX, MAX_PANELS, MAX_CONTAINERS = 400, 2000, 24, 1000, 120, 6, 40
 
 
@@ -337,6 +337,7 @@ def normalize_spec(spec, depth=0):
         if (sum(len(p.get("nodes") or ()) for p in panels) > 600
                 or sum(len(p.get("edges") or p.get("links") or ()) for p in panels) > 3000
                 or sum(len(p.get("cells") or ()) for p in panels) > 14400
+                or sum(len(p.get("rows") or ()) * len(p.get("cols") or ()) for p in panels) > MAX_MATRIX * MAX_MATRIX
                 or sum(len(s.get("points") or ()) for p in panels for s in p.get("series") or ()) > 2000):
             raise ValueError("dashboard exceeds aggregate item limits")
         cols_n = spec.get("columns")

@@ -9,7 +9,7 @@ import re
 from difflib import SequenceMatcher
 from typing import Any
 
-from ..db import AuthorityError, require_non_manuscript
+from ..db import AuthorityError, promote_record_to_human, require_non_manuscript
 from ..models import Actor, new_provenance, now_iso, short_id
 from .knowledge import CRITIQUE, _critiques_of
 from .sources import get_source
@@ -87,6 +87,18 @@ def get_method(ws: Workspace, method_id: str) -> dict[str, Any]:
     return next(m for m in list_methods(ws) if m["id"] == mid)
 
 
+def _promote_method(tx: Any, method_id: str, ts: str) -> None:
+    """Promote a method and all of its live backing quotes to human ownership."""
+    live_qids = [
+        r["quote_id"]
+        for r in tx.conn.execute(
+            "SELECT quote_id FROM method_quotes WHERE method_id = ? AND removed = 0",
+            (method_id,),
+        ).fetchall()
+    ]
+    promote_record_to_human(tx, "methods", {"id": method_id}, cascade_quote_ids=live_qids, ts=ts)
+
+
 def add_method(
     ws: Workspace,
     source_ref: str,
@@ -138,11 +150,7 @@ def add_method(
             if introduced and not method["source_id"]:
                 upd["source_id"] = src["id"]
             if any(method[k] != v for k, v in upd.items()):
-                extra: dict[str, Any] = {"updated_at": prov.updated_at}
-                if actor == "human":
-                    extra["owner"] = "human"
-                    extra["approved_at"] = method.get("approved_at") or prov.updated_at
-                tx.update_row("methods", {"id": method["id"]}, {**upd, **extra})
+                tx.update_row("methods", {"id": method["id"]}, {**upd, "updated_at": prov.updated_at})
         pk = {"method_id": method["id"], "quote_id": quote_id}
         link = tx.fetch_one("method_quotes", pk)
         if link is None:
@@ -151,6 +159,8 @@ def add_method(
             if actor == "agent":
                 raise AuthorityError("the user removed this passage from the method")
             tx.update_row("method_quotes", pk, {"removed": 0})
+        if actor == "human":
+            _promote_method(tx, method["id"], prov.updated_at)
     return get_method(ws, method["id"])
 
 
@@ -180,11 +190,9 @@ def update_method(ws: Workspace, method_id: str, fields: dict[str, Any]) -> dict
         base = {**method, **upd, **({"aliases_json": "[]"} if "aliases" in fields else {})}
         upd["aliases_json"] = dump_json(_free_aliases(rows, base, fields.get("aliases", [])))
         ts = now_iso()
-        tx.update_row(
-            "methods",
-            {"id": method["id"]},
-            {**upd, "owner": "human", "approved_at": method.get("approved_at") or ts, "updated_at": ts},
-        )
+        if upd:
+            tx.update_row("methods", {"id": method["id"]}, {**upd, "updated_at": ts})
+        _promote_method(tx, method["id"], ts)
     return get_method(ws, method["id"])
 
 
@@ -316,8 +324,9 @@ def merge_methods(ws: Workspace, method_id: str, into_id: str) -> dict[str, Any]
         tx.update_row("methods", {"id": keep["id"]}, {
             "aliases_json": dump_json(_free_aliases(_live(tx.conn), keep, _names(old))),
             "description": keep["description"] or old["description"], "source_id": keep["source_id"] or old["source_id"],
-            "owner": "human", "approved_at": keep.get("approved_at") or ts, "updated_at": ts,
+            "updated_at": ts,
         })
+        _promote_method(tx, keep["id"], ts)
     return get_method(ws, into_id)
 
 
@@ -339,6 +348,12 @@ def delete_method(ws: Workspace, method_id: str) -> dict[str, Any]:
         def drop(mid: str) -> None:
             for r in tx.conn.execute("SELECT id FROM methods WHERE merged_into = ?", (mid,)).fetchall():
                 drop(r["id"])
+            for crow in tx.conn.execute("SELECT id FROM compare_rows WHERE method_id = ?", (mid,)).fetchall():
+                for prow in tx.conn.execute(
+                    "SELECT id FROM proposals WHERE target_type = 'compare_cell' AND status = 'open' AND target_id LIKE ? ESCAPE '\\'",
+                    (f"{crow['id'].replace(chr(92), chr(92) * 2).replace('%', chr(92) + '%').replace('_', chr(92) + '_')}:%",),
+                ).fetchall():
+                    tx.delete_row("proposals", {"id": prow["id"]})
             for r in tx.conn.execute("SELECT quote_id FROM method_quotes WHERE method_id = ?", (mid,)).fetchall():
                 tx.delete_row("method_quotes", {"method_id": mid, "quote_id": r["quote_id"]})
             tx.delete_row("methods", {"id": mid})

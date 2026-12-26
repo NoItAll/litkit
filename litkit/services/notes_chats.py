@@ -678,6 +678,9 @@ def update_note_meta(
             upd["project_id"] = resolved_pid
         if include_in_evidence is not None:
             upd["include_in_evidence"] = 1 if include_in_evidence else 0
+            if include_in_evidence:
+                upd["owner"] = "human"
+                upd["approved_at"] = existing["approved_at"] or ts
         row = tx.update_row("notes", {"id": existing["id"]}, upd)
         if title is not None or include_in_evidence is not None:
             index_note(tx, row)
@@ -890,6 +893,12 @@ def _verify_mark_quotes(ws: Workspace, mark: dict[str, Any]) -> None:
     if not isinstance(raw_quotes, list):
         return
     for q in raw_quotes:
+        if isinstance(q, str):
+            ref = q.strip()
+            if not ref:
+                continue
+            if not ref.startswith("q-"):
+                raise ValueError(f"mark quote string must be a verified quote ID (q-...): {ref[:80]!r}")
         parsed = _parse_mark_quote_entry(q)
         if parsed is None:
             continue
@@ -1361,7 +1370,7 @@ def suggest_references(
     }
 
 
-def resolve_reference(ws: Workspace, target: str) -> dict[str, Any]:
+def resolve_reference(ws: Workspace, target: str, *, _allow_figure: bool = True) -> dict[str, Any]:
     """Resolve any wikilink target into its entity kind, clean label, and hydrated pop-up payload."""
     clean = (target or "").strip()
     if not clean:
@@ -1442,7 +1451,9 @@ def resolve_reference(ws: Workspace, target: str) -> dict[str, Any]:
 
     m_fig = re.match(r"^(map|compare):(.+)$", clean, re.I)
     if m_fig:
-        kind, of = m_fig.group(1).lower(), resolve_reference(ws, m_fig.group(2))
+        if not _allow_figure:
+            raise LookupError(f"nested figure reference is not allowed: {clean}")
+        kind, of = m_fig.group(1).lower(), resolve_reference(ws, m_fig.group(2), _allow_figure=False)
         if of["kind"] not in ("item", "source") or (kind == "compare" and of["data"].get("kind") != "question"):
             raise LookupError(f"nothing to draw for {clean}: a map starts from a claim, question or source, a comparison from a question")
         ref = f"{kind}:{of['ref']}"

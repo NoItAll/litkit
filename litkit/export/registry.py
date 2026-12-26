@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import re
+import unicodedata
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,7 +22,14 @@ _FILENAME_SAFE = re.compile(r"[^a-zA-Z0-9._-]+")
 def csv_cell(val: Any) -> str:
     """Formula-safe CSV cell value (prefixes ' when raw or stripped text starts with formula characters)."""
     s = "" if val is None else str(val)
-    if s and (s[0] in _CSV_DANGER or s.lstrip()[:1] in _CSV_DANGER):
+    if not s:
+        return s
+    if s[0] in _CSV_DANGER:
+        return "'" + s
+    idx = 0
+    while idx < len(s) and (s[idx].isspace() or unicodedata.category(s[idx]) in ("Cc", "Cf")):
+        idx += 1
+    if idx < len(s) and s[idx] in _CSV_DANGER:
         return "'" + s
     return s
 

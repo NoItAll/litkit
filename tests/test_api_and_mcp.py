@@ -1627,6 +1627,8 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 ingest.attach_manuscript_body(ws, ms_id, body, actor="human")
 
                 notes_chats.create_chat(ws, kind="manuscript", title="Thesis Chat", source_id=ms_id, session_id="s-mchat")
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    tx.insert_row("jobs", {"id": "job-verify-ms", "cmd": "verify", "args_text": f"--manuscript {dos['evaluation_id']}", "status": "running", "session_id": "s-verify", "model": "m1", "started_at": "2026-01-01T00:00:00Z", "ended_at": None, "output_md": "", "tools_json": "[]"}, {"id": "job-verify-ms"})
                 sessions = {
                     "s-verify": SessionInfo(session_id="s-verify", agent="verify", model="m1"),
                     "s-mchat": SessionInfo(session_id="s-mchat", agent="manuscript-chat", model="m1"),
@@ -3343,6 +3345,7 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 notes_chats.create_chat(ws, kind="synth", title="Synth Prop", session_id="s-analyst-prop")
                 with ws.db.transaction(actor="human", record_revision=False) as tx:
                     tx.conn.execute("UPDATE chats SET propose_enabled = 1 WHERE session_id IN ('s-reader-p1', 's-analyst-prop')")
+                    tx.insert_row("jobs", {"id": "job-verify-sec", "cmd": "verify", "args_text": f"--manuscript {ms_id}", "status": "running", "session_id": "s-verify", "model": "m1", "started_at": "2026-01-01T00:00:00Z", "ended_at": None, "output_md": "", "tools_json": "[]"}, {"id": "job-verify-sec"})
                 sessions: dict[str, SessionInfo] = {
                     "s-verifier": SessionInfo(session_id="s-verifier", agent="verifier", model="m1"),
                     "s-verify": SessionInfo(session_id="s-verify", agent="verify", model="m1"),
@@ -4837,11 +4840,14 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 note = notes_chats.upsert_note(ws, "u-note", title="U Note", body_md="Body text", actor="human")
                 dos = ingest.create_manuscript_dossier(ws, "Unified Draft", doc_type="thesis", actor="human")
                 ev_id = dos["evaluation_id"]
+                notes_chats.create_chat(ws, kind="synth", title="Synth Viz Host", session_id="s-synth-viz-host")
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    tx.insert_row("jobs", {"id": "job-ver-u", "cmd": "verify", "args_text": f"--manuscript {ev_id}", "status": "running", "session_id": "s-ver", "model": "m/1", "started_at": "2026-01-01T00:00:00Z", "ended_at": None, "output_md": "", "tools_json": "[]"}, {"id": "job-ver-u"})
 
                 sessions = {
                     "s-ext": SessionInfo(session_id="s-ext", agent="extractor", model="m/1"),
                     "s-bld": SessionInfo(session_id="s-bld", agent="build", model="m/1"),
-                    "s-viz": SessionInfo(session_id="s-viz", agent="visualizer", model="m/1"),
+                    "s-viz": SessionInfo(session_id="s-viz", agent="visualizer", model="m/1", parent_id="s-synth-viz-host"),
                     "s-ver": SessionInfo(session_id="s-ver", agent="verify", model="m/1"),
                 }
                 client = TestClient(create_agent_app(ws, session_lookup=sessions.get))

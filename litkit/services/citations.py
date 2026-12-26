@@ -437,9 +437,11 @@ _ABBREV_WORDS = frozenset({
 
 
 def _is_abbrev_period(text: str, dot_pos: int) -> bool:
-    """True when the period at `dot_pos` ends an abbreviation (et al., e.g., Dr., initial) rather than a sentence."""
+    """True when the period at `dot_pos` ends an abbreviation (et al., e.g., Dr., initial, ...) rather than a sentence."""
     if dot_pos <= 0 or dot_pos >= len(text) or text[dot_pos] != ".":
         return False
+    if dot_pos >= 2 and text[dot_pos - 2 : dot_pos + 1] == "...":
+        return True
     prefix = text[max(0, dot_pos - 16) : dot_pos]
     if re.search(r"\bet\s+al$", prefix, re.I):
         return True
@@ -891,6 +893,8 @@ def _check_direct_quote(ws: Workspace, matched_src: dict[str, Any], quoted_text:
     folded_hay = cache[sid]
     if not folded_hay:
         return ""
+    if "<!--" in quoted_text or "-->" in quoted_text:
+        return "mismatch"
     needle = grounding.fold(quoted_text.rstrip(".,;:!?"))
     if not needle or not any(ch.isalnum() for ch in needle):
         return ""
@@ -904,9 +908,11 @@ def _check_direct_quote(ws: Workspace, matched_src: dict[str, Any], quoted_text:
         cleaned = grounding.fold(unbracketed.rstrip(".,;:!?"))
         return "exact" if (cleaned and grounding.find(folded_hay, cleaned) >= 0) else "mismatch"
 
-    folded_parts = [grounding.fold(p.strip(" .,;:!?\"'")) for p in raw_parts]
-    long_parts = [p for p in folded_parts if p and len(p.split()) >= 3]
-    check_parts = long_parts if long_parts else [p for p in folded_parts if p and len(p.split()) >= 2]
+    check_parts = [
+        p
+        for p in (grounding.fold(seg.strip(" .,;:!?\"'")) for seg in raw_parts)
+        if p and any(ch.isalnum() for ch in p)
+    ]
     if not check_parts:
         return "mismatch"
     pos = 0

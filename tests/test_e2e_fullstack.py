@@ -29,7 +29,7 @@ import uvicorn
 from docker import gate
 from litkit import cli, mcp_proxy
 from litkit.api import CLISocketServer, create_agent_app, create_human_app
-from litkit.services import Workspace, ingest, knowledge
+from litkit.services import Workspace, ingest, knowledge, notes_chats
 from tests.opencode_mock import MockOpenCode
 
 
@@ -572,7 +572,11 @@ class TestFullStackBackendE2E(unittest.TestCase):
 
         verify_sess = self.oc.create("verify-ms", agent="verify", model={"providerID": "litellm", "id": "mock-strong"})
         ext_sess = self.oc.create("ext-deny", agent="extractor", model={"providerID": "litellm", "id": "mock-fast"})
-        viz_sess = self.oc.create("viz-run", agent="visualizer", model={"providerID": "litellm", "id": "mock-fast"})
+        synth_host = self.oc.create("synth-host", agent="analyst-propose", model={"providerID": "litellm", "id": "mock-fast"})
+        notes_chats.create_chat(self.ws, kind="synth", title="E2E Synth Host", session_id=synth_host["id"])
+        viz_sess = self.oc.create("viz-run", agent="visualizer", model={"providerID": "litellm", "id": "mock-fast"}, parent=synth_host["id"])
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.insert_row("jobs", {"id": "job-e2e-ms", "cmd": "verify", "args_text": f"--manuscript {ev['id']}", "status": "running", "session_id": verify_sess["id"], "model": "litellm/mock-strong", "started_at": "2026-01-01T00:00:00Z", "ended_at": None, "output_md": "", "tools_json": "[]"}, {"id": "job-e2e-ms"})
 
         eval_args = {
             "review_id": ev["id"],
@@ -748,6 +752,8 @@ class TestFullStackBackendE2E(unittest.TestCase):
         self.assertEqual(code, 200, raw)
 
         verify_sess = self.oc.create("verify-cit", agent="verify", model={"providerID": "litellm", "id": "mock-strong"})
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.insert_row("jobs", {"id": "job-e2e-cit", "cmd": "verify", "args_text": f"--manuscript {ev_id}", "status": "running", "session_id": verify_sess["id"], "model": "litellm/mock-strong", "started_at": "2026-01-01T00:00:00Z", "ended_at": None, "output_md": "", "tools_json": "[]"}, {"id": "job-e2e-cit"})
         mgrep = self._mcp_call("manuscript_grep", {"manuscript_ref": ms["id"], "pattern": "Miller"}, verify_sess["id"])
         self.assertFalse(mgrep["isError"], mgrep)
         self.assertIn("Miller", mgrep["content"][0]["text"])

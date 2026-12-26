@@ -21,7 +21,7 @@ REFS = re.compile(r"(?![\dIVX]+\.?\s+literature\W*$)(?:[\dIVX]+\.?\s+)?(?:refere
                   r"literatur(?:verzeichnis|angaben)?|quellen(?:verzeichnis)?)\W*", re.I)  # "2 Literature": related work
 BOLD = re.compile(r"^\s*\*\*[^*]+\*\*\s*$|\*\*(?=[^*]*\s[^*]*\s)[^*,]+\*\*")  # a bold paragraph, **Appendix A. Proofs**
 NUM = re.compile(r"(?:^|(?<=\n)|(?<=[.\d]\s))(?:\[(\d{1,3})\]|(\d{1,3})[.)](?=\s))")  # [n], n. or n) opening an entry
-NAME = r"(?:[a-z]+\s)*[A-ZÀ-Þ][\w'’-]+"  # a surname: Smith, LeCun, O'Brien, van der Berg
+NAME = r"(?:[a-z]{1,6}\s){0,3}[A-ZÀ-Þ][\w'’-]+"  # a surname: Smith, LeCun, O'Brien, van der Berg
 ENTRY = re.compile(rf"{NAME}(?:\s{NAME})?,\s*[A-ZÀ-Þ]|{NAME}\s[A-Z]{{1,3}}[,.]|(?:[A-Z]\.\s?)+{NAME},"
                    rf"|[A-ZÀ-Þ][^()\d]{{0,80}}?\.\s\(?(?:19|20)\d\d")  # authors opening an entry: Smith, J; Smith JA.; WHO. (2020)
 START = re.compile(rf"{ENTRY.pattern}|[A-ZÀ-Þ][^()\d]{{0,80}}?\s?\((?:19|20)\d\d")  # in a reference list also: Müller (2019)
