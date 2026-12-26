@@ -80,7 +80,11 @@ PROPOSAL_TOOLS = frozenset(
 SYNTH_PROPOSAL_TOOLS = frozenset(
     "annotate note_write k_add k_link k_set paper_rq_coverage paper_summary_set propose compare_show compare_set".split()
 )
-SYNTH_SKILLS = frozenset({"lit-ask", "lit-propose"})
+SYNTH_PROPOSE_SKILLS = frozenset({"lit-propose-synthesis", "lit-propose-compare", "lit-propose-clusters", "lit-propose-summary"})
+SYNTH_SKILLS = frozenset({"lit-ask"}) | SYNTH_PROPOSE_SKILLS
+READER_PROPOSE_SKILLS = frozenset({"lit-read", "lit-read-rq", "lit-critique", "lit-code", "lit-propose-summary"})
+READER_SKILLS = frozenset({"lit-ask"}) | READER_PROPOSE_SKILLS
+MANUSCRIPT_SKILLS = frozenset({"lit-manuscript-chat"})
 
 
 def pipe(src, dst, idle=RAW_IDLE_TIMEOUT, last_active=None):
@@ -255,7 +259,7 @@ def _allowed_rule(rule, agent=None):
     if agent == "helper":
         return False
     if act == "skill":
-        return bool(re.fullmatch(r"lit-(?:\*|[a-z-]+)", res))
+        return bool(re.fullmatch(r"lit-[a-z-]+", res))
     if act == "subagent":
         return agent in ("analyst-propose", "litdesk-chat") and res == "visualizer"
     if act in READ_ACTIONS:
@@ -289,7 +293,7 @@ def _effective_skills(rules):
         act, res, eff = r.get("action"), r.get("resource"), r.get("effect")
         if act == "skill" and eff == "allow":
             skills.add(res)
-        elif act in ("skill", "*") and eff == "deny" and isinstance(res, str):
+        elif isinstance(act, str) and fnmatch.fnmatchcase("skill", act) and eff == "deny" and isinstance(res, str):
             skills = {s for s in skills if not fnmatch.fnmatchcase(s, res)}
     return skills
 
@@ -332,7 +336,11 @@ def _session(data):
         if allowed:
             return False
     elif agent == "manuscript-chat":
-        if not prop_tools <= MANUSCRIPT_PROPOSE_TOOLS or not allowed_skills <= {"lit-verify-manuscript"}:
+        ms_prop = {r["action"][7:] for r in allowed
+                   if r["action"].startswith("litkit_") and r["action"][7:] in MANUSCRIPT_PROPOSE_TOOLS}
+        if not prop_tools <= MANUSCRIPT_PROPOSE_TOOLS or not allowed_skills <= MANUSCRIPT_SKILLS:
+            return False
+        if ms_prop and not (MANUSCRIPT_SKILLS <= eff_skills):
             return False
     elif agent == "analyst":
         if prop_tools or not allowed_skills <= {"lit-ask"}:
@@ -340,15 +348,17 @@ def _session(data):
     elif agent == "analyst-propose":
         if not allowed_skills <= SYNTH_SKILLS or not prop_tools <= SYNTH_PROPOSAL_TOOLS:
             return False
-        if prop_tools and "lit-propose" not in eff_skills:
+        if prop_tools and not (SYNTH_PROPOSE_SKILLS <= eff_skills):
             return False
     elif agent == "litdesk-chat":
+        if not allowed_skills <= READER_SKILLS:
+            return False
         if prop_tools:
-            if "lit-*" not in eff_skills:
+            if not (READER_PROPOSE_SKILLS <= eff_skills):
                 return False
         elif not allowed_skills <= {"lit-ask"}:
             return False
-    elif prop_tools and "lit-*" not in eff_skills:
+    else:
         return False
     hidden = {a: set() for a in READ_ACTIONS}
     for r in rules:

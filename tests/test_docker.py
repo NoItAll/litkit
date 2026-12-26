@@ -1074,7 +1074,11 @@ class Gate(unittest.TestCase):
                             "agent": "analyst-propose",
                             "permissions": [
                                 {"action": "*", "resource": "*", "effect": "deny"},
-                                {"action": "skill", "resource": "lit-propose", "effect": "allow"},
+                                {"action": "skill", "resource": "lit-ask", "effect": "allow"},
+                                {"action": "skill", "resource": "lit-propose-synthesis", "effect": "allow"},
+                                {"action": "skill", "resource": "lit-propose-compare", "effect": "allow"},
+                                {"action": "skill", "resource": "lit-propose-clusters", "effect": "allow"},
+                                {"action": "skill", "resource": "lit-propose-summary", "effect": "allow"},
                                 {"action": "litkit_k_add", "resource": "*", "effect": "allow"},
                             ],
                         }
@@ -1102,7 +1106,7 @@ class Gate(unittest.TestCase):
             return f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload
 
         deny_all = [{"action": "*", "resource": "*", "effect": "deny"}]
-        # 1. analyst is strictly read-only: rejects lit-propose and any SYNTH_PROPOSAL_TOOLS
+        # 1. analyst is strictly read-only: rejects Synth propose skills, lit-* wildcard, and any SYNTH_PROPOSAL_TOOLS
         an_ro_perms = [
             *deny_all,
             {"action": "skill", "resource": "lit-ask", "effect": "allow"},
@@ -1113,15 +1117,19 @@ class Gate(unittest.TestCase):
         self.assertIn(b"200 OK", _raw_http(gport, post("/api/session", {"agent": "analyst", "permissions": an_ro_perms})))
         self.assertIn(b"200 OK", _raw_http(gport, post("/api/session/ses_an_ro/prompt", {"text": "question"})))
         self.assertIn(b"200 OK", _raw_http(gport, post("/api/session/ses_an_ro/command", {"name": "query", "text": "test"})))
-        self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "analyst", "permissions": [*an_ro_perms, {"action": "skill", "resource": "lit-propose", "effect": "allow"}]})), rb"^HTTP/1\.1 403 ")
+        self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "analyst", "permissions": [*an_ro_perms, {"action": "skill", "resource": "lit-propose-synthesis", "effect": "allow"}]})), rb"^HTTP/1\.1 403 ")
+        self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "analyst", "permissions": [*an_ro_perms, {"action": "skill", "resource": "lit-*", "effect": "allow"}]})), rb"^HTTP/1\.1 403 ")
         self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "analyst", "permissions": [*an_ro_perms, {"action": "litkit_propose", "resource": "*", "effect": "allow"}]})), rb"^HTTP/1\.1 403 ")
         self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "analyst", "permissions": [*an_ro_perms, {"action": "litkit_k_add", "resource": "*", "effect": "allow"}]})), rb"^HTTP/1\.1 403 ")
 
         # 2. analyst-propose allows SYNTH_SKILLS + SYNTH_PROPOSAL_TOOLS for /prompt, rejects /command & non-Synth tools
+        synth_skill_rules = [
+            {"action": "skill", "resource": sk, "effect": "allow"}
+            for sk in ("lit-ask", "lit-propose-synthesis", "lit-propose-compare", "lit-propose-clusters", "lit-propose-summary")
+        ]
         ap_perms = [
             *deny_all,
-            {"action": "skill", "resource": "lit-ask", "effect": "allow"},
-            {"action": "skill", "resource": "lit-propose", "effect": "allow"},
+            *synth_skill_rules,
             {"action": "litkit_search", "resource": "*", "effect": "allow"},
             {"action": "litkit_k_add", "resource": "*", "effect": "allow"},
             {"action": "litkit_propose", "resource": "*", "effect": "allow"},
@@ -1130,27 +1138,38 @@ class Gate(unittest.TestCase):
         self.assertIn(b"200 OK", _raw_http(gport, post("/api/session/ses_an_prop/prompt", {"text": "propose synth"})))
         self.assertRegex(_raw_http(gport, post("/api/session/ses_an_prop/command", {"name": "query", "text": "no"})), rb"^HTTP/1\.1 403 ")
         self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "analyst-propose"})), rb"^HTTP/1\.1 403 ")
-        # Proposal tools without lit-propose skill rejected
+        # Proposal tools without full SYNTH_PROPOSE_SKILLS (none or partial subset) rejected
         self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "analyst-propose", "permissions": [*deny_all, {"action": "litkit_k_add", "resource": "*", "effect": "allow"}]})), rb"^HTTP/1\.1 403 ")
+        self.assertRegex(
+            _raw_http(gport, post("/api/session", {"agent": "analyst-propose", "permissions": [
+                *deny_all,
+                {"action": "skill", "resource": "lit-ask", "effect": "allow"},
+                {"action": "skill", "resource": "lit-propose-summary", "effect": "allow"},
+                {"action": "litkit_k_add", "resource": "*", "effect": "allow"},
+            ]})),
+            rb"^HTTP/1\.1 403 ",
+        )
         # Non-Synth proposal tool (litkit_quote) rejected on analyst-propose
         self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "analyst-propose", "permissions": [*ap_perms, {"action": "litkit_quote", "resource": "*", "effect": "allow"}]})), rb"^HTTP/1\.1 403 ")
         # GET /api/session/ses_ap_reused re-registers analyst-propose for /prompt
         self.assertIn(b"200 OK", _raw_http(gport, b"GET /api/session/ses_ap_reused HTTP/1.1\r\nHost: x\r\n\r\n"))
         self.assertIn(b"200 OK", _raw_http(gport, post("/api/session/ses_ap_reused/prompt", {"text": "resume"})))
 
-        # 3. manuscript-chat rejects CODE_READ_TOOLS (code_read) and note tools
+        # 3. manuscript-chat allows only lit-manuscript-chat and rejects batch/retired skills, CODE_READ_TOOLS, and note tools
         ms_ok = [
             *deny_all,
-            {"action": "skill", "resource": "lit-verify-manuscript", "effect": "allow"},
+            {"action": "skill", "resource": "lit-manuscript-chat", "effect": "allow"},
             {"action": "litkit_source_read", "resource": "*", "effect": "allow"},
             {"action": "litkit_eval_read", "resource": "*", "effect": "allow"},
             {"action": "litkit_manuscript_grep", "resource": "*", "effect": "allow"},
         ]
         self.assertIn(b"200 OK", _raw_http(gport, post("/api/session", {"agent": "manuscript-chat", "permissions": ms_ok})))
-        self.assertRegex(
-            _raw_http(gport, post("/api/session", {"agent": "manuscript-chat", "permissions": [*deny_all, {"action": "skill", "resource": "lit-verify", "effect": "allow"}, {"action": "litkit_source_read", "resource": "*", "effect": "allow"}]})),
-            rb"^HTTP/1\.1 403 ",
-        )
+        for bad_skill in ("lit-verify-manuscript", "lit-verify"):
+            self.assertRegex(
+                _raw_http(gport, post("/api/session", {"agent": "manuscript-chat", "permissions": [*deny_all, {"action": "skill", "resource": bad_skill, "effect": "allow"}, {"action": "litkit_source_read", "resource": "*", "effect": "allow"}]})),
+                rb"^HTTP/1\.1 403 ",
+                bad_skill,
+            )
         ms_read = [{"action": "read", "resource": r, "effect": e} for r, e in (("sources/manuscripts/*", "allow"), (".*", "deny"), ("*/.*", "deny"), ("*.env*", "deny"))]
         self.assertRegex(_raw_http(gport, post("/api/session", {"agent": "manuscript-chat", "permissions": [*ms_ok, *ms_read]})), rb"^HTTP/1\.1 403 ")
         for bad_tool in ("litkit_code_read", "litkit_note_read"):

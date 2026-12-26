@@ -73,7 +73,6 @@ _SOURCE_READ_MAX_LINES = 400
 _LIST_CHAR_BUDGET = 36_000
 _OBJECTION_WHO_BY_AGENT: dict[str, str] = {
     "verifier": "verifier",
-    "verify": "verify",
     "blind-auditor": "blind_reader",
 }
 
@@ -98,7 +97,7 @@ AGENT_TOOL_ALLOWLIST: dict[str, frozenset[str]] = {
     "visualizer": frozenset({"viz_read", "viz_save", "viz_export"}),
     "point-checker": READ_TOOLS | frozenset({"note_read", "note_marks"}),
     "verifier": READ_TOOLS | frozenset({"objection"}),
-    "verify": READ_TOOLS | frozenset({"eval_read", "eval_record", "review_compare", "objection", "manuscript_grep"}),
+    "verify": READ_TOOLS | frozenset({"eval_read", "eval_record", "review_compare", "manuscript_grep"}),
     "manuscript-chat": READ_TOOLS | frozenset({"eval_read", "manuscript_grep", "annotate", "eval_record"}),
     "plan": READ_TOOLS | CODE_READ_TOOLS,
     "analyst": READ_TOOLS | CODE_READ_TOOLS | frozenset({"note_read"}),

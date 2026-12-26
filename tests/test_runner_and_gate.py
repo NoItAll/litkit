@@ -112,14 +112,49 @@ class TestWave3AGateAndErrors(unittest.TestCase):
 
     def test_gate_rejects_analyst_propose_compare_set_without_lit_propose_skill(self) -> None:
         gate = _load_gate()
+        synth_propose = ("lit-propose-synthesis", "lit-propose-compare", "lit-propose-clusters", "lit-propose-summary")
         base_rules = [
             {"action": "*", "resource": "*", "effect": "deny"},
             {"action": "skill", "resource": "lit-ask", "effect": "allow"},
             {"action": "litkit_compare_set", "resource": "*", "effect": "allow"},
         ]
         self.assertFalse(gate._session({"agent": "analyst-propose", "permissions": base_rules}))
-        with_skill = [*base_rules, {"action": "skill", "resource": "lit-propose", "effect": "allow"}]
-        self.assertTrue(gate._session({"agent": "analyst-propose", "permissions": with_skill}))
+        partial_synth = [*base_rules, {"action": "skill", "resource": "lit-propose-summary", "effect": "allow"}]
+        self.assertFalse(gate._session({"agent": "analyst-propose", "permissions": partial_synth}))
+        full_synth = [*base_rules, *({"action": "skill", "resource": sk, "effect": "allow"} for sk in synth_propose)]
+        self.assertTrue(gate._session({"agent": "analyst-propose", "permissions": full_synth}))
+        # Wildcard deny action (e.g. "skil*") must strip effective skills and fail closed
+        self.assertFalse(
+            gate._session({"agent": "analyst-propose", "permissions": [*full_synth, {"action": "skil*", "resource": "*", "effect": "deny"}]})
+        )
+        # manuscript-chat requires lit-manuscript-chat when annotate/eval_record are granted
+        ms_base = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "litkit_eval_record", "resource": "*", "effect": "allow"},
+        ]
+        self.assertFalse(gate._session({"agent": "manuscript-chat", "permissions": ms_base}))
+        self.assertTrue(
+            gate._session({"agent": "manuscript-chat", "permissions": [*ms_base, {"action": "skill", "resource": "lit-manuscript-chat", "effect": "allow"}]})
+        )
+
+        # litdesk-chat rejects wildcard lit-*, partial READER_PROPOSE_SKILLS, and forbidden skills; accepts full READER_SKILLS
+        reader_propose = ("lit-read", "lit-read-rq", "lit-critique", "lit-code", "lit-propose-summary")
+        reader_base = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "skill", "resource": "lit-ask", "effect": "allow"},
+            {"action": "litkit_quote", "resource": "*", "effect": "allow"},
+        ]
+        self.assertFalse(
+            gate._session({"agent": "litdesk-chat", "permissions": [*reader_base, {"action": "skill", "resource": "lit-*", "effect": "allow"}]})
+        )
+        self.assertFalse(
+            gate._session({"agent": "litdesk-chat", "permissions": [*reader_base, {"action": "skill", "resource": "lit-read", "effect": "allow"}]})
+        )
+        full_reader = [*reader_base, *({"action": "skill", "resource": sk, "effect": "allow"} for sk in reader_propose)]
+        self.assertFalse(
+            gate._session({"agent": "litdesk-chat", "permissions": [*full_reader, {"action": "skill", "resource": "lit-verify-manuscript", "effect": "allow"}]})
+        )
+        self.assertTrue(gate._session({"agent": "litdesk-chat", "permissions": full_reader}))
 
 
 class TestWave3AHubAndEvents(unittest.TestCase):

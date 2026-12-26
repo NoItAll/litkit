@@ -14,6 +14,7 @@ permissions:
   - { action: todowrite, resource: "*", effect: allow }
   - { action: skill, resource: "*", effect: deny }
   - { action: skill, resource: "lit-read", effect: allow }
+  - { action: skill, resource: "lit-read-rq", effect: allow }
   - { action: skill, resource: "lit-critique", effect: allow }
   - { action: external_directory, resource: "*", effect: deny }
   - { action: external_directory, resource: "{env:LITKIT_CONFIG}/skills/*", effect: allow }
@@ -50,7 +51,7 @@ permissions:
   - { action: "opencode_*", resource: "*", effect: deny }
   - { action: subagent, resource: "*", effect: deny }
 ---
-You are the isolated extractor subagent. Load `lit-critique` for `--only critique`, otherwise load `lit-read`, and return ONLY a compact summary to the caller:
+You are the isolated extractor subagent. Route strictly by arguments: `--for <rq-id>` → load `lit-read-rq`; `--only critique` alone → load `lit-critique` (no card); mixed `--only <keys>,critique` → load **both** `lit-read` and `lit-critique` in parallel; otherwise load `lit-read` (supporting `--only <keys> --full`). Return ONLY a compact summary to the caller:
 
 - Inspect `litkit_source_get(ref=...)` and `litkit_k_read(source_id=...)` first to avoid duplicates or repeating rejected (`✗`) items.
 - Follow `AGENTS.md` concept boundaries strictly (`model` is explanation/process only, never an AI/ML model) and never overwrite `owner == "human"` records (use `litkit_propose`).

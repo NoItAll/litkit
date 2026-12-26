@@ -35,6 +35,9 @@ _MANUSCRIPT_PROPOSE_MCP = ("annotate", "eval_record")
 _MANUSCRIPT_CHAT_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["manuscript-chat"] - frozenset(_MANUSCRIPT_PROPOSE_MCP)))
 _CHAT_PROPOSE_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["litdesk-chat"] - AGENT_TOOL_ALLOWLIST["analyst"]))
 _SYNTH_PROPOSE_MCP = tuple(sorted(AGENT_TOOL_ALLOWLIST["analyst-propose"] - AGENT_TOOL_ALLOWLIST["analyst"]))
+_MANUSCRIPT_SKILLS = ("lit-manuscript-chat",)
+_READER_PROPOSE_SKILLS = ("lit-read", "lit-read-rq", "lit-critique", "lit-code", "lit-propose-summary")
+_SYNTH_PROPOSE_SKILLS = ("lit-propose-synthesis", "lit-propose-compare", "lit-propose-clusters", "lit-propose-summary")
 _LIVE_EVENTS = frozenset({
     "delta", "text", "tool", "usage", "compaction", "permission", "permission-done",
     "question", "question-done", "retry", "error", "status", "warn",
@@ -87,7 +90,7 @@ def _chat_session_policy(kind: str, *, propose: bool) -> _ChatSessionPolicy:
     return _ChatSessionPolicy(
         agent=agent,
         session_propose=session_propose,
-        policy_sig=canonical_digest({"agent": agent, "session_propose": session_propose, "v": 6}),
+        policy_sig=canonical_digest({"agent": agent, "session_propose": session_propose, "v": 7}),
     )
 
 
@@ -109,10 +112,11 @@ def _chat_permissions(
     """
     _ = (source_id, attachment_ids, search_library, allowed_paper_ids)
     _allow_mcp = lambda tools: [{"action": f"litkit_{t}", "resource": "*", "effect": "allow"} for t in tools]
+    _allow_skills = lambda skills: [{"action": "skill", "resource": s, "effect": "allow"} for s in skills]
     if kind == "manuscript":
         rules: list[dict[str, str]] = [
             {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "skill", "resource": "lit-verify-manuscript", "effect": "allow"},
+            *_allow_skills(_MANUSCRIPT_SKILLS),
             *_allow_mcp(_MANUSCRIPT_CHAT_MCP),
         ]
         if propose:
@@ -121,7 +125,8 @@ def _chat_permissions(
     if kind == "reader":
         rules = [
             {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "skill", "resource": "lit-*" if propose else "lit-ask", "effect": "allow"},
+            {"action": "skill", "resource": "lit-ask", "effect": "allow"},
+            *(_allow_skills(_READER_PROPOSE_SKILLS) if propose else ()),
             {"action": "subagent", "resource": "visualizer", "effect": "allow"},
             *_allow_mcp(_READ_MCP),
         ]
@@ -139,7 +144,7 @@ def _chat_permissions(
     ]
     if propose:
         rules.extend([
-            {"action": "skill", "resource": "lit-propose", "effect": "allow"},
+            *_allow_skills(_SYNTH_PROPOSE_SKILLS),
             {"action": "subagent", "resource": "visualizer", "effect": "allow"},
         ])
     rules.extend(_allow_mcp(_READ_MCP))

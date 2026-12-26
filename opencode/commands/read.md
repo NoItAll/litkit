@@ -3,4 +3,8 @@ description: Extract from a source (paper_rqs,findings,limitations by default; -
 agent: extractor
 subagent: true
 ---
-If `--only critique` is requested, load `lit-critique`; otherwise load `lit-read` and apply it to: $ARGUMENTS
+Route by arguments and apply to: $ARGUMENTS
+- `--for <rq-id>` → `lit-read-rq`
+- `--only critique` alone → `lit-critique`
+- mixed `--only <keys>,critique` → load both `lit-read` and `lit-critique`
+- otherwise → `lit-read` (supports `--only <keys> --full`)

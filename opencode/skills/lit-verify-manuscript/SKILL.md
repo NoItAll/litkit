@@ -1,14 +1,13 @@
 ---
 name: lit-verify-manuscript
-description: Manuscript dossier evaluation (verify --manuscript) and Grading Mode Q&A/annotations (manuscript-chat). Strictly isolates manuscripts from the Research library.
+description: Use for batch manuscript dossier evaluation (/verify --manuscript <eval-or-slug> [--only ...] [--citations ...]). Strictly isolates manuscripts from the Research library.
 ---
-Input: `--manuscript <eval-or-slug> [--only citations|quality|results|materials|followup] [--citations <id1,id2,...>]` (or Grading Mode chat over `<manuscript-context>`).
+Input: `--manuscript <eval-or-slug> [--only citations|quality|results|materials|followup] [--citations <id1,id2,...>]`.
 
 ## Isolation & authority
 - Manuscripts & attached materials (`kind: "manuscript"`) live in `sources/manuscripts/` and NEVER enter knowledge items, search, reviews, or viz.
 - Read manuscript, attachment, or allowed library files via `litkit_source_read(ref, file="raw.md"|"tables/<name>.md", start_line, end_line)` and `litkit_manuscript_grep(manuscript_ref, pattern)`.
 - Rubrics, rubric marks, overall grades, Confirm/Dismiss verdicts, and report exports are **human-only**.
-- **`manuscript-chat`** is read-only by default (cross-reads Research library only when `<library-scope>` is present; inserts dossier/attachment highlights via `litkit_annotate` or suggests AI-owned Review Notes on the active dossier via `litkit_eval_record` only when `<propose-mode enabled="on"/>` and requested — never touching other dossiers, Research papers, or the general Desk).
 
 ## Evaluation procedure (`verify --manuscript`)
 1. Call `litkit_eval_read(eval_ref="<eval>")` to inspect `evaluation` (`doc_type`, `rubric_id`), `manuscript` (`has_body`, `follows_source_id`), `attachments`, `followup_seeds`, `findings`, and `rubric_marks` (`view="rubrics"` lists rubrics).

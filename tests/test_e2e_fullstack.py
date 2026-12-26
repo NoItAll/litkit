@@ -1065,15 +1065,18 @@ class TestFullStackBackendE2E(unittest.TestCase):
         code, _ = self._api("POST", "/api/notes", body=big_json)
         self.assertEqual(code, 413)
 
-        # 3e. gate.py blocks analyst-propose permission widening without lit-propose skill (both k_add and compare_set)
+        # 3e. gate.py blocks analyst-propose permission widening without Synth propose skills (both k_add and compare_set)
         for tool_perm in ("litkit_k_add", "litkit_compare_set"):
             bad_sess_req = urllib.request.Request(
-                f"{self.oc_gate_url}/session",
+                f"{self.oc_gate_url}/api/session",
                 data=json.dumps(
                     {
                         "title": "bad-propose",
-                        "permission": [
-                            {"permission": tool_perm, "pattern": "*", "action": "allow"},
+                        "agent": "analyst-propose",
+                        "permissions": [
+                            {"action": "*", "resource": "*", "effect": "deny"},
+                            {"action": "skill", "resource": "lit-ask", "effect": "allow"},
+                            {"action": tool_perm, "resource": "*", "effect": "allow"},
                         ],
                     }
                 ).encode("utf-8"),
