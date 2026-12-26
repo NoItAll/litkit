@@ -6056,6 +6056,126 @@ class TestPhase4APIAndMCP(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_api2_viz_reader_restricted_scope_and_api12_turn_note_ids(self) -> None:
+        import queue as _q
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(Path(tmp) / "ws")
+            try:
+                p1_f, p2_f, p3_f = Path(tmp) / "p1.pdf", Path(tmp) / "p2.pdf", Path(tmp) / "p3.pdf"
+                _make_pdf(p1_f, "Paper One\nOwn paper finding.")
+                _make_pdf(p2_f, "Paper Two\nAllowed collection paper.")
+                _make_pdf(p3_f, "Paper Three\nOut of scope paper.")
+                p1 = ingest.ingest_pdf(ws, p1_f, title="Paper One", actor="human")
+                p2 = ingest.ingest_pdf(ws, p2_f, title="Paper Two", actor="human")
+                p3 = ingest.ingest_pdf(ws, p3_f, title="Paper Three", actor="human")
+                col_a = sources.upsert_collection(ws, "AllowedCol", actor="human")
+                col_a_sub = sources.upsert_collection(ws, "AllowedSub", parent_id=col_a["id"], actor="human")
+                col_b = sources.upsert_collection(ws, "BlockedCol", actor="human")
+                sources.set_source_collections(ws, p2["id"], [col_a_sub["name"]], actor="human")
+                sources.set_source_collections(ws, p3["id"], [col_b["name"]], actor="human")
+
+                base_spec = {"kind": "graph", "nodes": [{"id": "n1", "label": "Node 1"}], "edges": []}
+                synthesis.save_viz(ws, "v-p1", title="V P1", spec=base_spec, source_id=p1["id"], actor="agent", session_id="seed")
+                synthesis.save_viz(ws, "v-p2", title="V P2", spec=base_spec, source_id=p2["id"], actor="agent", session_id="seed")
+                synthesis.save_viz(ws, "v-p3", title="V P3", spec=base_spec, source_id=p3["id"], actor="agent", session_id="seed")
+                synthesis.save_viz(ws, "v-cola", title="V ColA", spec=base_spec, collection_id=col_a_sub["id"], actor="agent", session_id="seed")
+                synthesis.save_viz(ws, "v-colb", title="V ColB", spec=base_spec, collection_id=col_b["id"], actor="agent", session_id="seed")
+                synthesis.save_viz(ws, "v-global", title="V Global", spec=base_spec, actor="agent", session_id="seed")
+
+                ch_rd = notes_chats.create_chat(
+                    ws,
+                    kind="reader",
+                    title="Scoped Reader",
+                    source_id=p1["id"],
+                    scope={"search_library": True, "collections": [col_a["id"]]},
+                    session_id="ses-rd-scoped",
+                )
+                sessions = {
+                    "ses-rd-scoped": SessionInfo(session_id="ses-rd-scoped", agent="litdesk-chat"),
+                    "ses-viz-child": SessionInfo(session_id="ses-viz-child", agent="visualizer", parent_id="ses-rd-scoped"),
+                }
+                aapp = create_agent_app(ws, session_lookup=lambda sid: sessions.get(sid))
+                aclient = TestClient(aapp)
+
+                def _call(sid: str, name: str, arguments: dict) -> Any:
+                    return aclient.post("/agent-mcp/call", json={"name": name, "arguments": arguments}, headers={"X-OpenCode-Session": sid})
+
+                # API-2: viz_read list returns only in-scope paper/collection visualizations
+                r_list = _call("ses-viz-child", "viz_read", {})
+                self.assertEqual(r_list.status_code, 200, r_list.text)
+                res_list = r_list.json()["result"]
+                slugs = {item["slug"] for item in (res_list["items"] if isinstance(res_list, dict) else res_list)}
+                self.assertEqual(slugs, {"v-p1", "v-p2", "v-cola"})
+
+                # Single viz_read & viz_export enforce allowed_paper_ids / allowed_collection_ids
+                for ok_slug in ("v-p1", "v-p2", "v-cola"):
+                    self.assertEqual(_call("ses-viz-child", "viz_read", {"slug": ok_slug}).status_code, 200)
+                    self.assertEqual(_call("ses-viz-child", "viz_export", {"slug": ok_slug}).status_code, 200)
+                for bad_slug in ("v-p3", "v-colb", "v-global"):
+                    self.assertEqual(_call("ses-viz-child", "viz_read", {"slug": bad_slug}).status_code, 403)
+                    self.assertEqual(_call("ses-viz-child", "viz_export", {"slug": bad_slug}).status_code, 403)
+                    self.assertEqual(_call("ses-viz-child", "viz_save", {"slug": bad_slug, "patch": {"add_nodes": [{"id": "n2", "label": "N2"}]}}).status_code, 403)
+
+                # viz_save pins own_sid when neither source_id nor collection_id is provided, allows in-scope, blocks out-of-scope
+                r_pin = _call("ses-viz-child", "viz_save", {"slug": "v-pinned", "title": "Pinned", "spec": base_spec})
+                self.assertEqual(r_pin.status_code, 200, r_pin.text)
+                self.assertEqual(r_pin.json()["result"]["source_id"], p1["id"])
+                self.assertEqual(_call("ses-viz-child", "viz_save", {"slug": "v-new-col", "title": "New Col", "collection_id": col_a_sub["id"], "spec": base_spec}).status_code, 200)
+                self.assertEqual(_call("ses-viz-child", "viz_save", {"slug": "v-bad-src", "title": "Bad", "source_id": p3["id"], "spec": base_spec}).status_code, 403)
+                self.assertEqual(_call("ses-viz-child", "viz_save", {"slug": "v-bad-col", "title": "Bad", "collection_id": col_b["id"], "spec": base_spec}).status_code, 403)
+
+                # API-12: per-turn note_slug stored in context_state_json.turn_note_ids during Reader prompt, cleared in finally and on startup reconcile
+                n_turn = notes_chats.upsert_note(ws, "turn-attached-note", title="Turn Note", body_md="Per-turn note body.", actor="human")
+                n_other = notes_chats.upsert_note(ws, "other-secret-note", title="Other Note", body_md="Unrelated secret.", actor="human")
+                ch_rd_priv = notes_chats.create_chat(ws, kind="reader", title="Private Reader", source_id=p1["id"], scope={"search_library": False}, session_id="ses-rd-priv")
+                sessions["ses-rd-priv"] = SessionInfo(session_id="ses-rd-priv", agent="litdesk-chat")
+
+                # Before turn: neither note is readable
+                self.assertEqual(_call("ses-rd-priv", "note_read", {"note_ref": n_turn["slug"]}).status_code, 403)
+
+                mid_turn_results: dict[str, int] = {}
+                fake_oc = mock.MagicMock(url="http://127.0.0.1:4096", model="m/1")
+                fake_oc.check.return_value = {"ok": True}
+                fake_oc.create_session.return_value = "ses-rd-priv"
+                fake_oc.messages.return_value = [{"type": "assistant", "content": [{"type": "text", "text": "Read it."}]}]
+
+                def _prompt_side_effect(sid: str, text: str, **kw: Any) -> None:
+                    mid_turn_results["turn_note"] = _call(sid, "note_read", {"note_ref": n_turn["slug"]}).status_code
+                    mid_turn_results["other_note"] = _call(sid, "note_read", {"note_ref": n_other["slug"]}).status_code
+
+                fake_oc.prompt.side_effect = _prompt_side_effect
+                fake_hub = mock.MagicMock()
+                ev_q: _q.Queue[dict[str, object]] = _q.Queue()
+                ev_q.put({"t": "idle"})
+                fake_hub.listen.return_value = ev_q
+                happ = create_human_app(ws, token="tok-api12")
+                happ.state.runner.oc = fake_oc
+                happ.state.runner.hub = fake_hub
+
+                with mock.patch("litkit.api.agent_runner.require_sandbox"):
+                    happ.state.runner.chat_turn(ch_rd_priv["id"], content="Check attached note", note_slug=n_turn["slug"])
+                self.assertEqual(mid_turn_results, {"turn_note": 200, "other_note": 403})
+
+                # After turn: turn_note_ids cleared -> note is no longer readable
+                ctx_after = json.loads(ws.db.conn.execute("SELECT context_state_json FROM chats WHERE id = ?", (ch_rd_priv["id"],)).fetchone()[0] or "{}")
+                self.assertNotIn("turn_note_ids", ctx_after)
+                self.assertEqual(_call("ses-rd-priv", "note_read", {"note_ref": n_turn["slug"]}).status_code, 403)
+
+                # Startup reconcile clears stale turn_note_ids left by a crashed turn
+                ws.db.conn.execute(
+                    "UPDATE chats SET context_state_json = json_set(context_state_json, '$.turn_note_ids', json(?)) WHERE id = ?",
+                    (json.dumps([n_turn["id"]]), ch_rd_priv["id"]),
+                )
+                ws.db.conn.commit()
+                happ.state.runner._reconcile_zombie_jobs()
+                ctx_reconciled = json.loads(ws.db.conn.execute("SELECT context_state_json FROM chats WHERE id = ?", (ch_rd_priv["id"],)).fetchone()[0] or "{}")
+                self.assertNotIn("turn_note_ids", ctx_reconciled)
+                _ = ch_rd
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

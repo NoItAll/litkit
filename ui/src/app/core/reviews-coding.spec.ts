@@ -23,6 +23,7 @@ import { ToastService } from './toast.service';
 import { WorkspaceStateService } from './workspace-state.service';
 import {
   CODING_OFFLINE_AGENT_TOOLTIP,
+  CodingComponent,
   buildCodingMatrixCsv,
   buildPassageReaderParams,
   compareAssignmentsByLocator,
@@ -1824,5 +1825,117 @@ describe('Review child components', () => {
         ],
       }),
     ).toEqual(['Does sleep restriction impair memory?', 'rq-unknown']);
+  });
+});
+
+describe('CodingComponent URL query param sync (FF-2)', () => {
+  it('syncs ?code= on jumpFromMatrix, submitAddNode, submitMerge, and deleteNode', async () => {
+    const OrigRequest = globalThis.Request;
+    const origFetch = globalThis.fetch;
+    const origES = globalThis.EventSource;
+    class RelativeRequest extends OrigRequest {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        const resolved =
+          typeof input === 'string' && input.startsWith('/') ? `http://127.0.0.1:8765${input}` : input;
+        super(resolved, init);
+      }
+    }
+    (globalThis as Record<string, unknown>)['Request'] = RelativeRequest;
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+    let nodes: Record<string, unknown>[] = [
+      { id: 'c1', name: 'Alpha', parent_id: null, is_leaf: true },
+      { id: 'c2', name: 'Beta', parent_id: null, is_leaf: true },
+    ];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      if (method === 'POST' && url.endsWith('/nodes')) {
+        nodes = [...nodes, { id: 'c3', name: 'Gamma', parent_id: null, is_leaf: true }];
+        return new Response(JSON.stringify({ id: 'c3', name: 'Gamma' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (method === 'POST' && url.includes('/merge')) {
+        nodes = nodes.filter((n) => n['id'] !== 'c3');
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (method === 'DELETE' && url.includes('/nodes/c2')) {
+        nodes = nodes.filter((n) => n['id'] !== 'c2');
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (method === 'GET' && url.includes('/api/codebooks/cb1')) {
+        return new Response(JSON.stringify({ id: 'cb1', slug: 'cb1', title: 'CB', nodes, assignments: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    try {
+      const router = { navigate: vi.fn(() => Promise.resolve(true)) };
+      const route = {
+        paramMap: of(convertToParamMap({ slug: 'cb1' })),
+        queryParamMap: of(convertToParamMap({ code: 'c1' })),
+      };
+      const destroyRef = { onDestroy: () => () => {} };
+      const injector = Injector.create({
+        providers: [
+          { provide: DestroyRef, useValue: destroyRef },
+          { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+          { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+          { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
+          ApiService,
+          ToastService,
+          EventsService,
+          WorkspaceStateService,
+          CiteModalService,
+          CheckService,
+          { provide: Router, useValue: router },
+          { provide: ActivatedRoute, useValue: route },
+        ],
+      });
+      const comp = runInInjectionContext(injector, () => new CodingComponent());
+
+      comp.jumpFromMatrix('c2', 's1');
+      expect(router.navigate).toHaveBeenLastCalledWith([], {
+        relativeTo: route,
+        queryParams: { code: 'c2', view: 'tree' },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      });
+
+      comp.addNodeName = 'Gamma';
+      await comp.submitAddNode('cb1', null);
+      expect(comp.selectedNodeId()).toBe('c3');
+      expect(router.navigate).toHaveBeenLastCalledWith([], {
+        relativeTo: route,
+        queryParams: { code: 'c3' },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      });
+
+      comp.mergeTargetId = 'c2';
+      await comp.submitMerge('cb1', 'c3');
+      expect(comp.selectedNodeId()).toBe('c2');
+      expect(router.navigate).toHaveBeenLastCalledWith([], {
+        relativeTo: route,
+        queryParams: { code: 'c2' },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      });
+
+      await comp.deleteNode('cb1', 'c2');
+      expect(comp.selectedNodeId()).toBe('c1');
+      expect(router.navigate).toHaveBeenLastCalledWith([], {
+        relativeTo: route,
+        queryParams: { code: 'c1' },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      });
+    } finally {
+      (globalThis as Record<string, unknown>)['Request'] = OrigRequest;
+      globalThis.fetch = origFetch;
+      (globalThis as Record<string, unknown>)['EventSource'] = origES;
+    }
   });
 });

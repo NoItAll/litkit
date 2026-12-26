@@ -2539,6 +2539,7 @@ export class PapersComponent {
   readonly bulkSuggestingCols = signal(false);
   readonly bulkMatchProgress = signal<{ current: number; total: number } | null>(null);
   private cancelBulkSuggest = false;
+  private destroyed = false;
   readonly autoNameInspectMore = signal(false);
   readonly addColOpen = signal(false);
   readonly addColPos = signal<{ top: number; left: number } | null>(null);
@@ -3014,6 +3015,8 @@ export class PapersComponent {
       }
     });
     this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      this.cancelBulkSuggest = true;
       document.removeEventListener('scroll', onScroll, { capture: true });
       jobSub.unsubscribe();
     });
@@ -3097,33 +3100,34 @@ export class PapersComponent {
       const slug = this.activeSlug();
       const rawPage = this.queryParamMap()?.get('page') ?? '';
       const rawLine = this.queryParamMap()?.get('line') ?? '';
+      const rawQuote = (this.queryParamMap()?.get('quote') ?? '').trim();
       const sel = this.selected();
       if (!slug || !sel) return;
-      if (rawLine) {
-        const key = `${slug}:line:${rawLine}`;
-        if (key === this.lastAppliedQueryPageKey) return;
-        const parsed = Number(rawLine);
-        if (!Number.isFinite(parsed) || parsed < 1) return;
-        this.lastAppliedQueryPageKey = key;
-        this.viewerJump.set({ line: Math.floor(parsed), seq: ++this.jumpSeq });
-        void this.router.navigate([], {
-          relativeTo: this.route,
-          queryParams: { page: null, line: null },
-          queryParamsHandling: 'merge',
-          replaceUrl: true,
-        });
-        return;
+      const parsePosInt = (raw: string): number | null => {
+        if (!raw) return null;
+        const n = Number(raw);
+        return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null;
+      };
+      const line = parsePosInt(rawLine);
+      const page = Number(sel['pages'] ?? 0) > 0 ? parsePosInt(rawPage) : null;
+      let key = '';
+      let target: Omit<SourceJumpTarget, 'seq'> | null = null;
+      if (line !== null) {
+        key = `${slug}:line:${line}:${rawQuote}`;
+        target = { line, quote: rawQuote || undefined };
+      } else if (page !== null) {
+        key = `${slug}:${page}:${rawQuote}`;
+        target = { page, quote: rawQuote || undefined };
+      } else if (rawQuote) {
+        key = `${slug}:quote:${rawQuote}`;
+        target = { quote: rawQuote };
       }
-      if (!rawPage || Number(sel['pages'] ?? 0) <= 0) return;
-      const key = `${slug}:${rawPage}`;
-      if (key === this.lastAppliedQueryPageKey) return;
-      const parsed = Number(rawPage);
-      if (!Number.isFinite(parsed) || parsed < 1) return;
+      if (!target || key === this.lastAppliedQueryPageKey) return;
       this.lastAppliedQueryPageKey = key;
-      this.viewerJump.set({ page: Math.floor(parsed), seq: ++this.jumpSeq });
+      this.viewerJump.set({ ...target, seq: ++this.jumpSeq });
       void this.router.navigate([], {
         relativeTo: this.route,
-        queryParams: { page: null, line: null },
+        queryParams: { page: null, line: null, quote: null },
         queryParamsHandling: 'merge',
         replaceUrl: true,
       });
@@ -3782,6 +3786,7 @@ export class PapersComponent {
       if (totalCreated > 0) {
         await this.ws.refresh();
       }
+      if (this.destroyed) return;
       const stoppedNote = this.cancelBulkSuggest ? ` (stopped after ${processed} of ${ids.length})` : '';
       if (failed > 0 && totalCreated === 0) {
         this.toast.show(`${firstErr || 'Could not suggest collections'}${stoppedNote}`, 'error');

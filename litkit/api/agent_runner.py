@@ -120,8 +120,7 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
     def _reconcile_zombie_jobs(self) -> None:
         """Reset any stale turn-scoped chat write flags and mark crashed 'running' jobs as stopped."""
         with contextlib.suppress(Exception):
-            with self.ws.db.transaction(actor="human", record_revision=False) as tx:
-                tx.conn.execute("UPDATE chats SET propose_enabled = 0 WHERE propose_enabled != 0")
+            self._set_chat_turn_grants(None)
         stale = self.ws.db.conn.execute("SELECT id, session_id, output_md FROM jobs WHERE status = 'running'").fetchall()
         if not stale:
             return
@@ -158,12 +157,12 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
             self._chat_policy.pop(chat_id, None)
             self._chat_model.pop(chat_id, None)
             self._chat_thinking.pop(chat_id, None)
-            had_lock = chat_id in self._chat_locks
-            self._chat_locks.pop(chat_id, None)
-            if active_sid or had_lock:
+            lock = self._chat_locks.pop(chat_id, None)
+            if bool(active_sid) or (lock is not None and lock.locked()):
                 self._deleted_chats.add(chat_id)
                 self._cancelled_chats.add(chat_id)
             else:
+                self._deleted_chats.discard(chat_id)
                 self._cancelled_chats.discard(chat_id)
         for s in {active_sid, session_id}:
             if s:

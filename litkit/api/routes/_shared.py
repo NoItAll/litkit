@@ -10,6 +10,8 @@ from typing import Any, Literal
 from fastapi import Request
 from fastapi.responses import Response
 
+from ...db import UndoConflictError
+from ...db.revisions import session_tree
 from ...export import safe_download_filename
 from ...models import StrictModel
 from ...services import Workspace, safe_child, sources
@@ -114,6 +116,23 @@ def export_response(filename: str, data: bytes, media_type: str) -> Response:
     )
 
 
+def guard_undo_active_sessions(ws: Workspace, session_ids: list[str], runner: Any = None) -> None:
+    if not session_ids:
+        return
+    expanded = set(session_tree(ws.db.conn, session_ids, include_ancestors=True))
+    if not expanded:
+        return
+    ph = ", ".join("?" for _ in expanded)
+    running_job = ws.db.conn.execute(
+        f"SELECT id, cmd FROM jobs WHERE status = 'running' AND session_id IN ({ph}) LIMIT 1",
+        sorted(expanded),
+    ).fetchone()
+    if running_job is not None:
+        raise UndoConflictError(f"Stop the running /{running_job['cmd']} job first before undoing this session.")
+    if runner is not None and runner.has_active_chat_session(expanded):
+        raise UndoConflictError("Stop the running chat turn first before undoing this session.")
+
+
 def chats_for_source_tree(ws: Workspace, source_id: str) -> list[tuple[str, str | None]]:
     owned_ids = [source_id]
     frontier = [source_id]
@@ -132,6 +151,21 @@ def chats_for_source_tree(ws: Workspace, source_id: str) -> list[tuple[str, str 
         owned_ids,
     ).fetchall()
     return [(str(r["id"]), r["session_id"]) for r in rows]
+
+
+def delete_source_and_forget_chats(
+    ws: Workspace,
+    source_id: str,
+    *,
+    runner: Any = None,
+    delete_item_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    tied_chats = chats_for_source_tree(ws, source_id) if runner is not None else []
+    res = sources.delete_source(ws, source_id, delete_item_ids=delete_item_ids, actor="human")
+    if runner is not None:
+        for cid, sid in tied_chats:
+            runner.forget_chat(cid, session_id=sid, stop_session=True)
+    return res
 
 
 QUOTE_SELECT_SQL = (

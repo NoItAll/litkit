@@ -248,8 +248,7 @@ def _match_pattern(pat: re.Pattern[str], canon: str, text: str, *, strict_residu
                 continue
         if strict_residual and canon not in _PREPRINT_NAMES:
             # Check the segment (split by | or •) containing this match
-            segs = re.split(r"[|•·]", text)
-            seg = next((s for s in segs if pat.search(s)), text)
+            seg = next((sm.group(0) for sm in re.finditer(r"[^|•·]+", text) if sm.start() <= m.start() < sm.end()), text)
             if not _residual_ok(seg, pat, canon):
                 continue
         return m

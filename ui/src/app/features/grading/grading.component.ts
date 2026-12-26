@@ -2710,7 +2710,7 @@ export class GradingComponent {
   readonly confirmSaveInUseRubric = signal(false);
   readonly rubricFormError = signal('');
   editingRubricSlug = '';
-  editingRubricId = '';
+  readonly editingRubricId = signal('');
   private editingRubricOrigScale = '';
   private editingRubricOrigKeys = '';
   rbTitle = '';
@@ -2765,7 +2765,7 @@ export class GradingComponent {
   private readonly markDrafts = signal<Record<string, string>>({});
   private readonly commentDrafts = signal<Record<string, string>>({});
   private readonly savingCriteria = signal<Set<string>>(new Set());
-  private readonly markSaveSeq: Record<string, number> = {};
+  private markSaveSeq: Record<string, number> = {};
 
   // Citations tab
   readonly citBusy = signal(false);
@@ -2830,6 +2830,7 @@ export class GradingComponent {
   });
 
   private jumpSeq = 0;
+  private dossierSwitchSeq = 0;
   private dossierLoadSeq = 0;
   private citationsLoadSeq = 0;
   private citationPresetSeq = 0;
@@ -2869,7 +2870,7 @@ export class GradingComponent {
   });
 
   readonly editingRubricUsageCount = computed(() =>
-    this.editingRubricId ? countRubricUsage(this.editingRubricId, this.dossiers()) : 0,
+    this.editingRubricId() ? countRubricUsage(this.editingRubricId(), this.dossiers()) : 0,
   );
 
   readonly attachments = computed(() => (this.dossierData()?.['attachments'] as Record<string, unknown>[] | undefined) ?? []);
@@ -3025,9 +3026,11 @@ export class GradingComponent {
 
     effect(() => {
       const slug = this.activeSlug();
+      ++this.dossierSwitchSeq;
       ++this.dossierLoadSeq;
       ++this.citationsLoadSeq;
       ++this.citationPresetSeq;
+      this.markSaveSeq = {};
       this.docChat.reset();
       this.citBusy.set(false);
       this.scanVerifyBusy.set(false);
@@ -3698,28 +3701,28 @@ export class GradingComponent {
     }
   }
 
-  toggleRubricForm(): void {
-    if (this.rubricFormOpen()) {
-      this.cancelRubricForm();
-      return;
-    }
+  private resetRubricForm(open: boolean): void {
     this.editingRubricSlug = '';
-    this.editingRubricId = '';
+    this.editingRubricId.set('');
     this.editingRubricOrigScale = '';
     this.editingRubricOrigKeys = '';
     this.rbTitle = '';
-    this.rbScaleText = '1.0, 1.3, 1.7, 2.0, 2.3, 2.7, 3.0, 3.3, 3.7, 4.0, 5.0';
+    if (open) this.rbScaleText = '1.0, 1.3, 1.7, 2.0, 2.3, 2.7, 3.0, 3.3, 3.7, 4.0, 5.0';
     this.rbCriteriaText = '';
     this.rbCriteriaRows = [{ key: '', label: '', description: '' }];
     this.rubricFormCollision.set(null);
     this.confirmSaveInUseRubric.set(false);
     this.rubricFormError.set('');
-    this.rubricFormOpen.set(true);
+    this.rubricFormOpen.set(open);
+  }
+
+  toggleRubricForm(): void {
+    this.resetRubricForm(!this.rubricFormOpen());
   }
 
   editRubric(rb: Record<string, unknown>): void {
     this.editingRubricSlug = String(rb['slug'] ?? '');
-    this.editingRubricId = String(rb['id'] ?? '');
+    this.editingRubricId.set(String(rb['id'] ?? ''));
     this.rbTitle = String(rb['title'] ?? '');
     const scale = this.rubricScale(rb);
     this.rbScaleText = scale.join(', ');
@@ -3740,17 +3743,7 @@ export class GradingComponent {
   }
 
   cancelRubricForm(): void {
-    this.editingRubricSlug = '';
-    this.editingRubricId = '';
-    this.editingRubricOrigScale = '';
-    this.editingRubricOrigKeys = '';
-    this.rbTitle = '';
-    this.rbCriteriaText = '';
-    this.rbCriteriaRows = [{ key: '', label: '', description: '' }];
-    this.rubricFormCollision.set(null);
-    this.confirmSaveInUseRubric.set(false);
-    this.rubricFormError.set('');
-    this.rubricFormOpen.set(false);
+    this.resetRubricForm(false);
   }
 
   addCriterionRow(): void {
@@ -4961,6 +4954,8 @@ export class GradingComponent {
     const ev = this.asRecord(this.dossierData()?.['evaluation']);
     const id = String(ev['id'] ?? '');
     if (!id) return;
+    const startSlug = this.activeSlug();
+    const switchSeq = this.dossierSwitchSeq;
     const sentMark = this.markDraft(criterionKey).trim();
     const sentComment = this.markCommentDraft(criterionKey).trim();
     const seq = (this.markSaveSeq[criterionKey] ?? 0) + 1;
@@ -4970,6 +4965,10 @@ export class GradingComponent {
       next.add(criterionKey);
       return next;
     });
+    const isCurrentDossier = (): boolean =>
+      this.dossierSwitchSeq === switchSeq &&
+      this.activeSlug() === startSlug &&
+      String(this.asRecord(this.dossierData()?.['evaluation'])['id'] ?? '') === id;
     try {
       const res = await this.api.client.POST('/api/evaluations/{ref}/rubric-mark', {
         params: { path: { ref: id } },
@@ -4979,6 +4978,7 @@ export class GradingComponent {
         this.toast.show(extractError(res.error, 'Could not save mark'), 'error');
         return;
       }
+      if (!isCurrentDossier()) return;
       // Update local rubric_marks optimistically if this is still the latest save for this criterion
       if (this.markSaveSeq[criterionKey] === seq) {
         this.dossierData.update((dd) => {
@@ -5011,8 +5011,10 @@ export class GradingComponent {
       }
       if (!silent) this.toast.show('Rubric mark saved', 'success');
       if (this.activeSlug()) void this.loadDossier(this.activeSlug(), true);
+    } catch {
+      this.toast.show('Could not save mark', 'error');
     } finally {
-      if (this.markSaveSeq[criterionKey] === seq) {
+      if (isCurrentDossier() && this.markSaveSeq[criterionKey] === seq) {
         this.savingCriteria.update((s) => {
           if (!s.has(criterionKey)) return s;
           const next = new Set(s);

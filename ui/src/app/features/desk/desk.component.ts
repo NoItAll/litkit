@@ -205,7 +205,7 @@ const FIELD_LABELS: Record<string, string> = {
                 <button
                   type="button"
                   class="primary sm"
-                  [disabled]="bulkBusy() || Boolean(busyId())"
+                  [disabled]="proposalBusy()"
                   (click)="approveAllSafeProposals()"
                   title="Approve all open non-deletion suggestions (deletions always require individual confirmation)"
                 >
@@ -215,7 +215,7 @@ const FIELD_LABELS: Record<string, string> = {
               <button
                 type="button"
                 class="ghost sm"
-                [disabled]="bulkBusy() || Boolean(busyId())"
+                [disabled]="proposalBusy()"
                 (click)="dismissAllProposals()"
               >
                 Dismiss all ({{ proposals().length }})
@@ -268,7 +268,7 @@ const FIELD_LABELS: Record<string, string> = {
                         <button
                           type="button"
                           class="ghost sm"
-                          [disabled]="busyId() === String(p['id'])"
+                          [disabled]="proposalBusy()"
                           (click)="dismissProposal(String(p['id']))"
                         >
                           Dismiss
@@ -278,7 +278,7 @@ const FIELD_LABELS: Record<string, string> = {
                           <button
                             type="button"
                             class="danger sm"
-                            [disabled]="busyId() === String(p['id'])"
+                            [disabled]="proposalBusy()"
                             (click)="acceptProposal(p)"
                           >
                             Confirm delete
@@ -286,7 +286,7 @@ const FIELD_LABELS: Record<string, string> = {
                           <button
                             type="button"
                             class="ghost sm"
-                            [disabled]="busyId() === String(p['id'])"
+                            [disabled]="proposalBusy()"
                             (click)="confirmDropId.set('')"
                           >
                             Cancel
@@ -295,7 +295,7 @@ const FIELD_LABELS: Record<string, string> = {
                           <button
                             type="button"
                             class="danger sm"
-                            [disabled]="busyId() === String(p['id'])"
+                            [disabled]="proposalBusy()"
                             (click)="confirmDropId.set(String(p['id']))"
                           >
                             {{ dropButtonLabel(p) }}
@@ -303,7 +303,7 @@ const FIELD_LABELS: Record<string, string> = {
                           <button
                             type="button"
                             class="ghost sm"
-                            [disabled]="busyId() === String(p['id'])"
+                            [disabled]="proposalBusy()"
                             (click)="dismissProposal(String(p['id']))"
                           >
                             Dismiss
@@ -313,7 +313,7 @@ const FIELD_LABELS: Record<string, string> = {
                         <button
                           type="button"
                           class="primary sm"
-                          [disabled]="busyId() === String(p['id']) || !canApproveProposal(p)"
+                          [disabled]="proposalBusy() || !canApproveProposal(p)"
                           (click)="acceptProposal(p)"
                         >
                           ✓ Approve@if (p['target_type'] === 'collections' && selectedColSuggestions(p).length > 0) { ({{ selectedColSuggestions(p).length }})}
@@ -321,7 +321,7 @@ const FIELD_LABELS: Record<string, string> = {
                         <button
                           type="button"
                           class="ghost sm"
-                          [disabled]="busyId() === String(p['id'])"
+                          [disabled]="proposalBusy()"
                           (click)="dismissProposal(String(p['id']))"
                         >
                           Dismiss
@@ -858,6 +858,7 @@ export class DeskComponent {
   readonly jobs = signal<Record<string, unknown>[]>([]);
   readonly busyId = signal('');
   readonly bulkBusy = signal(false);
+  readonly proposalBusy = computed(() => this.bulkBusy() || Boolean(this.busyId()));
   readonly confirmDropId = signal('');
   readonly loaded = signal(false);
   readonly loadError = signal('');
@@ -1213,6 +1214,7 @@ export class DeskComponent {
   }
 
   async acceptProposal(p: Record<string, unknown>): Promise<void> {
+    if (this.proposalBusy()) return;
     const id = String(p['id']);
     this.busyId.set(id);
     try {
@@ -1236,6 +1238,7 @@ export class DeskComponent {
   }
 
   async dismissProposal(id: string): Promise<void> {
+    if (this.proposalBusy()) return;
     this.busyId.set(id);
     try {
       const res = await this.api.client.POST('/api/proposals/{proposal_id}/dismiss', {
@@ -1255,7 +1258,7 @@ export class DeskComponent {
 
   async approveAllSafeProposals(): Promise<void> {
     const batch = this.safeApproveProposals();
-    if (batch.length === 0 || this.bulkBusy()) return;
+    if (batch.length === 0 || this.proposalBusy()) return;
     this.bulkBusy.set(true);
     let ok = 0;
     let failed = 0;
@@ -1284,7 +1287,7 @@ export class DeskComponent {
 
   async dismissAllProposals(): Promise<void> {
     const batch = this.proposals();
-    if (batch.length === 0 || this.bulkBusy()) return;
+    if (batch.length === 0 || this.proposalBusy()) return;
     this.bulkBusy.set(true);
     let ok = 0;
     let failed = 0;

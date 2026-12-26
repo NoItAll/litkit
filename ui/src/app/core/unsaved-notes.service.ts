@@ -189,6 +189,7 @@ export class UnsavedNotesService {
 
   private scheduleRetry(slug: string, retryCount: number): void {
     this.cancelRetryTimer(slug);
+    if (this.api.signedOut()) return;
     const delay = retryBackoffMs(retryCount);
     const timer = setTimeout(() => {
       this.retryTimers.delete(slug);
@@ -198,6 +199,7 @@ export class UnsavedNotesService {
   }
 
   async retryAllNow(): Promise<void> {
+    if (this.api.signedOut()) return;
     const slugs = Array.from(this.draftsMap().values())
       .filter((d) => !d.conflict && !d.deletedElsewhere)
       .map((d) => d.slug);
@@ -289,6 +291,48 @@ export class UnsavedNotesService {
     return promise;
   }
 
+  private recordFailureDraft(
+    slug: string,
+    opts: NoteSaveOptions,
+    expectedHash: string | undefined,
+    error: string,
+    failure: { conflict?: boolean; deletedElsewhere?: boolean; allowRetry: boolean; incrementRetry?: boolean },
+  ): void {
+    const canRetry = failure.allowRetry && !this.api.signedOut();
+    if (opts.fromRetry) {
+      const cur = this.draftsMap().get(slug);
+      if (!cur) return;
+      this.setDraft(
+        slug,
+        {
+          title: cur.title,
+          body_md: cur.body_md,
+          baseHash: cur.baseHash,
+          error,
+          conflict: failure.conflict,
+          deletedElsewhere: failure.deletedElsewhere,
+        },
+        {
+          scheduleRetry: canRetry,
+          retryCount: failure.incrementRetry && canRetry ? cur.retryCount + 1 : cur.retryCount,
+        },
+      );
+      return;
+    }
+    this.setDraft(
+      slug,
+      {
+        title: opts.title,
+        body_md: opts.body_md,
+        baseHash: expectedHash ?? '',
+        error,
+        conflict: failure.conflict,
+        deletedElsewhere: failure.deletedElsewhere,
+      },
+      { scheduleRetry: canRetry && opts.scheduleRetry !== false },
+    );
+  }
+
   private async executeSave(slug: string, opts: NoteSaveOptions): Promise<NoteSaveResult> {
     const expectedHash = opts.force ? undefined : (opts.expectedHash || undefined);
     try {
@@ -308,64 +352,17 @@ export class UnsavedNotesService {
         const isConflict = status === 409 || errObj['conflict'] === true;
         if (isConflict) {
           const deleted = /no longer exists/i.test(msg);
-          if (opts.fromRetry) {
-            const cur = this.draftsMap().get(slug);
-            if (cur) {
-              this.setDraft(
-                slug,
-                {
-                  title: cur.title,
-                  body_md: cur.body_md,
-                  baseHash: cur.baseHash,
-                  error: msg,
-                  conflict: !deleted,
-                  deletedElsewhere: deleted,
-                },
-                { scheduleRetry: false, retryCount: cur.retryCount },
-              );
-            }
-          } else {
-            this.setDraft(
-              slug,
-              {
-                title: opts.title,
-                body_md: opts.body_md,
-                baseHash: expectedHash ?? '',
-                error: msg,
-                conflict: !deleted,
-                deletedElsewhere: deleted,
-              },
-              { scheduleRetry: false },
-            );
-          }
+          this.recordFailureDraft(slug, opts, expectedHash, msg, {
+            conflict: !deleted,
+            deletedElsewhere: deleted,
+            allowRetry: false,
+          });
           return { ok: false, saved: null, error: msg, conflict: !deleted, deletedElsewhere: deleted };
         }
-        if (opts.fromRetry) {
-          const cur = this.draftsMap().get(slug);
-          if (cur) {
-            this.setDraft(
-              slug,
-              {
-                title: cur.title,
-                body_md: cur.body_md,
-                baseHash: cur.baseHash,
-                error: msg,
-              },
-              { scheduleRetry: true, retryCount: cur.retryCount + 1 },
-            );
-          }
-        } else {
-          this.setDraft(
-            slug,
-            {
-              title: opts.title,
-              body_md: opts.body_md,
-              baseHash: expectedHash ?? '',
-              error: msg,
-            },
-            { scheduleRetry: opts.scheduleRetry !== false },
-          );
-        }
+        this.recordFailureDraft(slug, opts, expectedHash, msg, {
+          allowRetry: status !== 401,
+          incrementRetry: true,
+        });
         return { ok: false, saved: null, error: msg };
       }
 
@@ -398,38 +395,16 @@ export class UnsavedNotesService {
       return { ok: true, saved };
     } catch (e) {
       const msg = e instanceof Error && e.message ? e.message : 'Network error while saving note';
-      if (opts.fromRetry) {
-        const cur = this.draftsMap().get(slug);
-        if (cur) {
-          this.setDraft(
-            slug,
-            {
-              title: cur.title,
-              body_md: cur.body_md,
-              baseHash: cur.baseHash,
-              error: msg,
-            },
-            { scheduleRetry: true, retryCount: cur.retryCount + 1 },
-          );
-        }
-      } else {
-        this.setDraft(
-          slug,
-          {
-            title: opts.title,
-            body_md: opts.body_md,
-            baseHash: expectedHash ?? '',
-            error: msg,
-          },
-          { scheduleRetry: opts.scheduleRetry !== false },
-        );
-      }
+      this.recordFailureDraft(slug, opts, expectedHash, msg, {
+        allowRetry: true,
+        incrementRetry: true,
+      });
       return { ok: false, saved: null, error: msg };
     }
   }
 
   async retrySlug(slug: string): Promise<boolean> {
-    if (!slug || this.isSaving(slug)) return false;
+    if (!slug || this.api.signedOut() || this.isSaving(slug)) return false;
     const snap = this.draftsMap().get(slug);
     if (!snap || snap.conflict || snap.deletedElsewhere) return false;
     const res = await this.saveNote(slug, {

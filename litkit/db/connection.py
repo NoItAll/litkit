@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from ..models.common import Actor, now_iso, short_id
+from ..models.common import Actor, canonical_digest, now_iso, short_id
 from .schema import DDL, SCHEMA_VERSION
 
 PRAGMAS = (
@@ -234,13 +234,33 @@ class Database:
         for r in self._conn.execute("SELECT * FROM quotes WHERE label LIKE 'appraisal%'").fetchall():
             q = dict(r)
             note = q["note"] or q["label"].partition("/")[2] or "critique"
+            old_sig = canonical_digest({"source_id": q["source_id"], "text": q["text"], "label": q["label"]})
+            recompute_sig = q.get("check_state") in ("checked", "rejected") and q.get("check_sig") == old_sig
+
+            def _sig(lbl: str) -> str | None:
+                if recompute_sig:
+                    return canonical_digest({"source_id": q["source_id"], "text": q["text"], "label": lbl})
+                return q.get("check_sig")
+
             if self._conn.execute("SELECT 1 FROM item_quotes WHERE quote_id = ?", (q["id"],)).fetchone() is None:
-                self._conn.execute("UPDATE quotes SET label = 'critique', note = ? WHERE id = ?", (note, q["id"]))
+                self._conn.execute(
+                    "UPDATE quotes SET label = 'critique', note = ?, check_sig = ? WHERE id = ?",
+                    (note, _sig("critique"), q["id"]),
+                )
                 continue
-            copy = {**q, "id": short_id("q", {"split": q["id"]}, length=8), "label": "critique", "note": note}
+            copy = {
+                **q,
+                "id": short_id("q", {"split": q["id"]}, length=8),
+                "label": "critique",
+                "note": note,
+                "check_sig": _sig("critique"),
+            }
             cols = ", ".join(copy)
             self._conn.execute(f"INSERT OR IGNORE INTO quotes ({cols}) VALUES ({', '.join('?' for _ in copy)})", tuple(copy.values()))
-            self._conn.execute("UPDATE quotes SET label = '', note = '' WHERE id = ?", (q["id"],))
+            self._conn.execute(
+                "UPDATE quotes SET label = '', note = '', check_sig = ? WHERE id = ?",
+                (_sig(""), q["id"]),
+            )
 
     def _apply_migrations(self) -> None:
         """Idempotently add schema v5+ columns, rebuild outdated tables with v5 constraints, and ensure indexes."""
@@ -504,14 +524,16 @@ class Database:
             try:
                 yield tx
                 if is_outer:
-                    if record_revision and (tx.deltas or tx.rev_id is not None):
+                    if tx.rev_id is not None or (record_revision and tx.deltas):
                         rid = _flush_rev(tx, force=tx.rev_id is not None)
                         rev_id = rid or 0
                     self._conn.execute("COMMIT")
                     committed_tables = set(tx.touched_tables)
                 else:
                     parent_tx, parent_record = self._tx_stack[-2]
-                    if record_revision and tx.deltas:
+                    if tx.rev_id is not None:
+                        _flush_rev(tx, True)
+                    elif record_revision and tx.deltas:
                         if parent_record:
                             parent_tx.deltas.extend(tx.deltas)
                         else:

@@ -555,6 +555,11 @@ def _merge_memos(dst_note: str, src_note: str) -> str:
     return f"{a}\n\n{b}"
 
 
+def _cascade_quote_ids(tx: Any, quote_id: str) -> list[str]:
+    qrow = tx.fetch_one("quotes", {"id": quote_id})
+    return [quote_id] if (qrow is not None and qrow["check_state"] != "rejected") else []
+
+
 def merge_code_nodes(
     ws: Workspace,
     source_ids: list[str],
@@ -619,7 +624,7 @@ def merge_code_nodes(
                             pk_dst,
                             check_sig=_assignment_sig(target_id, a["quote_id"], merged_note),
                             check_note="",
-                            cascade_quote_ids=[a["quote_id"]],
+                            cascade_quote_ids=_cascade_quote_ids(tx, a["quote_id"]),
                             ts=ts,
                         )
                     elif merged_note != existing["note"]:
@@ -673,6 +678,10 @@ def assign_code(
         if qrow is None:
             raise LookupError(f"quote not found: {quote_id}")
         require_non_manuscript(tx.conn, qrow["source_id"], what="coding")
+        if qrow["check_state"] == "rejected":
+            if actor == "agent":
+                raise AuthorityError(f"quote {quote_id} was rejected by you and cannot be coded")
+            raise ValueError(f"quote {quote_id} is rejected and cannot be coded")
 
         existing = tx.fetch_one("code_assignments", {"code_id": code_id, "quote_id": quote_id})
         if existing is not None:
@@ -850,61 +859,49 @@ def move_assignment(
         if old is None:
             raise LookupError(f"code assignment not found: {from_code_id}:{quote_id}")
         eff_note = old["note"] if note is None else str(note).strip()
-        sig = _assignment_sig(to_code_id, quote_id, eff_note)
+        dst_pk = {"code_id": to_code_id, "quote_id": quote_id}
         if from_code_id == to_code_id:
-            if eff_note != old["note"]:
-                tx.update_row("code_assignments", {"code_id": to_code_id, "quote_id": quote_id}, {"note": eff_note, "updated_at": ts})
-            res = promote_record_to_human(
-                tx,
-                "code_assignments",
-                {"code_id": to_code_id, "quote_id": quote_id},
-                check_sig=sig,
-                cascade_quote_ids=[quote_id],
-                ts=ts,
-            )
+            target_note = eff_note
+            was_rejected = old["check_state"] == "rejected"
+            if target_note != old["note"]:
+                tx.update_row("code_assignments", dst_pk, {"note": target_note, "updated_at": ts})
         else:
             tx.delete_row("code_assignments", {"code_id": from_code_id, "quote_id": quote_id})
-            existing_dst = tx.fetch_one("code_assignments", {"code_id": to_code_id, "quote_id": quote_id})
+            existing_dst = tx.fetch_one("code_assignments", dst_pk)
             if existing_dst is not None:
-                dst_note = eff_note if note is not None else (existing_dst["note"] or old["note"])
-                dst_sig = _assignment_sig(to_code_id, quote_id, dst_note)
-                if dst_note != existing_dst["note"]:
-                    tx.update_row(
-                        "code_assignments",
-                        {"code_id": to_code_id, "quote_id": quote_id},
-                        {"note": dst_note, "updated_at": ts},
-                    )
-                res = promote_record_to_human(
-                    tx,
-                    "code_assignments",
-                    {"code_id": to_code_id, "quote_id": quote_id},
-                    check_sig=dst_sig,
-                    cascade_quote_ids=[quote_id],
-                    ts=ts,
-                )
+                target_note = eff_note if note is not None else (existing_dst["note"] or old["note"])
+                was_rejected = existing_dst["check_state"] == "rejected"
+                if target_note != existing_dst["note"]:
+                    tx.update_row("code_assignments", dst_pk, {"note": target_note, "updated_at": ts})
             else:
+                target_note = eff_note
+                was_rejected = old["check_state"] == "rejected"
+                target_sig = _assignment_sig(to_code_id, quote_id, target_note)
                 tx.insert_row(
                     "code_assignments",
                     {
                         **old,
                         "code_id": to_code_id,
-                        "note": eff_note,
+                        "note": target_note,
                         "owner": "human",
                         "updated_at": ts,
-                        "approved_at": ts,
+                        "approved_at": old.get("approved_at") or ts,
                         "check_state": "checked",
-                        "check_sig": sig,
+                        "check_sig": target_sig,
+                        **({"check_note": ""} if was_rejected else {}),
                     },
-                    {"code_id": to_code_id, "quote_id": quote_id},
+                    dst_pk,
                 )
-                res = promote_record_to_human(
-                    tx,
-                    "code_assignments",
-                    {"code_id": to_code_id, "quote_id": quote_id},
-                    check_sig=sig,
-                    cascade_quote_ids=[quote_id],
-                    ts=ts,
-                )
+        target_sig = _assignment_sig(to_code_id, quote_id, target_note)
+        res = promote_record_to_human(
+            tx,
+            "code_assignments",
+            dst_pk,
+            check_sig=target_sig,
+            check_note="" if was_rejected else None,
+            cascade_quote_ids=_cascade_quote_ids(tx, quote_id),
+            ts=ts,
+        )
         _promote_ancestors(tx, to_code_id, ts)
         _touch_codebook(tx, dst_node["codebook_id"], ts)
     return res
@@ -943,6 +940,9 @@ def check_assignments(
                 if _has_children(tx.conn, code_id):
                     raise ValueError(f"quotes can only be assigned to leaf codes ({node['name']!r} has sub-codes)")
                 _guard_no_coded_ancestors(tx.conn, node["parent_id"])
+                qrow = tx.fetch_one("quotes", {"id": quote_id})
+                if qrow is None or qrow["check_state"] == "rejected":
+                    raise ValueError(f"cannot accept assignment for missing or rejected quote {quote_id}")
                 updated = promote_record_to_human(
                     tx,
                     "code_assignments",

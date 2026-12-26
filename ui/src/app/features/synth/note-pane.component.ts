@@ -1579,7 +1579,11 @@ export class NotePaneComponent implements OnDestroy {
     }
   }
 
-  async assignNoteFolder(folderId: string): Promise<void> {
+  private async patchNoteMeta(
+    body: { folder_id?: string; clear_folder?: boolean; project_id?: string; clear_project?: boolean },
+    errMsg: string,
+    okMsg: string,
+  ): Promise<void> {
     const slug = this.noteSlug();
     if (!slug) return;
     await this.flushAutoSave();
@@ -1587,54 +1591,36 @@ export class NotePaneComponent implements OnDestroy {
     try {
       const res = await this.api.client.PATCH('/api/notes/{ref}', {
         params: { path: { ref: slug } },
-        body: folderId ? { folder_id: folderId } : { clear_folder: true },
+        body,
       });
       if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not move note to folder'), 'error');
+        this.toast.show(extractError(res.error, errMsg), 'error');
         return;
       }
       const saved = (res.data as Record<string, unknown> | undefined) ?? undefined;
       this.noteSaved.emit(saved);
-      this.toast.show(folderId ? 'Moved note to folder' : 'Moved note to root', 'success');
+      this.toast.show(okMsg, 'success');
     } catch {
-      this.toast.show('Could not move note to folder', 'error');
+      this.toast.show(errMsg, 'error');
     } finally {
       this.noteSaving.emit(false);
     }
   }
 
-  async assignNoteProject(projectId: string): Promise<void> {
-    const slug = this.noteSlug();
-    if (!slug) return;
-    await this.flushAutoSave();
-    this.noteSaving.emit(true);
-    try {
-      const res = await this.api.client.PUT('/api/notes/{slug}', {
-        params: { path: { slug } },
-        body: {
-          title: this.editTitle().trim() || this.lastKnownServerTitle || slug,
-          body_md: this.editBody(),
-          ...(projectId ? { project_id: projectId } : { clear_project: true }),
-        },
-      });
-      if (res.error) {
-        this.toast.show('Could not update note project', 'error');
-        return;
-      }
-      const saved = (res.data as Record<string, unknown> | undefined) ?? undefined;
-      const nextHash = String(saved?.['body_hash'] ?? '');
-      if (nextHash) {
-        this.loadedBodyHash = nextHash;
-        this.slugHashes.set(slug, nextHash);
-        this.unsaved.recordKnownHash(slug, nextHash);
-      }
-      this.noteSaved.emit(saved);
-      this.toast.show(projectId ? 'Assigned note to project' : 'Moved note to standalone', 'success');
-    } catch {
-      this.toast.show('Could not update note project', 'error');
-    } finally {
-      this.noteSaving.emit(false);
-    }
+  assignNoteFolder(folderId: string): Promise<void> {
+    return this.patchNoteMeta(
+      folderId ? { folder_id: folderId } : { clear_folder: true },
+      'Could not move note to folder',
+      folderId ? 'Moved note to folder' : 'Moved note to root',
+    );
+  }
+
+  assignNoteProject(projectId: string): Promise<void> {
+    return this.patchNoteMeta(
+      projectId ? { project_id: projectId } : { clear_project: true },
+      'Could not update note project',
+      projectId ? 'Assigned note to project' : 'Moved note to standalone',
+    );
   }
 
   async toggleIncludeInEvidence(ev: Event): Promise<void> {

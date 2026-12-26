@@ -25,6 +25,9 @@ from .policy import (
 )
 
 
+_INBOX_LAUNCH_WAIT_S = 15.0
+
+
 class JobsMixin:
     """Mixin implementing background OpenCode jobs and queued auto-extraction for AgentRunner."""
 
@@ -115,13 +118,16 @@ class JobsMixin:
     def _start_inbox_job(self, *, text: str = "", model: str | None = None, queue_rerun: bool = False) -> dict[str, Any]:
         clean_model = (model or "").strip()
         with self._inbox_lock:
+            deadline = time.monotonic() + _INBOX_LAUNCH_WAIT_S
             while self._inbox_launching:
                 if queue_rerun:
                     self._inbox_pending_rerun = True
                     if clean_model:
                         self._inbox_pending_model = clean_model
-                if not self._inbox_cond.wait(timeout=15):
-                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for in-progress /inbox launch")
+                self._inbox_cond.wait(timeout=remaining)
             existing = self._running_inbox_job()
             if existing is not None:
                 if queue_rerun:
@@ -164,7 +170,8 @@ class JobsMixin:
                 launch_ev = threading.Event()
                 self._launching_jobs[job_key] = launch_ev
         if wait_ev is not None:
-            wait_ev.wait(timeout=15)
+            if not wait_ev.wait(timeout=_INBOX_LAUNCH_WAIT_S):
+                raise TimeoutError(f"Timed out waiting for in-progress /{cmd} launch")
             existing = self._find_running_duplicate_job(cmd, text, model)
             if existing is not None:
                 return {**existing, "already_running": True, "message": "Already running"}
@@ -367,8 +374,20 @@ class JobsMixin:
         _ = model  # Never self-verify with a `/read` model override; use Primary LLM / verifier_model.
         if not self.get_settings()["verify_after_read"]:
             return
-        items = [knowledge.get_item(self.ws, iid) for iid in items_written(self.ws.db, read_sid)]
-        claims = [i["id"] for i in items if i["kind"] != "question" and i["owner"] == "agent" and i["effective_check_state"] == "unchecked"]
+        items: list[dict[str, Any]] = []
+        for iid in items_written(self.ws.db, read_sid):
+            try:
+                items.append(knowledge.get_item(self.ws, iid))
+            except LookupError:
+                continue
+        claims = [
+            i["id"]
+            for i in items
+            if i["kind"] != "question"
+            and i["owner"] == "agent"
+            and i["effective_check_state"] == "unchecked"
+            and not i.get("retracted")
+        ]
         if not claims:
             return
         batches: list[str] = []

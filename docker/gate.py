@@ -36,7 +36,7 @@ MCP_RESP_DEADLINE = 600.0
 RAW_IDLE_TIMEOUT = 3600.0
 _PROMPT_SIDS, _SESSION_AGENTS, _RO_ASK_SIDS, _SID_LOCK = {}, {}, {}, threading.Lock()
 REMOTE_MODEL_PARTS = (":cloud", "-cloud", "cloud/", "hf.co/", "huggingface.co/", "ollama.com/", "registry.ollama.ai/", "://")
-HTTP_REQ = re.compile(rb"^(GET|POST|DELETE) (/[A-Za-z0-9._~:/?=&%-]{1,512}) HTTP/1\.[01]\Z")
+HTTP_REQ = re.compile(rb"^(GET|POST|DELETE) (/[A-Za-z0-9._~:/?=&%-]{1,1536}) HTTP/1\.[01]\Z")
 JSON_CTYPE = re.compile(rb"^application/json(?:[ \t]*;[ \t]*charset=utf-8)?\Z", re.I)
 BASIC_AUTH = re.compile(rb"^Basic [A-Za-z0-9+/=]{1,2048}\Z")
 OLLAMA_KEYS = frozenset({"model", "input", "truncate"})
@@ -54,7 +54,7 @@ OPENCODE_ALLOW = (
     ("POST", re.compile(rf"^/api/session/{SID}/permission/{SID}/reply\Z")),
     ("GET", re.compile(r"^/api/form\Z")),
     ("POST", re.compile(rf"^{FORM}/reply\Z")),
-    ("DELETE", re.compile(rf"^{FORM}(?:\?message=[A-Za-z0-9._~%-]{{1,400}})?\Z")),
+    ("DELETE", re.compile(rf"^{FORM}(?:\?message=[A-Za-z0-9._~%-]{{1,1200}})?\Z")),
     ("GET", re.compile(r"^/api/event\Z")),
 )
 READ_ACTIONS = ("read",)

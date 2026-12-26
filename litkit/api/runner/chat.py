@@ -54,12 +54,56 @@ from .prompt_context import (
 )
 
 
+def _parse_context_state(raw: Any, *, expected_sid: str | None = None) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        parsed: Any = raw
+    else:
+        try:
+            parsed = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+    if expected_sid is not None and parsed.get("sid") != expected_sid:
+        return {}
+    return parsed
+
+
 class ChatMixin:
     """Mixin implementing interactive chat turns, compaction, and cancellation for AgentRunner."""
 
-    def _set_chat_propose_flag(self, chat_id: str, enabled: bool) -> None:
+    def _set_chat_turn_grants(
+        self,
+        chat_id: str | None,
+        *,
+        propose: bool = False,
+        note_ids: list[str] | None = None,
+    ) -> None:
         with self.ws.db.transaction(actor="human", record_revision=False) as tx:
-            tx.conn.execute("UPDATE chats SET propose_enabled = ? WHERE id = ?", (1 if enabled else 0, chat_id))
+            if chat_id is None:
+                tx.conn.execute("UPDATE chats SET propose_enabled = 0 WHERE propose_enabled != 0")
+                tx.conn.execute(
+                    "UPDATE chats SET context_state_json = json_remove(context_state_json, '$.turn_note_ids') "
+                    "WHERE json_valid(context_state_json) AND json_type(context_state_json) = 'object' "
+                    "AND json_extract(context_state_json, '$.turn_note_ids') IS NOT NULL"
+                )
+                return
+            if note_ids:
+                tx.conn.execute(
+                    "UPDATE chats SET propose_enabled = ?, context_state_json = json_set("
+                    "CASE WHEN json_valid(context_state_json) AND json_type(context_state_json) = 'object' "
+                    "THEN context_state_json ELSE '{}' END, "
+                    "'$.turn_note_ids', json(?)) WHERE id = ?",
+                    (1 if propose else 0, dump_json(note_ids), chat_id),
+                )
+            else:
+                tx.conn.execute(
+                    "UPDATE chats SET propose_enabled = ?, context_state_json = "
+                    "CASE WHEN json_valid(context_state_json) AND json_type(context_state_json) = 'object' "
+                    "THEN json_remove(context_state_json, '$.turn_note_ids') ELSE context_state_json END "
+                    "WHERE id = ?",
+                    (1 if propose else 0, chat_id),
+                )
 
     def _resolve_default_model_id(self) -> str | None:
         try:
@@ -97,7 +141,7 @@ class ChatMixin:
         if row is None:
             raise LookupError(f"chat not found: {chat_id}")
         with contextlib.suppress(Exception):
-            self._set_chat_propose_flag(chat_id, False)
+            self._set_chat_turn_grants(chat_id)
         with self._state_lock:
             self._cancelled_chats.add(chat_id)
             sid = self._active_chat_sids.get(chat_id) or row["session_id"]
@@ -109,10 +153,21 @@ class ChatMixin:
         self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "stopped"}})
         return {"stopped": True, "chat_id": chat_id, "session_id": sid}
 
+    @contextlib.contextmanager
+    def _hold_chat_lock(self, chat_id: str):
+        """Acquire per-chat lock and always clear transient cancel/delete markers on exit."""
+        with self._get_chat_lock(chat_id):
+            try:
+                yield
+            finally:
+                with self._state_lock:
+                    self._deleted_chats.discard(chat_id)
+                    self._cancelled_chats.discard(chat_id)
+
     def compact_chat(self, chat_id: str) -> dict[str, Any]:
         """Compact the active OpenCode session history for a chat using OpenCode's native /compact endpoint."""
         self._require_sandbox()
-        with self._get_chat_lock(chat_id):
+        with self._hold_chat_lock(chat_id):
             with self._state_lock:
                 self._cancelled_chats.discard(chat_id)
             row = self.ws.db.conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
@@ -135,13 +190,7 @@ class ChatMixin:
             if not isinstance(sess, dict):
                 raise ValueError("The OpenCode session for this chat is no longer active; send a message to start a fresh session.")
 
-            raw_ctx_state = (row["context_state_json"] or "{}") if "context_state_json" in row.keys() else "{}"
-            try:
-                prev_ctx = json.loads(raw_ctx_state)
-                if not isinstance(prev_ctx, dict):
-                    prev_ctx = {}
-            except ValueError:
-                prev_ctx = {}
+            prev_ctx = _parse_context_state(row["context_state_json"] if "context_state_json" in row.keys() else None)
             prev_usage = prev_ctx.get("usage") if isinstance(prev_ctx.get("usage"), dict) else {}
             before_tokens = int(prev_usage.get("tokens") or 0)
             before_est = bool(prev_usage.get("estimated", False))
@@ -361,7 +410,7 @@ class ChatMixin:
     def _chat_turn_guard(self, chat_id: str, content: str):
         """Hold the per-chat lock and roll back an orphaned user message if the turn raises."""
         user_ts_out: list[str] = []
-        with self._get_chat_lock(chat_id):
+        with self._hold_chat_lock(chat_id):
             try:
                 yield user_ts_out
             except Exception:
@@ -510,12 +559,7 @@ class ChatMixin:
             pre_tools: list[dict[str, Any]] = []
             brief_state: dict[str, Any] = {"done": False, "block": "", "rec": None}
             raw_ctx_state = (row["context_state_json"] or "{}") if "context_state_json" in row.keys() else "{}"
-            try:
-                saved_ctx_root = json.loads(raw_ctx_state)
-                if not isinstance(saved_ctx_root, dict):
-                    saved_ctx_root = {}
-            except ValueError:
-                saved_ctx_root = {}
+            saved_ctx_root = _parse_context_state(raw_ctx_state)
             carried_briefs_source: list[dict[str, Any]] = [
                 b for b in (saved_ctx_root.get("briefs") or []) if isinstance(b, dict)
             ]
@@ -657,12 +701,7 @@ class ChatMixin:
                             self._chat_model[chat_id] = resolved_target
                         self._chat_thinking[chat_id] = effective_thinking
 
-                try:
-                    prev_ctx = json.loads(raw_ctx_state)
-                    if not isinstance(prev_ctx, dict) or prev_ctx.get("sid") != sid:
-                        prev_ctx = {}
-                except ValueError:
-                    prev_ctx = {}
+                prev_ctx = _parse_context_state(raw_ctx_state, expected_sid=sid)
                 prev_hashes: dict[str, str] = dict(prev_ctx.get("hashes") or {})
                 prev_note_slugs: dict[str, str] = dict(prev_ctx.get("note_slugs") or {})
                 prev_page_keys: dict[str, dict[str, Any]] = dict(prev_ctx.get("page_keys") or {})
@@ -1025,11 +1064,12 @@ class ChatMixin:
                 turn_usage: dict[str, Any] | None = None
                 retry_stale_session = False
                 turn_failed = False
+                turn_note_ids = [str(n["id"]) for n in resolved_notes] if kind == "reader" else []
                 try:
                     turn_start_rev = int(
                         self.ws.db.conn.execute("SELECT COALESCE(MAX(rev_id), 0) FROM revisions").fetchone()[0]
                     )
-                    self._set_chat_propose_flag(chat_id, eff_propose)
+                    self._set_chat_turn_grants(chat_id, propose=eff_propose, note_ids=turn_note_ids or None)
                     send_ctx = self.hub.sending(sid) if hasattr(self.hub, "sending") else contextlib.nullcontext()
                     try:
                         with send_ctx:
@@ -1087,7 +1127,7 @@ class ChatMixin:
                     raise
                 finally:
                     with contextlib.suppress(Exception):
-                        self._set_chat_propose_flag(chat_id, False)
+                        self._set_chat_turn_grants(chat_id)
                     with self._state_lock:
                         was_deleted = chat_id in self._deleted_chats
                         was_cancelled = chat_id in self._cancelled_chats

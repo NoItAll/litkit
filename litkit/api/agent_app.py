@@ -470,12 +470,31 @@ def create_agent_app(
         "analyst-propose": "synth",
     }
 
+    def _resolve_library_scope(
+        own_sid: str | None,
+        scope: dict[str, Any],
+        *,
+        include_own: bool,
+    ) -> tuple[bool, list[str] | None, set[str] | None]:
+        search_lib = bool(scope.get("search_library", False))
+        lib_cols = [str(c).strip() for c in (scope.get("collections") or []) if str(c).strip()]
+        lib_srcs = [str(s).strip() for s in (scope.get("sources") or []) if str(s).strip()]
+        own_list = [own_sid] if (include_own and own_sid) else []
+        if not search_lib:
+            return False, own_list, set()
+        if lib_cols or lib_srcs:
+            extra = search.resolve_scope(ws, {"collections": lib_cols, "sources": lib_srcs}) or []
+            allowed_papers = list(dict.fromkeys(own_list + extra))
+            allowed_cols = set(sources.descendant_collection_ids(ws, lib_cols)) if lib_cols else set()
+            return True, allowed_papers, allowed_cols
+        return True, None, None
+
     def _chat_scope_policy(info: SessionInfo) -> dict[str, Any] | None:
         expected_kind = _CHAT_AGENT_KIND.get(info.agent)
         if expected_kind is None:
             return None
         row = ws.db.conn.execute(
-            "SELECT kind, source_id, note_id, project_id, scope_json, propose_enabled FROM chats WHERE session_id = ? LIMIT 1",
+            "SELECT kind, source_id, note_id, project_id, scope_json, context_state_json, propose_enabled FROM chats WHERE session_id = ? LIMIT 1",
             (info.session_id,),
         ).fetchone()
         if row is None or row["kind"] != expected_kind:
@@ -484,17 +503,8 @@ def create_agent_app(
         own_sid = row["source_id"]
         scope = json.loads(row["scope_json"] or "{}")
         propose_enabled = bool(row["propose_enabled"])
-        search_lib = bool(scope.get("search_library", False))
-        lib_cols = [str(c).strip() for c in (scope.get("collections") or []) if str(c).strip()]
-        lib_srcs = [str(s).strip() for s in (scope.get("sources") or []) if str(s).strip()]
         if kind == "reader":
-            if not search_lib:
-                allowed_papers: list[str] | None = [own_sid] if own_sid else []
-            elif lib_cols or lib_srcs:
-                extra = search.resolve_scope(ws, {"collections": lib_cols, "sources": lib_srcs}) or []
-                allowed_papers = list(dict.fromkeys(([own_sid] if own_sid else []) + extra))
-            else:
-                allowed_papers = None
+            search_lib, allowed_papers, _ = _resolve_library_scope(own_sid, scope, include_own=True)
             raw_note_refs: list[str] = []
             if row["note_id"]:
                 raw_note_refs.append(str(row["note_id"]).strip())
@@ -505,6 +515,15 @@ def create_agent_app(
                         s = str(nv or "").strip()
                         if s:
                             raw_note_refs.append(s)
+            try:
+                ctx_state = json.loads(row["context_state_json"] or "{}")
+            except ValueError:
+                ctx_state = {}
+            if isinstance(ctx_state, dict) and isinstance(ctx_state.get("turn_note_ids"), list):
+                for nv in ctx_state["turn_note_ids"]:
+                    s = str(nv or "").strip()
+                    if s:
+                        raw_note_refs.append(s)
             allowed_note_ids: set[str] = set()
             for nref in raw_note_refs:
                 nrow = ws.db.conn.execute("SELECT id FROM notes WHERE id = ? OR slug = ?", (nref, nref)).fetchone()
@@ -522,12 +541,7 @@ def create_agent_app(
         if kind == "manuscript":
             att_rows = sources.list_sources(ws, kind="manuscript", parent_source_id=own_sid) if own_sid else []
             dossier_ids = {s for s in (own_sid, *(str(a["id"]) for a in att_rows)) if s}
-            if not search_lib:
-                allowed_papers = []
-            elif lib_cols or lib_srcs:
-                allowed_papers = list(dict.fromkeys(search.resolve_scope(ws, {"collections": lib_cols, "sources": lib_srcs}) or []))
-            else:
-                allowed_papers = None
+            search_lib, allowed_papers, _ = _resolve_library_scope(own_sid, scope, include_own=False)
             return {
                 "kind": "manuscript",
                 "own_source_id": own_sid,
@@ -878,11 +892,24 @@ def create_agent_app(
         if row["kind"] == "manuscript":
             raise AuthorityError("visualizations are disabled in Grading / manuscript chats")
         scope = json.loads(row["scope_json"] or "{}")
+        own_sid = str(row["source_id"]) if row["source_id"] else None
+        if row["kind"] == "reader":
+            search_lib, allowed_papers, allowed_cols = _resolve_library_scope(own_sid, scope, include_own=True)
+            return {
+                "kind": "reader",
+                "own_source_id": own_sid,
+                "project_id": str(row["project_id"]) if row["project_id"] else None,
+                "search_library": search_lib,
+                "allowed_paper_ids": set(allowed_papers) if allowed_papers is not None else None,
+                "allowed_collection_ids": allowed_cols,
+            }
         return {
             "kind": str(row["kind"]),
-            "own_source_id": str(row["source_id"]) if row["source_id"] else None,
+            "own_source_id": own_sid,
             "project_id": str(row["project_id"]) if row["project_id"] else None,
-            "search_library": bool(scope.get("search_library", False)) if row["kind"] == "reader" else True,
+            "search_library": True,
+            "allowed_paper_ids": None,
+            "allowed_collection_ids": None,
         }
 
     def _viz_propose_if_human(
@@ -1001,10 +1028,37 @@ def create_agent_app(
             out["rows_pagination"] = {k: v for k, v in paged.items() if k != "items"}
         return out
 
-    def _check_viz_reader_scope(viz_parent: dict[str, Any] | None, source_id: Any, verb_msg: str) -> None:
-        if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
-            if source_id != viz_parent["own_source_id"]:
-                raise AuthorityError(verb_msg)
+    def _is_viz_reader_restricted(viz_parent: dict[str, Any] | None) -> bool:
+        return (
+            viz_parent is not None
+            and viz_parent["kind"] == "reader"
+            and (viz_parent["allowed_paper_ids"] is not None or viz_parent["allowed_collection_ids"] is not None)
+        )
+
+    def _viz_allowed_in_reader_scope(viz_parent: dict[str, Any] | None, source_id: Any, collection_id: Any) -> bool:
+        if not _is_viz_reader_restricted(viz_parent):
+            return True
+        assert viz_parent is not None
+        allowed_papers: set[str] | None = viz_parent["allowed_paper_ids"]
+        allowed_cols: set[str] | None = viz_parent["allowed_collection_ids"]
+        v_sid = str(source_id) if source_id else None
+        v_cid = str(collection_id) if collection_id else None
+        if not v_sid and not v_cid:
+            return False
+        if v_sid and allowed_papers is not None and v_sid not in allowed_papers:
+            return False
+        if v_cid and allowed_cols is not None and v_cid not in allowed_cols:
+            return False
+        return True
+
+    def _check_viz_reader_scope(
+        viz_parent: dict[str, Any] | None,
+        source_id: Any,
+        collection_id: Any,
+        verb_msg: str,
+    ) -> None:
+        if not _viz_allowed_in_reader_scope(viz_parent, source_id, collection_id):
+            raise AuthorityError(verb_msg)
 
     def _is_reader_note_restricted(policy: dict[str, Any] | None, allowed_set: set[str] | None) -> bool:
         return policy is not None and policy["kind"] == "reader" and (not policy["search_library"] or allowed_set is not None)
@@ -1477,12 +1531,16 @@ def create_agent_app(
             dto = AgentVizReadInput.model_validate(args)
             if dto.slug is not None:
                 res = synthesis.viz_for_agent(ws, dto.slug)
-                _check_viz_reader_scope(viz_parent, res["meta"].get("source_id"), "visualization is outside the active source scope for this Reader chat")
+                _check_viz_reader_scope(
+                    viz_parent,
+                    res["meta"].get("source_id"),
+                    res["meta"].get("collection_id"),
+                    "visualization is outside the allowed scope for this Reader chat",
+                )
                 return res
             rows = ws.db.conn.execute("SELECT * FROM visualizations ORDER BY updated_at DESC, id ASC").fetchall()
-            if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
-                own_sid = viz_parent["own_source_id"]
-                rows = [r for r in rows if r["source_id"] == own_sid]
+            if _is_viz_reader_restricted(viz_parent):
+                rows = [r for r in rows if _viz_allowed_in_reader_scope(viz_parent, r["source_id"], r["collection_id"])]
             return _paginate_list([synthesis.viz_summary(dict(r)) for r in rows], offset=dto.offset, limit=dto.limit)
         if name == "viz_save":
             dto = AgentVizSaveInput.model_validate(args)
@@ -1493,7 +1551,12 @@ def create_agent_app(
                 ).fetchone()
                 if existing is None:
                     raise LookupError(f"visualization not found: {dto.slug}")
-                _check_viz_reader_scope(viz_parent, existing["source_id"], "cannot modify a visualization outside the active paper scope")
+                _check_viz_reader_scope(
+                    viz_parent,
+                    existing["source_id"],
+                    existing["collection_id"],
+                    "cannot modify a visualization outside the allowed scope for this Reader chat",
+                )
                 old_spec = json.loads(existing["spec_json"] or "{}")
                 patched_spec = viz_spec.patch_spec(old_spec, dto.patch)
                 new_title = dto.title.strip() if (isinstance(dto.title, str) and dto.title.strip()) else str(patched_spec.get("title") or existing["title"])
@@ -1520,25 +1583,45 @@ def create_agent_app(
                 )
                 return {**synthesis.viz_summary(saved), "status": "saved"}
             assert dto.spec is not None and dto.title is not None
+            clean_slug = synthesis.valid_slug(dto.slug)
+            existing = ws.db.conn.execute("SELECT * FROM visualizations WHERE slug = ?", (clean_slug,)).fetchone()
             eff_source_id = dto.source_id
             eff_collection_id = dto.collection_id
             eff_scope: dict[str, Any] | None = None
             if viz_parent is not None:
-                if viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
+                if _is_viz_reader_restricted(viz_parent):
                     own_sid = viz_parent["own_source_id"]
+                    allowed_papers = viz_parent["allowed_paper_ids"]
+                    allowed_cols = viz_parent["allowed_collection_ids"]
                     if eff_source_id:
                         resolved_sid = str(sources.get_source(ws, eff_source_id)["id"])
-                        if resolved_sid != own_sid:
-                            raise AuthorityError("source_id must match the active paper when library search is off")
+                        if allowed_papers is not None and resolved_sid not in allowed_papers:
+                            raise AuthorityError("source_id is outside the allowed scope for this Reader chat")
+                        eff_source_id = resolved_sid
                     if eff_collection_id:
-                        raise AuthorityError("collection_id is disabled when library search is off")
-                    eff_source_id = own_sid
+                        if not viz_parent["search_library"]:
+                            raise AuthorityError("collection_id is disabled when library search is off")
+                        col_row = ws.db.conn.execute(
+                            "SELECT id FROM collections WHERE id = ? OR lower(name) = lower(?)",
+                            (eff_collection_id, eff_collection_id),
+                        ).fetchone()
+                        if col_row is None:
+                            raise LookupError(f"collection not found: {eff_collection_id}")
+                        resolved_cid = str(col_row["id"])
+                        if allowed_cols is not None and resolved_cid not in allowed_cols:
+                            raise AuthorityError("collection_id is outside the allowed scope for this Reader chat")
+                        eff_collection_id = resolved_cid
+                    if existing is None and not eff_source_id and not eff_collection_id:
+                        eff_source_id = own_sid
                 elif viz_parent["kind"] == "synth" and viz_parent["project_id"]:
                     eff_scope = {"project_id": viz_parent["project_id"]}
-            clean_slug = synthesis.valid_slug(dto.slug)
-            existing = ws.db.conn.execute("SELECT * FROM visualizations WHERE slug = ?", (clean_slug,)).fetchone()
             if existing is not None:
-                _check_viz_reader_scope(viz_parent, existing["source_id"], "cannot modify a visualization outside the active paper scope")
+                _check_viz_reader_scope(
+                    viz_parent,
+                    existing["source_id"],
+                    existing["collection_id"],
+                    "cannot modify a visualization outside the allowed scope for this Reader chat",
+                )
                 if existing["owner"] == "human":
                     validated = viz_spec.normalize_spec(dto.spec)
                     return _viz_propose_if_human(
@@ -1569,14 +1652,19 @@ def create_agent_app(
             return {**synthesis.viz_summary(saved), "status": "saved"}
         if name == "viz_export":
             dto = AgentVizExportInput.model_validate(args)
-            if viz_parent is not None and viz_parent["kind"] == "reader" and not viz_parent["search_library"]:
+            if _is_viz_reader_restricted(viz_parent):
                 vrow = ws.db.conn.execute(
-                    "SELECT source_id FROM visualizations WHERE slug = ? OR id = ?",
+                    "SELECT source_id, collection_id FROM visualizations WHERE slug = ? OR id = ?",
                     (dto.slug, dto.slug),
                 ).fetchone()
                 if vrow is None:
                     raise LookupError(f"visualization not found: {dto.slug}")
-                _check_viz_reader_scope(viz_parent, vrow["source_id"], "visualization is outside the active source scope for this Reader chat")
+                _check_viz_reader_scope(
+                    viz_parent,
+                    vrow["source_id"],
+                    vrow["collection_id"],
+                    "visualization is outside the allowed scope for this Reader chat",
+                )
             bundle = export_artifact(ws, "viz", dto.slug)
             written = bundle.write_to_dir(ws.exports_dir)
             return {"files": [str(p.relative_to(ws.root)) for p in written]}

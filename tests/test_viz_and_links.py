@@ -49,6 +49,42 @@ class SkillExampleTests(unittest.TestCase):
                 dto = AgentVizSaveInput(slug="example", title=spec["title"], spec=spec)
                 self.assertIn("<svg", viz_export.export_svg(viz_engine.compute_viz(dto.spec)))
 
+    def test_dashboard_preserves_panel_id_and_span_and_bar_anchors_to_base_y(self) -> None:
+        # DB-2: compute_viz preserves panel id and span on dashboard panels
+        dash_spec = {
+            "kind": "dashboard",
+            "title": "Dash",
+            "columns": 2,
+            "panels": [
+                {"id": "wide", "span": 2, "kind": "chart", "chart_type": "bar", "title": "Wide", "series": [{"name": "S", "points": [{"x": "A", "y": 10}]}]},
+                {"id": "narrow", "span": 1, "kind": "chart", "chart_type": "bar", "title": "Narrow", "series": [{"name": "S", "points": [{"x": "A", "y": 5}]}]},
+            ],
+        }
+        computed = viz_engine.compute_viz(dash_spec)
+        self.assertEqual([(p["id"], p["span"]) for p in computed["panels"]], [("wide", 2), ("narrow", 1)])
+        dash_svg = viz_export.export_svg(computed, width=800, height=500)
+        panel_widths = [float(w) for w in re.findall(r'<rect x="[^"]+" y="[^"]+" width="([^"]+)" height="[^"]+" rx="6" fill="#f8fafc"', dash_svg)]
+        self.assertEqual(len(panel_widths), 2)
+        self.assertGreater(panel_widths[0], panel_widths[1] * 1.8)
+
+        # DB-5: non-stacked bar with non-zero y_domain anchors to base_y (within plot bounds)
+        for ctype in ("bar", "grouped_bar"):
+            bar_spec = {
+                "kind": "chart",
+                "chart_type": ctype,
+                "title": "High Domain",
+                "y_domain": [50, 100],
+                "series": [{"name": "S1", "color": "#3346D3", "points": [{"x": "A", "y": 75}]}],
+            }
+            svg = viz_export.export_svg(viz_engine.compute_viz(bar_spec), width=600, height=400)
+            m = re.search(r'<rect x="[^"]+" y="([^"]+)" width="[^"]+" height="([^"]+)" rx="2" fill="#3346D3"/>', svg)
+            self.assertIsNotNone(m, ctype)
+            y, h = float(m.group(1)), float(m.group(2))
+            self.assertLessEqual(y + h, 400.0)
+            # Plot area bottom is head_h(34) + 26 + (400 - 34 - 72) = 354; y=75 is halfway up (height ~147)
+            self.assertAlmostEqual(y + h, 354.0, delta=2.0)
+            self.assertAlmostEqual(h, 147.0, delta=2.0)
+
 
 class LayeredLayoutTests(unittest.TestCase):
     @staticmethod
@@ -566,6 +602,96 @@ class ChatVisualizerSubagentAndProposalTests(WorkspaceCase):
         self.assertTrue(undone["undone_revisions"])
         with self.assertRaises(LookupError):
             synthesis.render_viz(self.ws, "smith-fig")
+
+    def test_reader_scoped_viz_save_preserves_existing_parent(self) -> None:
+        from litkit.api.agent_app import SessionInfo, create_agent_app
+
+        col = sources.upsert_collection(self.ws, "ScopeCol", "Test collection", actor="human")
+        sources.set_source_collections(self.ws, self.other["id"], [col["id"]], actor="human")
+        base_spec = {
+            "kind": "graph",
+            "title": "Overview",
+            "nodes": [{"id": "a", "label": "A", "citations": [self.fn["id"]]}],
+            "edges": [],
+        }
+        col_viz = synthesis.save_viz(
+            self.ws,
+            "col-overview",
+            title="Collection Overview",
+            spec=base_spec,
+            collection_id=col["id"],
+            actor="agent",
+        )
+        sib_viz = synthesis.save_viz(
+            self.ws,
+            "sibling-fig",
+            title="Sibling Fig",
+            spec=base_spec,
+            source_id=self.other["id"],
+            actor="agent",
+        )
+        self.assertIsNone(col_viz["source_id"])
+        self.assertEqual(col_viz["collection_id"], col["id"])
+        self.assertEqual(sib_viz["source_id"], self.other["id"])
+
+        notes_chats.create_chat(
+            self.ws,
+            kind="reader",
+            title="Scoped Reader",
+            source_id=self.src["id"],
+            scope={"search_library": True, "collections": [col["id"]]},
+            session_id="ses-rd-scoped",
+        )
+        sessions = {
+            "ses-rd-scoped-viz": SessionInfo(
+                session_id="ses-rd-scoped-viz",
+                agent="visualizer",
+                model="test/m",
+                parent_id="ses-rd-scoped",
+            ),
+        }
+        aclient = TestClient(create_agent_app(self.ws, session_lookup=sessions.get))
+        updated_spec = {
+            "kind": "graph",
+            "title": "Updated",
+            "nodes": [{"id": "a", "label": "A2", "citations": [self.fn["id"]]}],
+            "edges": [],
+        }
+
+        # Updating an existing in-scope collection viz without source_id/collection_id preserves collection_id and leaves source_id None
+        r_col = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_save", "arguments": {"slug": "col-overview", "title": "Collection Overview v2", "spec": updated_spec}},
+            headers={"X-OpenCode-Session": "ses-rd-scoped-viz"},
+        )
+        self.assertEqual(r_col.status_code, 200, r_col.text)
+        self.assertIsNone(r_col.json()["result"].get("source_id"))
+        self.assertEqual(r_col.json()["result"].get("collection_id"), col["id"])
+        col_meta = synthesis.render_viz(self.ws, "col-overview")["meta"]
+        self.assertIsNone(col_meta["source_id"])
+        self.assertEqual(col_meta["collection_id"], col["id"])
+
+        # Updating an existing in-scope sibling-paper viz without source_id preserves sibling source_id (never re-parents to own_sid)
+        r_sib = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_save", "arguments": {"slug": "sibling-fig", "title": "Sibling Fig v2", "spec": updated_spec}},
+            headers={"X-OpenCode-Session": "ses-rd-scoped-viz"},
+        )
+        self.assertEqual(r_sib.status_code, 200, r_sib.text)
+        self.assertEqual(r_sib.json()["result"].get("source_id"), self.other["id"])
+        self.assertIsNone(r_sib.json()["result"].get("collection_id"))
+        sib_meta = synthesis.render_viz(self.ws, "sibling-fig")["meta"]
+        self.assertEqual(sib_meta["source_id"], self.other["id"])
+        self.assertIsNone(sib_meta["collection_id"])
+
+        # Brand-new viz without source_id/collection_id still defaults to own_sid
+        r_new = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_save", "arguments": {"slug": "brand-new-fig", "title": "Brand New", "spec": updated_spec}},
+            headers={"X-OpenCode-Session": "ses-rd-scoped-viz"},
+        )
+        self.assertEqual(r_new.status_code, 200, r_new.text)
+        self.assertEqual(r_new.json()["result"].get("source_id"), self.src["id"])
 
 
 if __name__ == "__main__":

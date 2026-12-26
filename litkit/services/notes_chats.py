@@ -175,6 +175,27 @@ def _statement_context(body_md: str, text: str) -> str | None:
     return None
 
 
+def _parse_mark_quote_entry(q: Any) -> tuple[str, str, str] | None:
+    """Extract `(quote_id, source_ref, quote_text)` from a mark's quote entry (str or dict)."""
+    if isinstance(q, str):
+        ref = q.strip()
+        return (ref, "", "") if ref.startswith("q-") else ("", "", "")
+    if isinstance(q, dict):
+        qid = str(q.get("quote_id") or q.get("id") or "").strip()
+        src_ref = str(q.get("source_id") or q.get("slug") or q.get("source_slug") or q.get("source") or "").strip()
+        qtxt = str(q.get("quote") or q.get("text") or "").strip()
+        return qid, src_ref, qtxt
+    return None
+
+
+def _lookup_mark_quote(ws: Workspace, qid: str) -> Any:
+    """Fetch `(source_id, check_state)` for a quote whose backing source still exists."""
+    return ws.db.conn.execute(
+        "SELECT qu.source_id, qu.check_state FROM quotes qu JOIN sources s ON s.id = qu.source_id WHERE qu.id = ?",
+        (qid,),
+    ).fetchone()
+
+
 def live_marks(ws: Workspace, note: Any) -> list[dict[str, Any]]:
     """Point-check marks of a note; `stale` once their sentence was edited or something they cite is gone or refused."""
     marks = json.loads(note["marks_json"] or "[]")
@@ -185,32 +206,21 @@ def live_marks(ws: Workspace, note: Any) -> list[dict[str, Any]]:
             it = ws.db.conn.execute("SELECT retracted, check_state FROM items WHERE id = ?", (str(iid),)).fetchone()
             stale = stale or it is None or bool(it["retracted"]) or it["check_state"] == "rejected"
         for q in m.get("quotes") or []:
-            if isinstance(q, str):
-                ref = q.strip()
-                if ref.startswith("q-"):
-                    qrow = ws.db.conn.execute(
-                        "SELECT 1 FROM quotes qu JOIN sources s ON s.id = qu.source_id WHERE qu.id = ?",
-                        (ref,),
-                    ).fetchone()
-                    if qrow is None:
-                        stale = True
-            elif isinstance(q, dict):
-                qid = str(q.get("quote_id") or q.get("id") or "").strip()
-                if qid:
-                    qrow = ws.db.conn.execute(
-                        "SELECT 1 FROM quotes qu JOIN sources s ON s.id = qu.source_id WHERE qu.id = ?",
-                        (qid,),
-                    ).fetchone()
-                    if qrow is None:
-                        stale = True
-                src_ref = str(q.get("source_id") or q.get("slug") or q.get("source_slug") or q.get("source") or "").strip()
-                if src_ref:
-                    srow = ws.db.conn.execute(
-                        "SELECT 1 FROM sources WHERE ? IN (id, slug)",
-                        (src_ref,),
-                    ).fetchone()
-                    if srow is None:
-                        stale = True
+            parsed = _parse_mark_quote_entry(q)
+            if parsed is None:
+                continue
+            qid, src_ref, _ = parsed
+            if qid:
+                qrow = _lookup_mark_quote(ws, qid)
+                if qrow is None or qrow["check_state"] == "rejected":
+                    stale = True
+            if src_ref:
+                srow = ws.db.conn.execute(
+                    "SELECT 1 FROM sources WHERE ? IN (id, slug)",
+                    (src_ref,),
+                ).fetchone()
+                if srow is None:
+                    stale = True
         if stale:
             m["stale"] = True
     return marks
@@ -880,30 +890,30 @@ def _verify_mark_quotes(ws: Workspace, mark: dict[str, Any]) -> None:
     if not isinstance(raw_quotes, list):
         return
     for q in raw_quotes:
-        if isinstance(q, str):
-            ref = q.strip()
-            if ref.startswith("q-"):
-                qrow = ws.db.conn.execute("SELECT source_id FROM quotes WHERE id = ?", (ref,)).fetchone()
-                if qrow is None:
-                    raise ValueError(f"mark quote not found: {ref}")
-                require_non_manuscript(ws.db.conn, qrow["source_id"], what="note marks")
+        parsed = _parse_mark_quote_entry(q)
+        if parsed is None:
             continue
-        if not isinstance(q, dict):
-            continue
-        qtxt = str(q.get("quote") or q.get("text") or "").strip()
-        qid = str(q.get("quote_id") or q.get("id") or "").strip()
-        src_ref = str(q.get("source_id") or q.get("slug") or q.get("source_slug") or q.get("source") or "").strip()
-        if qid and not src_ref:
-            qrow = ws.db.conn.execute("SELECT source_id FROM quotes WHERE id = ?", (qid,)).fetchone()
+        qid, src_ref, qtxt = parsed
+        qrow = None
+        if qid:
+            qrow = _lookup_mark_quote(ws, qid)
             if qrow is None:
                 raise ValueError(f"mark quote not found: {qid}")
-            src_ref = qrow["source_id"]
+            require_non_manuscript(ws.db.conn, qrow["source_id"], what="note marks")
+            if not src_ref:
+                src_ref = qrow["source_id"]
+        if not isinstance(q, dict):
+            continue
+        src = None
+        if src_ref:
+            src = get_source(ws, src_ref)
+            require_non_manuscript(ws.db.conn, src["id"], what="note marks")
+            if qrow is not None and qrow["source_id"] != src["id"]:
+                raise ValueError(f"mark quote {qid} does not belong to source {src['slug']}")
         if not qtxt:
             continue
-        if not src_ref:
+        if src is None:
             raise ValueError(f"mark quote requires source_id or slug: {qtxt[:80]!r}")
-        src = get_source(ws, src_ref)
-        require_non_manuscript(ws.db.conn, src["id"], what="note marks")
         raw_page = q.get("page")
         page = raw_page if isinstance(raw_page, int) and not isinstance(raw_page, bool) else None
         try:

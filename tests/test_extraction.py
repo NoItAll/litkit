@@ -317,6 +317,19 @@ class TestPaperAims(unittest.TestCase):
         self.assertIsNone(matched("Grading at scale", ["Osei, A."], 2017, "Osei 2017b"))
         self.assertIsNone(matched("one study", [], 2020, "One 2020"))
 
+    def test_link_works_excludes_citing_source_before_matching(self) -> None:
+        from litkit.services import citations
+
+        sources.update_meta(self.ws, self.p1["id"], title="Trust in peer comments", authors=["Ana Osei"], year=2017, actor="human")
+        sources.update_meta(self.ws, self.p2["id"], title="Trust in peer comments", authors=["Ana Osei"], year=2017, actor="human")
+        work = sources.add_work(self.ws, reference_text="Osei 2017", title="Trust in peer comments", authors=["Ana Osei"], year=2017, actor="agent")
+        with self.ws.db.transaction(actor="human", tool="test", summary="unlink") as tx:
+            tx.update_row("works", {"id": work["id"]}, {"matched_source_id": None})
+        qid = self._quote(self.p1, RESULT)
+        knowledge.create_item(self.ws, kind="cited", statement="Peer comments build trust.", source_id=self.p1["id"], quote_ids=[qid], about_work_id=work["id"], actor="agent")
+        citations.link_works(self.ws)
+        self.assertEqual(self.ws.db.conn.execute("SELECT matched_source_id FROM works WHERE id = ?", (work["id"],)).fetchone()[0], self.p2["id"])
+
 
 LEAN = ["paper_rqs", "findings", "limitations"]
 

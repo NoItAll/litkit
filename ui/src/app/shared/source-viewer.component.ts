@@ -1487,13 +1487,31 @@ export class SourceViewerComponent implements OnDestroy {
         list.push(ann);
       }
     };
+    const rangeMatchesPage = (start: number, end: number, pageNo: number): boolean => {
+      const hi = Math.max(start, end);
+      let matched = false;
+      for (const r of lines) {
+        if (r.lineNo >= start && r.lineNo <= hi) {
+          if (r.pageNo !== pageNo) return false;
+          matched = true;
+        }
+      }
+      return matched;
+    };
     const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
     for (const a of this.annotations()) {
+      const annPage = Number(a['page'] ?? 0);
+      const hasRects = Array.isArray(a['rects']) && a['rects'].length > 0;
       const sec = String(a['section'] ?? '').trim();
       const secMatch = sec.match(/^l\.(\d+)(?:[-–](\d+))?$/);
       if (secMatch) {
-        addToRange(Number(secMatch[1]), secMatch[2] ? Number(secMatch[2]) : Number(secMatch[1]), a);
-        continue;
+        const secStart = Number(secMatch[1]);
+        const secEnd = secMatch[2] ? Number(secMatch[2]) : secStart;
+        const canUseSec = !(annPage >= 1) || (!hasRects && rangeMatchesPage(secStart, secEnd, annPage));
+        if (canUseSec) {
+          addToRange(secStart, secEnd, a);
+          continue;
+        }
       }
       const bid = String(a['block_id'] ?? '').trim();
       if (bid && blocksById.has(bid)) {
@@ -1507,7 +1525,6 @@ export class SourceViewerComponent implements OnDestroy {
       }
       const needle = norm(String(a['text'] ?? ''));
       if (!needle) continue;
-      const annPage = Number(a['page'] ?? 0);
       const scoped = annPage >= 1 ? lines.filter((r) => r.pageNo === annPage) : lines;
       const searchRows = scoped.length > 0 ? scoped : lines;
       const shortNeedle = needle.length > 48 ? needle.slice(0, 48).trim() : needle;
@@ -3494,7 +3511,7 @@ export class SourceViewerComponent implements OnDestroy {
     const isPdf = this.hasPdfPages(sel);
     const targetPage = isPdf ? (this.selectionPage() ?? this.page()) : null;
     let section = '';
-    if (startLine) {
+    if (startLine && !(isPdf && rects.length > 0)) {
       section = endLine && endLine > startLine ? `l.${startLine}-${endLine}` : `l.${startLine}`;
     }
     let blockId: string | null = null;

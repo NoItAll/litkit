@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import anchor, cleanup, grounding
-from ..db import AuthorityError, index_figure, index_source, is_indexable_block, upsert_search_unit
+from ..db import AuthorityError, index_block, index_figure, index_source, require_non_manuscript
 from ..models import Actor, new_provenance, now_iso, short_id
 from . import citations as citations_svc
 from . import venues as venues_svc
@@ -843,23 +843,7 @@ def ingest_pdf(
                         {"source_id": sid, "block_id": bid, "page": b["page"], "line_start": None, "line_end": None, "section": b["section"], "speaker": "", "text": b["text"], "kind": b["kind"]},
                         {"source_id": sid, "block_id": bid},
                     )
-                    if kind != "manuscript" and is_indexable_block(b["text"]):
-                        upsert_search_unit(
-                            tx,
-                            {
-                                "unit_id": f"chunk:{sid}:{bid}",
-                                "unit_type": "chunk",
-                                "unit_kind": "paragraph",
-                                "source_id": sid,
-                                "ref_id": bid,
-                                "page": b["page"],
-                                "section": b["section"],
-                                "text": b["text"],
-                                "embed_text": f"{eff_title} | {b['section']}\n{b['text']}",
-                                "is_blind": True,
-                                "is_active": True,
-                            },
-                        )
+                    index_block(tx, sid, eff_title, kind, b, block_id=bid)
                 used_table_files: set[str] = set()
                 for fig in figures:
                     table_md_path: str | None = None
@@ -945,6 +929,7 @@ def ingest_transcript(
         ).fetchone()
         if prow is None:
             raise LookupError(f"parent source not found: {parent_source_id}")
+        require_non_manuscript(ws.db.conn, parent_source_id, what="transcript attachment")
         if prow["parent_source_id"]:
             raise ValueError("cannot attach a child to a source that already has a parent (max nesting depth is 1)")
     p = Path(text_path)
@@ -1041,24 +1026,7 @@ def ingest_transcript(
                         },
                         {"source_id": sid, "block_id": bid},
                     )
-                    if b["kind"] != "heading" and is_indexable_block(b["text"]):
-                        search_txt = cleanup.chars(unicodedata.normalize("NFC", b["text"]))
-                        upsert_search_unit(
-                            tx,
-                            {
-                                "unit_id": f"chunk:{sid}:{bid}",
-                                "unit_type": "chunk",
-                                "unit_kind": "line",
-                                "source_id": sid,
-                                "ref_id": bid,
-                                "page": b["line_start"],
-                                "section": b["section"],
-                                "text": search_txt,
-                                "embed_text": f"{clean_title}\n{search_txt}",
-                                "is_blind": True,
-                                "is_active": True,
-                            },
-                        )
+                    index_block(tx, sid, clean_title, "transcript", b, block_id=bid)
                 tr_row = tx.fetch_one("sources", {"id": sid})
                 if tr_row is not None:
                     index_source(tx, tr_row)
@@ -2446,11 +2414,9 @@ def search_source(ws: Workspace, ref: str, query: str, *, limit: int = 200) -> d
     """Search every page of a PDF (or every line of a text source) for case-insensitive matches with snippets."""
     q = str(query or "").strip()
     src = get_source(ws, ref)
-    if not q:
+    q_low = _norm_doc_search(q).lower()
+    if not q_low:
         return {"query": "", "total": 0, "pages_matched": 0, "truncated": False, "hits": []}
-
-    q_norm = _norm_doc_search(q)
-    q_low = q_norm.lower()
     q_len = len(q_low)
     cap = max(1, min(int(limit), 500))
     hits: list[dict[str, Any]] = []

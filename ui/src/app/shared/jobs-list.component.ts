@@ -176,20 +176,29 @@ export class JobsListComponent {
         'success',
       );
       this.changed.emit();
+    } catch (err) {
+      const msg = formatUndoError(extractError(err, 'Undo failed'));
+      this.undoError.set(msg);
+      this.confirmUndoJobId.set('');
+      this.toast.show(msg, 'error');
     } finally {
       this.undoingJobId.set('');
     }
   }
 
   async stopJob(id: string): Promise<void> {
-    const res = await this.api.client.POST('/api/jobs/{job_id}/stop', {
-      params: { path: { job_id: id } },
-    });
-    if (res.error) {
-      this.toast.show(extractError(res.error, 'Stop failed'), 'error');
-      return;
+    try {
+      const res = await this.api.client.POST('/api/jobs/{job_id}/stop', {
+        params: { path: { job_id: id } },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Stop failed'), 'error');
+        return;
+      }
+      this.toast.show('Job stopped', 'info');
+      this.changed.emit();
+    } catch (err) {
+      this.toast.show(extractError(err, 'Stop failed'), 'error');
     }
-    this.toast.show('Job stopped', 'info');
-    this.changed.emit();
   }
 }

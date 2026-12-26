@@ -1658,6 +1658,141 @@ class TestLiveProposeGatingBriefCarryoverAndContextUsage(unittest.TestCase):
                 self.assertIn("Dossier body text", p_ms)
                 self.assertNotIn("Other secret text", p_ms)
 
+    def test_api5_api6_api10_api11_regressions(self) -> None:
+        import urllib.parse
+        from litkit.agent import OpenCode, validate_dismiss_message
+        import litkit.api.runner.jobs as runner_jobs
+
+        # API-5: EventBus.publish returns safely when loop is None, closed, not running, or raises RuntimeError
+        bus = EventBus()
+        q: asyncio.Queue[dict] = asyncio.Queue()
+        bus._subs.add(q)
+        bus.publish({"t": "noop"})
+        self.assertTrue(q.empty())
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        bus._loop = closed_loop
+        bus.publish({"t": "closed"})
+        self.assertTrue(q.empty())
+        bad_loop = mock.MagicMock()
+        bad_loop.is_closed.return_value = False
+        bad_loop.is_running.return_value = True
+        bad_loop.call_soon_threadsafe.side_effect = RuntimeError("Event loop is closed")
+        bus._loop = bad_loop
+        bus.publish({"t": "race"})  # must not raise
+
+        # API-6: gate.py DELETE form allows encoded message up to 1200 bytes (path <= 1536) and rejects >1200;
+        # shared validator enforces both <=400 chars and <=1200 URL-encoded bytes in API routes and OpenCode.answer()
+        gate = _load_gate()
+        ok_msg = "a " * 200  # 400 chars -> 800 encoded bytes
+        ok_enc = urllib.parse.quote(ok_msg, safe="")
+        self.assertEqual(len(ok_enc), 800)
+        ok_path = f"/api/session/ses_1/form/frm_1?message={ok_enc}"
+        self.assertTrue(gate.HTTP_REQ.match(f"DELETE {ok_path} HTTP/1.1".encode()))
+        self.assertTrue(any(m == "DELETE" and rx.match(ok_path) for m, rx in gate.OPENCODE_ALLOW))
+
+        too_enc_msg = "🔥" * 101  # 101 chars, 1212 URL-encoded bytes (>1200)
+        too_enc = urllib.parse.quote(too_enc_msg, safe="")
+        self.assertGreater(len(too_enc), 1200)
+        bad_path = f"/api/session/ses_1/form/frm_1?message={too_enc}"
+        self.assertFalse(any(m == "DELETE" and rx.match(bad_path) for m, rx in gate.OPENCODE_ALLOW))
+
+        self.assertEqual(validate_dismiss_message(ok_msg), ok_msg)
+        with self.assertRaises(ValueError):
+            validate_dismiss_message("x" * 401)
+        with self.assertRaises(ValueError):
+            validate_dismiss_message(too_enc_msg)
+
+        oc = OpenCode(url="http://127.0.0.1:4096")
+        with self.assertRaises(ValueError):
+            oc.answer("frm_1", "ses_1", answer=None, message=too_enc_msg)
+
+        app = create_human_app(self.ws, token="tok-api6")
+        app.state.runner.oc = mock.MagicMock(url="http://127.0.0.1:4096")
+        client = TestClient(app, base_url="http://127.0.0.1:8765")
+        client.get("/?token=tok-api6", follow_redirects=False)
+        hdrs = {"X-Litdesk": "1"}
+        r_del_bad = client.delete(f"/api/agent/questions/ses_1/frm_1?message={too_enc}", headers=hdrs)
+        self.assertEqual(r_del_bad.status_code, 400)
+        r_post_bad = client.post("/api/agent/questions/ses_1/frm_1/reply", json={"answer": None, "message": too_enc_msg}, headers=hdrs)
+        self.assertEqual(r_post_bad.status_code, 422)
+        r_del_ok = client.delete(f"/api/agent/questions/ses_1/frm_1?message={ok_enc}", headers=hdrs)
+        self.assertEqual(r_del_ok.status_code, 200, r_del_ok.text)
+
+        # API-10: _start_inbox_job and start_job raise TimeoutError when launch wait times out
+        runner = app.state.runner
+        runner._inbox_launching = True
+        try:
+            with mock.patch.object(runner_jobs, "_INBOX_LAUNCH_WAIT_S", 0.05):
+                with self.assertRaisesRegex(TimeoutError, "Timed out waiting for in-progress /inbox launch"):
+                    runner._start_inbox_job(queue_rerun=False)
+        finally:
+            runner._inbox_launching = False
+
+        key = runner._canonical_job_key("lint", "", runner._effective_job_model("lint", "", None))
+        runner._launching_jobs[key] = threading.Event()
+        try:
+            with mock.patch("litkit.api.agent_runner.require_sandbox"), mock.patch.object(runner_jobs, "_INBOX_LAUNCH_WAIT_S", 0.05):
+                with self.assertRaisesRegex(TimeoutError, "Timed out waiting for in-progress /lint launch"):
+                    runner.start_job(cmd="lint")
+        finally:
+            runner._launching_jobs.pop(key, None)
+
+        # stop_chat revokes both propose_enabled and turn_note_ids, and _set_chat_turn_grants handles non-object/invalid JSON safely
+        p_grant = self._paper("GrantPaper", "Grant test passage.")
+        ch_grant = notes_chats.create_chat(self.ws, kind="reader", title="Grant Chat", source_id=p_grant["id"])
+        runner._set_chat_turn_grants(ch_grant["id"], propose=True, note_ids=["note-1"])
+        row_g = self.ws.db.conn.execute("SELECT propose_enabled, context_state_json FROM chats WHERE id = ?", (ch_grant["id"],)).fetchone()
+        self.assertEqual(row_g["propose_enabled"], 1)
+        self.assertEqual(json.loads(row_g["context_state_json"]).get("turn_note_ids"), ["note-1"])
+        runner.stop_chat(ch_grant["id"])
+        row_g2 = self.ws.db.conn.execute("SELECT propose_enabled, context_state_json FROM chats WHERE id = ?", (ch_grant["id"],)).fetchone()
+        self.assertEqual(row_g2["propose_enabled"], 0)
+        self.assertNotIn("turn_note_ids", json.loads(row_g2["context_state_json"]))
+
+        for bad_json in ("[]", "not-json"):
+            with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+                tx.conn.execute("UPDATE chats SET propose_enabled = 1, context_state_json = ? WHERE id = ?", (bad_json, ch_grant["id"]))
+            runner._set_chat_turn_grants(None)
+            row_bad = self.ws.db.conn.execute("SELECT propose_enabled, context_state_json FROM chats WHERE id = ?", (ch_grant["id"],)).fetchone()
+            self.assertEqual(row_bad["propose_enabled"], 0)
+            self.assertEqual(row_bad["context_state_json"], bad_json)
+            runner._set_chat_turn_grants(ch_grant["id"], propose=True, note_ids=["note-2"])
+            row_set = self.ws.db.conn.execute("SELECT propose_enabled, context_state_json FROM chats WHERE id = ?", (ch_grant["id"],)).fetchone()
+            self.assertEqual(row_set["propose_enabled"], 1)
+            self.assertEqual(json.loads(row_set["context_state_json"]), {"turn_note_ids": ["note-2"]})
+
+        # API-11: forget_chat does not leak _deleted_chats/_cancelled_chats for idle unlocked chats,
+        # and aborted turns / compactions clean up both sets in finally
+        idle_cid = "chat-idle-leak"
+        runner._get_chat_lock(idle_cid)
+        runner.forget_chat(idle_cid)
+        self.assertNotIn(idle_cid, runner._chat_locks)
+        self.assertNotIn(idle_cid, runner._deleted_chats)
+        self.assertNotIn(idle_cid, runner._cancelled_chats)
+
+        busy_cid = "chat-busy-abort"
+        with self.assertRaises(RuntimeError):
+            with runner._chat_turn_guard(busy_cid, "hello"):
+                runner.forget_chat(busy_cid)
+                self.assertIn(busy_cid, runner._deleted_chats)
+                self.assertIn(busy_cid, runner._cancelled_chats)
+                raise RuntimeError("boom")
+        self.assertNotIn(busy_cid, runner._deleted_chats)
+        self.assertNotIn(busy_cid, runner._cancelled_chats)
+
+        cmp_cid = "chat-compact-abort"
+        with mock.patch("litkit.api.agent_runner.require_sandbox"):
+            orig_get = runner._get_chat_lock(cmp_cid)
+            with mock.patch.object(runner, "_get_chat_lock", return_value=orig_get):
+                # Trigger LookupError inside compact_chat after marking deleted/cancelled
+                runner._deleted_chats.add(cmp_cid)
+                runner._cancelled_chats.add(cmp_cid)
+                with self.assertRaises(LookupError):
+                    runner.compact_chat(cmp_cid)
+        self.assertNotIn(cmp_cid, runner._deleted_chats)
+        self.assertNotIn(cmp_cid, runner._cancelled_chats)
+
 
 if __name__ == "__main__":
     unittest.main()

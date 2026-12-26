@@ -3351,6 +3351,7 @@ export class SynthComponent implements OnDestroy {
       this.newSidebarNoteTitle = '';
       this.newSidebarNoteFolderId = '';
       this.creatingNoteOpen.set(false);
+      this.rightPaneMode.set('note');
       this.activeNoteSlug.set(finalSlug);
       if (this.stageView() === 'chat') this.stageView.set('note');
       this.syncStageUrl(this.stageView());
@@ -4010,6 +4011,7 @@ export class SynthComponent implements OnDestroy {
       if (this.activeChatId() && note['id']) {
         await this.patchActiveChat({ note_id: String(note['id']) });
       }
+      this.rightPaneMode.set('note');
       this.activeNoteSlug.set(finalSlug);
       this.stageView.set('split');
       this.syncStageUrl('split');
@@ -4174,6 +4176,12 @@ export class SynthComponent implements OnDestroy {
       const next = this.filteredChats()[0] ?? pool[0];
       const nextId = next ? String(next['id']) : '';
       this.activeChatId.set(nextId);
+      if (nextId) {
+        this.syncModelFromActiveChat();
+      } else {
+        this.selectedModel.set('');
+        this.selectedThinking.set('');
+      }
       if (this.stageView() !== 'note') {
         this.syncStageUrl(this.stageView());
       }
@@ -4575,6 +4583,7 @@ export class SynthComponent implements OnDestroy {
     if (!this.primaryNoteSlug() && noteId && this.activeChatId()) {
       await this.patchActiveChat({ note_id: noteId });
     }
+    this.rightPaneMode.set('note');
     this.activeNoteSlug.set(noteSlug);
     this.stageView.set('split');
     this.syncStageUrl('split');

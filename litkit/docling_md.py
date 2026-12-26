@@ -177,7 +177,12 @@ def _esc(text):
 
 def _line(item):
     """The markdown of one text item: heading, list item, code or paragraph ("" if empty)."""
-    text, label = _esc((item.text or "").strip()), _label(item)
+    raw = getattr(item, "text", None)
+    if raw is None and (cells := getattr(getattr(item, "graph", None), "cells", None)):
+        raw = " ".join(t.strip() for c in cells if isinstance(t := getattr(c, "text", None), str) and t.strip())
+    if not isinstance(raw, str):
+        return ""
+    text, label = _esc(raw.strip()), _label(item)
     if not text:
         return ""
     if label == "title":

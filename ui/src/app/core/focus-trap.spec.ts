@@ -150,4 +150,33 @@ describe('focus-trap utility (U4-28 / U8-22)', () => {
     expect(doc.activeElement).toBe(modal);
     expect(modal.getAttribute('tabindex')).toBe('-1');
   });
+
+  it('uses restoreFocusTo when provided and never restores focus to an element inside container', () => {
+    const doc = new FakeDocument();
+    const opener = new FakeElement('opener', doc);
+    const modal = new FakeElement('modal', doc);
+    const inside = new FakeElement('inside', doc);
+    modal.children = [inside];
+
+    // Even if activeElement moved inside modal before createFocusTrap ran, restoreFocusTo restores opener
+    doc.activeElement = inside;
+    const deactivate = createFocusTrap(modal as unknown as HTMLElement, {
+      doc: doc as unknown as Document,
+      restoreFocusTo: opener as unknown as HTMLElement,
+    });
+    expect(doc.activeElement).toBe(inside);
+    deactivate();
+    expect(doc.activeElement).toBe(opener);
+
+    // If restoreFocusTo points inside container, close must not refocus the inside element
+    const outside = new FakeElement('outside', doc);
+    doc.activeElement = inside;
+    const deactivate2 = createFocusTrap(modal as unknown as HTMLElement, {
+      doc: doc as unknown as Document,
+      restoreFocusTo: inside as unknown as HTMLElement,
+    });
+    doc.activeElement = outside;
+    deactivate2();
+    expect(doc.activeElement).toBe(outside);
+  });
 });

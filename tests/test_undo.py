@@ -276,6 +276,31 @@ class TestUndoDependents(unittest.TestCase):
         self.assertIsNone(unlinked["matched_source_id"])
         self.assertIsNone(self.ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (src2["id"],)).fetchone())
 
+    def test_undo_transcript_block_restores_normalized_search_unit(self) -> None:
+        tr_path = self.ws.root / "tr_norm.txt"
+        tr_path.write_text("P1: Cafe\u0301 \ufb01ndings\u00ad improved shift alertness significantly.\n", encoding="utf-8")
+        tr = ingest.ingest_transcript(self.ws, tr_path, title="Norm Interview", actor="human")
+        blk = self.ws.db.conn.execute(
+            "SELECT block_id, text FROM source_blocks WHERE source_id = ?", (tr["id"],)
+        ).fetchone()
+        self.assertIsNotNone(blk)
+        uid = f"chunk:{tr['id']}:{blk['block_id']}"
+        before_su = self.ws.db.conn.execute(
+            "SELECT unit_kind, text, embed_text FROM search_units WHERE unit_id = ?", (uid,)
+        ).fetchone()
+        self.assertIn("Café findings improved", before_su["text"])
+        with self.ws.db.transaction(actor="agent", session_id="tr-edit", tool="edit_blk") as tx:
+            tx.update_row(
+                "source_blocks",
+                {"source_id": tr["id"], "block_id": blk["block_id"]},
+                {"text": "P1: Temporarily edited transcript line."},
+            )
+        undo_session(self.ws.db, ["tr-edit"])
+        after_su = self.ws.db.conn.execute(
+            "SELECT unit_kind, text, embed_text FROM search_units WHERE unit_id = ?", (uid,)
+        ).fetchone()
+        self.assertEqual(dict(after_su), dict(before_su))
+
 
 if __name__ == "__main__":
     unittest.main()

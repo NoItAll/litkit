@@ -3461,7 +3461,7 @@ export interface components {
              * Cmd
              * @enum {string}
              */
-            cmd: "read" | "code" | "propose" | "verify" | "query" | "discuss" | "brainstorm" | "criticize" | "counterfactual" | "devil" | "inbox" | "lint" | "viz";
+            cmd: "read" | "code" | "propose" | "verify" | "query" | "discuss" | "brainstorm" | "criticize" | "counterfactual" | "devil" | "inbox" | "lint";
             /**
              * Text
              * @default

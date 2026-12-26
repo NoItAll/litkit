@@ -94,6 +94,7 @@ export class DocChatController {
   private smallModelTouchedChatId = '';
   private lastAppliedQueryChatKey = '';
   private readonly ensureInFlight = new Map<string, Promise<void>>();
+  private readonly fieldPatchSeq = new Map<string, number>();
   private readonly scopePatcher: ChatScopePatcher;
 
   constructor(private readonly cfg: DocChatConfig) {
@@ -112,6 +113,7 @@ export class DocChatController {
   reset(opts?: { keepQueryChatKey?: boolean; keepSelection?: boolean }): void {
     ++this.chatSeq;
     ++this.turnSeq;
+    this.fieldPatchSeq.clear();
     if (!opts?.keepQueryChatKey) this.lastAppliedQueryChatKey = '';
     this.smallModelTouchedChatId = '';
     this.chats.set([]); this.chat.set(null); this.historyOpen.set(false);
@@ -260,7 +262,11 @@ export class DocChatController {
       try {
         const list = await this.cfg.api.client.GET('/api/chats', { params: { query: { kind: this.cfg.mode, source_id: sid } } });
         if (seq !== this.chatSeq || !this.isContextStillValid(startCtx, sid, hasExplicitTarget)) return;
-        const forSource = ((list.data as ChatRecord[]) ?? []).filter((c) => String(c['source_id']) === sid);
+        if (list.error || !list.data) {
+          this.cfg.toast.show(extractError(list.error, 'Could not load chats'), 'error');
+          return;
+        }
+        const forSource = (list.data as ChatRecord[]).filter((c) => String(c['source_id']) === sid);
         this.chats.set(forSource);
         const existing = (wantId ? forSource.find((c) => String(c['id']) === wantId) : undefined) ?? forSource[0];
         if (existing) {
@@ -270,11 +276,17 @@ export class DocChatController {
         }
         const created = await this.postNewChat(target);
         if (seq !== this.chatSeq || !this.isContextStillValid(startCtx, sid, hasExplicitTarget)) return;
-        if (created.data) {
-          const ch = created.data as ChatRecord;
-          this.chats.set([ch]);
-          this.activateChat(ch);
-          consumeQuery();
+        if (created.error || !created.data) {
+          this.cfg.toast.show(extractError(created.error, 'Could not start chat'), 'error');
+          return;
+        }
+        const ch = created.data as ChatRecord;
+        this.chats.set([ch]);
+        this.activateChat(ch);
+        consumeQuery();
+      } catch (err) {
+        if (seq === this.chatSeq && this.isContextStillValid(startCtx, sid, hasExplicitTarget)) {
+          this.cfg.toast.show(extractError(err, 'Could not load chat'), 'error');
         }
       } finally {
         if (this.ensureInFlight.get(sid) === run) this.ensureInFlight.delete(sid);
@@ -363,32 +375,44 @@ export class DocChatController {
   private async patchChatField(field: 'model' | 'thinking', value: string): Promise<void> {
     const ch = this.chat();
     const sig = field === 'model' ? this.model : this.thinking;
-    const prev = sig();
     sig.set(value);
     if (!ch) return;
     const chatId = String(ch['id']);
     const startCtx = this.cfg.getContextKey();
-    const res = await this.cfg.api.client.PATCH('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-      body: field === 'model' ? { model: value } : { thinking: value },
-    });
-    if (res.error) {
-      if (this.cfg.getContextKey() === startCtx && String(this.chat()?.['id'] ?? '') === chatId) sig.set(prev);
-      this.cfg.toast.show(
-        extractError(res.error, field === 'model' ? 'Could not update chat model' : 'Could not update thinking mode'),
-        'error',
+    const key = `${chatId}:${field}`;
+    const seq = (this.fieldPatchSeq.get(key) ?? 0) + 1;
+    this.fieldPatchSeq.set(key, seq);
+    const fallback = field === 'model' ? 'Could not update chat model' : 'Could not update thinking mode';
+    const isLatest = () => this.fieldPatchSeq.get(key) === seq;
+    const rollback = (err: unknown) => {
+      if (!isLatest()) return;
+      if (this.cfg.getContextKey() === startCtx && String(this.chat()?.['id'] ?? '') === chatId) {
+        sig.set(String(this.chat()?.[field] ?? '').trim());
+      }
+      this.cfg.toast.show(extractError(err, fallback), 'error');
+    };
+    try {
+      const res = await this.cfg.api.client.PATCH('/api/chats/{chat_id}', {
+        params: { path: { chat_id: chatId } },
+        body: field === 'model' ? { model: value } : { thinking: value },
+      });
+      if (!isLatest()) return;
+      if (res.error) {
+        rollback(res.error);
+        return;
+      }
+      if (!res.data || this.cfg.getContextKey() !== startCtx) return;
+      const updated = res.data as ChatRecord;
+      const cur = this.chat();
+      this.chats.update((list) =>
+        list.some((c) => String(c['id']) === chatId)
+          ? list.map((c) => (String(c['id']) === chatId ? mergeChatMetadata(c, updated) : c))
+          : [updated, ...list],
       );
-      return;
+      if (cur && String(cur['id']) === chatId) this.chat.set(mergeChatMetadata(cur, updated));
+    } catch (err) {
+      rollback(err);
     }
-    if (!res.data || this.cfg.getContextKey() !== startCtx) return;
-    const updated = res.data as ChatRecord;
-    const cur = this.chat();
-    this.chats.update((list) =>
-      list.some((c) => String(c['id']) === chatId)
-        ? list.map((c) => (String(c['id']) === chatId ? mergeChatMetadata(c, updated) : c))
-        : [updated, ...list],
-    );
-    if (cur && String(cur['id']) === chatId) this.chat.set(mergeChatMetadata(cur, updated));
   }
 
   private patchScopeSignal<T>(sig: WritableSignal<T>, next: T, scopeKey: string, errorMessage: string): Promise<boolean> {

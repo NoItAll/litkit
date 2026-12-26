@@ -2715,6 +2715,7 @@ export class ChatPanelComponent implements OnDestroy {
       const found = (res.data as Record<string, unknown>[]).find((c) => String(c['id'] ?? '') === chatId);
       if (!found) return;
       this.syncedChatOverride.set(found);
+      this.chatUpdated.emit(found);
       if (Boolean(found['running']) && !this.sending()) {
         this.scheduleReconcilePoll(chatId);
       } else {

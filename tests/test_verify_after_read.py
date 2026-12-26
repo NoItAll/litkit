@@ -145,6 +145,22 @@ class TestVerifyAfterRead(unittest.TestCase):
         verify_jobs = [j for j in self.runner.list_jobs() if j["cmd"] == "verify"]
         self.assertTrue(all(j["model"] == "anthropic/main" for j in verify_jobs))
 
+    def test_verify_after_read_skips_deleted_and_retracted_items(self) -> None:
+        src = self._paper("Alpha")
+        # Write 3 items in a synthetic read session: delete 1, retract 1, leave 1 active unchecked
+        q0 = knowledge.add_quote(self.ws, src, text=LINES[0], actor="agent", session_id="ses-read-edge")
+        q1 = knowledge.add_quote(self.ws, src, text=LINES[1], actor="agent", session_id="ses-read-edge")
+        i_del = knowledge.create_item(self.ws, kind="finding", statement="Will be deleted", quote_ids=[q0["id"]], source_id=src, actor="agent", session_id="ses-read-edge")
+        i_ret = knowledge.create_item(self.ws, kind="finding", statement="Will be retracted", quote_ids=[q0["id"]], source_id=src, actor="agent", session_id="ses-read-edge")
+        i_ok = knowledge.create_item(self.ws, kind="finding", statement="Active unchecked claim", quote_ids=[q1["id"]], source_id=src, actor="agent", session_id="ses-read-edge")
+        knowledge.drop_item(self.ws, i_del["id"], actor="human")
+        knowledge.retract_item(self.ws, i_ret["id"], reason="superseded", actor="human")
+
+        self.commands.clear()
+        self.runner._verify_after_read("ses-read-edge")
+        self._settle()
+        self.assertEqual(self.commands, [("verify", i_ok["id"])])
+
 
 if __name__ == "__main__":
     unittest.main()

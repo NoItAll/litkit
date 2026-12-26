@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import fnmatch
 import io
 import json
 import os
 import re
 import secrets
+import signal
 import sys
 import urllib.error
 import urllib.request
@@ -17,6 +19,7 @@ from typing import Any
 
 from .api import CLISocketServer, SessionInfo, call_cli_socket, create_agent_app, create_human_app
 from .api.agent_app import AGENT_TOOL_ALLOWLIST
+from .api.routes._shared import delete_source_and_forget_chats, guard_undo_active_sessions
 from .export import export_artifact, export_scoped_bundle, export_workspace_bundle, supported_kinds
 from .services import Workspace, coding, ingest, knowledge, notes_chats, search, sources
 
@@ -234,7 +237,7 @@ async def _serve_dual(ws: Workspace, *, host: str, human_port: int, agent_port: 
         out_buf, err_buf = io.StringIO(), io.StringIO()
         code = 0
         try:
-            _run_against_ws(ws, argv, out=out_buf, err=err_buf)
+            _run_against_ws(ws, argv, out=out_buf, err=err_buf, runner=human_app.state.runner)
         except SystemExit as e:
             code = int(e.code) if isinstance(e.code, int) else 1
         except Exception as e:  # noqa: BLE001
@@ -244,23 +247,60 @@ async def _serve_dual(ws: Workspace, *, host: str, human_port: int, agent_port: 
 
     sock = CLISocketServer(_cli_dispatch)
     sock.start()
-
-    # Print startup token URL once to stdout so bin/litkit-docker up detects readiness cleanly
-    print(f"http://127.0.0.1:{public_port}/?token={token}", flush=True)
-
-    cfg_common = dict(
-        access_log=False,
-        server_header=False,
-        date_header=False,
-        limit_concurrency=64,
-        timeout_keep_alive=15,
-        h11_max_incomplete_event_size=16384,
-    )
-    h_srv = uvicorn.Server(uvicorn.Config(human_app, host=host, port=human_port, **cfg_common))
-    a_srv = uvicorn.Server(uvicorn.Config(agent_app, host=host, port=agent_port, **cfg_common))
+    loop: asyncio.AbstractEventLoop | None = None
+    installed_sigs: list[signal.Signals] = []
     try:
-        await asyncio.gather(h_srv.serve(), a_srv.serve())
+        # Print startup token URL once to stdout so bin/litkit-docker up detects readiness cleanly
+        print(f"http://127.0.0.1:{public_port}/?token={token}", flush=True)
+
+        class _DualServer(uvicorn.Server):
+            @contextlib.contextmanager
+            def capture_signals(self):
+                yield
+
+        cfg_common = dict(
+            access_log=False,
+            server_header=False,
+            date_header=False,
+            limit_concurrency=64,
+            timeout_keep_alive=15,
+            h11_max_incomplete_event_size=16384,
+        )
+        h_srv = _DualServer(uvicorn.Config(human_app, host=host, port=human_port, **cfg_common))
+        a_srv = _DualServer(uvicorn.Config(agent_app, host=host, port=agent_port, **cfg_common))
+        loop = asyncio.get_running_loop()
+        signalled = False
+
+        def _on_signal() -> None:
+            nonlocal signalled
+            if not signalled:
+                signalled = True
+                h_srv.should_exit = True
+                a_srv.should_exit = True
+            else:
+                h_srv.force_exit = True
+                a_srv.force_exit = True
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, _on_signal)
+                installed_sigs.append(sig)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        async def _run_srv(srv: uvicorn.Server, other: uvicorn.Server) -> None:
+            try:
+                await srv.serve()
+            finally:
+                other.should_exit = True
+
+        await asyncio.gather(_run_srv(h_srv, a_srv), _run_srv(a_srv, h_srv))
     finally:
+        if loop is not None:
+            for sig in installed_sigs:
+                loop.remove_signal_handler(sig)
+        with contextlib.suppress(Exception):
+            human_app.state.runner.hub.close()
         sock.stop()
         ws.close()
 
@@ -360,7 +400,7 @@ def build_parser(*, out: Any = None, err: Any = None) -> argparse.ArgumentParser
     return p
 
 
-def _run_against_ws(ws: Workspace, argv: list[str], *, out: Any = None, err: Any = None) -> None:
+def _run_against_ws(ws: Workspace, argv: list[str], *, out: Any = None, err: Any = None, runner: Any = None) -> None:
     out_stream = sys.stdout if out is None else out
     err_stream = sys.stderr if err is None else err
     args = build_parser(out=out_stream, err=err_stream).parse_args(argv)
@@ -396,7 +436,7 @@ def _run_against_ws(ws: Workspace, argv: list[str], *, out: Any = None, err: Any
                 item_ids = [it["id"] for it in plan["direct_items"]]
             elif args.delete_ai_items:
                 item_ids = [it["id"] for it in plan["direct_items"] if it.get("pre_ticked")]
-            results.append(sources.delete_source(ws, plan["source_id"], delete_item_ids=item_ids, actor="human"))
+            results.append(delete_source_and_forget_chats(ws, plan["source_id"], runner=runner, delete_item_ids=item_ids))
         print(json.dumps(results[0] if len(results) == 1 else results, ensure_ascii=False, indent=2), file=out_stream)
     elif args.cmd == "export":
         if args.kind == "workspace":
@@ -460,6 +500,7 @@ def _run_against_ws(ws: Workspace, argv: list[str], *, out: Any = None, err: Any
     elif args.cmd == "index":
         print(json.dumps(search.index_embeddings(ws), ensure_ascii=False, indent=2), file=out_stream)
     elif args.cmd == "undo":
+        guard_undo_active_sessions(ws, args.session_ids, runner)
         print(json.dumps(notes_chats.undo_sessions(ws, args.session_ids, actor="human"), ensure_ascii=False, indent=2), file=out_stream)
     elif args.cmd == "k":
         if args.kcmd == "list":

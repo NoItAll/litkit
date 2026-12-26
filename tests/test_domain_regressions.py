@@ -5,11 +5,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pymupdf
 
 from litkit.db import AuthorityError, ManuscriptError
-from litkit.services import Workspace, citations, comparisons, ingest, knowledge, notes_chats, proposals, reviews, sources
+from litkit.services import Workspace, citations, comparisons, ingest, knowledge, notes_chats, proposals, reviews, sources, synthesis
 
 
 def _make_pdf(path: Path, text: str) -> Path:
@@ -343,18 +344,26 @@ class TestDomainRegressions(unittest.TestCase):
                 proposals.accept_proposal(ws, prop_col["id"], actor="human")
                 self.assertEqual(sources.get_source(ws, p1["id"])["collections"], ["Methods"])
 
-                # refinement rejects empty title=""
-                prop_empty_title = proposals.create_proposal(
-                    ws,
-                    kind="refinement",
-                    target_type="source",
-                    target_id=p1["id"],
-                    after={"title": "   "},
-                    actor="agent",
-                    model="m1",
-                )
+                # WS-11: refinement rejects blank title at create_proposal AND at accept_proposal for legacy/corrupt rows
                 with self.assertRaises(ValueError):
-                    proposals.accept_proposal(ws, prop_empty_title["id"], actor="human")
+                    proposals.create_proposal(
+                        ws,
+                        kind="refinement",
+                        target_type="source",
+                        target_id=p1["id"],
+                        after={"title": "   "},
+                        actor="agent",
+                        model="m1",
+                    )
+                with ws.db.transaction(actor="agent", record_revision=False) as tx:
+                    tx.conn.execute(
+                        "INSERT INTO proposals(id, kind, target_type, target_id, before_json, after_json, reason, score, "
+                        "status, origin_actor, origin_model, created_at, resolved_at) "
+                        "VALUES ('prop-blank-title', 'refinement', 'source', ?, NULL, ?, 'legacy', NULL, 'open', 'agent', 'm1', '2026-01-01T00:00:00Z', NULL)",
+                        (p1["id"], json.dumps({"title": "   "})),
+                    )
+                with self.assertRaises(ValueError):
+                    proposals.accept_proposal(ws, "prop-blank-title", actor="human")
             finally:
                 ws.close()
 
@@ -899,6 +908,106 @@ class TestDomainRegressions(unittest.TestCase):
                 scope_only = json.loads(ws.db.conn.execute("SELECT scope_json FROM chats WHERE id = ?", (ch_only["id"],)).fetchone()["scope_json"])
                 self.assertEqual(scope_both.get("note_ids"), [n_keep["id"]])
                 self.assertNotIn("note_ids", scope_only)
+            finally:
+                ws.close()
+
+    def test_ws3_ws7_ws12_ws13_ws14_workflow_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "p1.pdf", "Alpha intervention raised scores by 15%."), title="Alpha", actor="human")
+                p2 = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "p2.pdf", "Beta control remained stable."), title="Beta", actor="human")
+                q1 = knowledge.add_quote(ws, p1["id"], "Alpha intervention raised scores by 15%.", page=1, actor="human")
+                q1_dict = knowledge.add_quote(ws, p1["id"], "raised scores by 15%", page=1, actor="human")
+
+                ms_md = Path(tmp) / "draft.md"
+                ms_md.write_text("# Intro\nAlpha (Smith, 2020) raised scores.\n\n# References\n\nSmith, A. (2020). Alpha.\n", encoding="utf-8")
+                dos = ingest.create_manuscript_dossier(ws, "Thesis Draft", doc_type="thesis", actor="human")
+                ms_id = dos["source"]["id"]
+                ingest.attach_manuscript_body(ws, ms_id, ms_md, actor="human")
+                ev_id = dos["evaluation_id"]
+
+                # WS-12: create_review resolves rubric_id by slug, normalizes blank to None, raises LookupError if missing
+                rub = reviews.upsert_rubric(ws, "rub-slug", title="Rubric", scale=["A", "B"], criteria=[{"key": "c1", "title": "C1"}])
+                r_by_slug = reviews.create_review(ws, "rev-rub", title="Rev Rub", rubric_id="rub-slug", actor="human")
+                self.assertEqual(r_by_slug["rubric_id"], rub["id"])
+                r_blank = reviews.create_review(ws, "rev-blank", title="Rev Blank", rubric_id="   ", actor="human")
+                self.assertIsNone(r_blank["rubric_id"])
+                with self.assertRaises(LookupError):
+                    reviews.create_review(ws, "rev-bad-rub", title="Bad", rubric_id="no-such-rubric", actor="human")
+
+                # WS-3: record_eval_finding enforces permission on both linked_existing & by_id, updates category, preserves approved_at
+                cit_id = citations.list_manuscript_citations(ws, ms_id)["occurrences"][0]["id"]
+                agent_ef = reviews.record_eval_finding(
+                    ws, ev_id, category="cited_claims", verdict_kind="issue",
+                    payload={"citation_id": cit_id, "page": 1, "note": "alt"}, ai_comment="Agent initial", actor="agent", model="m/1",
+                )
+                # Re-link citation to a separate human-owned finding so both by_id (agent) and linked_existing (human) exist
+                with ws.db.transaction(actor="human") as tx:
+                    tx.update_row("manuscript_citations", {"id": cit_id}, {"finding_id": None})
+                human_ef = reviews.record_eval_finding(
+                    ws, ev_id, category="cited_claims", verdict_kind="supported",
+                    payload={"citation_id": cit_id, "page": 1}, ai_comment="Human check", actor="human",
+                )
+                orig_ef_approved = human_ef["approved_at"]
+                self.assertTrue(orig_ef_approved)
+                self.assertNotEqual(agent_ef["id"], human_ef["id"])
+                # Agent hitting by_id (agent-owned) while citation links to human_ef (human-owned) MUST fail with AuthorityError
+                with self.assertRaises(AuthorityError):
+                    reviews.record_eval_finding(
+                        ws, ev_id, category="cited_claims", verdict_kind="issue",
+                        payload={"citation_id": cit_id, "page": 1, "note": "alt"}, actor="agent", model="m/1",
+                    )
+                # Human updating linked finding updates category and preserves approved_at
+                with mock.patch("litkit.models.common.now_iso", return_value="2099-03-03T00:00:00Z"):
+                    re_ef = reviews.record_eval_finding(
+                        ws, ev_id, category="quality", verdict_kind="overstated",
+                        payload={"citation_id": cit_id, "page": 1}, actor="human",
+                    )
+                self.assertEqual(re_ef["id"], human_ef["id"])
+                self.assertEqual(re_ef["approved_at"], orig_ef_approved)
+                self.assertEqual(re_ef["category"], "quality")
+
+                # WS-13: set_inclusion, save_viz, patch_viz preserve immutable approved_at on human re-edits
+                inc1 = reviews.set_inclusion(ws, r_by_slug["id"], p1["id"], "include", reason="r1", actor="human")
+                orig_inc_approved = inc1["approved_at"]
+                with mock.patch("litkit.models.common.now_iso", return_value="2099-04-04T00:00:00Z"):
+                    inc2 = reviews.set_inclusion(ws, r_by_slug["id"], p1["id"], "maybe", reason="r2", actor="human")
+                self.assertEqual(inc2["approved_at"], orig_inc_approved)
+
+                spec0 = {"kind": "graph", "nodes": [{"id": "a", "label": "A"}], "edges": []}
+                vz1 = synthesis.save_viz(ws, "viz-ap", title="V1", spec=spec0, actor="human")
+                orig_vz_approved = vz1["approved_at"]
+                with mock.patch("litkit.models.common.now_iso", return_value="2099-04-05T00:00:00Z"):
+                    vz2 = synthesis.save_viz(ws, "viz-ap", title="V2", spec=spec0, actor="human")
+                    vz3 = synthesis.patch_viz(ws, "viz-ap", patch={"title": "V3"}, actor="human")
+                self.assertEqual(vz2["approved_at"], orig_vz_approved)
+                self.assertEqual(vz3["approved_at"], orig_vz_approved)
+
+                # WS-7: _verify_mark_quotes validates quote_id, source_id, manuscript, and mismatch even without quote text
+                note = notes_chats.upsert_note(ws, "mark-guard", title="Mark Guard", body_md="Alpha raised scores. Second claim.")
+                with self.assertRaises(ValueError):
+                    notes_chats.set_note_marks(ws, note["id"], [{"text": "Alpha raised scores.", "mark": "supported", "quotes": [{"quote_id": "q-missing"}]}])
+                with self.assertRaises(ManuscriptError):
+                    notes_chats.set_note_marks(ws, note["id"], [{"text": "Alpha raised scores.", "mark": "supported", "quotes": [{"source_id": dos["source"]["slug"]}]}])
+                with self.assertRaises(ValueError):
+                    notes_chats.set_note_marks(ws, note["id"], [{"text": "Alpha raised scores.", "mark": "supported", "quotes": [{"quote_id": q1["id"], "source_id": p2["slug"]}]}])
+
+                # WS-14: live_marks marks both string and dict quote refs stale when quote is rejected
+                notes_chats.set_note_marks(
+                    ws,
+                    note["id"],
+                    [
+                        {"text": "Alpha raised scores.", "mark": "supported", "quotes": [q1["id"]]},
+                        {"text": "Second claim.", "mark": "supported", "quotes": [{"quote_id": q1_dict["id"]}]},
+                    ],
+                )
+                self.assertTrue(all(not m.get("stale") for m in notes_chats.get_note(ws, note["id"])["marks"]))
+                knowledge.check_quote(ws, q1["id"], "reject", note="bad", actor="human")
+                knowledge.check_quote(ws, q1_dict["id"], "reject", note="bad", actor="human")
+                marks_after = notes_chats.get_note(ws, note["id"])["marks"]
+                self.assertEqual(len(marks_after), 2)
+                self.assertTrue(all(m.get("stale") is True for m in marks_after))
             finally:
                 ws.close()
 

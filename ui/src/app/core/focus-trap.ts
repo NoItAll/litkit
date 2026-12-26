@@ -18,6 +18,14 @@ export const FOCUSABLE_SELECTOR = [
 
 const activeTrapStack: HTMLElement[] = [];
 
+function getDoc(el: HTMLElement): Document | undefined {
+  return el.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
+}
+
+function isOutside(container: HTMLElement, el: HTMLElement | null): boolean {
+  return !el || !(typeof container.contains === 'function' && container.contains(el));
+}
+
 function isElementVisible(el: HTMLElement): boolean {
   if (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) return false;
   if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') return false;
@@ -60,7 +68,7 @@ export function focusInitialElement(container: HTMLElement): HTMLElement | null 
 export function trapTabKey(
   ev: KeyboardEvent,
   container: HTMLElement,
-  doc: Document | undefined = container.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined),
+  doc: Document | undefined = getDoc(container),
 ): boolean {
   if (ev.key !== 'Tab') return false;
   const focusables = getFocusableElements(container);
@@ -75,15 +83,15 @@ export function trapTabKey(
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
   const active = (doc?.activeElement ?? null) as HTMLElement | null;
-  const inside = Boolean(active && typeof container.contains === 'function' && container.contains(active));
+  const outside = isOutside(container, active);
 
   if (ev.shiftKey) {
-    if (!inside || active === first) {
+    if (outside || active === first) {
       ev.preventDefault();
       last.focus();
       return true;
     }
-  } else if (!inside || active === last) {
+  } else if (outside || active === last) {
     ev.preventDefault();
     first.focus();
     return true;
@@ -95,12 +103,17 @@ export interface FocusTrapOptions {
   doc?: Document;
   initialFocus?: boolean;
   restoreFocus?: boolean;
+  restoreFocusTo?: HTMLElement | null;
   onEscape?: (ev: KeyboardEvent) => void;
 }
 
 export function createFocusTrap(container: HTMLElement, options: FocusTrapOptions = {}): () => void {
-  const doc = options.doc ?? container.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
-  const prevFocus = (doc?.activeElement ?? null) as HTMLElement | null;
+  const doc = options.doc ?? getDoc(container);
+  const rawPrev =
+    options.restoreFocusTo !== undefined
+      ? options.restoreFocusTo
+      : ((doc?.activeElement ?? null) as HTMLElement | null);
+  const prevFocus = rawPrev && isOutside(container, rawPrev) ? rawPrev : null;
 
   if (typeof container.hasAttribute === 'function' && !container.hasAttribute('tabindex')) {
     container.setAttribute('tabindex', '-1');
@@ -136,6 +149,7 @@ export function createFocusTrap(container: HTMLElement, options: FocusTrapOption
       options.restoreFocus !== false &&
       prevFocus &&
       prevFocus !== container &&
+      isOutside(container, prevFocus) &&
       prevFocus.isConnected !== false &&
       typeof prevFocus.focus === 'function'
     ) {
@@ -165,11 +179,15 @@ export class FocusTrapDirective {
         this.teardown();
         return;
       }
+      const host = this.el.nativeElement;
+      const active = (getDoc(host)?.activeElement as HTMLElement | null) ?? null;
+      const capturedPrev = active && isOutside(host, active) ? active : null;
       let cancelled = false;
       queueMicrotask(() => {
         if (cancelled) return;
         this.teardown();
-        this.cleanup = createFocusTrap(this.el.nativeElement, {
+        this.cleanup = createFocusTrap(host, {
+          restoreFocusTo: capturedPrev,
           onEscape: (ev) => {
             if (!this.trapEscape()) return;
             ev.stopPropagation();

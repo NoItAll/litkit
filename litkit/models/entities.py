@@ -141,6 +141,7 @@ class RQCoverage(StrictModel):
     rq_id: str
     coverage: RQCoverageStatus
     note: str = ""
+    quote_ids: list[str] = Field(default_factory=list)
     provenance: Provenance
     check: CheckInfo
 
@@ -233,6 +234,7 @@ class KnowledgeItem(StrictModel):
     scope_text: str = ""
     method: str = ""
     predicts: str = ""
+    model_type: ModelType | Literal[""] = ""
     expected_answer: str = ""
     study_id: str | None = None
     review_id: str | None = None

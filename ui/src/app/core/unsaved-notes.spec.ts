@@ -250,6 +250,50 @@ describe('UnsavedNotesService (U4-2)', () => {
     expect(seenHashes).toEqual(['h1', 'h2']);
     expect(unsaved.has('race-note')).toBe(false);
   });
+
+  it('stops retrying on HTTP 401 and bails out of retries while signed out', async () => {
+    let status = 401;
+    const fetchMock = vi.fn(async () =>
+      status === 401
+        ? jsonResponse({ error: 'authentication required' }, 401)
+        : jsonResponse({ id: 'n1', slug: 'auth-note', title: 'T', body_md: 'B', body_hash: 'h2' }),
+    );
+    const { unsaved } = createService(fetchMock as unknown as typeof fetch);
+
+    const res = await unsaved.saveNote('auth-note', { title: 'T', body_md: 'B', expectedHash: 'h1' });
+    expect(res.ok).toBe(false);
+    expect(unsaved.has('auth-note')).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // No retry timer fires and explicit retry helpers bail while signed out
+    await vi.advanceTimersByTimeAsync(60_000);
+    await unsaved.retryAllNow();
+    expect(await unsaved.retrySlug('auth-note')).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // After signing back in, retryAllNow succeeds and clears draft
+    status = 200;
+    (unsaved as unknown as { api: ApiService }).api.clearSignedOut();
+    await unsaved.retryAllNow();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(unsaved.has('auth-note')).toBe(false);
+  });
+
+  it('does not schedule a retry timer on network catch when already signed out', async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new TypeError('offline');
+    });
+    const { unsaved } = createService(fetchMock as unknown as typeof fetch);
+    (unsaved as unknown as { api: ApiService }).api.signedOut.set(true);
+
+    const res = await unsaved.saveNote('net-signedout', { title: 'T', body_md: 'B', expectedHash: 'h1' });
+    expect(res.ok).toBe(false);
+    expect(unsaved.get('net-signedout')?.error).toBe('offline');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent & SynthComponent (Wave 5A-2)', () => {

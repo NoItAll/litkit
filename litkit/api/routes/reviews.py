@@ -10,9 +10,9 @@ from fastapi import APIRouter, Query, Request
 
 from ...export import safe_download_filename
 from ...models import StrictModel
-from ...services import citations, ingest, reviews, sources
+from ...services import citations, ingest, reviews
 from ..middleware import MAX_PDF_UPLOAD_BYTES, MAX_TEXT_UPLOAD_BYTES, read_limited_body
-from ._shared import HumanAppContext, ScopeSpec, chats_for_source_tree, dump_scope
+from ._shared import HumanAppContext, ScopeSpec, delete_source_and_forget_chats, dump_scope
 
 
 class EvalCheckBody(StrictModel):
@@ -176,11 +176,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
     @router.delete("/api/dossiers/{ref}")
     def api_delete_dossier(ref: str) -> dict[str, Any]:
         ms = _require_dossier_manuscript(ref, msg="dossier not found")
-        tied_chats = chats_for_source_tree(ws, ms["id"])
-        res = sources.delete_source(ws, ms["id"], actor="human")
-        for cid, sid in tied_chats:
-            runner.forget_chat(cid, session_id=sid, stop_session=True)
-        return res
+        return delete_source_and_forget_chats(ws, ms["id"], runner=runner)
 
     @router.post("/api/dossiers/{ref}/body")
     async def api_upload_dossier_body(

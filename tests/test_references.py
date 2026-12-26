@@ -89,12 +89,27 @@ class TestReferences(unittest.TestCase):
         rev = reviews.create_review(ws, "r1", title="R", scope={"sources": ["alpha-2020"]})
         chat = notes_chats.create_chat(ws, kind="synth", title="C", scope={"linked_refs": ["alpha-2020", "beta-2021"]})
         prop = proposals.create_proposal(ws, kind="edit", target_type="profile", target_id="alpha-2020:n", after={"value": "40"}, actor="agent", model="m/1")
+        viz_spec = {
+            "title": "alpha-2020 overview",
+            "citations": ["alpha-2020", "alpha-2020#p1", "alpha-2020, p. 2", "alpha-2020-b"],
+            "nodes": [{"label": "alpha-2020", "citations": ["alpha-2020#p3"]}],
+        }
+        with ws.db.transaction(actor="human", tool="viz", summary="seed viz") as tx:
+            tx.insert_row(
+                "visualizations",
+                {"id": "viz-1", "slug": "viz-1", "title": "V", "spec_json": json.dumps(viz_spec), "scope_json": "{}", "owner": "human", "origin_actor": "human", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"},
+                {"id": "viz-1"},
+            )
         sources.rename_source(ws, sid, "gamma-2020")
         want = "[[gamma-2020]], [[gamma-2020#p1|a]], [[map:gamma-2020]], [[alpha-2020-b]] alpha-2020"
         self.assertEqual(notes_chats.get_note(ws, note["id"])["body_md"], want)
         self.assertEqual(ws.db.conn.execute("SELECT body_md FROM note_versions").fetchone()[0], want)
         self.assertEqual(search.resolve_scope(ws, reviews.get_review(ws, rev["id"])["scope"]), [sid])
         self.assertEqual(json.loads(ws.db.conn.execute("SELECT scope_json FROM chats WHERE id = ?", (chat["id"],)).fetchone()[0])["linked_refs"], ["gamma-2020", "beta-2021"])
+        got_viz = json.loads(ws.db.conn.execute("SELECT spec_json FROM visualizations WHERE id = 'viz-1'").fetchone()[0])
+        self.assertEqual(got_viz["title"], "alpha-2020 overview")
+        self.assertEqual(got_viz["citations"], ["gamma-2020", "gamma-2020#p1", "gamma-2020, p. 2", "alpha-2020-b"])
+        self.assertEqual(got_viz["nodes"], [{"label": "alpha-2020", "citations": ["gamma-2020#p3"]}])
         self.assertEqual(prop["target_id"], f"{sid}:n")
         self.assertEqual([p["id"] for p in proposals.list_proposals(ws)], [prop["id"]])
 

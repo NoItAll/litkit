@@ -225,26 +225,44 @@ export class AgentPromptsCardComponent {
     this.denyReasons.update((m) => ({ ...m, [pid]: val }));
   }
 
+  private async runAgentAction(
+    id: string,
+    fallbackErr: string,
+    successMsg: string,
+    request: () => Promise<{ error?: unknown }>,
+    successKind: 'success' | 'info' = 'success',
+  ): Promise<void> {
+    this.busyId.set(id);
+    try {
+      const res = await request();
+      if (res.error) {
+        this.toast.show(extractError(res.error, fallbackErr), 'error');
+        return;
+      }
+      this.toast.show(successMsg, successKind);
+      await this.ws.refreshAgent();
+    } catch (err) {
+      this.toast.show(extractError(err, fallbackErr), 'error');
+    } finally {
+      if (this.busyId() === id) this.busyId.set('');
+    }
+  }
+
   async replyPerm(p: Record<string, unknown>, decision: 'once' | 'reject'): Promise<void> {
     const sid = String(p['sessionID'] ?? p['session_id'] ?? '');
     const pid = this.permId(p);
     if (!sid || !pid) return;
-    this.busyId.set(pid);
-    try {
-      const note = decision === 'reject' ? this.denyReason(pid).trim() : '';
-      const res = await this.api.client.POST('/api/agent/permissions/{sid}/{pid}/reply', {
-        params: { path: { sid, pid } },
-        body: { decision, message: note || null },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Permission reply failed'), 'error');
-        return;
-      }
-      this.toast.show(decision === 'reject' ? 'Permission denied' : 'Permission granted', 'success');
-      await this.ws.refreshAgent();
-    } finally {
-      this.busyId.set('');
-    }
+    const note = decision === 'reject' ? this.denyReason(pid).trim() : '';
+    await this.runAgentAction(
+      pid,
+      'Permission reply failed',
+      decision === 'reject' ? 'Permission denied' : 'Permission granted',
+      () =>
+        this.api.client.POST('/api/agent/permissions/{sid}/{pid}/reply', {
+          params: { path: { sid, pid } },
+          body: { decision, message: note || null },
+        }),
+    );
   }
 
   questionId(q: Record<string, unknown>): string {
@@ -337,40 +355,31 @@ export class AgentPromptsCardComponent {
         answer[f.name] = custom || picks[0] || '';
       }
     }
-    this.busyId.set(fid);
-    try {
-      const res = await this.api.client.POST('/api/agent/questions/{sid}/{fid}/reply', {
-        params: { path: { sid, fid } },
-        body: { answer, message: '' },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not send answer'), 'error');
-        return;
-      }
-      this.toast.show('Answer sent to agent', 'success');
-      await this.ws.refreshAgent();
-    } finally {
-      this.busyId.set('');
-    }
+    await this.runAgentAction(
+      fid,
+      'Could not send answer',
+      'Answer sent to agent',
+      () =>
+        this.api.client.POST('/api/agent/questions/{sid}/{fid}/reply', {
+          params: { path: { sid, fid } },
+          body: { answer, message: '' },
+        }),
+    );
   }
 
   async dismissQuestion(q: Record<string, unknown>): Promise<void> {
     const sid = String(q['sessionID'] ?? q['session_id'] ?? '');
     const fid = this.questionId(q);
     if (!sid || !fid) return;
-    this.busyId.set(fid);
-    try {
-      const res = await this.api.client.DELETE('/api/agent/questions/{sid}/{fid}', {
-        params: { path: { sid, fid } },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not dismiss question'), 'error');
-        return;
-      }
-      this.toast.show('Question dismissed', 'info');
-      await this.ws.refreshAgent();
-    } finally {
-      this.busyId.set('');
-    }
+    await this.runAgentAction(
+      fid,
+      'Could not dismiss question',
+      'Question dismissed',
+      () =>
+        this.api.client.DELETE('/api/agent/questions/{sid}/{fid}', {
+          params: { path: { sid, fid } },
+        }),
+      'info',
+    );
   }
 }

@@ -17,7 +17,7 @@ from ..middleware import MAX_PDF_UPLOAD_BYTES, MAX_TEXT_UPLOAD_BYTES, PDF_CSP, r
 from ._shared import (
     CheckVerdictBody,
     HumanAppContext,
-    chats_for_source_tree,
+    delete_source_and_forget_chats,
     export_response,
     pdf_cache_etag,
     pdf_not_modified,
@@ -343,12 +343,8 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
     @router.delete("/api/sources/{ref}")
     def api_delete_source(ref: str, delete_items: str = "") -> dict[str, Any]:
         src = sources.get_source(ws, ref)
-        tied_chats = chats_for_source_tree(ws, src["id"])
         ids = [x for x in delete_items.split(",") if x] if delete_items else []
-        res = sources.delete_source(ws, src["id"], delete_item_ids=ids, actor="human")
-        for cid, sid in tied_chats:
-            runner.forget_chat(cid, session_id=sid, stop_session=True)
-        return res
+        return delete_source_and_forget_chats(ws, src["id"], runner=runner, delete_item_ids=ids)
 
     @router.get("/api/sources/{ref}/page/{page}.png")
     def api_page_png(ref: str, page: int, request: Request, q: str | None = None, dpi: int = 150) -> Response:

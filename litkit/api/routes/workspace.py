@@ -9,8 +9,6 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from ...db import UndoConflictError
-from ...db.revisions import session_tree
 from ...export import (
     export_artifact,
     export_scoped_bundle,
@@ -19,7 +17,7 @@ from ...export import (
 )
 from ...models import StrictModel
 from ...services import checking, coding, ingest, notes_chats, proposals, search, sources
-from ._shared import HumanAppContext, export_response
+from ._shared import HumanAppContext, export_response, guard_undo_active_sessions
 
 
 class SettingsUpdateBody(StrictModel):
@@ -156,18 +154,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
 
     @router.post("/api/undo")
     def api_undo(body: UndoBody) -> dict[str, Any]:
-        if body.session_ids:
-            expanded = set(session_tree(ws.db.conn, body.session_ids, include_ancestors=True))
-            if expanded:
-                ph = ", ".join("?" for _ in expanded)
-                running_job = ws.db.conn.execute(
-                    f"SELECT id, cmd FROM jobs WHERE status = 'running' AND session_id IN ({ph}) LIMIT 1",
-                    sorted(expanded),
-                ).fetchone()
-                if running_job is not None:
-                    raise UndoConflictError(f"Stop the running /{running_job['cmd']} job first before undoing this session.")
-                if runner.has_active_chat_session(expanded):
-                    raise UndoConflictError("Stop the running chat turn first before undoing this session.")
+        guard_undo_active_sessions(ws, body.session_ids, runner)
         return notes_chats.undo_sessions(
             ws,
             body.session_ids,
@@ -203,7 +190,10 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             if kind not in ("paper", "resource", "manuscript") or entity_id == "_":
                 raise ValueError(f"unsupported export format {fmt!r} for {kind}")
             src = sources.get_source(ws, entity_id)
-            if src["kind"] != kind:
+            if kind == "resource":
+                if src["kind"] != "manuscript" or not (src.get("parent_source_id") or src.get("resource_kind")):
+                    raise LookupError(f"{kind} not found: {entity_id}")
+            elif src["kind"] != kind:
                 raise LookupError(f"{kind} not found: {entity_id}")
             data, filename = ingest.export_annotated_pdf(ws, src["id"])
             resp = export_response(filename, data, "application/pdf")

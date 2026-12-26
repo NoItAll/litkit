@@ -1,6 +1,7 @@
 """Unit tests for Phase 1: SQLite schema, unified ownership/promotion, DTOs, FTS5/embeddings, and Undo."""
 from __future__ import annotations
 
+import json
 import math
 import os
 import sqlite3
@@ -983,6 +984,134 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
                 )
             dims = {r["dim"] for r in db.conn.execute("SELECT DISTINCT dim FROM embeddings WHERE model = 'mix-m'").fetchall()}
             self.assertEqual(dims, {3})
+        finally:
+            db.close()
+
+    def test_db_guards_revisions_search_migrations_and_entity_regressions(self) -> None:
+        from types import SimpleNamespace
+
+        from litkit import docling_md
+        from litkit.db.search_store import format_source_search_fields
+        from litkit.models import CheckInfo, KnowledgeItem, RQCoverage
+
+        # DB-3: format_source_search_fields includes SourceCard.main_result in display_text and embed_text
+        disp, emb = format_source_search_fields(
+            {"title": "Study", "slug": "s1", "card": {"summary": "Short summary.", "main_result": "Recall rose 18%."}}
+        )
+        self.assertIn("Recall rose 18%.", disp)
+        self.assertIn("Recall rose 18%.", emb)
+
+        # DB-4: docling_md._line safely handles KeyValueItem/FormItem lacking .text
+        kv = SimpleNamespace(label="key_value_region", graph=SimpleNamespace(cells=[
+            SimpleNamespace(text="Sample:"), SimpleNamespace(text="  "), SimpleNamespace(text=None), SimpleNamespace(text="N = 40"),
+        ]))
+        self.assertEqual(docling_md._line(kv), "Sample: N = 40")
+        self.assertEqual(docling_md._line(SimpleNamespace(label="form", graph=None)), "")
+        self.assertEqual(docling_md._line(SimpleNamespace(label="paragraph", text=123)), "")
+
+        # DB-10: RQCoverage.quote_ids and KnowledgeItem.model_type
+        prov = new_provenance("human")
+        chk = CheckInfo()
+        cov = RQCoverage(source_id="src-1", rq_id="rq-1", coverage="addressed", quote_ids=["q-1"], provenance=prov, check=chk)
+        self.assertEqual(cov.quote_ids, ["q-1"])
+        self.assertEqual(RQCoverage(source_id="src-1", rq_id="rq-1", coverage="addressed", provenance=prov, check=chk).quote_ids, [])
+        item = KnowledgeItem(id="mo-1", kind="model", statement="M", model_type="explanation", provenance=prov, check=chk)
+        self.assertEqual(item.model_type, "explanation")
+        self.assertEqual(KnowledgeItem(id="fn-1", kind="finding", statement="F", provenance=prov, check=chk).model_type, "")
+        with self.assertRaises(ValidationError):
+            KnowledgeItem(id="mo-2", kind="model", statement="M", model_type="invalid", provenance=prov, check=chk)  # type: ignore[arg-type]
+
+        db = Database(":memory:")
+        try:
+            _seed_source(db, sid="src-1", slug="p1", kind="paper")
+            ts = now_iso()
+
+            # DB-6: require_write_permission enforces authority on raw sqlite3.Row objects
+            with db.transaction(actor="human") as tx:
+                tx.insert_row("items", {"id": "fn-h", "kind": "finding", "statement": "H", "source_id": "src-1", "owner": "human", "origin_actor": "human", "created_at": ts, "updated_at": ts}, {"id": "fn-h"})
+                tx.insert_row("items", {"id": "fn-r", "kind": "finding", "statement": "R", "source_id": "src-1", "owner": "agent", "origin_actor": "agent", "check_state": "rejected", "created_at": ts, "updated_at": ts}, {"id": "fn-r"})
+                tx.insert_row("items", {"id": "fn-x", "kind": "finding", "statement": "X", "source_id": "src-1", "owner": "agent", "origin_actor": "agent", "retracted": 1, "created_at": ts, "updated_at": ts}, {"id": "fn-x"})
+            for iid in ("fn-h", "fn-r", "fn-x"):
+                raw_row = db.conn.execute("SELECT * FROM items WHERE id = ?", (iid,)).fetchone()
+                self.assertIsInstance(raw_row, sqlite3.Row)
+                with self.assertRaises(AuthorityError, msg=iid):
+                    require_write_permission(raw_row, "agent", entity=iid)
+
+            # DB-1: source_rq_coverage locks backing quotes and blocks Undo of quote-creating session
+            with db.transaction(actor="human") as tx:
+                tx.insert_row("items", {"id": "rq-1", "kind": "question", "statement": "RQ?", "owner": "human", "origin_actor": "human", "created_at": ts, "updated_at": ts}, {"id": "rq-1"})
+            with db.transaction(actor="agent", session_id="S-q") as tx:
+                tx.insert_row("quotes", {"id": "q-cov", "source_id": "src-1", "text": "Evidence for RQ.", "owner": "agent", "origin_actor": "agent", "created_at": ts, "updated_at": ts}, {"id": "q-cov"})
+            with db.transaction(actor="human") as tx:
+                tx.insert_row(
+                    "source_rq_coverage",
+                    {"source_id": "src-1", "rq_id": "rq-1", "coverage": "addressed", "quote_ids_json": '["q-cov"]', "owner": "human", "origin_actor": "human", "created_at": ts, "updated_at": ts, "approved_at": ts, "check_state": "checked"},
+                    {"source_id": "src-1", "rq_id": "rq-1"},
+                )
+            with self.assertRaises(AuthorityError):
+                require_quote_writable(db.conn, "q-cov", "agent")
+            with self.assertRaises(UndoConflictError):
+                undo_session(db, ["S-q"])
+            self.assertIsNotNone(db.conn.execute("SELECT 1 FROM quotes WHERE id = 'q-cov'").fetchone())
+
+            # DB-8: _relabel_appraisals recomputes check_sig for checked/rejected quotes (standalone and split),
+            # while preserving stale check_sig so already-expired quotes are not silently un-expired
+            sig_alone = canonical_digest({"source_id": "src-1", "text": "Small sample.", "label": "appraisal/methods"})
+            sig_split = canonical_digest({"source_id": "src-1", "text": "Effect d = 0.3.", "label": "appraisal/bias"})
+            with db.transaction(actor="human", record_revision=False) as tx:
+                tx.insert_row(
+                    "quotes",
+                    {"id": "q-alone", "source_id": "src-1", "text": "Small sample.", "label": "appraisal/methods", "owner": "human", "origin_actor": "human", "check_state": "checked", "check_sig": sig_alone, "created_at": ts, "updated_at": ts},
+                    {"id": "q-alone"},
+                )
+                tx.insert_row(
+                    "quotes",
+                    {"id": "q-stale", "source_id": "src-1", "text": "Outdated sample.", "label": "appraisal/methods", "owner": "human", "origin_actor": "human", "check_state": "checked", "check_sig": "stale-old-sig", "created_at": ts, "updated_at": ts},
+                    {"id": "q-stale"},
+                )
+                tx.insert_row(
+                    "quotes",
+                    {"id": "q-split", "source_id": "src-1", "text": "Effect d = 0.3.", "label": "appraisal/bias", "owner": "human", "origin_actor": "human", "check_state": "rejected", "check_sig": sig_split, "created_at": ts, "updated_at": ts},
+                    {"id": "q-split"},
+                )
+                tx.insert_row("item_quotes", {"item_id": "fn-h", "quote_id": "q-split", "position": 0}, {"item_id": "fn-h", "quote_id": "q-split"})
+            db._relabel_appraisals()
+            alone = db.conn.execute("SELECT label, check_sig FROM quotes WHERE id = 'q-alone'").fetchone()
+            self.assertEqual(alone["label"], "critique")
+            self.assertEqual(alone["check_sig"], canonical_digest({"source_id": "src-1", "text": "Small sample.", "label": "critique"}))
+            stale = db.conn.execute("SELECT label, check_sig FROM quotes WHERE id = 'q-stale'").fetchone()
+            self.assertEqual(stale["label"], "critique")
+            self.assertEqual(stale["check_sig"], "stale-old-sig")
+            orig = db.conn.execute("SELECT label, check_sig FROM quotes WHERE id = 'q-split'").fetchone()
+            self.assertEqual(orig["label"], "")
+            self.assertEqual(orig["check_sig"], canonical_digest({"source_id": "src-1", "text": "Effect d = 0.3.", "label": ""}))
+            split_copy = db.conn.execute("SELECT label, check_sig FROM quotes WHERE text = 'Effect d = 0.3.' AND id != 'q-split'").fetchone()
+            self.assertIsNotNone(split_copy)
+            self.assertEqual(split_copy["label"], "critique")
+            self.assertEqual(split_copy["check_sig"], canonical_digest({"source_id": "src-1", "text": "Effect d = 0.3.", "label": "critique"}))
+
+            # Outer transaction with record_revision=False still flushes post-force deltas on exit
+            with db.transaction(actor="agent", session_id="S-force", record_revision=False) as tx:
+                tx.insert_row("items", {"id": "fn-f1", "kind": "finding", "statement": "F1", "source_id": "src-1", "owner": "agent", "origin_actor": "agent", "created_at": ts, "updated_at": ts}, {"id": "fn-f1"})
+                tx.flush_revision(force=True)
+                tx.update_row("items", {"id": "fn-f1"}, {"statement": "F1 updated"})
+            frev = db.conn.execute("SELECT deltas_json FROM revisions WHERE session_id = 'S-force'").fetchone()
+            self.assertIsNotNone(frev)
+            self.assertEqual([(d["op"], d["pk"]["id"]) for d in json.loads(frev["deltas_json"])], [("insert", "fn-f1"), ("update", "fn-f1")])
+
+            # DB-9: nested transaction with flush_revision() does not duplicate deltas into parent revision
+            with db.transaction(actor="agent", session_id="S-nest") as outer_tx:
+                outer_tx.insert_row("items", {"id": "fn-out", "kind": "finding", "statement": "Outer", "source_id": "src-1", "owner": "agent", "origin_actor": "agent", "created_at": ts, "updated_at": ts}, {"id": "fn-out"})
+                with db.transaction(actor="agent", session_id="S-nest") as inner_tx:
+                    inner_tx.insert_row("items", {"id": "fn-in", "kind": "finding", "statement": "Inner v1", "source_id": "src-1", "owner": "agent", "origin_actor": "agent", "created_at": ts, "updated_at": ts}, {"id": "fn-in"})
+                    inner_tx.flush_revision()
+                    inner_tx.update_row("items", {"id": "fn-in"}, {"statement": "Inner v2"})
+            revs = db.conn.execute("SELECT rev_id, deltas_json FROM revisions WHERE session_id = 'S-nest' ORDER BY rev_id ASC").fetchall()
+            self.assertEqual(len(revs), 2)
+            inner_deltas = json.loads(revs[0]["deltas_json"])
+            outer_deltas = json.loads(revs[1]["deltas_json"])
+            self.assertEqual([(d["op"], d["pk"]["id"]) for d in inner_deltas], [("insert", "fn-in"), ("update", "fn-in")])
+            self.assertEqual([(d["op"], d["pk"]["id"]) for d in outer_deltas], [("insert", "fn-out")])
         finally:
             db.close()
 

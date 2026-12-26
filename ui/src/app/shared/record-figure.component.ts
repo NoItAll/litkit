@@ -65,12 +65,14 @@ const WATCHED = {
       } @else {
         <p class="muted">Loading…</p>
       }
-      <figcaption class="muted">
-        {{ caption() }}
-        <button type="button" class="link-btn" (click)="open(ref())">
-          {{ kind() === 'viz' ? 'Open in Synth' : 'Open in Knowledge' }}
-        </button>
-      </figcaption>
+      @if (knownKind()) {
+        <figcaption class="muted">
+          {{ caption() }}
+          <button type="button" class="link-btn" (click)="open(ref())">
+            {{ kind() === 'viz' ? 'Open in Synth' : 'Open in Knowledge' }}
+          </button>
+        </figcaption>
+      }
     </figure>
   `,
   styles: [`
@@ -91,6 +93,7 @@ export class RecordFigureComponent {
 
   readonly target = input.required<string>();
   readonly kind = computed(() => this.target().split(':', 1)[0].toLowerCase() as keyof typeof PAGES);
+  readonly knownKind = computed(() => Object.prototype.hasOwnProperty.call(PAGES, this.kind()));
   readonly ref = computed(() => this.target().slice(this.target().indexOf(':') + 1).trim());
 
   readonly typeLabels = TYPE_LABELS;
@@ -143,9 +146,7 @@ export class RecordFigureComponent {
         : await this.api.client.GET('/api/comparisons/{rq_id}', { params: { path: { rq_id: ref } } });
       if (seq !== this.seq) return;
       if (res.error || !res.data) {
-        this.panels.set(null);
-        this.comparison.set(null);
-        this.caption.set('');
+        this.resetState();
         this.error.set(extractError(res.error, 'could not be loaded'));
         return;
       }
@@ -162,15 +163,15 @@ export class RecordFigureComponent {
       }
     } catch (err) {
       if (seq !== this.seq) return;
-      this.panels.set(null);
-      this.comparison.set(null);
-      this.caption.set('');
+      this.resetState();
       this.error.set(extractError(err, 'could not be loaded'));
     }
   }
 
   open(ref: string): void {
+    const route = this.knownKind() ? PAGES[this.kind()] : undefined;
+    if (!route) return;
     this.cite.close();
-    void this.router.navigate(PAGES[this.kind()], { queryParams: { [this.kind()]: ref } });
+    void this.router.navigate(route, { queryParams: { [this.kind()]: ref } });
   }
 }

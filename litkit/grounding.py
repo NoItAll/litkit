@@ -258,7 +258,7 @@ def sanitize_gfm(text):
                 at = p + 1
             out = "".join(buf) + out[at:]
         # 4. Neutralize MathJax \style/\bbox/\mmlToken/\require macros
-        out = TEX.sub(lambda m: m.group(0).replace("\\", "\\\\"), out)
+        out = TEX.sub(lambda m: ("\\" + m.group(0)) if len(m.group(1)) % 2 else m.group(0), out)
         if out == prev or not remote_embeds(out):
             break
     return out

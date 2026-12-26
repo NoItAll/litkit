@@ -290,6 +290,7 @@ export class ChatVizCardComponent {
         untracked(() => {
           this.error.set('');
           this.panels.set(null);
+          this.vizId.set('');
           this.savedCopySlug.set('');
         });
       } else {
@@ -324,9 +325,13 @@ export class ChatVizCardComponent {
         this.loadedTitle.set(String(data['proposed_title'] || data['current_title'] || ev.slug));
         this.vizKind.set(String(spec?.['kind'] || ''));
         const st = String(data['status'] || 'open');
-        this.proposalStatus.set(st === 'accepted' || st === 'dismissed' ? st : 'open');
+        const nextStatus = st === 'accepted' || st === 'dismissed' ? st : 'open';
+        this.proposalStatus.set(nextStatus);
         this.proposalSummary.set(String(data['summary'] || data['reason'] || ''));
         this.panels.set(layout ? toPanels(layout) : null);
+        if (nextStatus === 'accepted' && !this.vizId()) {
+          await this.resolveVizId(this.activeSlug(), seq);
+        }
         return;
       }
 
@@ -355,67 +360,102 @@ export class ChatVizCardComponent {
     }
   }
 
-  async applyProposal(): Promise<void> {
-    const pid = this.event().proposal_id;
+  private async resolveVizId(slug: string, seq: number): Promise<void> {
+    if (!slug) return;
+    try {
+      const res = await this.api.client.GET('/api/synthesis/viz/{slug}', {
+        params: { path: { slug } },
+      });
+      if (seq !== this.seq || res.error || !res.data) return;
+      const meta = ((res.data as Record<string, unknown>)['meta'] as Record<string, unknown> | undefined) ?? {};
+      const id = String(meta['id'] || '');
+      if (id) this.vizId.set(id);
+    } catch {
+      // Non-fatal: Export menu stays hidden if metadata lookup fails
+    }
+  }
+
+  private async runProposalAction(
+    fallbackErr: string,
+    run: (
+      pid: string,
+      slug: string,
+      seq: number,
+    ) => Promise<{ error?: unknown; missingData?: boolean; onSuccess?: () => Promise<void> | void }>,
+  ): Promise<void> {
+    const ev = this.event();
+    const pid = ev.proposal_id;
     if (!pid || this.busy()) return;
+    const seq = this.seq;
     this.busy.set(true);
     try {
-      const res = await this.api.client.POST('/api/proposals/{proposal_id}/accept', {
-        params: { path: { proposal_id: pid } },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not apply figure update'), 'error');
+      const outcome = await run(pid, ev.slug, seq);
+      if (outcome.error || outcome.missingData) {
+        this.toast.show(extractError(outcome.error, fallbackErr), 'error');
         return;
       }
-      this.proposalStatus.set('accepted');
-      this.toast.show(`Applied update to ${this.event().slug}`, 'success');
+      if (this.event().proposal_id === pid) {
+        await outcome.onSuccess?.();
+      }
+    } catch (err) {
+      this.toast.show(extractError(err, fallbackErr), 'error');
     } finally {
       this.busy.set(false);
     }
   }
 
-  async applyProposalAsCopy(): Promise<void> {
-    const pid = this.event().proposal_id;
-    if (!pid || this.busy()) return;
-    this.busy.set(true);
-    try {
+  applyProposal(): Promise<void> {
+    return this.runProposalAction('Could not apply figure update', async (pid, slug, seq) => {
+      const res = await this.api.client.POST('/api/proposals/{proposal_id}/accept', {
+        params: { path: { proposal_id: pid } },
+      });
+      return {
+        error: res.error,
+        onSuccess: async () => {
+          this.proposalStatus.set('accepted');
+          this.toast.show(`Applied update to ${slug}`, 'success');
+          await this.resolveVizId(slug, seq);
+        },
+      };
+    });
+  }
+
+  applyProposalAsCopy(): Promise<void> {
+    return this.runProposalAction('Could not save figure copy', async (pid) => {
       const res = await this.api.client.POST('/api/proposals/{proposal_id}/apply-copy', {
         params: { path: { proposal_id: pid } },
         body: {},
       });
-      if (res.error || !res.data) {
-        this.toast.show(extractError(res.error, 'Could not save figure copy'), 'error');
-        return;
-      }
-      const viz = ((res.data as Record<string, unknown>)['viz'] as Record<string, unknown> | undefined) ?? {};
-      const copySlug = String(viz['slug'] || '');
-      if (copySlug) this.savedCopySlug.set(copySlug);
-      this.proposalStatus.set('accepted');
-      this.toast.show(copySlug ? `Saved copy as ${copySlug}` : 'Saved copy', 'success');
-      if (copySlug) this.openViz.emit(copySlug);
-    } finally {
-      this.busy.set(false);
-    }
+      return {
+        error: res.error,
+        missingData: !res.data,
+        onSuccess: () => {
+          const viz = ((res.data as Record<string, unknown>)['viz'] as Record<string, unknown> | undefined) ?? {};
+          const copySlug = String(viz['slug'] || '');
+          if (copySlug) this.savedCopySlug.set(copySlug);
+          if (viz['id']) this.vizId.set(String(viz['id']));
+          this.proposalStatus.set('accepted');
+          this.toast.show(copySlug ? `Saved copy as ${copySlug}` : 'Saved copy', 'success');
+          if (copySlug) this.openViz.emit(copySlug);
+        },
+      };
+    });
   }
 
-  async dismissProposal(): Promise<void> {
-    const pid = this.event().proposal_id;
-    if (!pid || this.busy()) return;
-    this.busy.set(true);
-    try {
+  dismissProposal(): Promise<void> {
+    return this.runProposalAction('Could not dismiss proposal', async (pid) => {
       const res = await this.api.client.POST('/api/proposals/{proposal_id}/dismiss', {
         params: { path: { proposal_id: pid } },
       });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not dismiss proposal'), 'error');
-        return;
-      }
-      this.proposalStatus.set('dismissed');
-      this.expanded.set(false);
-      this.toast.show('Proposed figure update dismissed', 'info');
-    } finally {
-      this.busy.set(false);
-    }
+      return {
+        error: res.error,
+        onSuccess: () => {
+          this.proposalStatus.set('dismissed');
+          this.expanded.set(false);
+          this.toast.show('Proposed figure update dismissed', 'info');
+        },
+      };
+    });
   }
 
   copyEmbed(): void {

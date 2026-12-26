@@ -13,11 +13,21 @@ from typing import Any
 CLI_SOCK_DIR = Path("/tmp/litdesk-cli")
 CLI_SOCK_PATH = CLI_SOCK_DIR / "sock"
 MAX_FRAME = 2 * 1024 * 1024
+READ_TIMEOUT = 10.0
+
+
+class _ThreadingUnixServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
 
 
 class _Handler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
-        raw = self.rfile.readline(MAX_FRAME + 1)
+        self.request.settimeout(getattr(self.server, "read_timeout", READ_TIMEOUT))
+        try:
+            raw = self.rfile.readline(MAX_FRAME + 1)
+        except TimeoutError:
+            return
+        self.request.settimeout(None)
         if not raw or len(raw) > MAX_FRAME:
             self.wfile.write(b'{"exit":1,"stderr":"frame too large"}\n')
             return
@@ -30,20 +40,28 @@ class _Handler(socketserver.StreamRequestHandler):
 
 
 class CLISocketServer:
-    """Runs a 0700-confined UnixStreamServer dispatching CLI commands against the live Workspace."""
+    """Runs a 0700-confined ThreadingUnixStreamServer dispatching CLI commands against the live Workspace."""
 
-    def __init__(self, dispatch_fn: Callable[[list[str], str], dict[str, Any]], sock_path: Path = CLI_SOCK_PATH) -> None:
+    def __init__(
+        self,
+        dispatch_fn: Callable[[list[str], str], dict[str, Any]],
+        sock_path: Path = CLI_SOCK_PATH,
+        *,
+        read_timeout: float = READ_TIMEOUT,
+    ) -> None:
         self.sock_path = sock_path
         self._dispatch = dispatch_fn
-        self._server: socketserver.UnixStreamServer | None = None
+        self._read_timeout = read_timeout
+        self._server: _ThreadingUnixServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         self.sock_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.sock_path.parent, 0o700)
         self.sock_path.unlink(missing_ok=True)
-        srv = socketserver.UnixStreamServer(str(self.sock_path), _Handler)
+        srv = _ThreadingUnixServer(str(self.sock_path), _Handler)
         srv.dispatch_fn = self._dispatch  # type: ignore[attr-defined]
+        srv.read_timeout = self._read_timeout  # type: ignore[attr-defined]
         os.chmod(self.sock_path, 0o600)
         self._server = srv
         self._thread = threading.Thread(target=srv.serve_forever, daemon=True)

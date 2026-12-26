@@ -13,12 +13,12 @@ from ..db import (
     JSON_EACH_SQL,
     ManuscriptError,
     delete_search_unit,
+    index_item,
     json_id_array,
     promote_record_to_human,
     require_non_manuscript,
     require_quote_writable,
     require_write_permission,
-    upsert_search_unit,
 )
 from ..models import (
     Actor,
@@ -29,7 +29,7 @@ from ..models import (
     short_id,
 )
 from . import _passage
-from .sources import delete_item_rows, format_page_ref, get_source, open_basis_objection, resolve_page_labels
+from .sources import _delete_orphaned_proposals, delete_item_rows, format_page_ref, get_source, open_basis_objection, resolve_page_labels, unlink_quote_references
 from .workspace import Workspace, dump_json
 
 ITEM_PREFIX = {
@@ -430,6 +430,39 @@ def check_quote(
 def delete_quote(ws: Workspace, quote_id: str, *, actor: Actor = "human", session_id: str | None = None) -> dict[str, Any]:
     with ws.db.transaction(actor=actor, session_id=session_id, tool="quote_delete", summary=f"delete {quote_id}") as tx:
         require_quote_writable(tx.conn, quote_id, actor)
+        if tx.fetch_one("quotes", {"id": quote_id}) is None:
+            raise LookupError(f"quote not found: {quote_id}")
+        citing_rows = tx.conn.execute(
+            "SELECT i.id, i.kind FROM item_quotes iq JOIN items i ON i.id = iq.item_id WHERE iq.quote_id = ?",
+            (quote_id,),
+        ).fetchall()
+        for r in citing_rows:
+            iid, kind = r["id"], r["kind"]
+            other_qids = [
+                oq["quote_id"]
+                for oq in tx.conn.execute(
+                    "SELECT quote_id FROM item_quotes WHERE item_id = ? AND quote_id != ?",
+                    (iid, quote_id),
+                ).fetchall()
+            ]
+            if kind in ("finding", "cited") and not other_qids:
+                raise ValueError(f"cannot delete quote {quote_id}: {kind} item {iid} would have no backing quotes")
+            if actor == "agent" and kind in DERIVED:
+                claims = [
+                    cr["dst_item_id"]
+                    for cr in tx.conn.execute(
+                        "SELECT dst_item_id FROM item_relations WHERE src_item_id = ? AND rel IN ('supports', 'contests')",
+                        (iid,),
+                    ).fetchall()
+                ]
+                _require_grounded(tx, kind, other_qids, claims)
+        ts = now_iso()
+        for r in citing_rows:
+            iid = r["id"]
+            tx.delete_row("item_quotes", {"item_id": iid, "quote_id": quote_id})
+            open_basis_objection(tx, iid, f"backing quote {quote_id} was deleted", quote_id, ts)
+        unlink_quote_references(tx, [quote_id])
+        _delete_orphaned_proposals(tx, set(), set(), {quote_id}, open_only=True)
         return tx.delete_row("quotes", {"id": quote_id})
 
 
@@ -501,34 +534,8 @@ def _sync_item_search(tx: Any, item_id: str) -> None:
     row = tx.fetch_one("items", {"id": item_id})
     if row is None:
         delete_search_unit(tx, f"item:{item_id}")
-        return
-    text = " | ".join(
-        p
-        for p in (
-            row["statement"],
-            row["design"],
-            row["scope_text"],
-            row["method"],
-            row["predicts"],
-            row["free_text"],
-        )
-        if p
-    )
-    active = not bool(row["retracted"]) and row["check_state"] != "rejected"
-    upsert_search_unit(
-        tx,
-        {
-            "unit_id": f"item:{item_id}",
-            "unit_type": "item",
-            "unit_kind": row["kind"],
-            "source_id": row["source_id"],
-            "ref_id": item_id,
-            "text": text,
-            "embed_text": text,
-            "is_blind": False,
-            "is_active": active,
-        },
-    )
+    else:
+        index_item(tx, row)
 
 
 def _critiques_of(ws: Workspace, quotes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1288,12 +1295,25 @@ def add_objection(ws: Workspace, item_id: str, who: str, why: str, *, ref: str =
     if who.strip() == "basis":
         raise ValueError("'basis' objections are raised by litkit only")
     ts = now_iso()
-    oid = short_id("obj", {"item_id": item_id, "who": who, "why": why, "ref": ref, "ts": ts})
     with ws.db.transaction(actor=actor, session_id=session_id, tool="objection", summary=f"objection on {item_id}") as tx:
+        oid = short_id("obj", {"item_id": item_id, "who": who, "why": why, "ref": ref, "ts": ts})
+        nonce = 2
+        while tx.fetch_one("item_objections", {"id": oid}) is not None:
+            oid = short_id("obj", {"item_id": item_id, "who": who, "why": why, "ref": ref, "ts": ts, "n": nonce})
+            nonce += 1
         return tx.insert_row("item_objections", {"id": oid, "item_id": item_id, "who": who.strip(), "why": why.strip(), "ref": ref.strip(), "sig": compute_item_sig(ws, item_id), "settled": 0, "created_at": ts}, {"id": oid})
 
 
-def drop_item(ws: Workspace, item_id: str, *, reason: str = "", actor: Actor = "human", model: str | None = None, session_id: str | None = None) -> dict[str, Any]:
+def drop_item(
+    ws: Workspace,
+    item_id: str,
+    *,
+    reason: str = "",
+    actor: Actor = "human",
+    model: str | None = None,
+    session_id: str | None = None,
+    _exclude_proposal_id: str | None = None,
+) -> dict[str, Any]:
     """Delete an item; if an agent tries to drop a human-owned or linked item, queue a drop proposal instead."""
     ts = now_iso()
     with ws.db.transaction(actor=actor, session_id=session_id, tool="k_drop", summary=f"drop {item_id}") as tx:
@@ -1355,7 +1375,16 @@ def drop_item(ws: Workspace, item_id: str, *, reason: str = "", actor: Actor = "
                     {"id": pid},
                 )
                 return {"proposed": True, "proposal_id": pid, "item_id": item_id}
-        delete_item_rows(tx, item_id)
+        _flag_basis_change(tx, item_id, "deleted")
+        delete_item_rows(tx, item_id, open_only=True)
+        _delete_orphaned_proposals(
+            tx,
+            set(),
+            {item_id},
+            set(),
+            open_only=True,
+            exclude_proposal_id=_exclude_proposal_id,
+        )
     return {"proposed": False, "deleted": True, "item_id": item_id}
 
 

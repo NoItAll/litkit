@@ -47,18 +47,35 @@ def export_scoped_bundle(ws: Workspace, scope: dict[str, Any], *, include_text: 
     resolved = search.resolve_scope(ws, scope)
     sids: set[str] | None = None if resolved is None else set(resolved)
     source_map = {r["id"]: (r["slug"], r["title"]) for r in ws.db.conn.execute("SELECT id, slug, title FROM sources").fetchall()}
-    scoped_review_id: str | None = None
+    raw_review_refs: list[str] = []
+    raw_reviews = scope.get("reviews")
+    if isinstance(raw_reviews, list):
+        raw_review_refs.extend(str(r).strip() for r in raw_reviews if str(r or "").strip())
+    elif isinstance(raw_reviews, str) and raw_reviews.strip():
+        raw_review_refs.append(raw_reviews.strip())
+    if rev_single := scope.get("review"):
+        if str(rev_single).strip():
+            raw_review_refs.append(str(rev_single).strip())
+
+    scoped_reviews: list[dict[str, Any]] = []
+    scoped_review_ids: set[str] = set()
     review_rq_ids: set[str] = set()
-    if rev_ref := scope.get("review"):
-        rrow = ws.db.conn.execute("SELECT id, questions_json FROM reviews WHERE id = ? OR slug = ?", (rev_ref, rev_ref)).fetchone()
-        scoped_review_id = str(rrow["id"]) if rrow is not None else str(rev_ref)
-        if rrow is not None:
-            try:
-                q_list = json.loads(rrow["questions_json"] or "[]")
-            except (TypeError, ValueError):
-                q_list = []
-            if isinstance(q_list, list):
-                review_rq_ids = {str(q) for q in q_list if isinstance(q, str) and q.strip()}
+    for rev_ref in dict.fromkeys(raw_review_refs):
+        rrow = ws.db.conn.execute(
+            "SELECT id, slug, title, questions_json FROM reviews WHERE (id = ? OR slug = ?) AND kind = 'review'",
+            (rev_ref, rev_ref),
+        ).fetchone()
+        if rrow is None or str(rrow["id"]) in scoped_review_ids:
+            continue
+        rid = str(rrow["id"])
+        scoped_review_ids.add(rid)
+        scoped_reviews.append(dict(rrow))
+        try:
+            q_list = json.loads(rrow["questions_json"] or "[]")
+        except (TypeError, ValueError):
+            q_list = []
+        if isinstance(q_list, list):
+            review_rq_ids.update(str(q) for q in q_list if isinstance(q, str) and q.strip())
     index = ["# Scoped Knowledge Export", ""]
 
     src_links = []
@@ -83,7 +100,7 @@ def export_scoped_bundle(ws: Workspace, scope: dict[str, Any], *, include_text: 
             if it.get("source_id") and it["source_id"] in sids:
                 in_scope_ids.add(it["id"])
             elif it.get("kind") in ("synthesized", "model", "question"):
-                if scoped_review_id and it.get("review_id") == scoped_review_id:
+                if scoped_review_ids and it.get("review_id") in scoped_review_ids:
                     in_scope_ids.add(it["id"])
                 elif sids and it["id"] in review_rq_ids:
                     in_scope_ids.add(it["id"])
@@ -120,14 +137,18 @@ def export_scoped_bundle(ws: Workspace, scope: dict[str, Any], *, include_text: 
     if item_links:
         index += ["## Knowledge Items", "", *item_links, ""]
 
-    if rev_ref := scope.get("review"):
+    review_links: list[str] = []
+    for rrow in scoped_reviews:
         try:
-            rev_bundle = export_review(ws, rev_ref)
+            rev_bundle = export_review(ws, rrow["id"])
             added = _merge(bundle, "reviews", rev_bundle)
-            md_link = next((p for p in added if p.endswith(".md")), f"reviews/{rev_ref}.md")
-            index += ["## Review", "", f"- [Review Report]({md_link})", ""]
+            md_link = next((p for p in added if p.endswith(".md")), f"reviews/{rrow['slug']}.md")
+            label = rrow["title"] or rrow["slug"]
+            review_links.append(f"- [{label}]({md_link})")
         except LookupError:
             pass
+    if review_links:
+        index += ["## Review" if len(review_links) == 1 else "## Reviews", "", *review_links, ""]
 
     bundle.add_text("INDEX.md", "\n".join(index))
     return bundle

@@ -1,7 +1,7 @@
 import { Component, ElementRef, HostListener, afterRenderEffect, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, Router } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { map } from 'rxjs';
 import { ApiService } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
@@ -190,6 +190,7 @@ const KNOWLEDGE_SSE_TABLES = new Set([
   standalone: true,
   imports: [
     FormsModule,
+    RouterLink,
     FocusTrapDirective,
     ComparisonComponent,
     MethodsComponent,
@@ -2626,6 +2627,7 @@ export class KnowledgeComponent {
       const root = this.routeMap();
       untracked(() => {
         if (root) {
+          if (this.activePreset()) this.activePreset.set('');
           if (this.mapRoot() !== root) this.mapRoot.set(root);
         } else if (this.mapRoot()) {
           this.mapRoot.set('');
@@ -3858,6 +3860,7 @@ export class KnowledgeComponent {
   startMap(root: string): void {
     this.error.set('');
     this.closeClaimInspector(false);
+    if (root) this.activePreset.set('');
     this.mapRoot.set(root);
     void this.router.navigate(['/knowledge', 'viz'], { queryParams: root ? { map: root, viz: null } : {} });
   }

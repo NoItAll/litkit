@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import cleanup
 from ..models.common import now_iso
 from .connection import Database, JSON_EACH_SQL, Tx, json_id_array
 from .guards import require_non_manuscript
@@ -96,7 +97,7 @@ def format_source_search_fields(source: dict[str, Any]) -> tuple[str, str]:
         except Exception:
             raw_card = None
     if isinstance(raw_card, dict):
-        for k in ("summary", "takeaway", "contribution", "thesis", "question"):
+        for k in ("summary", "main_result", "takeaway", "contribution", "thesis", "question"):
             v = raw_card.get(k)
             if isinstance(v, str) and v.strip():
                 card_bits.append(v.strip())
@@ -172,6 +173,125 @@ def index_figure(tx: Tx, source_id: str, title: str, fig: dict[str, Any]) -> Non
             "embed_text": embed_text,
             "is_blind": True,
             "is_active": True,
+        },
+    )
+
+
+def index_block(
+    tx: Tx,
+    source_id: str,
+    title: str,
+    source_kind: str,
+    block: dict[str, Any] | None,
+    *,
+    block_id: str | None = None,
+) -> None:
+    """Index or remove one non-manuscript source_block in search_units/search_fts."""
+    if source_kind == "manuscript":
+        return
+    bid = str(block_id or (block.get("block_id") if block is not None else "") or "")
+    if not bid:
+        return
+    is_tr = source_kind == "transcript"
+    text = str((block or {}).get("text") or "")
+    if block is None or (is_tr and block.get("kind") == "heading") or not is_indexable_block(text):
+        delete_search_unit(tx, f"chunk:{source_id}:{bid}")
+        return
+    section = block.get("section") or ""
+    if is_tr:
+        search_text = cleanup.chars(unicodedata.normalize("NFC", text))
+        unit_kind = "line"
+        page = block.get("line_start")
+        embed_text = f"{title}\n{search_text}".strip()
+    else:
+        search_text = text
+        unit_kind = block.get("kind") or "paragraph"
+        page = block.get("page") if block.get("page") is not None else block.get("line_start")
+        embed_text = (
+            f"{title} | {section}\n{search_text}".strip()
+            if unit_kind == "paragraph"
+            else f"{title}\n{search_text}".strip()
+        )
+    upsert_search_unit(
+        tx,
+        {
+            "unit_id": f"chunk:{source_id}:{bid}",
+            "unit_type": "chunk",
+            "unit_kind": unit_kind,
+            "source_id": source_id,
+            "ref_id": bid,
+            "page": page,
+            "section": section,
+            "text": search_text,
+            "embed_text": embed_text,
+            "is_blind": True,
+            "is_active": True,
+        },
+    )
+
+
+def reindex_source_title(tx: Tx, source_id: str, new_title: str) -> None:
+    """Rebuild search_units.embed_text, embed_hash, and search_fts when a non-manuscript source's title changes."""
+    srow = tx.conn.execute("SELECT kind FROM sources WHERE id = ?", (source_id,)).fetchone()
+    if srow is None or srow["kind"] == "manuscript":
+        return
+    for r in tx.conn.execute(
+        "SELECT * FROM search_units WHERE source_id = ? AND unit_type IN ('chunk', 'figure')",
+        (source_id,),
+    ).fetchall():
+        u = dict(r)
+        if u["unit_type"] == "figure":
+            new_embed = f"{new_title} | {u['text']}" if new_title else u["text"]
+        elif u["unit_kind"] == "paragraph":
+            new_embed = f"{new_title} | {u['section']}\n{u['text']}".strip()
+        else:
+            new_embed = f"{new_title}\n{u['text']}".strip()
+        if new_embed != u["embed_text"]:
+            upsert_search_unit(
+                tx,
+                {
+                    "unit_id": u["unit_id"],
+                    "unit_type": u["unit_type"],
+                    "unit_kind": u["unit_kind"],
+                    "source_id": u["source_id"],
+                    "ref_id": u["ref_id"],
+                    "page": u["page"],
+                    "section": u["section"],
+                    "text": u["text"],
+                    "embed_text": new_embed,
+                    "is_blind": bool(u["is_blind"]),
+                    "is_active": bool(u["is_active"]),
+                },
+            )
+
+
+def index_item(tx: Tx, item: dict[str, Any]) -> None:
+    """Make an item's current statement and structured fields searchable."""
+    iid = str(item["id"])
+    text = " | ".join(
+        p
+        for p in (
+            item["statement"],
+            item.get("design", ""),
+            item.get("scope_text", ""),
+            item.get("method", ""),
+            item.get("predicts", ""),
+            item.get("free_text", ""),
+        )
+        if p
+    )
+    upsert_search_unit(
+        tx,
+        {
+            "unit_id": f"item:{iid}",
+            "unit_type": "item",
+            "unit_kind": item["kind"],
+            "source_id": item["source_id"],
+            "ref_id": iid,
+            "text": text,
+            "embed_text": text,
+            "is_blind": False,
+            "is_active": not bool(item["retracted"]) and item["check_state"] != "rejected",
         },
     )
 

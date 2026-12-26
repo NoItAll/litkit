@@ -110,65 +110,69 @@ export async function saveSynthesizedFinding(
   api: ApiService,
   params: SaveSynthesizedFindingParams,
 ): Promise<SaveSynthesizedFindingResult> {
-  let answerRqId = params.answerRqId.trim();
-  if (answerRqId.startsWith('review-q:')) {
-    const parsedIdx = Number(answerRqId.slice('review-q:'.length));
-    const opt = params.reviewOptions.find(
-      (o) => o.value === answerRqId || (Number.isInteger(parsedIdx) && o.reviewIndex === parsedIdx),
-    );
-    if (!opt) {
-      answerRqId = '';
-    } else if (opt.existingId) {
-      answerRqId = opt.existingId;
-      params.onRqResolved?.(answerRqId);
-    } else {
-      const rqRes = await api.client.POST('/api/knowledge/items', {
-        body: {
-          kind: 'question',
-          statement: opt.statement,
-          ...(params.reviewId ? { review_id: params.reviewId } : {}),
-          quote_ids: [],
-          supports: [],
-          contests: [],
-          answers: [],
-        },
-      });
-      const createdRq = asRecord(rqRes.data);
-      if (createdRq?.['id']) {
-        answerRqId = String(createdRq['id']);
-        params.onRqResolved?.(answerRqId, createdRq);
-      } else {
-        const errMsg = extractError(rqRes.error, 'Failed to create research question');
-        const dupMatch = errMsg.match(/\b(rq-[0-9a-f]{6,})\b/i);
-        if (!dupMatch) return { ok: false, error: errMsg };
-        answerRqId = dupMatch[1];
+  try {
+    let answerRqId = params.answerRqId.trim();
+    if (answerRqId.startsWith('review-q:')) {
+      const parsedIdx = Number(answerRqId.slice('review-q:'.length));
+      const opt = params.reviewOptions.find(
+        (o) => o.value === answerRqId || (Number.isInteger(parsedIdx) && o.reviewIndex === parsedIdx),
+      );
+      if (!opt) {
+        answerRqId = '';
+      } else if (opt.existingId) {
+        answerRqId = opt.existingId;
         params.onRqResolved?.(answerRqId);
+      } else {
+        const rqRes = await api.client.POST('/api/knowledge/items', {
+          body: {
+            kind: 'question',
+            statement: opt.statement,
+            ...(params.reviewId ? { review_id: params.reviewId } : {}),
+            quote_ids: [],
+            supports: [],
+            contests: [],
+            answers: [],
+          },
+        });
+        const createdRq = asRecord(rqRes.data);
+        if (createdRq?.['id']) {
+          answerRqId = String(createdRq['id']);
+          params.onRqResolved?.(answerRqId, createdRq);
+        } else {
+          const errMsg = extractError(rqRes.error, 'Failed to create research question');
+          const dupMatch = errMsg.match(/\b(rq-[0-9a-f]{6,})\b/i);
+          if (!dupMatch) return { ok: false, error: errMsg };
+          answerRqId = dupMatch[1];
+          params.onRqResolved?.(answerRqId);
+        }
       }
     }
-  }
 
-  const trimmedBasis = params.gradeBasis.trim();
-  const grade = params.gradeLevel
-    ? params.omitBlankBasis
-      ? { overall: params.gradeLevel, ...(trimmedBasis ? { basis: trimmedBasis } : {}) }
-      : { overall: params.gradeLevel, basis: trimmedBasis }
-    : null;
+    const trimmedBasis = params.gradeBasis.trim();
+    const grade = params.gradeLevel
+      ? params.omitBlankBasis
+        ? { overall: params.gradeLevel, ...(trimmedBasis ? { basis: trimmedBasis } : {}) }
+        : { overall: params.gradeLevel, basis: trimmedBasis }
+      : null;
 
-  const res = await api.client.POST('/api/knowledge/items', {
-    body: {
-      kind: 'synthesized',
-      statement: params.statement,
-      ...(params.projectId ? { project_id: params.projectId } : {}),
-      ...(params.reviewId ? { review_id: params.reviewId } : {}),
-      answers: answerRqId ? [answerRqId] : [],
-      ...(grade ? { grade } : params.omitBlankBasis ? {} : { grade: null }),
-      quote_ids: [],
-      supports: [],
-      contests: [],
-    },
-  });
-  if (res.error || (params.requireData && !res.data)) {
-    return { ok: false, error: extractError(res.error, params.saveErrorFallback) };
+    const res = await api.client.POST('/api/knowledge/items', {
+      body: {
+        kind: 'synthesized',
+        statement: params.statement,
+        ...(params.projectId ? { project_id: params.projectId } : {}),
+        ...(params.reviewId ? { review_id: params.reviewId } : {}),
+        answers: answerRqId ? [answerRqId] : [],
+        ...(grade ? { grade } : params.omitBlankBasis ? {} : { grade: null }),
+        quote_ids: [],
+        supports: [],
+        contests: [],
+      },
+    });
+    if (res.error || (params.requireData && !res.data)) {
+      return { ok: false, error: extractError(res.error, params.saveErrorFallback) };
+    }
+    return { ok: true, data: res.data as Record<string, unknown> | undefined, answerRqId };
+  } catch (err) {
+    return { ok: false, error: extractError(err, params.saveErrorFallback) };
   }
-  return { ok: true, data: res.data as Record<string, unknown> | undefined, answerRqId };
 }

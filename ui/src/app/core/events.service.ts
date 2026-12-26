@@ -143,7 +143,11 @@ export class EventsService implements OnDestroy {
   }
 
   private async probeSessionAfterError(): Promise<void> {
-    if (this.probingAuth || this.api.signedOut()) return;
+    if (this.api.signedOut()) {
+      this.disconnect();
+      return;
+    }
+    if (this.probingAuth) return;
     this.probingAuth = true;
     try {
       await this.api.client.GET('/api/settings');
@@ -158,6 +162,7 @@ export class EventsService implements OnDestroy {
   }
 
   private connect(): void {
+    if (this.api.signedOut()) return;
     this.clearReconnectTimer();
     if (this.es) {
       this.es.close();
@@ -185,6 +190,10 @@ export class EventsService implements OnDestroy {
     };
     es.onerror = () => {
       if (this.es !== es) return;
+      if (this.api.signedOut()) {
+        this.disconnect();
+        return;
+      }
       this.connected.set(false);
       if (this.isDocumentHidden()) return;
       this.scheduleConnectionLost();

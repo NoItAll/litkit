@@ -196,6 +196,24 @@ class TestReadingList(unittest.TestCase):
         self.assertEqual(self.ws.db.conn.execute("SELECT matched_source_id FROM works").fetchone()[0], new["id"])
         self.assertEqual(self._works(), [])
 
+    def test_empty_title_source_and_rejected_or_retracted_cited_claims(self) -> None:
+        a = self._paper("Alpha study", ["doi: 10.1000/only-doi"])
+        self._paper("---", [])
+        # Empty-title source must not shadow a DOI-only cited reference
+        self.assertEqual([w["doi"] for w in reading.reading_list(self.ws)["works"]], ["10.1000/only-doi"])
+
+        # Works backed only by rejected or retracted cited items are excluded from reading_list
+        w_rej = sources.add_work(self.ws, reference_text="Rej 2022", title="Rejected cited work title", authors=["A"], year=2022, actor="agent")
+        w_ret = sources.add_work(self.ws, reference_text="Ret 2021", title="Retracted cited work title", authors=["B"], year=2021, actor="agent")
+        qid = knowledge.add_quote(self.ws, a["id"], "Alpha study says spacing helps.", page=1, actor="agent")["id"]
+        it_rej = knowledge.create_item(self.ws, kind="cited", statement="Rejected claim.", source_id=a["id"], quote_ids=[qid], about_work_id=w_rej["id"], actor="agent")
+        it_ret = knowledge.create_item(self.ws, kind="cited", statement="Retracted claim.", source_id=a["id"], quote_ids=[qid], about_work_id=w_ret["id"], actor="human")
+        knowledge.check_item(self.ws, it_rej["id"], "reject", note="bad", actor="human")
+        knowledge.retract_item(self.ws, it_ret["id"], reason="wrong", actor="human")
+        titles = [w["title"] for w in reading.reading_list(self.ws)["works"]]
+        self.assertNotIn("Rejected cited work title", titles)
+        self.assertNotIn("Retracted cited work title", titles)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -702,7 +702,7 @@ def save_viz(
                     "spec_json": dump_json(validated),
                     "owner": prov.owner,
                     "updated_at": prov.updated_at,
-                    "approved_at": prov.approved_at if actor == "human" else existing["approved_at"],
+                    "approved_at": (existing["approved_at"] or prov.approved_at) if actor == "human" else existing["approved_at"],
                 },
             )
         return tx.insert_row(
@@ -742,7 +742,7 @@ def patch_viz(
                 "spec_json": dump_json(validated),
                 "owner": prov.owner,
                 "updated_at": prov.updated_at,
-                "approved_at": prov.approved_at if actor == "human" else existing["approved_at"],
+                "approved_at": (existing["approved_at"] or prov.approved_at) if actor == "human" else existing["approved_at"],
             },
         )
 

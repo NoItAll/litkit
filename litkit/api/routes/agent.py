@@ -9,6 +9,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Query
 from pydantic import Field, field_validator
 
+from ...agent import validate_dismiss_message
 from ...db.revisions import session_tree
 from ...model_spec import parse_model_spec
 from ...models import StrictModel
@@ -45,7 +46,7 @@ class ChatUpdateBody(StrictModel):
 
 
 class JobStartBody(StrictModel):
-    cmd: Literal["read", "code", "propose", "verify", "query", "discuss", "brainstorm", "criticize", "counterfactual", "devil", "inbox", "lint", "viz"]
+    cmd: Literal["read", "code", "propose", "verify", "query", "discuss", "brainstorm", "criticize", "counterfactual", "devil", "inbox", "lint"]
     text: str = ""
     model: str | None = None
 
@@ -98,9 +99,7 @@ class QuestionReplyBody(StrictModel):
     @field_validator("message")
     @classmethod
     def _valid_message(cls, v: str) -> str:
-        if len(v) > 400:
-            raise ValueError("dismissal message cannot exceed 400 characters")
-        return v
+        return validate_dismiss_message(v)
 
 
 class ReaderContextBody(StrictModel):
@@ -276,6 +275,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
 
     @router.delete("/api/agent/questions/{sid}/{fid}")
     def api_dismiss_question(sid: str, fid: str, message: str = "") -> dict[str, Any]:
+        validate_dismiss_message(message)
         return runner.reply_question(sid, fid, answer=None, message=message)
 
     @router.get("/api/jobs")

@@ -73,6 +73,16 @@ describe('Reference page label helpers', () => {
     expect(resolvePageLabelInput(journal, '110')).toBeNull();
     expect(resolvePageLabelInput(journal, '#2')).toBe(2);
     expect(resolvePageLabelInput(plain, '3')).toBe(3);
+
+    // Malformed # inputs return null instead of jumping to page 1 or clamping floats/scientific notation
+    expect(resolvePageLabelInput(thesis, '#')).toBeNull();
+    expect(resolvePageLabelInput(thesis, '# ')).toBeNull();
+    expect(resolvePageLabelInput(thesis, '#0')).toBeNull();
+    expect(resolvePageLabelInput(thesis, '#-2')).toBeNull();
+    expect(resolvePageLabelInput(thesis, '#1.5')).toBeNull();
+    expect(resolvePageLabelInput(thesis, '#abc')).toBeNull();
+    expect(resolvePageLabelInput(thesis, '#1e2')).toBeNull();
+    expect(resolvePageLabelInput(thesis, '# 2')).toBe(2);
   });
 
   it('converts between anchor pairs, offsets, and descriptions', () => {

@@ -11,11 +11,12 @@ from .guards import UndoConflictError
 from .search_store import (
     delete_search_unit,
     delete_search_units_for_source,
+    index_block,
     index_figure,
+    index_item,
     index_note,
     index_source,
-    is_indexable_block,
-    upsert_search_unit,
+    reindex_source_title,
 )
 
 
@@ -208,6 +209,12 @@ def _collect_dependents(
                 out.add(key)
                 if cascades:
                     _collect_dependents(tx, child, dict(r), refs, pks, out)
+    if table == "quotes" and row.get("id") is not None:
+        for r in tx.conn.execute(
+            "SELECT source_id, rq_id FROM source_rq_coverage, json_each(quote_ids_json) WHERE value = ?",
+            (row["id"],),
+        ).fetchall():
+            out.add(_pk_key("source_rq_coverage", {"source_id": r["source_id"], "rq_id": r["rq_id"]}))
 
 
 def _dependents_message(
@@ -413,32 +420,7 @@ def undo_session(
             if row is None:
                 delete_search_unit(tx, f"item:{iid}")
             else:
-                text = " | ".join(
-                    p
-                    for p in (
-                        row["statement"],
-                        row.get("design", ""),
-                        row.get("scope_text", ""),
-                        row.get("method", ""),
-                        row.get("predicts", ""),
-                        row.get("free_text", ""),
-                    )
-                    if p
-                )
-                upsert_search_unit(
-                    tx,
-                    {
-                        "unit_id": f"item:{iid}",
-                        "unit_type": "item",
-                        "unit_kind": row["kind"],
-                        "source_id": row["source_id"],
-                        "ref_id": iid,
-                        "text": text,
-                        "embed_text": text,
-                        "is_blind": False,
-                        "is_active": not bool(row["retracted"]) and row["check_state"] != "rejected",
-                    },
-                )
+                index_item(tx, row)
         for nid in touched_notes:
             row = tx.fetch_one("notes", {"id": nid})
             if row is None:
@@ -458,66 +440,13 @@ def undo_session(
                 index_source(tx, row)
                 new_title = str(row.get("title") or "")
                 if sid in before_source_titles and new_title != before_source_titles[sid]:
-                    for urow in tx.conn.execute(
-                        "SELECT * FROM search_units WHERE source_id = ? AND unit_type IN ('chunk', 'figure')",
-                        (sid,),
-                    ).fetchall():
-                        u = dict(urow)
-                        if u["unit_type"] == "figure":
-                            new_embed = f"{new_title} | {u['text']}" if new_title else u["text"]
-                        elif u["unit_kind"] == "paragraph":
-                            new_embed = f"{new_title} | {u['section']}\n{u['text']}"
-                        else:
-                            new_embed = f"{new_title}\n{u['text']}"
-                        if new_embed != u["embed_text"]:
-                            upsert_search_unit(
-                                tx,
-                                {
-                                    "unit_id": u["unit_id"],
-                                    "unit_type": u["unit_type"],
-                                    "unit_kind": u["unit_kind"],
-                                    "source_id": u["source_id"],
-                                    "ref_id": u["ref_id"],
-                                    "page": u["page"],
-                                    "section": u["section"],
-                                    "text": u["text"],
-                                    "embed_text": new_embed,
-                                    "is_blind": bool(u["is_blind"]),
-                                    "is_active": bool(u["is_active"]),
-                                },
-                            )
+                    reindex_source_title(tx, sid, new_title)
         for sid, bid in touched_blocks:
             src = tx.fetch_one("sources", {"id": sid})
             if src is None or src.get("kind") == "manuscript":
                 continue
             blk = tx.fetch_one("source_blocks", {"source_id": sid, "block_id": bid})
-            is_tr = src.get("kind") == "transcript"
-            if blk is None or (is_tr and blk.get("kind") == "heading") or not is_indexable_block(blk["text"]):
-                delete_search_unit(tx, f"chunk:{sid}:{bid}")
-            else:
-                unit_kind = "line" if is_tr else (blk.get("kind") or "paragraph")
-                page = blk["line_start"] if is_tr else (blk["page"] if blk["page"] is not None else blk["line_start"])
-                embed_text = (
-                    f"{src['title']}\n{blk['text']}".strip()
-                    if is_tr or unit_kind != "paragraph"
-                    else f"{src['title']} | {blk['section']}\n{blk['text']}".strip()
-                )
-                upsert_search_unit(
-                    tx,
-                    {
-                        "unit_id": f"chunk:{sid}:{bid}",
-                        "unit_type": "chunk",
-                        "unit_kind": unit_kind,
-                        "source_id": sid,
-                        "ref_id": bid,
-                        "page": page,
-                        "section": blk.get("section") or "",
-                        "text": blk["text"],
-                        "embed_text": embed_text,
-                        "is_blind": True,
-                        "is_active": True,
-                    },
-                )
+            index_block(tx, sid, str(src.get("title") or ""), str(src.get("kind") or ""), blk, block_id=bid)
         for sid, fid in touched_figures:
             src = tx.fetch_one("sources", {"id": sid})
             if src is None or src.get("kind") == "manuscript":

@@ -682,7 +682,7 @@ def export_viz(ws: Workspace, ref: str) -> ExportBundle:
         "",
         f"Kind: `{spec.get('kind', 'graph')}` · Owner: {_owner_label(meta['owner'])} · *Lead only*",
         "",
-        f"![{meta['title']}](./{slug}.svg)",
+        f"![{_esc_md_label(meta['title'])}](./{slug}.svg)",
         "",
     ]
     b = ExportBundle()
@@ -926,7 +926,7 @@ def export_evaluation(ws: Workspace, ref: str) -> ExportBundle:
                 if f["payload"].get(qk):
                     lines.extend(_prefixed_blockquote(str(f["payload"][qk]), indent="  ", first_prefix="Manuscript: ", quote_wrap=True))
                     break
-            for sk in ("cited_quote", "result_quote", "material_quote"):
+            for sk in ("cited_quote", "source_quote", "result_quote", "material_quote"):
                 if f["payload"].get(sk):
                     lines.extend(_prefixed_blockquote(str(f["payload"][sk]), indent="  ", first_prefix="Source: ", quote_wrap=True))
                     break

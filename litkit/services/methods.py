@@ -138,7 +138,11 @@ def add_method(
             if introduced and not method["source_id"]:
                 upd["source_id"] = src["id"]
             if any(method[k] != v for k, v in upd.items()):
-                tx.update_row("methods", {"id": method["id"]}, {**upd, "updated_at": prov.updated_at})
+                extra: dict[str, Any] = {"updated_at": prov.updated_at}
+                if actor == "human":
+                    extra["owner"] = "human"
+                    extra["approved_at"] = method.get("approved_at") or prov.updated_at
+                tx.update_row("methods", {"id": method["id"]}, {**upd, **extra})
         pk = {"method_id": method["id"], "quote_id": quote_id}
         link = tx.fetch_one("method_quotes", pk)
         if link is None:
@@ -158,8 +162,14 @@ def update_method(ws: Workspace, method_id: str, fields: dict[str, Any]) -> dict
         method = _resolve(tx.conn, method_id)
         rows = _live(tx.conn)
         upd = {k: v for k, v in fields.items() if k in ("description", "source_id")}
-        if upd.get("source_id"):
-            require_non_manuscript(tx.conn, str(upd["source_id"]), what="methods")
+        if "source_id" in upd:
+            raw_sid = str(upd["source_id"] or "").strip()
+            if not raw_sid:
+                upd["source_id"] = None
+            else:
+                src_row = get_source(ws, raw_sid)
+                require_non_manuscript(tx.conn, src_row["id"], what="methods")
+                upd["source_id"] = src_row["id"]
         if "name" in fields:
             upd["name"] = fields["name"].strip()
             if not _key(upd["name"]):

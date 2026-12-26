@@ -1,6 +1,25 @@
 import '@angular/compiler';
-import { describe, expect, it } from 'vitest';
 import {
+  DestroyRef,
+  Injector,
+  runInInjectionContext,
+  ɵAfterRenderManager,
+  ɵChangeDetectionScheduler,
+  ɵEffectScheduler,
+} from '@angular/core';
+import { ActivatedRoute, Router, RouterLink, convertToParamMap } from '@angular/router';
+import { BehaviorSubject, of } from 'rxjs';
+import { describe, expect, it, vi } from 'vitest';
+import { ApiService } from './api.service';
+import { CheckService } from './check.service';
+import { CiteModalService } from './cite-modal.service';
+import { EventsService } from './events.service';
+import { ToastService } from './toast.service';
+import { WorkspaceStateService } from './workspace-state.service';
+import { CheckComponent } from '../features/check/check.component';
+import { DeskComponent } from '../features/desk/desk.component';
+import {
+  KnowledgeComponent,
   deduplicateOpenQuestions,
   isUngroundedHumanItem,
   matchesSearchTokens,
@@ -110,5 +129,279 @@ describe('Knowledge & visualization helpers', () => {
     expect(adaptDarkColor('#4F46E5', true)).not.toBe('#4F46E5');
     expect(adaptDarkColor('#3346D3', false)).toBe('#3346D3');
     expect(new Set(Object.values(IMPACT_COLORS)).size).toBe(4);
+  });
+});
+
+describe('Knowledge, Check & Desk component regressions (FF-3, FF-4, FF-8, FF-11)', () => {
+  function withMockEnv<T>(
+    fetchImpl: typeof fetch,
+    fn: (helpers: { flushEffects: () => void; effectScheduler: { add: (e: { run(): void }) => void; schedule: (e: { run(): void }) => void; remove: (e: { run(): void }) => void; flush: () => void } }) => Promise<T> | T,
+  ): Promise<T> {
+    const OrigRequest = globalThis.Request;
+    const origFetch = globalThis.fetch;
+    const origES = globalThis.EventSource;
+    class RelativeRequest extends OrigRequest {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        const resolved =
+          typeof input === 'string' && input.startsWith('/') ? `http://127.0.0.1:8765${input}` : input;
+        super(resolved, init);
+      }
+    }
+    (globalThis as Record<string, unknown>)['Request'] = RelativeRequest;
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+    globalThis.fetch = fetchImpl;
+    const effects = new Set<{ run(): void }>();
+    const effectScheduler = {
+      add: (e: { run(): void }) => effects.add(e),
+      schedule: (e: { run(): void }) => effects.add(e),
+      remove: (e: { run(): void }) => effects.delete(e),
+      flush: () => {
+        for (const e of [...effects]) e.run();
+      },
+    };
+    return Promise.resolve()
+      .then(() => fn({ flushEffects: () => effectScheduler.flush(), effectScheduler }))
+      .finally(() => {
+        (globalThis as Record<string, unknown>)['Request'] = OrigRequest;
+        globalThis.fetch = origFetch;
+        (globalThis as Record<string, unknown>)['EventSource'] = origES;
+      });
+  }
+
+  it('imports RouterLink on KnowledgeComponent (FF-3) and clears activePreset on startMap and routeMap (FF-4)', async () => {
+    const cmpDef = (KnowledgeComponent as unknown as { ɵcmp?: { dependencies?: (() => unknown[]) | unknown[] } }).ɵcmp;
+    const deps = typeof cmpDef?.dependencies === 'function' ? cmpDef.dependencies() : (cmpDef?.dependencies ?? []);
+    expect(deps).toContain(RouterLink);
+
+    await withMockEnv(
+      vi.fn(async () => new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch,
+      ({ flushEffects, effectScheduler }) => {
+        const queryParamMap$ = new BehaviorSubject(convertToParamMap({}));
+        const injector = Injector.create({
+          providers: [
+            { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+            { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+            { provide: ɵEffectScheduler, useValue: effectScheduler },
+            { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
+            ApiService,
+            ToastService,
+            EventsService,
+            WorkspaceStateService,
+            CiteModalService,
+            CheckService,
+            { provide: Router, useValue: { navigate: vi.fn(() => Promise.resolve(true)) } },
+            {
+              provide: ActivatedRoute,
+              useValue: {
+                snapshot: { paramMap: convertToParamMap({ tab: 'viz' }), queryParamMap: convertToParamMap({}) },
+                paramMap: of(convertToParamMap({ tab: 'viz' })),
+                queryParamMap: queryParamMap$.asObservable(),
+              },
+            },
+          ],
+        });
+        const comp = runInInjectionContext(injector, () => new KnowledgeComponent());
+
+        // Start a preset overview, then open an evidence map via startMap()
+        comp.buildPreset('timeline');
+        expect(comp.activePreset()).toBe('timeline');
+        comp.startMap('rq-1');
+        expect(comp.activePreset()).toBe('');
+        expect(comp.mapRoot()).toBe('rq-1');
+
+        // Also clear activePreset when routeMap query param activates an evidence map
+        comp.buildPreset('matrix');
+        expect(comp.activePreset()).toBe('matrix');
+        queryParamMap$.next(convertToParamMap({ map: 'rq-2' }));
+        flushEffects();
+        expect(comp.activePreset()).toBe('');
+        expect(comp.mapRoot()).toBe('rq-2');
+      },
+    );
+  });
+
+  it('catches network errors and guards stale show/saveEdit/verdict calls in CheckComponent (FF-8)', async () => {
+    let failGet = true;
+    let resolveSourceA: ((res: Response) => void) | null = null;
+    let resolveVerdict: ((res: Response) => void) | null = null;
+    let failPatch = false;
+
+    await withMockEnv(
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : null;
+        const url = req ? req.url : typeof input === 'string' ? input : String(input);
+        const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+        if (method === 'GET' && url.includes('/api/knowledge/items/fn-1')) {
+          if (failGet) return Promise.reject(new Error('network down'));
+          return new Response(
+            JSON.stringify({
+              id: 'fn-1',
+              statement: 'Claim 1',
+              current_sig: 'sig-1',
+              quotes: [],
+              relations: [
+                { rel: 'supports', dst_item_id: 'fn-rel-ok' },
+                { rel: 'supports', dst_item_id: 'fn-rel-bad' },
+              ],
+              objections: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (method === 'GET' && url.includes('/api/knowledge/items/fn-rel-ok')) {
+          return new Response(JSON.stringify({ id: 'fn-rel-ok', statement: 'Good support' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (method === 'GET' && url.includes('/api/knowledge/items/fn-rel-bad')) {
+          return Promise.reject(new Error('related item network failure'));
+        }
+        if (method === 'GET' && url.includes('/api/sources/src-a')) {
+          return new Promise<Response>((resolve) => {
+            resolveSourceA = resolve;
+          });
+        }
+        if (method === 'GET' && url.includes('/api/sources/src-b')) {
+          return new Response(JSON.stringify({ id: 'src-b', slug: 'b' }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (method === 'PATCH' && url.includes('/api/knowledge/items/fn-1')) {
+          if (failPatch) return Promise.reject(new Error('patch failed'));
+          return new Response(JSON.stringify({ id: 'fn-1', current_sig: 'sig-2' }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (method === 'POST' && url.includes('/check')) {
+          return new Promise<Response>((resolve) => {
+            resolveVerdict = resolve;
+          });
+        }
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch,
+      async ({ flushEffects, effectScheduler }) => {
+        const queryParamMap$ = new BehaviorSubject(convertToParamMap({ items: 'fn-1,fn-2' }));
+        const router = { navigate: vi.fn(() => Promise.resolve(true)), navigateByUrl: vi.fn() };
+        const injector = Injector.create({
+          providers: [
+            { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+            { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+            { provide: ɵEffectScheduler, useValue: effectScheduler },
+            { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
+            ApiService,
+            CiteModalService,
+            ToastService,
+            { provide: Router, useValue: router },
+            { provide: ActivatedRoute, useValue: { queryParamMap: queryParamMap$.asObservable() } },
+          ],
+        });
+        const comp = runInInjectionContext(injector, () => new CheckComponent());
+        const toast = injector.get(ToastService);
+        const toastSpy = vi.spyOn(toast, 'show');
+
+        // 1. Network error on load() sets loadError and shows toast with extracted message
+        flushEffects();
+        await new Promise((r) => setTimeout(r, 10));
+        expect(comp.loadError()).toBe('network down');
+        expect(toastSpy).toHaveBeenCalledWith('network down', 'error');
+
+        // 2. Stale show() response does not overwrite newer quote selection; failed related item doesn't break primary load
+        failGet = false;
+        comp.retryLoad();
+        await new Promise((r) => setTimeout(r, 10));
+        expect(comp.item()?.['id']).toBe('fn-1');
+        expect(comp.supportingBasis().map((b) => b['id'])).toEqual(['fn-rel-ok']);
+        const showA = comp.show({ id: 'q-a', source_id: 'src-a', text: 'A' });
+        const showB = comp.show({ id: 'q-b', source_id: 'src-b', text: 'B' });
+        await showB;
+        expect(comp.source()?.['id']).toBe('src-b');
+        resolveSourceA?.(new Response(JSON.stringify({ id: 'src-a', slug: 'a' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+        await showA;
+        expect(comp.source()?.['id']).toBe('src-b');
+        expect(comp.quoteId()).toBe('q-b');
+
+        // 3. saveEdit() resets busy on network throw and surfaces extracted error
+        failPatch = true;
+        comp.draft = 'Edited statement';
+        await comp.saveEdit();
+        expect(comp.busy()).toBe(false);
+        expect(toastSpy).toHaveBeenCalledWith('patch failed', 'error');
+
+        // 4. Stale verdict() after navigating away does not advance queue a second time
+        const approvePromise = comp.approve();
+        await new Promise((r) => setTimeout(r, 0));
+        comp.goToIndex(1);
+        flushEffects();
+        expect(comp.index()).toBe(1);
+        resolveVerdict?.(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+        await approvePromise;
+        expect(comp.index()).toBe(1);
+        expect(comp.busy()).toBe(false);
+      },
+    );
+  });
+
+  it('prevents concurrent per-proposal and bulk proposal actions in DeskComponent (FF-11)', async () => {
+    const calls: string[] = [];
+    let releaseBulk: ((res: Response) => void) | null = null;
+
+    await withMockEnv(
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : null;
+        const url = req ? req.url : typeof input === 'string' ? input : String(input);
+        const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+        if (method === 'POST' && url.includes('/api/proposals/')) {
+          calls.push(url);
+          if (calls.length === 1) {
+            return new Promise<Response>((resolve) => {
+              releaseBulk = resolve;
+            });
+          }
+        }
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch,
+      async ({ effectScheduler }) => {
+        const injector = Injector.create({
+          providers: [
+            { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+            { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+            { provide: ɵEffectScheduler, useValue: effectScheduler },
+            { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
+            ApiService,
+            ToastService,
+            EventsService,
+            WorkspaceStateService,
+            CiteModalService,
+            CheckService,
+            { provide: Router, useValue: { navigate: vi.fn(() => Promise.resolve(true)) } },
+          ],
+        });
+        const comp = runInInjectionContext(injector, () => new DeskComponent());
+        const p1 = { id: 'p-1', kind: 'edit', target_type: 'item', status: 'open' };
+        const p2 = { id: 'p-2', kind: 'edit', target_type: 'item', status: 'open' };
+        comp.proposals.set([p1, p2]);
+
+        // Bulk approve blocks concurrent single accept/dismiss
+        const bulkPromise = comp.approveAllSafeProposals();
+        await new Promise((r) => setTimeout(r, 0));
+        expect(comp.bulkBusy()).toBe(true);
+        expect(comp.proposalBusy()).toBe(true);
+        await comp.acceptProposal(p2);
+        await comp.dismissProposal('p-2');
+        expect(calls).toHaveLength(1);
+
+        releaseBulk?.(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+        await bulkPromise;
+        expect(comp.bulkBusy()).toBe(false);
+        expect(comp.proposalBusy()).toBe(false);
+
+        // Active single busyId sets proposalBusy and blocks bulk approve/dismiss
+        comp.busyId.set('p-1');
+        expect(comp.proposalBusy()).toBe(true);
+        const countBefore = calls.length;
+        await comp.approveAllSafeProposals();
+        await comp.dismissAllProposals();
+        expect(calls.length).toBe(countBefore);
+        comp.busyId.set('');
+        expect(comp.proposalBusy()).toBe(false);
+      },
+    );
   });
 });

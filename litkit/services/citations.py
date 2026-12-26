@@ -837,15 +837,24 @@ def link_works(
     lib = _load_library_index(ws, source_id=source_id)
     if not lib:
         return
+    citing_by_work: dict[str, set[str]] = {}
+    for r in ws.db.conn.execute(
+        "SELECT about_work_id, source_id FROM items WHERE about_work_id IS NOT NULL AND source_id IS NOT NULL"
+    ).fetchall():
+        citing_by_work.setdefault(r["about_work_id"], set()).add(r["source_id"])
     matches: list[tuple[str, str]] = []
     for w in rows:
+        excluded = citing_by_work.get(w["id"])
+        pool = [s for s in lib if s["id"] not in excluded] if excluded else lib
+        if not pool:
+            continue
         hit = match_work(
             ws,
             title=w["title"],
             authors=json.loads(w["authors_json"]),
             year=w["year"],
             doi=w["doi"],
-            lib=lib,
+            lib=pool,
         )
         if hit:
             matches.append((w["id"], hit))

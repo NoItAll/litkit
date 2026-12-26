@@ -122,7 +122,6 @@ def _register_spa_routes(app: FastAPI, dist_dir: Path) -> None:
             html = f'<!doctype html><html><head><title>litkit</title></head><body><app-root ngCspNonce="{nonce}">litkit UI not built yet</app-root></body></html>'
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
-    @app.get("/assets/{file_path:path}", include_in_schema=False)
     @app.get("/{file_path:path}", include_in_schema=False)
     def serve_static(file_path: str, request: Request) -> Response:
         if file_path.startswith(("api/", "files/", "agent-mcp/")):
