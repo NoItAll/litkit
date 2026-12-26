@@ -394,6 +394,58 @@ class TestPhase3Exports(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_scoped_bundle_reviews_plural_and_viz_eval_renderer_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "p1.pdf", "Alpha study finding."), title="Alpha", actor="human")
+                q1 = knowledge.add_quote(ws, p1["id"], "Alpha study finding.", page=1, actor="human")
+                rq1 = knowledge.create_item(ws, kind="question", statement="RQ 1?", actor="human")
+                rq2 = knowledge.create_item(ws, kind="question", statement="RQ 2?", actor="human")
+                rev1 = reviews.create_review(ws, "rev-one", title="Review One", questions=[rq1["id"]], actor="human")
+                rev2 = reviews.create_review(ws, "rev-two", title="Review Two", questions=[rq2["id"]], actor="human")
+                rev_empty = reviews.create_review(ws, "rev-empty", title="Empty Review", questions=[rq1["id"]], actor="human")
+                reviews.set_inclusion(ws, rev1["id"], p1["id"], "include", actor="human")
+
+                ms = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "ms.pdf", "Draft text."), title="Draft MS", kind="manuscript", actor="human")
+                ev = reviews.create_review(ws, "ev-one", title="Eval One", kind="evaluation", manuscript_source_id=ms["id"], actor="human")
+
+                # WS-8: plural reviews + deduplication with review + evaluation ignored + union of questions_json
+                multi = export_scoped_bundle(ws, {"reviews": [rev1["slug"], rev2["id"], ev["id"]], "review": rev1["id"]})
+                self.assertIn("reviews/rev-one.md", multi.files)
+                self.assertIn("reviews/rev-two.md", multi.files)
+                self.assertNotIn("reviews/ev-one-report.md", multi.files)
+                self.assertIn(f"knowledge/{rq1['id']}.md", multi.files)
+                self.assertIn(f"knowledge/{rq2['id']}.md", multi.files)
+                self.assertEqual(multi.files["INDEX.md"].decode("utf-8").count("reviews/rev-one.md"), 1)
+
+                # WS-8: empty review scope emits 0 knowledge/ files
+                empty_b = export_scoped_bundle(ws, {"reviews": [rev_empty["id"]]})
+                self.assertFalse(any(k.startswith("knowledge/") for k in empty_b.files))
+                self.assertIn("reviews/rev-empty.md", empty_b.files)
+
+                # WS-15: export_viz escapes brackets in title for image alt text
+                vz = synthesis.save_viz(
+                    ws, "viz-esc", title="Model [v2] Graph",
+                    spec={"kind": "graph", "nodes": [{"id": "a", "label": "A"}], "edges": []},
+                    actor="human",
+                )
+                vz_md = export_artifact(ws, "viz", vz["id"]).files["viz-esc.md"].decode("utf-8")
+                self.assertIn("![Model \\[v2\\] Graph](./viz-esc.svg)", vz_md)
+
+                # WS-15: export_evaluation renders payload["source_quote"]
+                ef = reviews.record_eval_finding(
+                    ws, ev["id"], category="cited_claims", verdict_kind="misquoted",
+                    payload={"page": 1, "source_quote": "Alpha study finding.", "cited_source_id": p1["id"]},
+                    ai_comment="Quote mismatch", actor="human",
+                )
+                reviews.check_eval_finding(ws, ef["id"], "confirm", comment="Confirmed mismatch")
+                ev_md = export_artifact(ws, "evaluation", ev["id"]).files["ev-one-report.md"].decode("utf-8")
+                self.assertIn('  > Source: "Alpha study finding."', ev_md)
+                self.assertTrue(q1["id"])
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

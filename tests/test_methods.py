@@ -146,6 +146,28 @@ class TestMethods(unittest.TestCase):
         self.assertEqual(merged["approved_at"], orig_approved)
         self.assertEqual(merged["updated_at"], "2099-01-02T00:00:00Z")
 
+    def test_human_add_method_promotes_and_update_normalizes_source_id(self) -> None:
+        # WS-9: human add_method updating an existing agent-owned method promotes owner + approved_at
+        m = self._add(self.p1, "Retrieval practice")
+        self.assertEqual(m["owner"], "agent")
+        self.assertIsNone(m["approved_at"])
+        promoted = self._add(self.p2, "Retrieval practice", description="Human-supplied summary", actor="human")
+        self.assertEqual(promoted["owner"], "human")
+        self.assertTrue(promoted["approved_at"])
+        self.assertEqual(promoted["description"], "Human-supplied summary")
+
+        # WS-9: update_method resolves source slug, clears blank to None, and rejects manuscript slug
+        by_slug = methods.update_method(self.ws, m["id"], {"source_id": self.p1["slug"]})
+        self.assertEqual(by_slug["source_id"], self.p1["id"])
+        cleared = methods.update_method(self.ws, m["id"], {"source_id": "   "})
+        self.assertIsNone(cleared["source_id"])
+
+        dossier = ingest.create_manuscript_dossier(self.ws, "Draft MS Slug", actor="human")
+        with self.assertRaises(ManuscriptError):
+            methods.update_method(self.ws, m["id"], {"source_id": dossier["source"]["slug"]})
+        with self.assertRaises(LookupError):
+            methods.update_method(self.ws, m["id"], {"source_id": "no-such-source"})
+
 
 if __name__ == "__main__":
     unittest.main()

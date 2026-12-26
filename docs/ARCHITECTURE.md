@@ -35,7 +35,7 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 | Models | `models/common.py` | `StrictModel` (`extra="forbid"`, `allow_inf_nan=False`), `Actor` (`human\|agent`), UTC ISO-8601 `now_iso()`, `CheckInfo` (`○ ⚠ ✓ ✗ ↻`), `Provenance`, `GradeAssessment`, `forbid_user_keys()` |
 | Models | `models/entities.py` | single-source read/response models for all entities (sources, blocks, quotes, items, reviews, proposals, notes, chats, visualizations) |
 | Models | `models/agent_inputs.py` | strictly authority-free `Agent*Input` DTOs physically omitting `owner`, `origin_*`, `approved_at`, `check_*`, `retracted*` |
-| DB | `db/schema.py` | versioned SQLite DDL (`SCHEMA_VERSION = 13`): 50 relational tables (`meta_schema` + 49 domain tables: `collections` tree, `synth_projects`, `codebooks`, `note_versions`) + `search_fts` FTS5 |
+| DB | `db/schema.py` | versioned SQLite DDL (`SCHEMA_VERSION = 14`): 51 relational tables (`meta_schema` + 50 domain tables: `collections` tree, `note_folders` tree, `synth_projects`, `codebooks`, `note_versions`) + `search_fts` FTS5 |
 | DB | `db/connection.py` | hardened WAL `Database` (`0600`, `foreign_keys=ON`, `trusted_schema=OFF`, no `enable_load_extension`), atomic `BEGIN IMMEDIATE` `Tx` logging row deltas to `revisions` + commit listeners |
 | DB | `db/guards.py` | `require_write_permission`, `require_quote_writable`, `require_non_manuscript`, atomic `promote_record_to_human` (cascading to backing quotes), `AuthorityError`/`ManuscriptError`/`UndoConflictError` |
 | DB | `db/revisions.py` | append-only `revisions` queries, chronological `entity_history()`, conflict-safe atomic `undo_session()` |
@@ -47,9 +47,9 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 | Services | `services/checking.py` | check queue: unchecked, objected, or expired claims grouped by the user's work resting on them; recent unchecked AI syntheses; recent readings; random sample |
 | Services | `services/search.py`, `services/synthesis.py`, `services/notes_chats.py` | `--in` scope resolution, embedding indexing, `glob_sources`, subprocess-isolated `grep`; clusters, paper maps, RQ tracking, open questions, visualizations; notes, marks, chats, Undo |
 | Export | `export/registry.py`, `renderers.py`, `bundles.py` | extensible registry for 26 artifact kinds + `export_scoped_bundle` + `export_workspace_bundle`, ZIP-slip validation, `sanitize_gfm()`, formula-safe `csv_cell()` |
-| API | `api/human_app.py` | `:8765` FastAPI app (Angular SPA + typed REST + `/api/events` SSE + `/api/export/*`; runtime `/docs`, `/redoc`, `/openapi.json` disabled) |
+| API | `api/human_app.py`, `api/routes/` | `:8765` FastAPI app factory + domain routers (`workspace`, `sources`, `knowledge`, `reviews`, `coding`, `synthesis`, `notes`, `agent`; SPA + SSE + exports; runtime docs disabled) |
 | API | `api/agent_app.py` | `:8766` FastAPI app mounting ONLY `/agent-mcp/tools` and `/agent-mcp/call` with `X-OpenCode-Session` verification on `/call`, per-agent allowlists, serialized write lock for mutating tools |
-| API | `api/agent_runner.py` | `AgentRunner`: OpenCode jobs and live chat turns, per-chat session policy and permissions, model routing, job reconciliation |
+| API | `api/agent_runner.py`, `api/runner/` | `AgentRunner` coordinator + helpers (`policy`, `prompt_context`, `jobs`, `chat`, `briefs`, `helpers`): OpenCode jobs, live chat turns, session policy, model routing |
 | API | `api/middleware.py`, `events.py`, `cli_sock.py` | `HumanSecurityMiddleware` (Host, cookie, CSRF, CSP nonce, body caps); bounded SSE `EventBus` (32 subs, 256 queue, 6 h cap); `/tmp/litdesk-cli/sock` (`0700` dir, `0600` sock) |
 | Integration | `agent.py`, `hub.py`, `cli.py`, `__main__.py`, `mcp_proxy.py` | OpenCode v2 HTTP/SSE clients; dual-port `serve`, offline `openapi`, CLI commands & UDS proxy; stdlib stdio MCP proxy for `sbx` |
 | UI & Ops | `ui/`, `bin/`, `docker/`, `opencode/` | Angular 21+ SPA (`Desk · Sources · Collections · Coding · Synth & Notes · Reviews · Knowledge`; `Grading`: `Dossiers · Rubrics`, `SourceViewer`, `ChatPanel` w/ variants & linking); POSIX launchers; `gate.py`; OpenCode v2 |

@@ -4,6 +4,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pymupdf
 from fastapi.testclient import TestClient
@@ -617,6 +618,65 @@ class TestHierarchicalCoding(unittest.TestCase):
                 self.assertNotIn(rej_child["id"], csv_txt)
                 self.assertNotIn("Rejected Child Split", csv_txt)
                 self.assertIn(f"{parent['id']},Recovery,1,yes,1,1", csv_txt)
+            finally:
+                ws.close()
+
+    def test_rejected_quote_guards_and_move_preserves_approved_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p = Path(tmp) / "p1.txt"
+                p.write_text(SAMPLE_TRANSCRIPT, encoding="utf-8")
+                tr = ingest.ingest_transcript(ws, p, title="Interview P1", actor="human")
+                q1 = knowledge.add_quote(ws, tr["id"], "I cannot sleep past ten in the morning.", actor="agent", model="m/1")
+                q2 = knowledge.add_quote(ws, tr["id"], "Swapping shifts with colleagues", actor="human")
+
+                cb = coding.create_codebook(ws, "Guard Book", actor="human")
+                c1 = coding.add_code_node(ws, cb["id"], "Code A", actor="human")
+                c2 = coding.add_code_node(ws, cb["id"], "Code B", actor="human")
+                c3 = coding.add_code_node(ws, cb["id"], "Code C", actor="human")
+
+                # Assign q1 before rejecting it, then reject q1
+                coding.assign_code(ws, cb["id"], q1["id"], c1["id"], actor="agent", model="m/1")
+                knowledge.check_quote(ws, q1["id"], "reject", note="bad quote", actor="human")
+
+                # WS-2: assign_code rejects rejected quote (AuthorityError for agent, ValueError for human)
+                with self.assertRaises(AuthorityError):
+                    coding.assign_code(ws, cb["id"], q1["id"], c2["id"], actor="agent", model="m/1")
+                with self.assertRaises(ValueError):
+                    coding.assign_code(ws, cb["id"], q1["id"], c2["id"], actor="human")
+
+                # WS-2: check_assignments(accept) rejects assignment whose backing quote is rejected
+                with self.assertRaises(ValueError):
+                    coding.check_assignments(ws, [(c1["id"], q1["id"])], "accept", codebook_id=cb["id"], actor="human")
+                self.assertEqual(
+                    ws.db.conn.execute("SELECT check_state FROM quotes WHERE id = ?", (q1["id"],)).fetchone()["check_state"],
+                    "rejected",
+                )
+
+                # WS-2: move_assignment and merge_code_nodes do not cascade-promote a rejected quote
+                coding.move_assignment(ws, c1["id"], q1["id"], c2["id"], codebook_id=cb["id"], actor="human")
+                self.assertEqual(
+                    ws.db.conn.execute("SELECT check_state FROM quotes WHERE id = ?", (q1["id"],)).fetchone()["check_state"],
+                    "rejected",
+                )
+                coding.merge_code_nodes(ws, [c2["id"]], c3["id"], codebook_id=cb["id"], actor="human")
+                self.assertEqual(
+                    ws.db.conn.execute("SELECT check_state FROM quotes WHERE id = ?", (q1["id"],)).fetchone()["check_state"],
+                    "rejected",
+                )
+
+                # WS-13: move_assignment preserves immutable approved_at on human re-move and clears stale rejection note
+                a_orig = coding.assign_code(ws, cb["id"], q2["id"], c1["id"], actor="human")
+                orig_approved = a_orig["approved_at"]
+                self.assertTrue(orig_approved)
+                coding.check_assignments(ws, [(c1["id"], q2["id"])], "reject", note="wrong tier", codebook_id=cb["id"], actor="human")
+                with mock.patch.object(coding, "now_iso", return_value="2099-05-05T00:00:00Z"):
+                    moved = coding.move_assignment(ws, c1["id"], q2["id"], c3["id"], codebook_id=cb["id"], actor="human")
+                self.assertEqual(moved["approved_at"], orig_approved)
+                self.assertEqual(moved["updated_at"], "2099-05-05T00:00:00Z")
+                self.assertEqual(moved["check_state"], "checked")
+                self.assertEqual(moved["check_note"], "")
             finally:
                 ws.close()
 

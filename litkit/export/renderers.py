@@ -77,7 +77,9 @@ def _resolve_wikilinks(ws: Workspace, text: str, *, rel_prefix: str = "../") -> 
         if kind == "quote":
             return f"[{label} ({ent_id})]({rel_prefix}quotes/quotes.md)"
         if kind == "note":
-            return f"[{label}]({rel_prefix}notes/{ref_val}.md)"
+            ndata = resolved.get("data") if isinstance(resolved.get("data"), dict) else None
+            rel_note = _note_export_relpath(ws, ndata) if ndata else f"{ref_val}.md"
+            return f"[{label}]({rel_prefix}notes/{rel_note})"
         if kind == "collection":
             return f"[{label}]({rel_prefix}collections/collection-{ent_id}.md)"
         if kind == "review":
@@ -680,7 +682,7 @@ def export_viz(ws: Workspace, ref: str) -> ExportBundle:
         "",
         f"Kind: `{spec.get('kind', 'graph')}` · Owner: {_owner_label(meta['owner'])} · *Lead only*",
         "",
-        f"![{meta['title']}](./{slug}.svg)",
+        f"![{_esc_md_label(meta['title'])}](./{slug}.svg)",
         "",
     ]
     b = ExportBundle()
@@ -924,7 +926,7 @@ def export_evaluation(ws: Workspace, ref: str) -> ExportBundle:
                 if f["payload"].get(qk):
                     lines.extend(_prefixed_blockquote(str(f["payload"][qk]), indent="  ", first_prefix="Manuscript: ", quote_wrap=True))
                     break
-            for sk in ("cited_quote", "result_quote", "material_quote"):
+            for sk in ("cited_quote", "source_quote", "result_quote", "material_quote"):
                 if f["payload"].get(sk):
                     lines.extend(_prefixed_blockquote(str(f["payload"][sk]), indent="  ", first_prefix="Source: ", quote_wrap=True))
                     break
@@ -952,12 +954,34 @@ def export_rubric(ws: Workspace, ref: str) -> ExportBundle:
     return b
 
 
+def _note_export_relpath(ws: Workspace, note: dict[str, Any]) -> str:
+    """Return a portable, ZIP-safe relative Markdown path under `notes/` mirroring folder hierarchy."""
+    from ..services.workspace import slugify
+
+    slug = str(note.get("slug") or note.get("id") or "note")
+    fid = note.get("folder_id")
+    if not fid:
+        return f"{slug}.md"
+    by_id, _, _ = notes_chats._note_folder_tree_meta(ws)
+    if str(fid) not in by_id:
+        return f"{slug}.md"
+    _, _, ancestors = notes_chats._note_folder_path(str(fid), by_id)
+    segs = [slugify(a["name"], 40) for a in ancestors if a.get("name")]
+    if segs and segs[0] == "versions":
+        segs[0] = "versions-folder"
+    return f"{'/'.join(segs)}/{slug}.md" if segs else f"{slug}.md"
+
+
 def export_note(ws: Workspace, ref: str) -> ExportBundle:
     r = ws.db.conn.execute("SELECT * FROM notes WHERE id = ? OR slug = ?", (ref, ref)).fetchone()
     if r is None:
         raise LookupError(f"note not found: {ref}")
-    n = dict(r)
-    marks = notes_chats.live_marks(ws, n)
+    n = notes_chats._hydrate_note(ws, r)
+    relpath = _note_export_relpath(ws, n)
+    depth = relpath.count("/")
+    rel_prefix = "../" * (depth + 1)
+    ver_link_prefix = "../" * depth if depth > 0 else "./"
+    marks = n["marks"]
     versions = [
         dict(v)
         for v in ws.db.conn.execute(
@@ -972,13 +996,16 @@ def export_note(ws: Workspace, ref: str) -> ExportBundle:
         note_label = "*AI-drafted note.*"
     else:
         note_label = "*User note.*"
+    fm: dict[str, Any] = {"project_id": n.get("project_id"), "owner": n.get("owner"), "include_in_evidence": inc_ev}
+    if n.get("folder_path"):
+        fm["folder"] = n["folder_path"]
     lines = [
-        *_frontmatter({"project_id": n.get("project_id"), "owner": n.get("owner"), "include_in_evidence": inc_ev}),
+        *_frontmatter(fm),
         f"# {n['title']}",
         "",
         note_label,
         "",
-        _resolve_wikilinks(ws, n["body_md"] or "", rel_prefix="../"),
+        _resolve_wikilinks(ws, n["body_md"] or "", rel_prefix=rel_prefix),
         "",
     ]
     if marks:
@@ -987,10 +1014,10 @@ def export_note(ws: Workspace, ref: str) -> ExportBundle:
         lines += ["## Saved Versions", ""]
         for v in versions:
             desc = f" — {v['description']}" if v.get("description") else ""
-            lines.append(f"- [v{v['version_no']}: {v['name']}](./versions/{n['slug']}/v{v['version_no']}.md) ({v['created_at']}){desc}")
+            lines.append(f"- [v{v['version_no']}: {v['name']}]({ver_link_prefix}versions/{n['slug']}/v{v['version_no']}.md) ({v['created_at']}){desc}")
         lines.append("")
     b = ExportBundle()
-    b.add_text(f"{n['slug']}.md", "\n".join(lines))
+    b.add_text(relpath, "\n".join(lines))
     for v in versions:
         v_lines = [
             *_frontmatter({
@@ -1000,6 +1027,7 @@ def export_note(ws: Workspace, ref: str) -> ExportBundle:
                 "name": v["name"],
                 "created_at": v["created_at"],
                 "project_id": n.get("project_id"),
+                **({"folder": n["folder_path"]} if n.get("folder_path") else {}),
             }),
             f"# {v['title']}",
             "",
@@ -1020,7 +1048,7 @@ def export_synth_project(ws: Workspace, ref: str) -> ExportBundle:
     notes = [
         dict(x)
         for x in ws.db.conn.execute(
-            "SELECT id, slug, title FROM notes WHERE project_id = ? ORDER BY slug",
+            "SELECT id, slug, title, folder_id FROM notes WHERE project_id = ? ORDER BY slug",
             (proj["id"],),
         ).fetchall()
     ]
@@ -1059,7 +1087,7 @@ def export_synth_project(ws: Workspace, ref: str) -> ExportBundle:
         if scope_rows:
             lines += ["## Scope", "", _md_table(["Dimension", "Values"], scope_rows), ""]
     if notes:
-        lines += ["## Notes", ""] + [f"- [{n['title']}](../notes/{n['slug']}.md)" for n in notes] + [""]
+        lines += ["## Notes", ""] + [f"- [{n['title']}](../notes/{_note_export_relpath(ws, n)})" for n in notes] + [""]
     if items:
         lines += ["## Linked Knowledge Items", ""]
         lines += [f"- [`{it['id']}`](../knowledge/{it['id']}.md) ({it['kind']}, {_owner_label(it['owner'])}): {it['statement']}" for it in items]

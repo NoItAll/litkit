@@ -289,4 +289,37 @@ describe('EventsService visibility & disconnect/auth handling', () => {
     sub.unsubscribe();
     events.ngOnDestroy();
   });
+
+  it('does not connect when already signed out and disconnects immediately on error when signed out', () => {
+    const fetchSpy = vi.fn(async () => new Response('{}', { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    // Already signed out before construction: no EventSource opened
+    const api1 = new ApiService();
+    api1.markSignedOut();
+    const events1 = runInInjectionContext(
+      Injector.create({ providers: [{ provide: ApiService, useValue: api1 }] }),
+      () => new EventsService(),
+    );
+    expect(FakeEventSource.instances).toHaveLength(0);
+    events1.ngOnDestroy();
+
+    // Signed out externally while EventSource is open: onerror disconnects without probing or scheduling reconnect
+    const { api, events } = createServices();
+    expect(FakeEventSource.instances).toHaveLength(1);
+    const es = FakeEventSource.instances[0];
+    es.emitOpen();
+    api.markSignedOut();
+    es.emitError(true);
+
+    expect(es.closed).toBe(true);
+    expect(events.connected()).toBe(false);
+    expect(events.connectionLost()).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(10_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(events.connectionLost()).toBe(false);
+    events.ngOnDestroy();
+  });
 });

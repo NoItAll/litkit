@@ -8,7 +8,9 @@ import { diffWords, WordSegment } from '../../core/text-diff';
 import { ToastService } from '../../core/toast.service';
 import { asRecord, asStringList, extractError, kindLabel, shortModelName, truncateText } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
+import { AgentPromptsCardComponent } from '../../shared/agent-prompts-card.component';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
+import { JobsListComponent, formatJobLiveEvent } from '../../shared/jobs-list.component';
 
 const DESK_SSE_TABLES = new Set([
   'proposals',
@@ -37,14 +39,6 @@ const DESK_SSE_TABLES = new Set([
   'compare_cells',
   'compare_evidence',
 ]);
-
-interface QuestionField {
-  name: string;
-  label: string;
-  description: string;
-  multiple: boolean;
-  options: Array<{ value: string; label: string; description: string }>;
-}
 
 interface DiffEntry {
   key: string;
@@ -107,7 +101,7 @@ const FIELD_LABELS: Record<string, string> = {
 @Component({
   selector: 'lk-desk',
   standalone: true,
-  imports: [RouterLink, CheckBadgeComponent],
+  imports: [RouterLink, CheckBadgeComponent, AgentPromptsCardComponent, JobsListComponent],
   template: `
     <div class="page-wrap">
       <header class="page-head row between">
@@ -120,125 +114,10 @@ const FIELD_LABELS: Record<string, string> = {
         </div>
       </header>
 
-      @if (needsInput()) {
-        <section class="card input-card" aria-label="Needs Your Input">
-          <div class="row between section-head">
-            <h2>Needs Your Input</h2>
-            <span class="chip">{{ ws.permissions().length + ws.questions().length }} waiting</span>
-          </div>
-
-          @for (p of ws.permissions(); track permId(p)) {
-            <div class="input-item">
-              <div class="row between input-item-head">
-                <div class="stack-xs">
-                  <div class="row">
-                    <span class="chip warn-chip">Permission</span>
-                    <strong>{{ permAction(p) }}</strong>
-                    @if (permResource(p)) {
-                      <span class="mono muted">{{ permResource(p) }}</span>
-                    }
-                  </div>
-                  @if (permReason(p)) {
-                    <p class="muted input-reason">{{ permReason(p) }}</p>
-                  }
-                </div>
-                <div class="row">
-                  <button
-                    type="button"
-                    class="primary sm"
-                    [disabled]="busyId() === permId(p)"
-                    (click)="replyPerm(p, 'once')"
-                  >
-                    Allow once
-                  </button>
-                  <button
-                    type="button"
-                    class="danger sm"
-                    [disabled]="busyId() === permId(p)"
-                    (click)="replyPerm(p, 'reject')"
-                  >
-                    Deny
-                  </button>
-                </div>
-              </div>
-              <div class="deny-row">
-                <input
-                  type="text"
-                  class="deny-input"
-                  [value]="denyReason(permId(p))"
-                  (input)="setDenyReason(permId(p), $any($event.target).value)"
-                  placeholder="Optional deny note to agent…"
-                  aria-label="Optional deny reason"
-                />
-              </div>
-            </div>
-          }
-
-          @for (q of ws.questions(); track questionId(q)) {
-            <div class="input-item">
-              <div class="row between mb-xs input-item-head">
-                <div class="row">
-                  <span class="chip accent-chip">Question</span>
-                  <strong>{{ questionTitle(q) }}</strong>
-                </div>
-                <button
-                  type="button"
-                  class="ghost sm"
-                  [disabled]="busyId() === questionId(q)"
-                  (click)="dismissQuestion(q)"
-                >
-                  Dismiss
-                </button>
-              </div>
-
-              <div class="question-fields">
-                @for (f of questionFields(q); track f.name) {
-                  <div class="q-field">
-                    <div class="q-label">{{ f.label }}</div>
-                    @if (f.description) {
-                      <div class="muted q-desc">{{ f.description }}</div>
-                    }
-                    @if (f.options.length > 0) {
-                      <div class="row q-options">
-                        @for (opt of f.options; track opt.value) {
-                          <button
-                            type="button"
-                            class="pill"
-                            [class.active]="isOptionSelected(questionId(q), f.name, opt.value)"
-                            [title]="opt.description || opt.label"
-                            (click)="toggleOption(questionId(q), f.name, opt.value, f.multiple)"
-                          >
-                            {{ opt.label }}
-                          </button>
-                        }
-                      </div>
-                    }
-                    <input
-                      type="text"
-                      class="q-text-input"
-                      [value]="fieldText(questionId(q), f.name)"
-                      (input)="setFieldText(questionId(q), f.name, $any($event.target).value)"
-                      [placeholder]="f.options.length > 0 ? 'Or type a custom answer…' : 'Type your answer…'"
-                      [attr.aria-label]="f.label"
-                    />
-                  </div>
-                }
-              </div>
-
-              <div class="row q-actions">
-                <button
-                  type="button"
-                  class="primary sm"
-                  [disabled]="busyId() === questionId(q)"
-                  (click)="sendQuestionAnswer(q)"
-                >
-                  Send answer
-                </button>
-              </div>
-            </div>
-          }
-        </section>
-      }
+      <lk-agent-prompts-card
+        [permissions]="researchPermissions()"
+        [questions]="researchQuestions()"
+      />
 
       @if (loadError() || proposalsError()) {
         <div class="alert row between" role="alert">
@@ -326,7 +205,7 @@ const FIELD_LABELS: Record<string, string> = {
                 <button
                   type="button"
                   class="primary sm"
-                  [disabled]="bulkBusy() || Boolean(busyId())"
+                  [disabled]="proposalBusy()"
                   (click)="approveAllSafeProposals()"
                   title="Approve all open non-deletion suggestions (deletions always require individual confirmation)"
                 >
@@ -336,7 +215,7 @@ const FIELD_LABELS: Record<string, string> = {
               <button
                 type="button"
                 class="ghost sm"
-                [disabled]="bulkBusy() || Boolean(busyId())"
+                [disabled]="proposalBusy()"
                 (click)="dismissAllProposals()"
               >
                 Dismiss all ({{ proposals().length }})
@@ -389,7 +268,7 @@ const FIELD_LABELS: Record<string, string> = {
                         <button
                           type="button"
                           class="ghost sm"
-                          [disabled]="busyId() === String(p['id'])"
+                          [disabled]="proposalBusy()"
                           (click)="dismissProposal(String(p['id']))"
                         >
                           Dismiss
@@ -399,7 +278,7 @@ const FIELD_LABELS: Record<string, string> = {
                           <button
                             type="button"
                             class="danger sm"
-                            [disabled]="busyId() === String(p['id'])"
+                            [disabled]="proposalBusy()"
                             (click)="acceptProposal(p)"
                           >
                             Confirm delete
@@ -407,7 +286,7 @@ const FIELD_LABELS: Record<string, string> = {
                           <button
                             type="button"
                             class="ghost sm"
-                            [disabled]="busyId() === String(p['id'])"
+                            [disabled]="proposalBusy()"
                             (click)="confirmDropId.set('')"
                           >
                             Cancel
@@ -416,7 +295,7 @@ const FIELD_LABELS: Record<string, string> = {
                           <button
                             type="button"
                             class="danger sm"
-                            [disabled]="busyId() === String(p['id'])"
+                            [disabled]="proposalBusy()"
                             (click)="confirmDropId.set(String(p['id']))"
                           >
                             {{ dropButtonLabel(p) }}
@@ -424,7 +303,7 @@ const FIELD_LABELS: Record<string, string> = {
                           <button
                             type="button"
                             class="ghost sm"
-                            [disabled]="busyId() === String(p['id'])"
+                            [disabled]="proposalBusy()"
                             (click)="dismissProposal(String(p['id']))"
                           >
                             Dismiss
@@ -434,7 +313,7 @@ const FIELD_LABELS: Record<string, string> = {
                         <button
                           type="button"
                           class="primary sm"
-                          [disabled]="busyId() === String(p['id']) || !canApproveProposal(p)"
+                          [disabled]="proposalBusy() || !canApproveProposal(p)"
                           (click)="acceptProposal(p)"
                         >
                           ✓ Approve@if (p['target_type'] === 'collections' && selectedColSuggestions(p).length > 0) { ({{ selectedColSuggestions(p).length }})}
@@ -442,7 +321,7 @@ const FIELD_LABELS: Record<string, string> = {
                         <button
                           type="button"
                           class="ghost sm"
-                          [disabled]="busyId() === String(p['id'])"
+                          [disabled]="proposalBusy()"
                           (click)="dismissProposal(String(p['id']))"
                         >
                           Dismiss
@@ -750,68 +629,11 @@ const FIELD_LABELS: Record<string, string> = {
             <div class="row between mb-xs">
               <h3>Active &amp; Recent Jobs</h3>
             </div>
-            @if (undoError()) {
-              <div class="alert warn row between mb-xs" role="alert">
-                <span>{{ undoError() }}</span>
-                <button type="button" class="ghost sm" (click)="undoError.set('')">Dismiss</button>
-              </div>
-            }
-            @if (previewJobs().length === 0) {
-              <div class="empty">No background jobs yet.</div>
-            } @else {
-              <div class="job-list">
-                @for (j of previewJobs(); track String(j['id'])) {
-                  <div class="job-row row between">
-                    <div class="row grow">
-                      <span class="mono job-cmd">/{{ j['cmd'] }}</span>
-                      @if (j['args_text']) {
-                        <span class="mono muted job-args">{{ j['args_text'] }}</span>
-                      }
-                      @if (j['status'] === 'running' && liveJobStatus(String(j['id']))) {
-                        <span class="muted job-live">· {{ liveJobStatus(String(j['id'])) }}</span>
-                      }
-                    </div>
-                    <div class="row">
-                      <span class="chip" [class.running-chip]="j['status'] === 'running'">{{ j['status'] }}</span>
-                      @if (j['status'] === 'running') {
-                        <button type="button" class="danger sm" (click)="stopJob(String(j['id']))">Stop</button>
-                      } @else if (isJobUndone(j)) {
-                        <span class="chip">undone</span>
-                      } @else if (canUndoJob(j)) {
-                        @if (confirmUndoJobId() === String(j['id'])) {
-                          <span class="muted undo-confirm-text">Undo everything this job wrote?</span>
-                          <button
-                            type="button"
-                            class="danger sm"
-                            [disabled]="undoingJobId() === String(j['id'])"
-                            (click)="undoJob(j)"
-                          >
-                            {{ undoingJobId() === String(j['id']) ? 'Undoing…' : 'Confirm undo' }}
-                          </button>
-                          <button
-                            type="button"
-                            class="ghost sm"
-                            [disabled]="undoingJobId() === String(j['id'])"
-                            (click)="confirmUndoJobId.set('')"
-                          >
-                            Cancel
-                          </button>
-                        } @else {
-                          <button
-                            type="button"
-                            class="ghost sm"
-                            [disabled]="Boolean(undoingJobId())"
-                            (click)="confirmUndoJobId.set(String(j['id']))"
-                          >
-                            Undo
-                          </button>
-                        }
-                      }
-                    </div>
-                  </div>
-                }
-              </div>
-            }
+            <lk-jobs-list
+              [jobs]="previewJobs()"
+              [liveMap]="jobLiveMap()"
+              (changed)="onJobsChanged()"
+            />
           </div>
       </section>
     </div>
@@ -830,35 +652,11 @@ const FIELD_LABELS: Record<string, string> = {
     .mb-xs { margin-bottom: 0.45rem; }
     .stack-xs { display: flex; flex-direction: column; gap: 0.25rem; }
 
-    .input-card {
-      border-left: 3px solid var(--warn-fg);
-      background: var(--surface);
-    }
-    .input-item {
-      padding: 0.75rem 0;
-      border-top: 1px solid var(--border);
-    }
-    .input-item:first-of-type { border-top: 0; padding-top: 0; }
-    .input-item-head { flex-wrap: nowrap; align-items: flex-start; gap: 0.5rem 0.75rem; }
-    .input-item-head > :first-child { flex: 1 1 0; min-width: 0; }
-    .input-item-head > :last-child { flex: 0 0 auto; flex-wrap: nowrap; margin-left: auto; }
-    .input-reason { margin: 0.15rem 0 0; font-size: 0.84rem; }
     .alert.between { flex-wrap: nowrap; gap: 0.75rem; }
     .alert.between > span { flex: 1 1 0; min-width: 0; }
     .alert.between > button { flex-shrink: 0; }
     .warn-chip { background: var(--warn-bg); color: var(--warn-fg); border-color: transparent; }
     .danger-chip { background: var(--danger-bg); color: var(--danger-fg); border-color: transparent; }
-    .accent-chip { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
-    .deny-row { margin-top: 0.45rem; }
-    .deny-input { width: 100%; max-width: 420px; min-height: 30px; font-size: 0.82rem; }
-
-    .question-fields { display: flex; flex-direction: column; gap: 0.7rem; margin: 0.5rem 0 0.7rem; }
-    .q-field { display: flex; flex-direction: column; gap: 0.35rem; }
-    .q-label { font-weight: 550; font-size: 0.88rem; }
-    .q-desc { font-size: 0.8rem; }
-    .q-options { gap: 0.35rem; }
-    .q-text-input { max-width: 520px; min-height: 32px; font-size: 0.85rem; }
-    .q-actions { justify-content: flex-start; }
 
     .proposal-list { display: flex; flex-direction: column; }
     .proposal-item {
@@ -986,7 +784,6 @@ const FIELD_LABELS: Record<string, string> = {
     .onboarding-step > .btn { flex-shrink: 0; }
     .onboarding-step:first-child { border-top: 0; padding-top: 0.15rem; }
     .step-desc { font-size: 0.84rem; margin-top: 0.12rem; }
-    .undo-confirm-text { font-size: 0.8rem; }
     .check-row { padding: 0.55rem 0; border-top: 1px solid var(--border); gap: 0.75rem 1rem; flex-wrap: nowrap; align-items: center; }
     .check-row > .minw0 { flex: 1 1 0; min-width: 0; overflow-wrap: break-word; }
     .check-row > :last-child { flex: 0 0 auto; flex-wrap: nowrap; margin-left: auto; }
@@ -996,21 +793,6 @@ const FIELD_LABELS: Record<string, string> = {
     .synth-stmt { text-align: left; font-weight: 500; overflow-wrap: break-word; }
     .minw0 { min-width: 0; }
     .nowrap { white-space: nowrap; }
-    .job-list { display: flex; flex-direction: column; }
-    .job-row {
-      padding: 0.5rem 0;
-      border-top: 1px solid var(--border);
-      gap: 0.5rem 0.75rem;
-      flex-wrap: nowrap;
-      align-items: center;
-    }
-    .job-row > .grow { flex: 1 1 0; min-width: 0; }
-    .job-row > :last-child { flex: 0 0 auto; flex-wrap: nowrap; margin-left: auto; }
-    .job-row:first-child { border-top: 0; }
-    .job-cmd { font-weight: 600; }
-    .job-args { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
-    .job-live { font-size: 0.8rem; }
-    .running-chip { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
 
     @media (max-width: 720px) {
       .diff-row { grid-template-columns: 1fr; }
@@ -1018,18 +800,13 @@ const FIELD_LABELS: Record<string, string> = {
     }
     @media (max-width: 640px) {
       .prop-top,
-      .input-item-head,
       .check-row,
-      .job-row,
       .onboarding-step { flex-wrap: wrap; }
       .prop-meta,
-      .input-item-head > :first-child,
       .check-row > .minw0,
-      .job-row > .grow,
       .onboarding-step > div { flex: 1 1 100%; }
       .col-sugg-row { flex-wrap: wrap; }
       .col-sugg-name { max-width: 100%; }
-      .job-row > :last-child { flex-wrap: wrap; justify-content: flex-end; }
     }
   `],
 })
@@ -1081,27 +858,26 @@ export class DeskComponent {
   readonly jobs = signal<Record<string, unknown>[]>([]);
   readonly busyId = signal('');
   readonly bulkBusy = signal(false);
+  readonly proposalBusy = computed(() => this.bulkBusy() || Boolean(this.busyId()));
   readonly confirmDropId = signal('');
-  readonly confirmUndoJobId = signal('');
-  readonly undoingJobId = signal('');
-  readonly undoneJobIds = signal<Set<string>>(new Set());
-  readonly undoError = signal('');
   readonly loaded = signal(false);
   readonly loadError = signal('');
   readonly proposalsError = signal('');
 
   rejectReason = '';
 
-  private readonly denyReasons = signal<Record<string, string>>({});
-  private readonly qSelections = signal<Record<string, string[]>>({});
-  private readonly qTexts = signal<Record<string, string>>({});
   private readonly colProposalUnchecked = signal<Record<string, string[]>>({});
-  private readonly jobLiveMap = signal<Record<string, string>>({});
+  readonly jobLiveMap = signal<Record<string, string>>({});
   private lastJobSeq = 0;
   private workspaceSeq = 0;
   private jobsSeq = 0;
 
-  readonly needsInput = computed(() => this.ws.permissions().length > 0 || this.ws.questions().length > 0);
+  readonly researchPermissions = computed(() =>
+    this.ws.permissions().filter((p) => !p['is_grading']),
+  );
+  readonly researchQuestions = computed(() =>
+    this.ws.questions().filter((q) => !q['is_grading']),
+  );
 
   readonly summarySubtitle = computed(() => {
     const s = this.ws.summary();
@@ -1146,23 +922,8 @@ export class DeskComponent {
       const evWrap = this.events.lastJobEvent();
       if (!evWrap || evWrap.seq === this.lastJobSeq) return;
       this.lastJobSeq = evWrap.seq;
-      const ev = evWrap.event;
-      const t = String(ev['t'] ?? '');
-      let msg = '';
-      if (t === 'tool') {
-        msg = `${String(ev['tool'] ?? 'tool')} (${String(ev['status'] ?? 'running')})`;
-      } else if (t === 'retry') {
-        msg = `Retrying… ${String(ev['message'] ?? '')}`.trim();
-      } else if (t === 'warn') {
-        msg = `⚠ ${String(ev['message'] ?? '')}`;
-      } else if (t === 'error') {
-        msg = String(ev['message'] ?? 'Error');
-      } else if (t === 'delta' || t === 'text') {
-        msg = 'Writing…';
-      } else if (t === 'done' || t === 'stopped') {
-        msg = '';
-      }
-      if (msg || t === 'done' || t === 'stopped') {
+      const { msg, clear } = formatJobLiveEvent(evWrap.event);
+      if (msg || clear) {
         this.jobLiveMap.update((m) => ({ ...m, [evWrap.job_id]: msg }));
       }
     });
@@ -1265,196 +1026,15 @@ export class DeskComponent {
 
   async loadJobs(): Promise<void> {
     const seq = ++this.jobsSeq;
-    const j = await this.api.client.GET('/api/jobs', { params: { query: { limit: 15 } } });
+    const j = await this.api.client.GET('/api/jobs', {
+      params: { query: { limit: 15, scope: 'research' } },
+    });
     if (seq !== this.jobsSeq) return;
     if (j.data) this.jobs.set(j.data as Record<string, unknown>[]);
   }
 
-  // --- Permissions ---
-  permId(p: Record<string, unknown>): string {
-    return String(p['id'] ?? '');
-  }
-
-  permAction(p: Record<string, unknown>): string {
-    return String(p['action'] ?? p['tool'] ?? p['permission'] ?? 'Permission request');
-  }
-
-  permResource(p: Record<string, unknown>): string {
-    const multi = p['patterns'] ?? p['resources'];
-    if (Array.isArray(multi)) {
-      const joined = multi.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).filter(Boolean).join(', ');
-      if (joined) return joined;
-    } else if (typeof multi === 'string' && multi.trim()) {
-      return multi.trim();
-    }
-    const res = p['resource'] ?? p['path'] ?? p['pattern'] ?? '';
-    if (Array.isArray(res)) {
-      return res.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).filter(Boolean).join(', ');
-    }
-    return typeof res === 'string' ? res : res ? JSON.stringify(res) : '';
-  }
-
-  permReason(p: Record<string, unknown>): string {
-    return String(p['reason'] ?? p['description'] ?? p['title'] ?? '');
-  }
-
-  denyReason(pid: string): string {
-    return this.denyReasons()[pid] ?? '';
-  }
-
-  setDenyReason(pid: string, val: string): void {
-    this.denyReasons.update((m) => ({ ...m, [pid]: val }));
-  }
-
-  async replyPerm(p: Record<string, unknown>, decision: 'once' | 'reject'): Promise<void> {
-    const sid = String(p['sessionID'] ?? p['session_id'] ?? '');
-    const pid = this.permId(p);
-    if (!sid || !pid) return;
-    this.busyId.set(pid);
-    try {
-      const note = decision === 'reject' ? this.denyReason(pid).trim() : '';
-      const res = await this.api.client.POST('/api/agent/permissions/{sid}/{pid}/reply', {
-        params: { path: { sid, pid } },
-        body: { decision, message: note || null },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Permission reply failed'), 'error');
-        return;
-      }
-      this.toast.show(decision === 'reject' ? 'Permission denied' : 'Permission granted', 'success');
-      await this.ws.refreshAgent();
-    } finally {
-      this.busyId.set('');
-    }
-  }
-
-  // --- Interactive Agent Questions ---
-  questionId(q: Record<string, unknown>): string {
-    return String(q['id'] ?? '');
-  }
-
-  questionTitle(q: Record<string, unknown>): string {
-    return String(q['title'] || q['prompt'] || q['header'] || 'Agent question');
-  }
-
-  questionFields(q: Record<string, unknown>): QuestionField[] {
-    const raw = (q['fields'] as Record<string, unknown>[] | undefined) ?? [];
-    if (raw.length === 0) {
-      return [
-        {
-          name: 'q0',
-          label: String(q['question'] || q['description'] || 'Your answer'),
-          description: '',
-          multiple: false,
-          options: [],
-        },
-      ];
-    }
-    return raw.map((f, idx) => {
-      const name = String(f['name'] || f['id'] || `q${idx}`);
-      const label = String(f['label'] || f['question'] || f['title'] || name);
-      const description = String(f['description'] || '');
-      const ftype = String(f['type'] || '').toLowerCase();
-      const multiple = Boolean(f['multiple']) || ftype === 'multiselect' || ftype === 'checkbox' || ftype === 'multi';
-      const rawOpts = (f['options'] as unknown[] | undefined) ?? [];
-      const options = rawOpts
-        .map((o) => {
-          if (typeof o === 'string') return { value: o, label: o, description: '' };
-          if (o && typeof o === 'object') {
-            const obj = o as Record<string, unknown>;
-            const val = String(obj['value'] ?? obj['label'] ?? '');
-            const lbl = String(obj['label'] ?? obj['value'] ?? '');
-            return { value: val, label: lbl, description: String(obj['description'] ?? '') };
-          }
-          return null;
-        })
-        .filter((x): x is { value: string; label: string; description: string } => Boolean(x && x.value));
-      return { name, label, description, multiple, options };
-    });
-  }
-
-  private qKey(fid: string, fieldName: string): string {
-    return `${fid}::${fieldName}`;
-  }
-
-  isOptionSelected(fid: string, fieldName: string, value: string): boolean {
-    return (this.qSelections()[this.qKey(fid, fieldName)] ?? []).includes(value);
-  }
-
-  toggleOption(fid: string, fieldName: string, value: string, multiple: boolean): void {
-    const key = this.qKey(fid, fieldName);
-    this.qSelections.update((m) => {
-      const cur = m[key] ?? [];
-      if (multiple) {
-        const next = cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value];
-        return { ...m, [key]: next };
-      }
-      const next = cur.includes(value) ? [] : [value];
-      return { ...m, [key]: next };
-    });
-  }
-
-  fieldText(fid: string, fieldName: string): string {
-    return this.qTexts()[this.qKey(fid, fieldName)] ?? '';
-  }
-
-  setFieldText(fid: string, fieldName: string, val: string): void {
-    const key = this.qKey(fid, fieldName);
-    this.qTexts.update((m) => ({ ...m, [key]: val }));
-  }
-
-  async sendQuestionAnswer(q: Record<string, unknown>): Promise<void> {
-    const sid = String(q['sessionID'] ?? q['session_id'] ?? '');
-    const fid = this.questionId(q);
-    if (!sid || !fid) return;
-    const fields = this.questionFields(q);
-    const answer: Record<string, unknown> = {};
-    for (const f of fields) {
-      const key = this.qKey(fid, f.name);
-      const picks = this.qSelections()[key] ?? [];
-      const custom = (this.qTexts()[key] ?? '').trim();
-      if (f.multiple) {
-        const combined = custom ? [...picks, custom] : [...picks];
-        answer[f.name] = combined;
-      } else {
-        answer[f.name] = custom || picks[0] || '';
-      }
-    }
-    this.busyId.set(fid);
-    try {
-      const res = await this.api.client.POST('/api/agent/questions/{sid}/{fid}/reply', {
-        params: { path: { sid, fid } },
-        body: { answer, message: '' },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not send answer'), 'error');
-        return;
-      }
-      this.toast.show('Answer sent to agent', 'success');
-      await this.ws.refreshAgent();
-    } finally {
-      this.busyId.set('');
-    }
-  }
-
-  async dismissQuestion(q: Record<string, unknown>): Promise<void> {
-    const sid = String(q['sessionID'] ?? q['session_id'] ?? '');
-    const fid = this.questionId(q);
-    if (!sid || !fid) return;
-    this.busyId.set(fid);
-    try {
-      const res = await this.api.client.DELETE('/api/agent/questions/{sid}/{fid}', {
-        params: { path: { sid, fid } },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not dismiss question'), 'error');
-        return;
-      }
-      this.toast.show('Question dismissed', 'info');
-      await this.ws.refreshAgent();
-    } finally {
-      this.busyId.set('');
-    }
+  onJobsChanged(): void {
+    void Promise.all([this.loadJobs(), this.loadWorkspaceData(), this.ws.refresh()]);
   }
 
   // --- Proposals ---
@@ -1634,6 +1214,7 @@ export class DeskComponent {
   }
 
   async acceptProposal(p: Record<string, unknown>): Promise<void> {
+    if (this.proposalBusy()) return;
     const id = String(p['id']);
     this.busyId.set(id);
     try {
@@ -1657,6 +1238,7 @@ export class DeskComponent {
   }
 
   async dismissProposal(id: string): Promise<void> {
+    if (this.proposalBusy()) return;
     this.busyId.set(id);
     try {
       const res = await this.api.client.POST('/api/proposals/{proposal_id}/dismiss', {
@@ -1676,7 +1258,7 @@ export class DeskComponent {
 
   async approveAllSafeProposals(): Promise<void> {
     const batch = this.safeApproveProposals();
-    if (batch.length === 0 || this.bulkBusy()) return;
+    if (batch.length === 0 || this.proposalBusy()) return;
     this.bulkBusy.set(true);
     let ok = 0;
     let failed = 0;
@@ -1705,7 +1287,7 @@ export class DeskComponent {
 
   async dismissAllProposals(): Promise<void> {
     const batch = this.proposals();
-    if (batch.length === 0 || this.bulkBusy()) return;
+    if (batch.length === 0 || this.proposalBusy()) return;
     this.bulkBusy.set(true);
     let ok = 0;
     let failed = 0;
@@ -1728,74 +1310,6 @@ export class DeskComponent {
     } finally {
       this.bulkBusy.set(false);
     }
-  }
-
-  // --- Job Undo ---
-  isJobUndone(j: Record<string, unknown>): boolean {
-    return Boolean(j['undone']) || this.undoneJobIds().has(String(j['id'] ?? ''));
-  }
-
-  canUndoJob(j: Record<string, unknown>): boolean {
-    if (String(j['status'] ?? '') === 'running') return false;
-    if (this.isJobUndone(j)) return false;
-    const sid = String(j['session_id'] ?? '').trim();
-    if (!sid) return false;
-    if (j['open_revisions'] !== undefined && Number(j['open_revisions']) <= 0) return false;
-    return true;
-  }
-
-  formatUndoError(raw: string): string {
-    const clean = (raw || '').trim();
-    if (/^Cannot undo:\s*human revision #\d+ modified\s+/i.test(clean)) {
-      return 'You edited or approved work from this job, so it can no longer be undone as a whole.';
-    }
-    return clean || 'Could not undo this job because later changes depend on it.';
-  }
-
-  async undoJob(j: Record<string, unknown>): Promise<void> {
-    const jid = String(j['id'] ?? '');
-    const sid = String(j['session_id'] ?? '').trim();
-    if (!jid || !sid || this.undoingJobId()) return;
-    this.undoingJobId.set(jid);
-    this.undoError.set('');
-    try {
-      const res = await this.api.client.POST('/api/undo', {
-        body: { session_ids: [sid] },
-      });
-      if (res.error) {
-        const msg = this.formatUndoError(extractError(res.error, 'Undo refused'));
-        this.undoError.set(msg);
-        this.confirmUndoJobId.set('');
-        this.toast.show(msg, 'error');
-        return;
-      }
-      const undone = (res.data?.['undone_revisions'] as unknown[] | undefined)?.length ?? 0;
-      this.confirmUndoJobId.set('');
-      this.undoneJobIds.update((prev) => new Set([...prev, jid]));
-      this.toast.show(
-        undone > 0 ? `Undid ${undone} recorded ${undone === 1 ? 'change' : 'changes'}` : 'Job changes undone',
-        'success',
-      );
-      await Promise.all([this.loadJobs(), this.loadWorkspaceData(), this.ws.refresh()]);
-    } finally {
-      this.undoingJobId.set('');
-    }
-  }
-
-  async stopJob(id: string): Promise<void> {
-    const res = await this.api.client.POST('/api/jobs/{job_id}/stop', {
-      params: { path: { job_id: id } },
-    });
-    if (res.error) {
-      this.toast.show(extractError(res.error, 'Stop failed'), 'error');
-      return;
-    }
-    this.toast.show('Job stopped', 'info');
-    await this.loadJobs();
-  }
-
-  liveJobStatus(id: string): string {
-    return this.jobLiveMap()[id] ?? '';
   }
 
   readonly shortModel = shortModelName;

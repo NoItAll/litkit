@@ -91,8 +91,10 @@ export function resolvePageLabelInput(
   const clean = String(rawInput ?? '').trim();
   if (!clean) return null;
   if (clean.startsWith('#')) {
-    const n = Number(clean.slice(1).trim());
-    return Number.isFinite(n) ? Math.max(1, Math.min(total, Math.floor(n))) : null;
+    const rest = clean.slice(1).trim();
+    if (!/^\d+$/.test(rest)) return null;
+    const n = Number(rest);
+    return n >= 1 ? Math.min(total, n) : null;
   }
   const labels = sourcePageLabels(source);
   if (labels.length > 0) {

@@ -12,6 +12,8 @@ function optionalParamMatcher(prefix: string, paramName: string): UrlMatcher {
   };
 }
 
+const canDeactivateGrading = (c: { canDeactivate?: () => boolean }) => c?.canDeactivate?.() ?? true;
+
 export const routes: Routes = [
   { path: '', redirectTo: 'desk', pathMatch: 'full' },
   { path: 'desk', loadComponent: () => import('./features/desk/desk.component').then((m) => m.DeskComponent) },
@@ -31,8 +33,20 @@ export const routes: Routes = [
   { path: 'reviews/:slug', loadComponent: () => import('./features/reviews/reviews.component').then((m) => m.ReviewsComponent) },
   { path: 'knowledge', loadComponent: () => import('./features/knowledge/knowledge.component').then((m) => m.KnowledgeComponent) },
   { path: 'knowledge/:tab', loadComponent: () => import('./features/knowledge/knowledge.component').then((m) => m.KnowledgeComponent) },
-  { path: 'grading', loadComponent: () => import('./features/grading/grading.component').then((m) => m.GradingComponent) },
-  { path: 'grading/rubrics', loadComponent: () => import('./features/grading/grading.component').then((m) => m.GradingComponent) },
-  { path: 'grading/:slug', loadComponent: () => import('./features/grading/grading.component').then((m) => m.GradingComponent) },
+  {
+    path: 'grading',
+    loadComponent: () => import('./features/grading/grading.component').then((m) => m.GradingComponent),
+    canDeactivate: [canDeactivateGrading],
+  },
+  {
+    path: 'grading/rubrics',
+    loadComponent: () => import('./features/grading/grading.component').then((m) => m.GradingComponent),
+    canDeactivate: [canDeactivateGrading],
+  },
+  {
+    path: 'grading/:slug',
+    loadComponent: () => import('./features/grading/grading.component').then((m) => m.GradingComponent),
+    canDeactivate: [canDeactivateGrading],
+  },
   { path: '**', redirectTo: 'desk' },
 ];

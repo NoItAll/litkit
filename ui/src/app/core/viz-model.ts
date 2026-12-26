@@ -312,7 +312,7 @@ function toChart(layout: Rec): ChartModel {
       name: str(s['name']) || `Series ${si + 1}`,
       color: str(s['color']) || undefined,
       points: list(s['points']).map((p, pi): ChartPoint => {
-        const x = typeof p['x'] === 'number' ? p['x'] : str(p['x']);
+        const x = typeof p['x'] === 'number' ? (finite(p['x']) ?? '') : str(p['x']);
         const label = str(p['label']) || str(x) || str(pi + 1);
         const id = str(p['id']) || label;
         const y = finite(p['y']) ?? null;
@@ -326,7 +326,12 @@ function toChart(layout: Rec): ChartModel {
     xType: xType === 'number' || xType === 'year' ? xType : 'category',
     xLabel: str(layout['x_label']) || undefined,
     yLabel: str(layout['y_label']) || undefined,
-    yDomain: Array.isArray(dom) && dom.length === 2 ? [Number(dom[0]), Number(dom[1])] : undefined,
+    yDomain: (() => {
+      if (!Array.isArray(dom) || dom.length !== 2) return undefined;
+      const d0 = finite(dom[0]);
+      const d1 = finite(dom[1]);
+      return d0 !== undefined && d1 !== undefined ? [d0, d1] as [number, number] : undefined;
+    })(),
     guides: list(layout['annotations']).flatMap((a): NonNullable<ChartModel['guides']> => {
       if (a['axis'] !== 'x' && a['axis'] !== 'y') return [];
       const num = finite(a['value']);
@@ -603,15 +608,39 @@ export interface ChartScene {
   marks: ChartMark[];
 }
 
+function normalizeRange(lo: number, hi: number): [number, number] {
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
+  let a = lo;
+  let b = hi;
+  if (b <= a) {
+    b = a + Math.max(1, Math.abs(a) * 1e-6);
+  }
+  if (!Number.isFinite(b) || !Number.isFinite(b - a) || b <= a) return [0, 1];
+  return [a, b];
+}
+
 /** About five round steps (1, 2 or 5 times a power of ten) covering lo..hi, with their labels. */
 function ticks(lo: number, hi: number): { step: number; at: { value: number; label: string }[] } {
-  const raw = (hi - lo) / 4;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { step: 1, at: [] };
+  const span = hi - lo;
+  if (!Number.isFinite(span) || span <= 0) {
+    return { step: 1, at: [{ value: lo, label: String(lo) }] };
+  }
+  const raw = span / 4;
   const mag = 10 ** Math.floor(Math.log10(raw));
   const step = mag * (raw / mag <= 1 ? 1 : raw / mag <= 2 ? 2 : raw / mag <= 5 ? 5 : 10);
+  if (!Number.isFinite(step) || step <= 0) {
+    return { step: span, at: [{ value: lo, label: String(lo) }, { value: hi, label: String(hi) }] };
+  }
+  const start = Math.ceil(lo / step - 1e-9);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(start + 32)) {
+    return { step: span, at: [{ value: lo, label: String(lo) }, { value: hi, label: String(hi) }] };
+  }
   const digits = Math.min(12, Math.max(0, -Math.floor(Math.log10(step) + 1e-9)));
   const at = [];
-  for (let i = Math.ceil(lo / step - 1e-9); i * step <= hi + step * 1e-9; i++) {
+  for (let i = start; i * step <= hi + step * 1e-9 && at.length < 32; i++) {
     const value = i * step + 0; // + 0 turns -0 into 0
+    if (!Number.isFinite(value)) break;
     at.push({ value, label: value.toFixed(digits) });
   }
   return { step, at };
@@ -637,13 +666,15 @@ function forestScene(chart: ChartModel): ChartScene {
   const numericGuides = (chart.guides ?? []).filter((g): g is { axis: 'x' | 'y'; value: number; label: string; color?: string } => typeof g.value === 'number');
   const guideVals = numericGuides.map((g) => g.value);
   let [x0, x1] = chart.yDomain ?? (vals.length || guideVals.length ? [Math.min(...vals, ...guideVals), Math.max(...vals, ...guideVals)] : [0, 1]);
-  if (!Number.isFinite(x0) || !Number.isFinite(x1)) [x0, x1] = [0, 1];
+  [x0, x1] = normalizeRange(x0, x1);
   if (!chart.yDomain) {
-    const pad = (x1 - x0) * 0.08 || 0.5;
-    [x0, x1] = [x0 - pad, x1 + pad];
+    const pad = (x1 - x0) * 0.08 || Math.max(0.5, Math.abs(x0) * 1e-6);
+    const [p0, p1] = [x0 - pad, x1 + pad];
+    if (Number.isFinite(p0) && Number.isFinite(p1) && Number.isFinite(p1 - p0) && p1 > p0) {
+      [x0, x1] = [p0, p1];
+    }
   }
-  if (x1 <= x0) x1 = x0 + 1;
-  const at = (v: number) => round(plot.x + ((v - x0) / (x1 - x0)) * plot.w, 1);
+  const at = (v: number) => round(plot.x + ((Math.max(x0, Math.min(x1, v)) - x0) / (x1 - x0)) * plot.w, 1);
   const step = plot.h / Math.max(rows.length, 1);
   const rowY = (i: number) => round(plot.y + (i + 0.5) * step, 1);
   return {
@@ -678,10 +709,13 @@ function xyScene(chart: ChartModel): ChartScene {
     stacked ? cats.map((c) => validPts.filter((p) => String(p.x) === c && p.y > 0 === positive).reduce((sum, p) => sum + p.y, 0)) : [];
   const ys = [0, ...validPts.map((p) => p.y), ...totals(true), ...totals(false)];
   let [y0, y1] = chart.yDomain ?? [Math.min(...ys), Math.max(...ys)];
-  if (y1 <= y0) y1 = y0 + 1;
+  [y0, y1] = normalizeRange(y0, y1);
   if (!chart.yDomain) {
     const { step } = ticks(y0, y1);
-    [y0, y1] = [Math.floor(y0 / step + 1e-9) * step, Math.ceil(y1 / step - 1e-9) * step];
+    const [s0, s1] = [Math.floor(y0 / step + 1e-9) * step, Math.ceil(y1 / step - 1e-9) * step];
+    if (Number.isFinite(s0) && Number.isFinite(s1) && Number.isFinite(s1 - s0) && s1 > s0) {
+      [y0, y1] = [s0, s1];
+    }
   }
 
   const bars = type === 'bar' || stacked;

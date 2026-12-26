@@ -31,21 +31,23 @@ Access is enforced in **two independent layers**:
 | `general` | OpenCode built-in general subagent | `sources/papers/*` | `extractor`, `inbox`, `lint`, `verifier`, `second-reader`, `blind-auditor` | all `lit-*` |
 | `plan` | OpenCode plan mode (read-only) | `sources/papers/*` | none | all `lit-*` |
 | `explore` | OpenCode built-in search subagent | `sources/papers/*` | none | none |
-| `extractor` | `/read`: aims, items, quotes, source profile, references, card | `sources/papers/*` | none | `lit-read`, `lit-critique` |
+| `extractor` | `/read`: aims, items, quotes, source profile, references, card | `sources/papers/*` | none | `lit-read`, `lit-read-rq`, `lit-critique` |
 | `coder` | `/code`: hierarchical qualitative coding (`deductive\|style-guided\|hybrid`) | `sources/papers/*` | none | `lit-code` |
 | `helper` | Minimal zero-tool JSON/brief helper (`small-reader`, page-1 `auto-name`, collection suggestions) | none | none | none |
 | `inbox` | `/inbox`: names & files waiting PDFs via server-side tools | none | none | none |
 | `lint` | `/lint`: repairs faulty AI items & proposes fixes on human items | `sources/papers/*` | none | none |
 | `verify` | `/verify`: dispatches checkers & runs manuscript evaluations | `sources/papers/*` (manuscripts via `litkit_source_read` on `--manuscript` only) | `verifier`, `point-checker`, `second-reader`, `blind-auditor` | `lit-verify-manuscript` |
 | `verifier` | Judges agent-written claims against their verbatim quotes | `sources/papers/*` | none | `lit-verify-claims` |
-| `manuscript-chat` | Grading Mode chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate` & library scope via `litkit_source_read`) | none (uses `litkit_source_read`) | none | `lit-verify-manuscript` |
+| `manuscript-chat` | Grading Mode chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate`/`litkit_eval_record` & library scope via `litkit_source_read`) | none (uses `litkit_source_read`) | none | `lit-manuscript-chat` |
 | `point-checker` | `/verify --note`: marks note statements (`litkit_note_marks`) | `sources/papers/*` | none | `lit-verify-note` |
 | `second-reader` | `/verify --blind <review>`: blind extraction (`litkit_blind_write`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify-blind-grid` |
 | `blind-auditor` | `/verify --blind`: blind fact audit (`litkit_objection`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify-blind-audit` |
-| `litdesk-chat` | Single-paper Reader chat (read-only & local by default; live `Search library` & `Propose` gating; `/viz` via subagent) | `sources/papers/*` (chat uses `litkit_source_read`) | `visualizer` | `lit-*` |
+| `litdesk-chat` | Single-paper Reader chat (read-only & local by default; live `Search library` & `Propose` gating; `/viz` via subagent) | `sources/papers/*` (chat uses `litkit_source_read`) | `visualizer` | `READER_SKILLS` |
 | `analyst` | Read-only cross-paper Q&A (`/query`) and discussion/sparring jobs (`/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`) | `sources/papers/*` | none | `lit-ask` |
-| `analyst-propose` | Interactive Synth chat (read-only by default; live `Propose` gating via `chats.propose_enabled`; `/viz` via subagent) | `sources/papers/*` | `visualizer` | `lit-ask`, `lit-propose` |
+| `analyst-propose` | Interactive Synth chat (read-only by default; live `Propose` gating via `chats.propose_enabled`; `/viz` via subagent) | `sources/papers/*` | `visualizer` | `SYNTH_SKILLS` |
 | `visualizer` | Subagent for Research chat `/viz`: builds & patches figures (`litkit_viz_*`) from parent chat's grounded brief | none (reads via `litkit_viz_*`) | none | `lit-viz` |
+
+`READER_SKILLS`: `lit-ask`, `lit-read`, `lit-read-rq`, `lit-critique`, `lit-code`, `lit-propose-summary`. `SYNTH_SKILLS`: `lit-ask`, `lit-propose-synthesis`, `lit-propose-compare`, `lit-propose-clusters`, `lit-propose-summary`.
 
 Blind readers (`second-reader`, `blind-auditor`) have only `blind_search`, `blind_grep`, and `quote` (plus `blind_write`
 or `objection`; `second-reader` also `blind_review_check`, `blind-auditor` also `blind_claims`, bare claim statements only): they never see checks, descriptions, notes, or first-reader review cells.
@@ -75,12 +77,12 @@ point-checker (11):
     READ_TOOLS + note_marks note_read
 analyst (11):
     READ_TOOLS + CODE_READ + note_read
-manuscript-chat (12):
-    READ_TOOLS + annotate eval_read manuscript_grep
+manuscript-chat (13):
+    READ_TOOLS + annotate eval_read eval_record manuscript_grep
 lint (13):
     READ_TOOLS + k_drop k_set propose quote
-verify (14):
-    READ_TOOLS + eval_read eval_record manuscript_grep objection review_compare
+verify (13):
+    READ_TOOLS + eval_read eval_record manuscript_grep review_compare
 coder (14):
     READ_TOOLS + CODE_READ + CODE_WRITE + quote propose
 analyst-propose (21):

@@ -1,6 +1,26 @@
 import '@angular/compiler';
-import { describe, expect, it } from 'vitest';
-import { resolveNoteEditorMode } from '../features/synth/note-pane.component';
+import { Location } from '@angular/common';
+import {
+  DestroyRef,
+  ElementRef,
+  Injector,
+  runInInjectionContext,
+  signal,
+  ɵAfterRenderManager,
+  ɵChangeDetectionScheduler,
+  ɵEffectScheduler,
+} from '@angular/core';
+import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
+import { of } from 'rxjs';
+import { describe, expect, it, vi } from 'vitest';
+import { NotePaneComponent, resolveNoteEditorMode } from '../features/synth/note-pane.component';
+import { SynthComponent } from '../features/synth/synth.component';
+import { ApiService } from './api.service';
+import { CiteModalService } from './cite-modal.service';
+import { EventsService } from './events.service';
+import { ToastService } from './toast.service';
+import { UnsavedNotesService } from './unsaved-notes.service';
+import { WorkspaceStateService } from './workspace-state.service';
 import { isSafeMathCssValue, validateTexSafety } from './math-renderer';
 import { MATH_SYMBOLS, MERMAID_TEMPLATES, filterMathSymbols } from './math-symbols';
 import { computePrefixLinesChanges, computeWrapEdit } from './markdown-ast';
@@ -354,5 +374,167 @@ describe('note-editor formatting helpers (U4-30)', () => {
     expect(resolveNoteEditorMode('split')).toBe('source');
     expect(resolveNoteEditorMode('source')).toBe('source');
     expect(resolveNoteEditorMode('preview')).toBe('source');
+  });
+});
+
+describe('SynthComponent & NotePaneComponent regressions (FF-6, FF-7, FF-12)', () => {
+  function withMockEnv<T>(
+    fetchImpl: typeof fetch,
+    fn: () => Promise<T> | T,
+  ): Promise<T> {
+    const OrigRequest = globalThis.Request;
+    const origFetch = globalThis.fetch;
+    const origES = globalThis.EventSource;
+    class RelativeRequest extends OrigRequest {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        const resolved =
+          typeof input === 'string' && input.startsWith('/') ? `http://127.0.0.1:8765${input}` : input;
+        super(resolved, init);
+      }
+    }
+    (globalThis as Record<string, unknown>)['Request'] = RelativeRequest;
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+    globalThis.fetch = fetchImpl;
+    return Promise.resolve()
+      .then(fn)
+      .finally(() => {
+        (globalThis as Record<string, unknown>)['Request'] = OrigRequest;
+        globalThis.fetch = origFetch;
+        (globalThis as Record<string, unknown>)['EventSource'] = origES;
+      });
+  }
+
+  function makeSynthInjector() {
+    return Injector.create({
+      providers: [
+        { provide: DestroyRef, useValue: { onDestroy: () => () => {} } },
+        { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+        { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+        { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
+        { provide: ElementRef, useValue: new ElementRef({ querySelector: () => null }) },
+        ApiService,
+        EventsService,
+        ToastService,
+        WorkspaceStateService,
+        UnsavedNotesService,
+        CiteModalService,
+        { provide: Location, useValue: { replaceState: vi.fn(), go: vi.fn() } },
+        { provide: Router, useValue: { navigate: vi.fn(() => Promise.resolve(true)), navigateByUrl: vi.fn() } },
+        {
+          provide: ActivatedRoute,
+          useValue: {
+            snapshot: { data: {}, paramMap: convertToParamMap({}), queryParamMap: convertToParamMap({}) },
+            paramMap: of(convertToParamMap({})),
+            queryParamMap: of(convertToParamMap({})),
+          },
+        },
+      ],
+    });
+  }
+
+  it('switches rightPaneMode to note on createSidebarNote, submitCreateNoteFromReply, and onSendToNote (FF-6) and syncs model on deleteChat (FF-12)', async () => {
+    await withMockEnv(
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : null;
+        const url = req ? req.url : typeof input === 'string' ? input : String(input);
+        const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+        if (method === 'PUT' && url.includes('/api/notes/')) {
+          return new Response(JSON.stringify({ id: 'n-1', slug: 'created-note', title: 'Created', body_md: 'Body' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (method === 'POST' && url.includes('/append')) {
+          return new Response(JSON.stringify({ id: 'n-2', slug: 'synth-notes', title: 'Synth Notes', body_md: 'Chunk' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (method === 'DELETE' && url.includes('/api/chats/')) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch,
+      async () => {
+        const comp = runInInjectionContext(makeSynthInjector(), () => new SynthComponent());
+
+        // FF-6: createSidebarNote switches rightPaneMode from 'viz' to 'note'
+        comp.rightPaneMode.set('viz');
+        comp.newSidebarNoteTitle = 'Sidebar Note';
+        await comp.createSidebarNote();
+        expect(comp.rightPaneMode()).toBe('note');
+
+        // FF-6: submitCreateNoteFromReply switches rightPaneMode from 'viz' to 'note'
+        comp.rightPaneMode.set('viz');
+        comp.newNoteFromReplyTitle = 'Reply Note';
+        comp.newNoteFromReplyBody = 'Reply body text';
+        await comp.submitCreateNoteFromReply();
+        expect(comp.rightPaneMode()).toBe('note');
+
+        // FF-6: onSendToNote switches rightPaneMode from 'viz' to 'note'
+        comp.rightPaneMode.set('viz');
+        await comp.onSendToNote('Appended passage');
+        expect(comp.rightPaneMode()).toBe('note');
+      },
+    );
+  });
+
+  it('syncs selectedModel and selectedThinking to next chat or clears them on deleteChat (FF-12)', async () => {
+    await withMockEnv(
+      vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch,
+      async () => {
+        const comp = runInInjectionContext(makeSynthInjector(), () => new SynthComponent());
+        comp.chats.set([
+          { id: 'ch-1', title: 'Chat 1', model: 'anthropic/claude-opus', thinking: 'high', project_id: '' },
+          { id: 'ch-2', title: 'Chat 2', model: 'openai/gpt-4o', thinking: 'low', project_id: '' },
+        ]);
+        comp.activeChatId.set('ch-1');
+        comp.selectedModel.set('anthropic/claude-opus');
+        comp.selectedThinking.set('high');
+
+        await comp.deleteChat('ch-1');
+        expect(comp.activeChatId()).toBe('ch-2');
+        expect(comp.selectedModel()).toBe('openai/gpt-4o');
+        expect(comp.selectedThinking()).toBe('low');
+
+        await comp.deleteChat('ch-2');
+        expect(comp.activeChatId()).toBe('');
+        expect(comp.selectedModel()).toBe('');
+        expect(comp.selectedThinking()).toBe('');
+      },
+    );
+  });
+
+  it('uses PATCH /api/notes/{ref} in NotePaneComponent.assignNoteProject without PUT body overwrite (FF-7)', async () => {
+    const calls: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
+    await withMockEnv(
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : null;
+        const url = req ? req.url : typeof input === 'string' ? input : String(input);
+        const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+        let body: Record<string, unknown> | null = null;
+        if (req && method !== 'GET') {
+          try { body = (await req.clone().json()) as Record<string, unknown>; } catch { body = null; }
+        }
+        calls.push({ method, url, body });
+        return new Response(JSON.stringify({ id: 'n-1', slug: 'my-note', project_id: body?.['project_id'] ?? null }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+      async () => {
+        const comp = runInInjectionContext(makeSynthInjector(), () => new NotePaneComponent());
+        Object.defineProperty(comp, 'noteSlug', { value: signal('my-note') });
+
+        await comp.assignNoteProject('proj-1');
+        await comp.assignNoteProject('');
+        const noteCalls = calls.filter((c) => c.url.includes('/api/notes/'));
+        expect(noteCalls).toHaveLength(2);
+        expect(noteCalls[0]).toMatchObject({ method: 'PATCH', body: { project_id: 'proj-1' } });
+        expect(noteCalls[0].url).toContain('/api/notes/my-note');
+        expect(noteCalls[1]).toMatchObject({ method: 'PATCH', body: { clear_project: true } });
+        expect(noteCalls.some((c) => c.method === 'PUT')).toBe(false);
+      },
+    );
   });
 });

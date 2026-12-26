@@ -50,7 +50,7 @@ OWNED_TABLES = CHECKED_TABLES | frozenset({
 })
 
 
-def require_write_permission(row: Mapping[str, Any], actor: Actor, *, entity: str = "record") -> None:
+def require_write_permission(row: Mapping[str, Any] | sqlite3.Row, actor: Actor, *, entity: str = "record") -> None:
     """Enforce human authority: agents may NEVER mutate human-owned, rejected, or retracted records.
 
     Crucially, even if a previously approved record's check_state expires ('expired' / ↻),
@@ -58,12 +58,12 @@ def require_write_permission(row: Mapping[str, Any], actor: Actor, *, entity: st
     """
     if actor == "human":
         return
-    owner = row["owner"] if "owner" in row else None
-    if owner == "human":
+    data = dict(row) if isinstance(row, sqlite3.Row) else row
+    if data.get("owner") == "human":
         raise AuthorityError(f"{entity} is human-owned (approved or authored by you); submit a proposal instead")
-    if row["check_state"] == "rejected" if "check_state" in row else False:
+    if data.get("check_state") == "rejected":
         raise AuthorityError(f"{entity} was rejected by you; submit a proposal instead")
-    if bool(row["retracted"]) if "retracted" in row else False:
+    if bool(data.get("retracted")):
         raise AuthorityError(f"{entity} was retracted by you and cannot be modified by an agent")
 
 
@@ -80,6 +80,7 @@ def require_quote_writable(conn: sqlite3.Connection, quote_id: str, actor: Actor
         ("source_profile_fields", "SELECT source_id FROM source_profile_fields WHERE quote_id = ? AND owner = 'human' LIMIT 1"),
         ("source_types", "SELECT source_id FROM source_types WHERE quote_id = ? AND owner = 'human' LIMIT 1"),
         ("source_paper_rqs", "SELECT id FROM source_paper_rqs WHERE quote_id = ? AND owner = 'human' LIMIT 1"),
+        ("source_rq_coverage", "SELECT c.source_id || ':' || c.rq_id FROM source_rq_coverage c, json_each(c.quote_ids_json) j WHERE j.value = ? AND c.owner = 'human' LIMIT 1"),
         ("methods", "SELECT m.id FROM method_quotes mq JOIN methods m ON m.id = mq.method_id WHERE mq.quote_id = ? AND m.owner = 'human' LIMIT 1"),
         ("compare_cells", "SELECT c.row_id FROM compare_evidence e JOIN compare_cells c ON c.row_id = e.row_id AND c.column_id = e.column_id WHERE e.quote_id = ? AND c.owner = 'human' LIMIT 1"),
         ("code_assignments", "SELECT code_id FROM code_assignments WHERE quote_id = ? AND owner = 'human' LIMIT 1"),
@@ -115,6 +116,8 @@ def promote_record_to_human(
     Preserves immutable origin_actor and origin_model while promoting owner='human' and
     cascading human ownership to any directly cited backing quotes.
     """
+    if getattr(tx, "actor", None) != "human":
+        raise AuthorityError("ownership promotion is human-only")
     if table not in OWNED_TABLES:
         raise ValueError(f"table {table!r} does not support ownership promotion")
     stamp = ts or now_iso()

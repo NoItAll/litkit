@@ -5,6 +5,21 @@ from .model_spec import MODEL_RE, model_ref, normalize_model, parse_model_spec, 
 DEFAULT_URL = os.environ.get("LITDESK_AGENT_URL", "http://127.0.0.1:4096").rstrip("/")
 DEFAULT_USERNAME, CGROUP, DOCKERENV, HOST, _KEEP = "opencode", "/proc/1/cgroup", "/.dockerenv", "host.docker.internal", object()
 SID_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
+MAX_DISMISS_MSG_CHARS = 400
+MAX_DISMISS_MSG_ENCODED = 1200
+
+
+def validate_dismiss_message(msg: str) -> str:
+    """Validate a question-dismissal message against character and URL-encoded query caps."""
+    if not isinstance(msg, str):
+        raise ValueError("dismissal message must be a string")
+    if len(msg) > MAX_DISMISS_MSG_CHARS:
+        raise ValueError(f"dismissal message cannot exceed {MAX_DISMISS_MSG_CHARS} characters")
+    if len(urllib.parse.quote(msg, safe="")) > MAX_DISMISS_MSG_ENCODED:
+        raise ValueError(f"dismissal message URL-encoded length cannot exceed {MAX_DISMISS_MSG_ENCODED} bytes")
+    return msg
+
+
 def _sid(v, what="session id"):
     if not isinstance(v, str) or not SID_RE.fullmatch(v) or ".." in v: raise ValueError(f"bad {what}: {v!r}")
     return v
@@ -198,7 +213,9 @@ class OpenCode:
         """Reply to question `fid` (a form) of session `sid`: {q<i>: text | [text]}; or dismiss it (None; `message` tells the agent)."""
         path = f"/api/session/{_sid(sid)}/form/{_sid(fid, 'question id')}"
         if answer is not None: self.call("POST", f"{path}/reply", {"answer": answer})
-        else: self.call("DELETE", f"{path}?message={urllib.parse.quote(message, safe='')}" if message else path)
+        else:
+            msg = validate_dismiss_message(message or "")
+            self.call("DELETE", f"{path}?message={urllib.parse.quote(msg, safe='')}" if msg else path)
     def messages(self, sid, limit=50): return self.call("GET", f"/api/session/{_sid(sid)}/message?order=desc&limit={limit}")["data"]
     def session(self, sid): return self.call("GET", f"/api/session/{_sid(sid)}", timeout=10)["data"]
     def active_sessions(self, timeout=6):

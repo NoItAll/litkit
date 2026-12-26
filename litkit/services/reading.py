@@ -21,7 +21,7 @@ REFS = re.compile(r"(?![\dIVX]+\.?\s+literature\W*$)(?:[\dIVX]+\.?\s+)?(?:refere
                   r"literatur(?:verzeichnis|angaben)?|quellen(?:verzeichnis)?)\W*", re.I)  # "2 Literature": related work
 BOLD = re.compile(r"^\s*\*\*[^*]+\*\*\s*$|\*\*(?=[^*]*\s[^*]*\s)[^*,]+\*\*")  # a bold paragraph, **Appendix A. Proofs**
 NUM = re.compile(r"(?:^|(?<=\n)|(?<=[.\d]\s))(?:\[(\d{1,3})\]|(\d{1,3})[.)](?=\s))")  # [n], n. or n) opening an entry
-NAME = r"(?:[a-z]+\s)*[A-ZÀ-Þ][\w'’-]+"  # a surname: Smith, LeCun, O'Brien, van der Berg
+NAME = r"(?:[a-z]{1,6}\s){0,3}[A-ZÀ-Þ][\w'’-]+"  # a surname: Smith, LeCun, O'Brien, van der Berg
 ENTRY = re.compile(rf"{NAME}(?:\s{NAME})?,\s*[A-ZÀ-Þ]|{NAME}\s[A-Z]{{1,3}}[,.]|(?:[A-Z]\.\s?)+{NAME},"
                    rf"|[A-ZÀ-Þ][^()\d]{{0,80}}?\.\s\(?(?:19|20)\d\d")  # authors opening an entry: Smith, J; Smith JA.; WHO. (2020)
 START = re.compile(rf"{ENTRY.pattern}|[A-ZÀ-Þ][^()\d]{{0,80}}?\s?\((?:19|20)\d\d")  # in a reference list also: Müller (2019)
@@ -172,7 +172,8 @@ def reading_list(ws: Workspace, *, collection: str = "") -> dict[str, Any]:
     have_doi = {k for s in sources if (k := _doi_key(s["doi"]))}
     have_title: dict[str, set[int | None]] = {}
     for s in sources:
-        have_title.setdefault(_title_key(s["title"]), set()).add(s["year"])
+        if tk := _title_key(s["title"]):
+            have_title.setdefault(tk, set()).add(s["year"])
     if collection:
         cols = descendant_collection_ids(ws, [collection])
         members = {r[0] for r in ws.db.conn.execute(f"SELECT source_id FROM source_collections WHERE collection_id IN ({', '.join('?' for _ in cols)})", cols)}
@@ -185,7 +186,7 @@ def reading_list(ws: Workspace, *, collection: str = "") -> dict[str, Any]:
         doi, title, year = _doi_key(w["doi"]), _title_key(w["title"]), w["year"]
         # A short title ("Deep learning") names one work only together with its year.
         name = (title, year) if len((w["title"] or "").split()) <= 3 else title
-        known = have_title.get(title)
+        known = have_title.get(title) if title else None
         if not (doi or title) or doi in have_doi or known and (name == title or not year or year in known or None in known):
             return
         hit = by_key.get(("doi", doi)) if doi else None
@@ -212,7 +213,10 @@ def reading_list(ws: Workspace, *, collection: str = "") -> dict[str, Any]:
             add(w, s)
     # Works behind cited claims, also where the reference list could not be read.
     by_id = {s["id"]: s for s in sources}
-    for r in ws.db.conn.execute("SELECT DISTINCT w.*, i.source_id AS citing FROM works w JOIN items i ON i.about_work_id = w.id WHERE w.matched_source_id IS NULL AND i.source_id IS NOT NULL"):
+    for r in ws.db.conn.execute(
+        "SELECT DISTINCT w.*, i.source_id AS citing FROM works w JOIN items i ON i.about_work_id = w.id "
+        "WHERE w.matched_source_id IS NULL AND i.source_id IS NOT NULL AND i.retracted = 0 AND i.check_state != 'rejected'"
+    ):
         if r["citing"] in by_id:
             add({"title": r["title"], "authors": json.loads(r["authors_json"]), "year": r["year"], "doi": r["doi"], "entry": r["reference_text"]}, by_id[r["citing"]])
     works.sort(key=lambda w: (-len(w["cited_by"]), -(w["year"] or 0), w["title"]))

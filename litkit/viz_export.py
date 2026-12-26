@@ -4,7 +4,7 @@ Tier 2 module: turns computed visualization dicts from `viz_engine` into standal
 strings (all 6 kinds, 8 diagram shapes, containers, 10 chart types) or NetworkX GraphML XML
 (`graph`, `hierarchy`, `flow`). Reads/writes no files.
 """
-import json, math
+import json, math, re
 from collections import defaultdict
 from xml.sax.saxutils import escape
 
@@ -12,9 +12,11 @@ import networkx as nx
 
 from . import viz_engine as ve
 
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+
 
 def _esc(s):
-    return escape(str(s or ""), {'"': "&quot;", "'": "&apos;"})
+    return escape(_XML_ILLEGAL_RE.sub("", str(s or "")), {'"': "&quot;", "'": "&apos;"})
 
 
 def _col(c, fallback="#64748b"):
@@ -281,12 +283,17 @@ def _svg_chart_marks(series, ctype, cats, num_x, pw, x_pos, y_pos, base_y):
                 continue
             cx, val = x_pos(p), float(p["y"])
             if ctype in ("bar", "grouped_bar", "stacked_bar"):
-                acc = (p_acc if val >= 0 else n_acc) if stacked else None
-                b0 = acc[str(p["x"])] if stacked else 0.0
-                b1 = b0 + val
-                if stacked: acc[str(p["x"])] = b1
-                bx = (cx - bw / 2) if stacked else (cx - (len(series) * bw) / 2 + si * bw)
-                top, bot = y_pos(max(b0, b1)), y_pos(min(b0, b1))
+                if stacked:
+                    acc = p_acc if val >= 0 else n_acc
+                    b0 = acc[str(p["x"])]
+                    b1 = b0 + val
+                    acc[str(p["x"])] = b1
+                    bx = cx - bw / 2
+                    top, bot = y_pos(max(b0, b1)), y_pos(min(b0, b1))
+                else:
+                    bx = cx - (len(series) * bw) / 2 + si * bw
+                    cy = y_pos(val)
+                    top, bot = min(cy, base_y), max(cy, base_y)
                 out.append(f'<rect x="{bx:.1f}" y="{top:.1f}" width="{max(2.0, bw - 1):.1f}" height="{max(1.5, bot - top):.1f}" rx="2" fill="{col}"/>')
             else:
                 cy = y_pos(val)

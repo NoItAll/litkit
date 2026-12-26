@@ -672,10 +672,11 @@ export class GlobalSearchModalComponent {
     effect(() => {
       const rev = this.events.revision();
       if (rev <= 0 || rev === lastRev) return;
+      const prevRev = lastRev;
       lastRev = rev;
       untracked(() => {
-        const tables = this.events.lastTables();
-        if (this.metaLoaded && (tables.includes('sources') || tables.includes('notes'))) {
+        const tables = this.events.tablesSince(prevRev);
+        if (this.metaLoaded && (tables === null || tables.includes('sources') || tables.includes('notes'))) {
           void this.loadLookupMeta();
         }
       });

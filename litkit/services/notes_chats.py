@@ -175,6 +175,27 @@ def _statement_context(body_md: str, text: str) -> str | None:
     return None
 
 
+def _parse_mark_quote_entry(q: Any) -> tuple[str, str, str] | None:
+    """Extract `(quote_id, source_ref, quote_text)` from a mark's quote entry (str or dict)."""
+    if isinstance(q, str):
+        ref = q.strip()
+        return (ref, "", "") if ref.startswith("q-") else ("", "", "")
+    if isinstance(q, dict):
+        qid = str(q.get("quote_id") or q.get("id") or "").strip()
+        src_ref = str(q.get("source_id") or q.get("slug") or q.get("source_slug") or q.get("source") or "").strip()
+        qtxt = str(q.get("quote") or q.get("text") or "").strip()
+        return qid, src_ref, qtxt
+    return None
+
+
+def _lookup_mark_quote(ws: Workspace, qid: str) -> Any:
+    """Fetch `(source_id, check_state)` for a quote whose backing source still exists."""
+    return ws.db.conn.execute(
+        "SELECT qu.source_id, qu.check_state FROM quotes qu JOIN sources s ON s.id = qu.source_id WHERE qu.id = ?",
+        (qid,),
+    ).fetchone()
+
+
 def live_marks(ws: Workspace, note: Any) -> list[dict[str, Any]]:
     """Point-check marks of a note; `stale` once their sentence was edited or something they cite is gone or refused."""
     marks = json.loads(note["marks_json"] or "[]")
@@ -185,38 +206,249 @@ def live_marks(ws: Workspace, note: Any) -> list[dict[str, Any]]:
             it = ws.db.conn.execute("SELECT retracted, check_state FROM items WHERE id = ?", (str(iid),)).fetchone()
             stale = stale or it is None or bool(it["retracted"]) or it["check_state"] == "rejected"
         for q in m.get("quotes") or []:
-            if isinstance(q, str):
-                ref = q.strip()
-                if ref.startswith("q-"):
-                    qrow = ws.db.conn.execute(
-                        "SELECT 1 FROM quotes qu JOIN sources s ON s.id = qu.source_id WHERE qu.id = ?",
-                        (ref,),
-                    ).fetchone()
-                    if qrow is None:
-                        stale = True
-            elif isinstance(q, dict):
-                qid = str(q.get("quote_id") or q.get("id") or "").strip()
-                if qid:
-                    qrow = ws.db.conn.execute(
-                        "SELECT 1 FROM quotes qu JOIN sources s ON s.id = qu.source_id WHERE qu.id = ?",
-                        (qid,),
-                    ).fetchone()
-                    if qrow is None:
-                        stale = True
-                src_ref = str(q.get("source_id") or q.get("slug") or q.get("source_slug") or q.get("source") or "").strip()
-                if src_ref:
-                    srow = ws.db.conn.execute(
-                        "SELECT 1 FROM sources WHERE ? IN (id, slug)",
-                        (src_ref,),
-                    ).fetchone()
-                    if srow is None:
-                        stale = True
+            parsed = _parse_mark_quote_entry(q)
+            if parsed is None:
+                continue
+            qid, src_ref, _ = parsed
+            if qid:
+                qrow = _lookup_mark_quote(ws, qid)
+                if qrow is None or qrow["check_state"] == "rejected":
+                    stale = True
+            if src_ref:
+                srow = ws.db.conn.execute(
+                    "SELECT 1 FROM sources WHERE ? IN (id, slug)",
+                    (src_ref,),
+                ).fetchone()
+                if srow is None:
+                    stale = True
         if stale:
             m["stale"] = True
     return marks
 
 
-def _hydrate_note(ws: Workspace, row: Any) -> dict[str, Any]:
+def _note_folder_tree_meta(ws: Workspace) -> tuple[dict[str, dict[str, Any]], dict[str | None, list[str]], dict[str, int]]:
+    """Load note folders, children-by-parent map, and direct note counts per folder."""
+    by_id: dict[str, dict[str, Any]] = {}
+    children: dict[str | None, list[str]] = {}
+    for r in ws.db.conn.execute("SELECT * FROM note_folders ORDER BY name").fetchall():
+        d = dict(r)
+        by_id[d["id"]] = d
+    for fid, row in by_id.items():
+        pid = row.get("parent_id")
+        eff_pid = pid if pid in by_id and pid != fid else None
+        children.setdefault(eff_pid, []).append(fid)
+    direct_counts = {
+        str(r["folder_id"]): int(r["cnt"])
+        for r in ws.db.conn.execute(
+            "SELECT folder_id, COUNT(*) AS cnt FROM notes WHERE folder_id IS NOT NULL GROUP BY folder_id"
+        ).fetchall()
+    }
+    return by_id, children, direct_counts
+
+
+def _note_folder_path(fid: str, by_id: dict[str, dict[str, Any]]) -> tuple[str, int, list[dict[str, str]]]:
+    parts: list[str] = []
+    ancestors: list[dict[str, str]] = []
+    cur: str | None = fid
+    seen: set[str] = set()
+    while cur and cur in by_id and cur not in seen:
+        seen.add(cur)
+        row = by_id[cur]
+        parts.append(str(row["name"]))
+        ancestors.append({"id": str(row["id"]), "name": str(row["name"])})
+        cur = row.get("parent_id")
+    parts.reverse()
+    ancestors.reverse()
+    return " / ".join(parts), len(parts), ancestors
+
+
+def _descendant_folder_ids(fid: str, children: dict[str | None, list[str]]) -> list[str]:
+    out: list[str] = []
+    stack = [fid]
+    seen: set[str] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        out.append(cur)
+        stack.extend(children.get(cur, ()))
+    return out
+
+
+def _resolve_folder_id(ws: Workspace, ref: str) -> str:
+    clean = str(ref or "").strip()
+    if not clean:
+        raise ValueError("folder_id cannot be empty")
+    row = ws.db.conn.execute("SELECT id FROM note_folders WHERE id = ?", (clean,)).fetchone()
+    if row is None:
+        raise LookupError(f"note folder not found: {ref}")
+    return str(row["id"])
+
+
+def _clean_folder_name(raw: str) -> str:
+    name = " ".join(str(raw or "").split()).strip()
+    if not name:
+        raise ValueError("folder name cannot be empty")
+    if len(name) > 120:
+        raise ValueError("folder name cannot exceed 120 characters")
+    if "/" in name or "\\" in name:
+        raise ValueError("folder name cannot contain '/' or '\\'")
+    return name
+
+
+def _check_sibling_folder_unique(
+    conn: Any,
+    name: str,
+    parent_id: str | None,
+    *,
+    exclude_id: str | None = None,
+    exclude_ids: set[str] | None = None,
+) -> None:
+    if parent_id is None:
+        rows = conn.execute(
+            "SELECT id FROM note_folders WHERE parent_id IS NULL AND lower(name) = lower(?)",
+            (name,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id FROM note_folders WHERE parent_id = ? AND lower(name) = lower(?)",
+            (parent_id, name),
+        ).fetchall()
+    ignored = set(exclude_ids or ())
+    if exclude_id is not None:
+        ignored.add(exclude_id)
+    for r in rows:
+        if str(r["id"]) not in ignored:
+            raise ValueError(f"a folder named {name!r} already exists here")
+
+
+def list_note_folders(ws: Workspace) -> list[dict[str, Any]]:
+    """List all note folders with path, depth, direct_count, and recursive total_count."""
+    by_id, children, direct_counts = _note_folder_tree_meta(ws)
+    out: list[dict[str, Any]] = []
+    for fid, row in by_id.items():
+        path, depth, _ = _note_folder_path(fid, by_id)
+        desc = _descendant_folder_ids(fid, children)
+        direct_cnt = direct_counts.get(fid, 0)
+        total_cnt = sum(direct_counts.get(d, 0) for d in desc)
+        out.append({
+            **row,
+            "parent_id": row.get("parent_id"),
+            "path": path,
+            "depth": depth,
+            "child_count": len(children.get(fid, [])),
+            "direct_count": direct_cnt,
+            "total_count": total_cnt,
+        })
+    out.sort(key=lambda f: (f["path"].lower(), f["name"].lower()))
+    return out
+
+
+def create_note_folder(
+    ws: Workspace,
+    name: str,
+    *,
+    parent_id: str | None = None,
+    actor: Actor = "human",
+) -> dict[str, Any]:
+    """Create a note folder (human-only)."""
+    if actor != "human":
+        raise AuthorityError("managing note folders is human-only")
+    clean = _clean_folder_name(name)
+    resolved_pid = _resolve_folder_id(ws, parent_id) if (parent_id and str(parent_id).strip()) else None
+    ts = now_iso()
+    with ws.db.transaction(actor="human", tool="note_folder_create", summary=f"folder {clean}") as tx:
+        _check_sibling_folder_unique(tx.conn, clean, resolved_pid)
+        fid = short_id("nf", {"name": clean, "parent_id": resolved_pid, "ts": ts, "nonce": secrets.token_hex(3)})
+        while tx.fetch_one("note_folders", {"id": fid}) is not None:
+            fid = short_id("nf", {"name": clean, "parent_id": resolved_pid, "ts": ts, "nonce": secrets.token_hex(4)})
+        tx.insert_row(
+            "note_folders",
+            {"id": fid, "parent_id": resolved_pid, "name": clean, "created_at": ts, "updated_at": ts},
+            {"id": fid},
+        )
+    return next(f for f in list_note_folders(ws) if f["id"] == fid)
+
+
+def update_note_folder(
+    ws: Workspace,
+    ref: str,
+    *,
+    name: str | None = None,
+    parent_id: str | None = None,
+    clear_parent: bool = False,
+    actor: Actor = "human",
+) -> dict[str, Any]:
+    """Rename and/or move a note folder with cycle prevention (human-only)."""
+    if actor != "human":
+        raise AuthorityError("managing note folders is human-only")
+    fid = _resolve_folder_id(ws, ref)
+    ts = now_iso()
+    with ws.db.transaction(actor="human", tool="note_folder_update", summary=f"update folder {fid}") as tx:
+        by_id, children, _ = _note_folder_tree_meta(ws)
+        if fid not in by_id:
+            raise LookupError(f"note folder not found: {ref}")
+        existing = by_id[fid]
+        next_name = _clean_folder_name(name) if name is not None else str(existing["name"])
+        next_pid = existing.get("parent_id")
+        if clear_parent:
+            next_pid = None
+        elif parent_id is not None:
+            if str(parent_id).strip():
+                cand_pid = _resolve_folder_id(ws, parent_id)
+                if cand_pid in _descendant_folder_ids(fid, children):
+                    raise ValueError("cannot move a folder into itself or one of its subfolders")
+                next_pid = cand_pid
+            else:
+                next_pid = None
+        _check_sibling_folder_unique(tx.conn, next_name, next_pid, exclude_id=fid)
+        tx.update_row("note_folders", {"id": fid}, {"name": next_name, "parent_id": next_pid, "updated_at": ts})
+    return next(f for f in list_note_folders(ws) if f["id"] == fid)
+
+
+def delete_note_folder(ws: Workspace, ref: str, *, actor: Actor = "human") -> dict[str, Any]:
+    """Delete a note folder, reparenting its direct subfolders and notes up to its parent (human-only)."""
+    if actor != "human":
+        raise AuthorityError("managing note folders is human-only")
+    fid = _resolve_folder_id(ws, ref)
+    ts = now_iso()
+    with ws.db.transaction(actor="human", tool="note_folder_delete", summary=f"delete folder {fid}") as tx:
+        row = tx.fetch_one("note_folders", {"id": fid})
+        if row is None:
+            raise LookupError(f"note folder not found: {ref}")
+        parent_id = row.get("parent_id")
+        child_folders = tx.conn.execute("SELECT id, name FROM note_folders WHERE parent_id = ?", (fid,)).fetchall()
+        for cf in child_folders:
+            # Ensure no sibling name collision in target parent by disambiguating if needed
+            cand_name = str(cf["name"])
+            base_name = cand_name
+            suffix = 2
+            while True:
+                try:
+                    _check_sibling_folder_unique(
+                        tx.conn,
+                        cand_name,
+                        parent_id,
+                        exclude_ids={str(cf["id"]), fid},
+                    )
+                    break
+                except ValueError:
+                    tag = f" ({suffix})"
+                    cand_name = f"{base_name[: max(1, 120 - len(tag))]}{tag}"
+                    suffix += 1
+            tx.update_row(
+                "note_folders",
+                {"id": cf["id"]},
+                {"parent_id": parent_id, "name": cand_name, "updated_at": ts},
+            )
+        for nr in tx.conn.execute("SELECT id FROM notes WHERE folder_id = ?", (fid,)).fetchall():
+            tx.update_row("notes", {"id": nr["id"]}, {"folder_id": parent_id, "updated_at": ts})
+        tx.delete_row("note_folders", {"id": fid})
+    return {"deleted": True, "id": fid, "reparented_to": parent_id}
+
+
+def _hydrate_note(ws: Workspace, row: Any, *, folder_paths: dict[str, str] | None = None) -> dict[str, Any]:
     d = dict(row)
     cnt_row = ws.db.conn.execute(
         "SELECT COUNT(*) FROM note_versions WHERE note_id = ?",
@@ -234,18 +466,44 @@ def _hydrate_note(ws: Workspace, row: Any) -> dict[str, Any]:
     else:
         d["project_title"] = ""
         d["project_slug"] = ""
+    fid = d.get("folder_id")
+    if fid:
+        if folder_paths is not None:
+            d["folder_path"] = folder_paths.get(str(fid), "")
+        else:
+            by_id, _, _ = _note_folder_tree_meta(ws)
+            d["folder_path"] = _note_folder_path(str(fid), by_id)[0] if str(fid) in by_id else ""
+    else:
+        d["folder_id"] = None
+        d["folder_path"] = ""
     return d
 
 
-def list_notes(ws: Workspace, *, project_id: str | None = None) -> list[dict[str, Any]]:
+def list_notes(
+    ws: Workspace,
+    *,
+    project_id: str | None = None,
+    folder_id: str | None = None,
+    include_subfolders: bool = True,
+) -> list[dict[str, Any]]:
     """List user research notes (read-only view for UI and allowed agents)."""
+    by_id, children, _ = _note_folder_tree_meta(ws)
+    folder_paths = {fid: _note_folder_path(fid, by_id)[0] for fid in by_id}
+    clauses: list[str] = []
+    params: list[Any] = []
     if project_id:
-        rows = ws.db.conn.execute(
-            "SELECT * FROM notes WHERE project_id = ? ORDER BY updated_at DESC",
-            (project_id,),
-        ).fetchall()
-    else:
-        rows = ws.db.conn.execute("SELECT * FROM notes ORDER BY updated_at DESC").fetchall()
+        clauses.append("project_id = ?")
+        params.append(project_id)
+    if folder_id is not None:
+        if folder_id == "":
+            clauses.append("folder_id IS NULL")
+        else:
+            fids = _descendant_folder_ids(folder_id, children) if include_subfolders else [folder_id]
+            ph = ", ".join("?" for _ in fids)
+            clauses.append(f"folder_id IN ({ph})")
+            params.extend(fids)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = ws.db.conn.execute(f"SELECT * FROM notes{where} ORDER BY updated_at DESC", params).fetchall()
     counts = {
         r["note_id"]: int(r["cnt"])
         for r in ws.db.conn.execute("SELECT note_id, COUNT(*) AS cnt FROM note_versions GROUP BY note_id").fetchall()
@@ -258,6 +516,7 @@ def list_notes(ws: Workspace, *, project_id: str | None = None) -> list[dict[str
     for r in rows:
         d = dict(r)
         pt, ps = proj_map.get(d.get("project_id") or "", ("", ""))
+        fid = d.get("folder_id")
         out.append({
             **d,
             "marks": live_marks(ws, d),
@@ -266,6 +525,8 @@ def list_notes(ws: Workspace, *, project_id: str | None = None) -> list[dict[str
             "version_count": counts.get(d["id"], 0),
             "project_title": pt,
             "project_slug": ps,
+            "folder_id": fid,
+            "folder_path": folder_paths.get(str(fid), "") if fid else "",
         })
     return out
 
@@ -280,14 +541,15 @@ def get_note(ws: Workspace, ref: str) -> dict[str, Any]:
 
 def _insert_note_row(
     tx: Any, *, slug: str, title: str, fallback_title: str, body_md: str,
-    project_id: str | None, include_in_evidence: bool, prov: Any, ts: str,
+    project_id: str | None, folder_id: str | None, include_in_evidence: bool, prov: Any, ts: str,
 ) -> dict[str, Any]:
     nid = short_id("note", slug)
     return tx.insert_row(
         "notes",
         {
             "id": nid, "slug": slug, "title": title.strip() or fallback_title, "body_md": body_md,
-            "marks_json": "[]", "project_id": project_id, "include_in_evidence": 1 if include_in_evidence else 0,
+            "marks_json": "[]", "project_id": project_id, "folder_id": folder_id,
+            "include_in_evidence": 1 if include_in_evidence else 0,
             "owner": prov.owner, "origin_actor": prov.origin_actor, "origin_model": prov.origin_model,
             "approved_at": prov.approved_at, "created_at": ts, "updated_at": ts,
         },
@@ -303,6 +565,8 @@ def upsert_note(
     body_md: str = "",
     project_id: str | None = None,
     clear_project: bool = False,
+    folder_id: str | None = None,
+    clear_folder: bool = False,
     include_in_evidence: bool | None = None,
     create_only: bool = False,
     expected_hash: str | None = None,
@@ -321,13 +585,16 @@ def upsert_note(
     resolved_pid: str | None = None
     if project_id is not None and str(project_id).strip():
         resolved_pid = _resolve_project_id(ws, str(project_id).strip())
+    resolved_fid: str | None = None
+    if folder_id is not None and str(folder_id).strip():
+        resolved_fid = _resolve_folder_id(ws, str(folder_id).strip())
     ev_flag = bool(actor == "human" and include_in_evidence)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="note_save", summary=f"note {clean_slug}") as tx:
         if create_only:
             final_slug = _unique_note_slug(tx.conn, slug)
             row = _insert_note_row(
                 tx, slug=final_slug, title=title, fallback_title=final_slug, body_md=body_md,
-                project_id=resolved_pid, include_in_evidence=ev_flag, prov=prov, ts=ts,
+                project_id=resolved_pid, folder_id=resolved_fid, include_in_evidence=ev_flag, prov=prov, ts=ts,
             )
         else:
             existing = tx.conn.execute("SELECT * FROM notes WHERE slug = ? OR id = ?", (clean_slug, slug)).fetchone()
@@ -351,15 +618,72 @@ def upsert_note(
                     upd["project_id"] = None
                 elif project_id is not None:
                     upd["project_id"] = resolved_pid
+                if clear_folder:
+                    upd["folder_id"] = None
+                elif folder_id is not None:
+                    upd["folder_id"] = resolved_fid
                 if include_in_evidence is not None:
                     upd["include_in_evidence"] = 1 if include_in_evidence else 0
                 row = tx.update_row("notes", {"id": existing["id"]}, upd)
             else:
                 row = _insert_note_row(
                     tx, slug=clean_slug, title=title, fallback_title=clean_slug, body_md=body_md,
-                    project_id=resolved_pid, include_in_evidence=ev_flag, prov=prov, ts=ts,
+                    project_id=resolved_pid, folder_id=resolved_fid, include_in_evidence=ev_flag, prov=prov, ts=ts,
                 )
         index_note(tx, row)
+    return _hydrate_note(ws, row)
+
+
+def update_note_meta(
+    ws: Workspace,
+    ref: str,
+    *,
+    title: str | None = None,
+    folder_id: str | None = None,
+    clear_folder: bool = False,
+    project_id: str | None = None,
+    clear_project: bool = False,
+    include_in_evidence: bool | None = None,
+    actor: Actor = "human",
+) -> dict[str, Any]:
+    """Update a note's title, folder, project, or evidence flag without touching body_md (human-only)."""
+    if actor != "human":
+        raise AuthorityError("updating note metadata is human-only")
+    resolved_pid: str | None = None
+    if project_id is not None and str(project_id).strip():
+        resolved_pid = _resolve_project_id(ws, str(project_id).strip())
+    resolved_fid: str | None = None
+    if folder_id is not None and str(folder_id).strip():
+        resolved_fid = _resolve_folder_id(ws, str(folder_id).strip())
+    ts = now_iso()
+    with ws.db.transaction(actor="human", tool="note_meta", summary=f"note meta {ref}") as tx:
+        existing = tx.conn.execute("SELECT * FROM notes WHERE id = ? OR slug = ?", (ref, ref)).fetchone()
+        if existing is None:
+            raise LookupError(f"note not found: {ref}")
+        upd: dict[str, Any] = {"updated_at": ts}
+        if title is not None:
+            clean_title = title.strip()
+            if not clean_title:
+                raise ValueError("note title cannot be empty")
+            upd["title"] = clean_title
+            upd["owner"] = "human"
+            upd["approved_at"] = existing["approved_at"] or ts
+        if clear_folder:
+            upd["folder_id"] = None
+        elif folder_id is not None:
+            upd["folder_id"] = resolved_fid
+        if clear_project:
+            upd["project_id"] = None
+        elif project_id is not None:
+            upd["project_id"] = resolved_pid
+        if include_in_evidence is not None:
+            upd["include_in_evidence"] = 1 if include_in_evidence else 0
+            if include_in_evidence:
+                upd["owner"] = "human"
+                upd["approved_at"] = existing["approved_at"] or ts
+        row = tx.update_row("notes", {"id": existing["id"]}, upd)
+        if title is not None or include_in_evidence is not None:
+            index_note(tx, row)
     return _hydrate_note(ws, row)
 
 
@@ -370,6 +694,7 @@ def append_to_note(
     *,
     create_title: str | None = None,
     project_id: str | None = None,
+    folder_id: str | None = None,
     actor: Actor = "human",
     model: str | None = None,
     session_id: str | None = None,
@@ -386,6 +711,9 @@ def append_to_note(
     resolved_pid: str | None = None
     if project_id and str(project_id).strip():
         resolved_pid = _resolve_project_id(ws, str(project_id).strip())
+    resolved_fid: str | None = None
+    if folder_id and str(folder_id).strip():
+        resolved_fid = _resolve_folder_id(ws, str(folder_id).strip())
     ts = now_iso()
     prov = new_provenance(actor, model=model, ts=ts)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="note_append", summary=f"append {clean_slug}") as tx:
@@ -398,7 +726,7 @@ def append_to_note(
                 raise LookupError(f"note not found: {ref}")
             updated = _insert_note_row(
                 tx, slug=clean_slug, title=create_title, fallback_title=ref, body_md=chunk,
-                project_id=resolved_pid, include_in_evidence=False, prov=prov, ts=ts,
+                project_id=resolved_pid, folder_id=resolved_fid, include_in_evidence=False, prov=prov, ts=ts,
             )
         else:
             require_write_permission(dict(row), actor, entity=f"note {row['slug']}")
@@ -410,6 +738,8 @@ def append_to_note(
                 upd["approved_at"] = row["approved_at"] or ts
             if resolved_pid and not row["project_id"]:
                 upd["project_id"] = resolved_pid
+            if resolved_fid and not row["folder_id"]:
+                upd["folder_id"] = resolved_fid
             updated = tx.update_row("notes", {"id": row["id"]}, upd)
         index_note(tx, updated)
     return _hydrate_note(ws, updated)
@@ -565,28 +895,34 @@ def _verify_mark_quotes(ws: Workspace, mark: dict[str, Any]) -> None:
     for q in raw_quotes:
         if isinstance(q, str):
             ref = q.strip()
-            if ref.startswith("q-"):
-                qrow = ws.db.conn.execute("SELECT source_id FROM quotes WHERE id = ?", (ref,)).fetchone()
-                if qrow is None:
-                    raise ValueError(f"mark quote not found: {ref}")
-                require_non_manuscript(ws.db.conn, qrow["source_id"], what="note marks")
+            if not ref:
+                continue
+            if not ref.startswith("q-"):
+                raise ValueError(f"mark quote string must be a verified quote ID (q-...): {ref[:80]!r}")
+        parsed = _parse_mark_quote_entry(q)
+        if parsed is None:
             continue
-        if not isinstance(q, dict):
-            continue
-        qtxt = str(q.get("quote") or q.get("text") or "").strip()
-        qid = str(q.get("quote_id") or q.get("id") or "").strip()
-        src_ref = str(q.get("source_id") or q.get("slug") or q.get("source_slug") or q.get("source") or "").strip()
-        if qid and not src_ref:
-            qrow = ws.db.conn.execute("SELECT source_id FROM quotes WHERE id = ?", (qid,)).fetchone()
+        qid, src_ref, qtxt = parsed
+        qrow = None
+        if qid:
+            qrow = _lookup_mark_quote(ws, qid)
             if qrow is None:
                 raise ValueError(f"mark quote not found: {qid}")
-            src_ref = qrow["source_id"]
+            require_non_manuscript(ws.db.conn, qrow["source_id"], what="note marks")
+            if not src_ref:
+                src_ref = qrow["source_id"]
+        if not isinstance(q, dict):
+            continue
+        src = None
+        if src_ref:
+            src = get_source(ws, src_ref)
+            require_non_manuscript(ws.db.conn, src["id"], what="note marks")
+            if qrow is not None and qrow["source_id"] != src["id"]:
+                raise ValueError(f"mark quote {qid} does not belong to source {src['slug']}")
         if not qtxt:
             continue
-        if not src_ref:
+        if src is None:
             raise ValueError(f"mark quote requires source_id or slug: {qtxt[:80]!r}")
-        src = get_source(ws, src_ref)
-        require_non_manuscript(ws.db.conn, src["id"], what="note marks")
         raw_page = q.get("page")
         page = raw_page if isinstance(raw_page, int) and not isinstance(raw_page, bool) else None
         try:
@@ -1034,7 +1370,7 @@ def suggest_references(
     }
 
 
-def resolve_reference(ws: Workspace, target: str) -> dict[str, Any]:
+def resolve_reference(ws: Workspace, target: str, *, _allow_figure: bool = True) -> dict[str, Any]:
     """Resolve any wikilink target into its entity kind, clean label, and hydrated pop-up payload."""
     clean = (target or "").strip()
     if not clean:
@@ -1115,7 +1451,9 @@ def resolve_reference(ws: Workspace, target: str) -> dict[str, Any]:
 
     m_fig = re.match(r"^(map|compare):(.+)$", clean, re.I)
     if m_fig:
-        kind, of = m_fig.group(1).lower(), resolve_reference(ws, m_fig.group(2))
+        if not _allow_figure:
+            raise LookupError(f"nested figure reference is not allowed: {clean}")
+        kind, of = m_fig.group(1).lower(), resolve_reference(ws, m_fig.group(2), _allow_figure=False)
         if of["kind"] not in ("item", "source") or (kind == "compare" and of["data"].get("kind") != "question"):
             raise LookupError(f"nothing to draw for {clean}: a map starts from a claim, question or source, a comparison from a question")
         ref = f"{kind}:{of['ref']}"
@@ -1583,5 +1921,18 @@ def pop_last_user_message(
         return True
 
 
-def undo_sessions(ws: Workspace, session_ids: list[str], *, actor: Actor = "human") -> dict[str, Any]:
-    return undo_session(ws.db, session_ids, actor=actor)
+def undo_sessions(
+    ws: Workspace,
+    session_ids: list[str],
+    *,
+    actor: Actor = "human",
+    after_rev_id: int | None = None,
+    max_rev_id: int | None = None,
+) -> dict[str, Any]:
+    return undo_session(
+        ws.db,
+        session_ids,
+        actor=actor,
+        after_rev_id=after_rev_id,
+        max_rev_id=max_rev_id,
+    )

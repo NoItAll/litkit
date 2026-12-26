@@ -12,6 +12,7 @@ import {
   untracked,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { NoteFolderNode } from '../../core/note-tree';
 import { ApiService } from '../../core/api.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { FocusTrapDirective } from '../../core/focus-trap';
@@ -143,11 +144,32 @@ export interface NoteDevilEvent {
           </div>
 
           <div class="topbar-actions">
+            @if (folders().length > 0 && activeNote(); as note) {
+              <select
+                class="note-project-select"
+                aria-label="Move note to folder"
+                title="Move note to a folder"
+                [value]="String(note['folder_id'] || '')"
+                (change)="assignNoteFolder($any($event.target).value)"
+              >
+                <option value="" [selected]="String(note['folder_id'] || '') === ''">📁 No folder</option>
+                @for (f of folders(); track f.id) {
+                  <option
+                    [value]="f.id"
+                    [selected]="String(note['folder_id'] || '') === f.id"
+                  >
+                    📁 {{ f.path }}
+                  </option>
+                }
+              </select>
+            }
+
             @if (projects().length > 0 && activeNote(); as note) {
               <select
                 class="note-project-select"
                 aria-label="Assign note to synthesis project"
                 title="Assign note to a synthesis project"
+                [value]="String(note['project_id'] || '')"
                 (change)="assignNoteProject($any($event.target).value)"
               >
                 <option value="" [selected]="String(note['project_id'] || '') === ''">Standalone note</option>
@@ -1074,6 +1096,7 @@ export class NotePaneComponent implements OnDestroy {
 
   readonly noteSlug = input<string>('');
   readonly notes = input<Record<string, unknown>[]>([]);
+  readonly folders = input<NoteFolderNode[]>([]);
   readonly projects = input<Record<string, unknown>[]>([]);
   readonly activeProjectId = input<string>('');
   readonly compact = input<boolean>(false);
@@ -1153,8 +1176,7 @@ export class NotePaneComponent implements OnDestroy {
   private lastKnownServerTitle = '';
   private lastKnownServerBody = '';
   private lastKnownIncludeInEvidence = false;
-  private readonly supersededTitles = new Set<string>();
-  private readonly supersededBodies = new Set<string>();
+  private staleEchoRef: Record<string, unknown> | null = null;
 
   readonly activeNote = computed<Record<string, unknown> | null>(() => {
     const slug = this.noteSlug();
@@ -1226,8 +1248,7 @@ export class NotePaneComponent implements OnDestroy {
         this.lastKnownServerTitle = '';
         this.lastKnownServerBody = '';
         this.lastKnownIncludeInEvidence = false;
-        this.supersededTitles.clear();
-        this.supersededBodies.clear();
+        this.staleEchoRef = null;
         this.editTitle.set('');
         this.editBody.set('');
         this.linkedSources.set([]);
@@ -1261,12 +1282,27 @@ export class NotePaneComponent implements OnDestroy {
         this.newVersionDesc = '';
         this.closeMarkForm();
         this.createdFromMark.set({});
-        this.supersededTitles.clear();
-        this.supersededBodies.clear();
+        this.staleEchoRef = null;
 
+        const queued = this.queuedSaves.get(slug);
         const inFlightDraft = this.unsaved.getInFlightDraft(slug);
         const pending = untracked(() => this.unsaved.get(slug));
-        if (inFlightDraft) {
+        if (queued) {
+          const serverTitle = match ? String(match['title'] ?? slug) : queued.title;
+          const serverBody = match ? String(match['body_md'] ?? '') : '';
+          const baseHash =
+            this.slugHashes.get(slug) || this.unsaved.getKnownHash(slug) || String(match?.['body_hash'] ?? '');
+          this.lastKnownServerTitle = serverTitle;
+          this.lastKnownServerBody = serverBody;
+          this.loadedBodyHash = baseHash;
+          this.slugHashes.set(slug, baseHash);
+          this.editTitle.set(queued.title);
+          this.editBody.set(queued.body);
+          this.dirty.set(true);
+          this.saving.set(true);
+          this.loadedSlug = slug;
+          if (match) void this.loadLinkedSources(slug);
+        } else if (inFlightDraft) {
           const serverTitle = match ? String(match['title'] ?? slug) : inFlightDraft.title;
           const serverBody = match ? String(match['body_md'] ?? '') : '';
           const baseHash =
@@ -1341,24 +1377,26 @@ export class NotePaneComponent implements OnDestroy {
           this.lastKnownIncludeInEvidence = Boolean(match['include_in_evidence']);
         }
         if (
+          match !== this.staleEchoRef &&
           !untracked(() => this.dirty()) &&
           !untracked(() => this.saving()) &&
           !untracked(() => this.saveConflict()) &&
           !this.queuedSaves.has(slug) &&
           !this.unsaved.isSaving(slug)
         ) {
+          this.staleEchoRef = null;
           const nextTitle = String(match['title'] ?? slug);
           const nextBody = String(match['body_md'] ?? '');
           const nextHash = String(match['body_hash'] ?? '');
-          if (!this.titleFocused && nextTitle !== untracked(() => this.editTitle()) && !this.supersededTitles.has(nextTitle)) {
+          if (!this.titleFocused && nextTitle !== untracked(() => this.editTitle())) {
             this.editTitle.set(nextTitle);
             this.lastKnownServerTitle = nextTitle;
           }
-          if (nextBody !== untracked(() => this.editBody()) && !this.supersededBodies.has(nextBody)) {
+          if (nextBody !== untracked(() => this.editBody())) {
             this.editBody.set(nextBody);
             this.lastKnownServerBody = nextBody;
           }
-          if (nextHash && !this.supersededBodies.has(nextBody)) {
+          if (nextHash) {
             this.loadedBodyHash = nextHash;
             this.slugHashes.set(slug, nextHash);
             this.unsaved.recordKnownHash(slug, nextHash);
@@ -1377,16 +1415,20 @@ export class NotePaneComponent implements OnDestroy {
       if (slug !== untracked(() => this.noteSlug())) return;
       const savedTitle = String(saved['title'] ?? slug);
       const savedBody = String(saved['body_md'] ?? '');
+      ++this.reloadSeq;
       if (newHash) this.loadedBodyHash = newHash;
-      this.recordSuperseded(this.supersededTitles, this.lastKnownServerTitle, savedTitle);
+      this.staleEchoRef = untracked(() => this.activeNote());
       this.lastKnownServerTitle = savedTitle;
-      this.recordSuperseded(this.supersededBodies, this.lastKnownServerBody, savedBody);
       this.lastKnownServerBody = savedBody;
       this.saveError.set(false);
       this.saveErrorMessage.set('');
       this.saveConflict.set(false);
       this.noteDeletedElsewhere.set(false);
-      if (untracked(() => this.editBody()) === savedBody && !untracked(() => this.unsaved.has(slug))) {
+      if (
+        untracked(() => this.editTitle()) === savedTitle &&
+        untracked(() => this.editBody()) === savedBody &&
+        !untracked(() => this.unsaved.has(slug))
+      ) {
         this.dirty.set(false);
       }
       this.noteSaved.emit(saved);
@@ -1459,9 +1501,8 @@ export class NotePaneComponent implements OnDestroy {
         const nextTitle = String(note['title'] ?? slug);
         const nextBody = String(note['body_md'] ?? '');
         const nextHash = String(note['body_hash'] ?? '');
+        this.staleEchoRef = null;
         if (opts?.force || this.loadedSlug !== slug) {
-          this.supersededTitles.clear();
-          this.supersededBodies.clear();
           this.lastKnownServerTitle = nextTitle;
           this.lastKnownServerBody = nextBody;
           this.loadedBodyHash = nextHash;
@@ -1470,14 +1511,12 @@ export class NotePaneComponent implements OnDestroy {
           this.editBody.set(nextBody);
           this.loadedSlug = slug;
         } else {
-          if (!this.titleFocused && !this.supersededTitles.has(nextTitle)) {
+          if (!this.titleFocused) {
             this.editTitle.set(nextTitle);
             this.lastKnownServerTitle = nextTitle;
           }
-          if (!this.supersededBodies.has(nextBody)) {
-            this.editBody.set(nextBody);
-            this.lastKnownServerBody = nextBody;
-          }
+          this.editBody.set(nextBody);
+          this.lastKnownServerBody = nextBody;
           if (nextHash) {
             this.loadedBodyHash = nextHash;
             this.slugHashes.set(slug, nextHash);
@@ -1556,38 +1595,48 @@ export class NotePaneComponent implements OnDestroy {
     }
   }
 
-  async assignNoteProject(projectId: string): Promise<void> {
+  private async patchNoteMeta(
+    body: { folder_id?: string; clear_folder?: boolean; project_id?: string; clear_project?: boolean },
+    errMsg: string,
+    okMsg: string,
+  ): Promise<void> {
     const slug = this.noteSlug();
     if (!slug) return;
     await this.flushAutoSave();
     this.noteSaving.emit(true);
     try {
-      const res = await this.api.client.PUT('/api/notes/{slug}', {
-        params: { path: { slug } },
-        body: {
-          title: this.editTitle().trim() || this.lastKnownServerTitle || slug,
-          body_md: this.editBody(),
-          ...(projectId ? { project_id: projectId } : { clear_project: true }),
-        },
+      const res = await this.api.client.PATCH('/api/notes/{ref}', {
+        params: { path: { ref: slug } },
+        body,
       });
       if (res.error) {
-        this.toast.show('Could not update note project', 'error');
+        this.toast.show(extractError(res.error, errMsg), 'error');
         return;
       }
       const saved = (res.data as Record<string, unknown> | undefined) ?? undefined;
-      const nextHash = String(saved?.['body_hash'] ?? '');
-      if (nextHash) {
-        this.loadedBodyHash = nextHash;
-        this.slugHashes.set(slug, nextHash);
-        this.unsaved.recordKnownHash(slug, nextHash);
-      }
       this.noteSaved.emit(saved);
-      this.toast.show(projectId ? 'Assigned note to project' : 'Moved note to standalone', 'success');
+      this.toast.show(okMsg, 'success');
     } catch {
-      this.toast.show('Could not update note project', 'error');
+      this.toast.show(errMsg, 'error');
     } finally {
       this.noteSaving.emit(false);
     }
+  }
+
+  assignNoteFolder(folderId: string): Promise<void> {
+    return this.patchNoteMeta(
+      folderId ? { folder_id: folderId } : { clear_folder: true },
+      'Could not move note to folder',
+      folderId ? 'Moved note to folder' : 'Moved note to root',
+    );
+  }
+
+  assignNoteProject(projectId: string): Promise<void> {
+    return this.patchNoteMeta(
+      projectId ? { project_id: projectId } : { clear_project: true },
+      'Could not update note project',
+      projectId ? 'Assigned note to project' : 'Moved note to standalone',
+    );
   }
 
   async toggleIncludeInEvidence(ev: Event): Promise<void> {
@@ -1654,6 +1703,7 @@ export class NotePaneComponent implements OnDestroy {
   }
 
   markDirty(): void {
+    ++this.reloadSeq;
     this.dirty.set(true);
     this.saveError.set(false);
     if (!this.noteDeletedElsewhere() && !this.saveConflict()) {
@@ -1752,10 +1802,12 @@ export class NotePaneComponent implements OnDestroy {
     }
     const saved = res.saved ?? undefined;
     const newHash = String(saved?.['body_hash'] ?? '');
+    ++this.reloadSeq;
     if (newHash) {
       this.loadedBodyHash = newHash;
       this.slugHashes.set(slug, newHash);
     }
+    this.staleEchoRef = untracked(() => this.activeNote());
     this.saveError.set(false);
     this.saveErrorMessage.set('');
     this.saveConflict.set(false);
@@ -1837,17 +1889,6 @@ export class NotePaneComponent implements OnDestroy {
     }
   }
 
-  private recordSuperseded(set: Set<string>, previous: string, current: string): void {
-    if (previous !== current) {
-      set.add(previous);
-      if (set.size > 200) {
-        const oldest = set.values().next().value;
-        if (oldest !== undefined) set.delete(oldest);
-      }
-    }
-    set.delete(current);
-  }
-
   private async performSave(
     slug: string,
     snapshotTitle: string,
@@ -1902,10 +1943,10 @@ export class NotePaneComponent implements OnDestroy {
     const newHash = String(saved?.['body_hash'] ?? '');
     if (newHash) this.slugHashes.set(slug, newHash);
     if (this.loadedSlug === slug) {
+      ++this.reloadSeq;
       if (newHash) this.loadedBodyHash = newHash;
-      this.recordSuperseded(this.supersededTitles, this.lastKnownServerTitle, savedTitle);
+      this.staleEchoRef = untracked(() => this.activeNote());
       this.lastKnownServerTitle = savedTitle;
-      this.recordSuperseded(this.supersededBodies, this.lastKnownServerBody, snapshotBody);
       this.lastKnownServerBody = snapshotBody;
     }
     if (this.noteSlug() === slug) {
@@ -2061,8 +2102,7 @@ export class NotePaneComponent implements OnDestroy {
     const nextTitle = String(note['title'] ?? slug);
     const nextBody = String(note['body_md'] ?? '');
     const nextHash = String(note['body_hash'] ?? '');
-    this.supersededTitles.clear();
-    this.supersededBodies.clear();
+    this.staleEchoRef = null;
     this.lastKnownServerTitle = nextTitle;
     this.lastKnownServerBody = nextBody;
     if (nextHash) {

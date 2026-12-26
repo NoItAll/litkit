@@ -83,7 +83,9 @@ def settings(*, model: str = "", query_prefix: str = "", doc_prefix: str = "") -
 
 def normed(V):
     import numpy as np
-    return V / np.maximum(np.linalg.norm(V, axis=1, keepdims=True), 1e-12)
+    arr = np.asarray(V, dtype=np.float64)
+    out = arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-12)
+    return out.astype(np.float32, copy=False)
 
 
 def parse(body: bytes, n: int):
@@ -201,4 +203,7 @@ def embed(texts: list[str], query: bool = False, s: SimpleNamespace | None = Non
         out += post(s, [pre + t for t in texts[i:i + 32]])
     if len({len(v) for v in out}) > 1:
         raise ValueError("vectors of different lengths from one embedding model")
-    return normed(np.array(out, dtype=np.float32))
+    arr = np.array(out, dtype=np.float32)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("embedding vector overflowed float32")
+    return normed(arr)

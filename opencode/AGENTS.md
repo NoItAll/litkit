@@ -4,7 +4,6 @@ All structured knowledge, citations, checks, reviews, and history live in SQLite
 strictly through `litkit_*` MCP tools. Extracted media is mounted read-only at `sources/papers/<id>/` (`raw.md`,
 `tables/`, `source.pdf`; figures as captions in `raw.md`).
 Commands: `/read`, `/code`, `/query`, `/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`, `/propose`, `/verify`, `/inbox`, `/lint` (`/viz` via `visualizer` subagent in Research chats).
-Skills: `lit-ask`, `lit-code`, `lit-read`, `lit-critique`, `lit-propose`, `lit-propose-review`, `lit-verify-claims`, `lit-verify-blind-grid`, `lit-verify-blind-audit`, `lit-verify-note`, `lit-verify-manuscript`, `lit-viz`.
 
 ## Non-negotiable rules
 - **MCP-only state changes**: never edit files (`sources/` is `:ro`). All agent writes start `owner: "agent"`, `check_state: "unchecked"` (`○`).

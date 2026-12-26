@@ -599,6 +599,15 @@ class TestWave5B3Backend(unittest.TestCase):
                 # Manuscript PDF export works under manuscript kind, rejected under paper kind
                 self.assertEqual(client.get(f"/api/export/manuscript/{ms['id']}?fmt=pdf").status_code, 200)
                 self.assertEqual(client.get(f"/api/export/paper/{ms['id']}?fmt=pdf").status_code, 404)
+                # API-4: Manuscript resource PDF export works under resource kind, rejected for papers and root manuscripts
+                res_pdf = ingest.ingest_manuscript_attachment(
+                    ws, ms["id"], pdf_path, title="Appendix PDF", resource_kind="appendix", filename="appendix.pdf", actor="human"
+                )
+                r_res = client.get(f"/api/export/resource/{res_pdf['id']}?fmt=pdf")
+                self.assertEqual(r_res.status_code, 200, r_res.text)
+                self.assertTrue(r_res.content.startswith(b"%PDF-"))
+                self.assertEqual(client.get(f"/api/export/resource/{paper['id']}?fmt=pdf").status_code, 404)
+                self.assertEqual(client.get(f"/api/export/resource/{ms['id']}?fmt=pdf").status_code, 404)
                 # Transcript has no source.pdf -> 404; unsupported export kind or wildcard -> 400
                 self.assertEqual(client.get(f"/api/sources/{tr['id']}/pdf").status_code, 404)
                 self.assertEqual(client.get(f"/api/export/note/{tr['id']}?fmt=pdf").status_code, 400)
@@ -617,6 +626,36 @@ class TestWave5B3Backend(unittest.TestCase):
                 by_key = {o["ref_key"]: o["section"] for o in occs}
                 self.assertEqual(by_key.get("smith-2020"), "")
                 self.assertEqual(by_key.get("jones-2021"), "Methods")
+            finally:
+                ws.close()
+
+    def test_api8_viz_removed_from_jobs_and_api9_assets_static_serving(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            (dist / "assets").mkdir(parents=True)
+            (dist / "index.html").write_text("<html><app-root></app-root></html>", encoding="utf-8")
+            (dist / "assets" / "logo.svg").write_text("<svg id='litkit-logo'/>", encoding="utf-8")
+            ws = Workspace(Path(tmp) / "ws")
+            try:
+                app = create_human_app(ws, token="tok-static", ui_dist=dist)
+                client = TestClient(app, base_url="http://127.0.0.1:8765")
+                client.get("/?token=tok-static", follow_redirects=False)
+
+                # API-8: /api/jobs rejects "viz" at schema layer & OpenAPI schema omits "viz"
+                r_viz = client.post("/api/jobs", json={"cmd": "viz", "text": ""}, headers={"X-Litdesk": "1"})
+                self.assertEqual(r_viz.status_code, 422)
+                cmd_enum = app.openapi()["components"]["schemas"]["JobStartBody"]["properties"]["cmd"]["enum"]
+                self.assertNotIn("viz", cmd_enum)
+                disk_openapi = json.loads((Path(__file__).resolve().parent.parent / "ui" / "openapi.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk_openapi["components"]["schemas"]["JobStartBody"]["properties"]["cmd"]["enum"], cmd_enum)
+
+                # API-9: /assets/<path> preserves the assets/ prefix and serves the file instead of index.html
+                r_svg = client.get("/assets/logo.svg")
+                self.assertEqual(r_svg.status_code, 200)
+                self.assertEqual(r_svg.headers["content-type"], "image/svg+xml")
+                self.assertIn("litkit-logo", r_svg.text)
             finally:
                 ws.close()
 

@@ -6,7 +6,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Actor = Literal["human", "agent"]
 CheckState = Literal["unchecked", "objection", "checked", "rejected", "expired"]
@@ -115,6 +115,14 @@ class GradeAssessment(StrictModel):
     basis: str | None = None
     domains: dict[str, str] = Field(default_factory=dict)
     notes: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("domains", "notes")
+    @classmethod
+    def _validate_domain_keys(cls, v: dict[str, str]) -> dict[str, str]:
+        unknown = [k for k in v if k not in GRADE_DOMAINS]
+        if unknown:
+            raise ValueError(f"unknown GRADE domain key(s): {', '.join(sorted(unknown))}")
+        return v
 
 
 def now_iso() -> str:

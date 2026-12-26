@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import grounding
-from ..models import now_iso, short_id
+from ..models import Actor, now_iso, short_id
 from .sources import get_source
 from .workspace import Workspace, dump_json, safe_child
 
@@ -437,9 +437,11 @@ _ABBREV_WORDS = frozenset({
 
 
 def _is_abbrev_period(text: str, dot_pos: int) -> bool:
-    """True when the period at `dot_pos` ends an abbreviation (et al., e.g., Dr., initial) rather than a sentence."""
+    """True when the period at `dot_pos` ends an abbreviation (et al., e.g., Dr., initial, ...) rather than a sentence."""
     if dot_pos <= 0 or dot_pos >= len(text) or text[dot_pos] != ".":
         return False
+    if dot_pos >= 2 and text[dot_pos - 2 : dot_pos + 1] == "...":
+        return True
     prefix = text[max(0, dot_pos - 16) : dot_pos]
     if re.search(r"\bet\s+al$", prefix, re.I):
         return True
@@ -824,28 +826,43 @@ def match_work(
     return hit["id"] if len(words & hit["title_toks"]) * 2 >= max(1, len(words)) else None
 
 
-def link_works(ws: Workspace, *, source_id: str | None = None) -> None:
+def link_works(
+    ws: Workspace,
+    *,
+    source_id: str | None = None,
+    actor: Actor = "human",
+    session_id: str | None = None,
+) -> None:
     """Match cited works to papers that arrived, or got their title or DOI, after they were recorded."""
     if not (rows := ws.db.conn.execute("SELECT * FROM works WHERE matched_source_id IS NULL").fetchall()):
         return
     lib = _load_library_index(ws, source_id=source_id)
     if not lib:
         return
+    citing_by_work: dict[str, set[str]] = {}
+    for r in ws.db.conn.execute(
+        "SELECT about_work_id, source_id FROM items WHERE about_work_id IS NOT NULL AND source_id IS NOT NULL"
+    ).fetchall():
+        citing_by_work.setdefault(r["about_work_id"], set()).add(r["source_id"])
     matches: list[tuple[str, str]] = []
     for w in rows:
+        excluded = citing_by_work.get(w["id"])
+        pool = [s for s in lib if s["id"] not in excluded] if excluded else lib
+        if not pool:
+            continue
         hit = match_work(
             ws,
             title=w["title"],
             authors=json.loads(w["authors_json"]),
             year=w["year"],
             doi=w["doi"],
-            lib=lib,
+            lib=pool,
         )
         if hit:
             matches.append((w["id"], hit))
     if not matches:
         return
-    with ws.db.transaction(actor="human", tool="work_match", summary="match cited works to the library") as tx:
+    with ws.db.transaction(actor=actor, session_id=session_id, tool="work_match", summary="match cited works to the library") as tx:
         for wid, hit in matches:
             if not tx.conn.execute("SELECT 1 FROM items WHERE about_work_id = ? AND source_id = ?", (wid, hit)).fetchone():
                 tx.update_row("works", {"id": wid}, {"matched_source_id": hit})
@@ -876,6 +893,8 @@ def _check_direct_quote(ws: Workspace, matched_src: dict[str, Any], quoted_text:
     folded_hay = cache[sid]
     if not folded_hay:
         return ""
+    if "<!--" in quoted_text or "-->" in quoted_text:
+        return "mismatch"
     needle = grounding.fold(quoted_text.rstrip(".,;:!?"))
     if not needle or not any(ch.isalnum() for ch in needle):
         return ""
@@ -889,9 +908,11 @@ def _check_direct_quote(ws: Workspace, matched_src: dict[str, Any], quoted_text:
         cleaned = grounding.fold(unbracketed.rstrip(".,;:!?"))
         return "exact" if (cleaned and grounding.find(folded_hay, cleaned) >= 0) else "mismatch"
 
-    folded_parts = [grounding.fold(p.strip(" .,;:!?\"'")) for p in raw_parts]
-    long_parts = [p for p in folded_parts if p and len(p.split()) >= 3]
-    check_parts = long_parts if long_parts else [p for p in folded_parts if p and len(p.split()) >= 2]
+    check_parts = [
+        p
+        for p in (grounding.fold(seg.strip(" .,;:!?\"'")) for seg in raw_parts)
+        if p and any(ch.isalnum() for ch in p)
+    ]
     if not check_parts:
         return "mismatch"
     pos = 0

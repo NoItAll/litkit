@@ -561,7 +561,7 @@ const COMMAND_ALIASES: Record<string, string> = {
                     </button>
                   }
                   @if (m['session_id']) {
-                    <button type="button" class="ghost sm" (click)="undoChatSession(String(m['session_id']))">Undo changes</button>
+                    <button type="button" class="ghost sm" (click)="undoChatSession(m)">Undo changes</button>
                   }
                   <button type="button" class="ghost sm" (click)="copyMessage(String(m['content'] || ''))">Copy</button>
                 </div>
@@ -805,10 +805,10 @@ const COMMAND_ALIASES: Record<string, string> = {
                     (change)="onTogglePropose($any($event.target).checked)"
                   />
                   <span class="opt-toggle-body">
-                    <span class="opt-toggle-title">{{ mode() === 'manuscript' ? 'Allow annotations' : 'Allow proposals' }}</span>
+                    <span class="opt-toggle-title">{{ mode() === 'manuscript' ? 'Allow annotations & review notes' : 'Allow proposals' }}</span>
                     <span class="opt-toggle-hint muted">
                       {{ mode() === 'manuscript'
-                        ? 'Insert AI-owned highlights & margin notes on this manuscript and its attachments'
+                        ? 'Insert AI-owned highlights, margin notes & review note suggestions on this manuscript and its attachments'
                         : 'Record quotes, findings, models, highlights/annotations & AI research notes' }}
                     </span>
                   </span>
@@ -2715,6 +2715,7 @@ export class ChatPanelComponent implements OnDestroy {
       const found = (res.data as Record<string, unknown>[]).find((c) => String(c['id'] ?? '') === chatId);
       if (!found) return;
       this.syncedChatOverride.set(found);
+      this.chatUpdated.emit(found);
       if (Boolean(found['running']) && !this.sending()) {
         this.scheduleReconcilePoll(chatId);
       } else {
@@ -2762,7 +2763,7 @@ export class ChatPanelComponent implements OnDestroy {
   onTogglePropose(enabled: boolean): void {
     this.proposeChange.emit(enabled);
     if (this.messages().length > 0) {
-      const lbl = this.mode() === 'manuscript' ? 'AI annotations' : 'Proposals';
+      const lbl = this.mode() === 'manuscript' ? 'AI annotations & review notes' : 'Proposals';
       this.toast.show(
         enabled ? `${lbl} enabled for next turn` : `${lbl} disabled — read-only mode`,
         'info',
@@ -2770,11 +2771,19 @@ export class ChatPanelComponent implements OnDestroy {
     }
   }
 
-  async undoChatSession(sessionId: string): Promise<void> {
-    const sid = sessionId.trim();
+  async undoChatSession(msgOrSessionId: Record<string, unknown> | string): Promise<void> {
+    const isObj = typeof msgOrSessionId === 'object' && msgOrSessionId !== null;
+    const sid = (isObj ? String(msgOrSessionId['session_id'] ?? '') : String(msgOrSessionId ?? '')).trim();
     if (!sid) return;
+    const revAfter = isObj && typeof msgOrSessionId['rev_after'] === 'number' ? msgOrSessionId['rev_after'] : undefined;
+    const revMax = isObj && typeof msgOrSessionId['rev_max'] === 'number' ? msgOrSessionId['rev_max'] : undefined;
+    const body: { session_ids: string[]; after_rev_id?: number; max_rev_id?: number } = { session_ids: [sid] };
+    if (revAfter !== undefined && revMax !== undefined) {
+      body.after_rev_id = revAfter;
+      body.max_rev_id = revMax;
+    }
     try {
-      const res = await this.api.client.POST('/api/undo', { body: { session_ids: [sid] } });
+      const res = await this.api.client.POST('/api/undo', { body });
       if (res.error) {
         this.toast.show(extractError(res.error, 'Undo conflict'), 'error');
         return;

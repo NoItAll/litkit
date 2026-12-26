@@ -36,7 +36,7 @@ MCP_RESP_DEADLINE = 600.0
 RAW_IDLE_TIMEOUT = 3600.0
 _PROMPT_SIDS, _SESSION_AGENTS, _RO_ASK_SIDS, _SID_LOCK = {}, {}, {}, threading.Lock()
 REMOTE_MODEL_PARTS = (":cloud", "-cloud", "cloud/", "hf.co/", "huggingface.co/", "ollama.com/", "registry.ollama.ai/", "://")
-HTTP_REQ = re.compile(rb"^(GET|POST|DELETE) (/[A-Za-z0-9._~:/?=&%-]{1,512}) HTTP/1\.[01]\Z")
+HTTP_REQ = re.compile(rb"^(GET|POST|DELETE) (/[A-Za-z0-9._~:/?=&%-]{1,1536}) HTTP/1\.[01]\Z")
 JSON_CTYPE = re.compile(rb"^application/json(?:[ \t]*;[ \t]*charset=utf-8)?\Z", re.I)
 BASIC_AUTH = re.compile(rb"^Basic [A-Za-z0-9+/=]{1,2048}\Z")
 OLLAMA_KEYS = frozenset({"model", "input", "truncate"})
@@ -54,7 +54,7 @@ OPENCODE_ALLOW = (
     ("POST", re.compile(rf"^/api/session/{SID}/permission/{SID}/reply\Z")),
     ("GET", re.compile(r"^/api/form\Z")),
     ("POST", re.compile(rf"^{FORM}/reply\Z")),
-    ("DELETE", re.compile(rf"^{FORM}(?:\?message=[A-Za-z0-9._~%-]{{1,400}})?\Z")),
+    ("DELETE", re.compile(rf"^{FORM}(?:\?message=[A-Za-z0-9._~%-]{{1,1200}})?\Z")),
     ("GET", re.compile(r"^/api/event\Z")),
 )
 READ_ACTIONS = ("read",)
@@ -72,7 +72,7 @@ READ_TOOLS = frozenset(
 )
 CODE_READ_TOOLS = frozenset("code_read".split())
 MANUSCRIPT_READ_TOOLS = frozenset("eval_read manuscript_grep".split())
-MANUSCRIPT_PROPOSE_TOOLS = frozenset("annotate".split())
+MANUSCRIPT_PROPOSE_TOOLS = frozenset("annotate eval_record".split())
 PROPOSAL_TOOLS = frozenset(
     "annotate note_write quote k_add k_link k_set work_add method_add paper_profile paper_card "
     "paper_rq_add paper_rq_coverage paper_summary_set describe propose code_node_add code_assign compare_set".split()
@@ -80,7 +80,11 @@ PROPOSAL_TOOLS = frozenset(
 SYNTH_PROPOSAL_TOOLS = frozenset(
     "annotate note_write k_add k_link k_set paper_rq_coverage paper_summary_set propose compare_show compare_set".split()
 )
-SYNTH_SKILLS = frozenset({"lit-ask", "lit-propose"})
+SYNTH_PROPOSE_SKILLS = frozenset({"lit-propose-synthesis", "lit-propose-compare", "lit-propose-clusters", "lit-propose-summary"})
+SYNTH_SKILLS = frozenset({"lit-ask"}) | SYNTH_PROPOSE_SKILLS
+READER_PROPOSE_SKILLS = frozenset({"lit-read", "lit-read-rq", "lit-critique", "lit-code", "lit-propose-summary"})
+READER_SKILLS = frozenset({"lit-ask"}) | READER_PROPOSE_SKILLS
+MANUSCRIPT_SKILLS = frozenset({"lit-manuscript-chat"})
 
 
 def pipe(src, dst, idle=RAW_IDLE_TIMEOUT, last_active=None):
@@ -255,7 +259,7 @@ def _allowed_rule(rule, agent=None):
     if agent == "helper":
         return False
     if act == "skill":
-        return bool(re.fullmatch(r"lit-(?:\*|[a-z-]+)", res))
+        return bool(re.fullmatch(r"lit-[a-z-]+", res))
     if act == "subagent":
         return agent in ("analyst-propose", "litdesk-chat") and res == "visualizer"
     if act in READ_ACTIONS:
@@ -289,7 +293,7 @@ def _effective_skills(rules):
         act, res, eff = r.get("action"), r.get("resource"), r.get("effect")
         if act == "skill" and eff == "allow":
             skills.add(res)
-        elif act in ("skill", "*") and eff == "deny" and isinstance(res, str):
+        elif isinstance(act, str) and fnmatch.fnmatchcase("skill", act) and eff == "deny" and isinstance(res, str):
             skills = {s for s in skills if not fnmatch.fnmatchcase(s, res)}
     return skills
 
@@ -332,7 +336,11 @@ def _session(data):
         if allowed:
             return False
     elif agent == "manuscript-chat":
-        if not prop_tools <= MANUSCRIPT_PROPOSE_TOOLS or not allowed_skills <= {"lit-verify-manuscript"}:
+        ms_prop = {r["action"][7:] for r in allowed
+                   if r["action"].startswith("litkit_") and r["action"][7:] in MANUSCRIPT_PROPOSE_TOOLS}
+        if not prop_tools <= MANUSCRIPT_PROPOSE_TOOLS or not allowed_skills <= MANUSCRIPT_SKILLS:
+            return False
+        if ms_prop and not (MANUSCRIPT_SKILLS <= eff_skills):
             return False
     elif agent == "analyst":
         if prop_tools or not allowed_skills <= {"lit-ask"}:
@@ -340,15 +348,17 @@ def _session(data):
     elif agent == "analyst-propose":
         if not allowed_skills <= SYNTH_SKILLS or not prop_tools <= SYNTH_PROPOSAL_TOOLS:
             return False
-        if prop_tools and "lit-propose" not in eff_skills:
+        if prop_tools and not (SYNTH_PROPOSE_SKILLS <= eff_skills):
             return False
     elif agent == "litdesk-chat":
+        if not allowed_skills <= READER_SKILLS:
+            return False
         if prop_tools:
-            if "lit-*" not in eff_skills:
+            if not (READER_PROPOSE_SKILLS <= eff_skills):
                 return False
         elif not allowed_skills <= {"lit-ask"}:
             return False
-    elif prop_tools and "lit-*" not in eff_skills:
+    else:
         return False
     hidden = {a: set() for a in READ_ACTIONS}
     for r in rules:
@@ -508,7 +518,7 @@ def _opencode_body(method, path, payload):
         with _SID_LOCK:
             allowed = sid in _PROMPT_SIDS and _SESSION_AGENTS.get(sid) in ("litdesk-chat", "analyst", "analyst-propose", "manuscript-chat")
         ok = allowed and not data
-    elif "/form/" in path:   # {answer: {q<i>: text | [text, …]}}
+    elif re.fullmatch(rf"{FORM}/reply", path):   # {answer: {q<i>: text | [text, …]}}
         ans = data.get("answer")
         ok = set(data) == {"answer"} and isinstance(ans, dict) and len(ans) <= 20 and all(
             re.fullmatch(r"q[0-9]{1,2}", k) and _answer(v) for k, v in ans.items())

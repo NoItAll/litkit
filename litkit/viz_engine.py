@@ -353,7 +353,13 @@ def compute_viz(spec, layout_override=None, direction_override=None):
     norm = normalize_spec(spec)
     kind = norm["kind"]
     if kind == "dashboard":
-        return {**norm, "panels": [compute_viz(p, layout_override=layout_override, direction_override=direction_override) for p in norm["panels"]]}
+        return {
+            **norm,
+            "panels": [
+                {**compute_viz(p, layout_override=layout_override, direction_override=direction_override), "id": p["id"], "span": p["span"]}
+                for p in norm["panels"]
+            ],
+        }
     if kind in ("chart", "matrix", "hierarchy", "flow"):
         return {"chart": lambda s: s, "matrix": _compute_matrix, "hierarchy": _compute_hierarchy, "flow": _compute_flow}[kind](norm)
     G = to_networkx(norm)

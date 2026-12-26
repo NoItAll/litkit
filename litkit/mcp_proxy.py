@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -18,6 +19,7 @@ MAX_LINE = 4 * 1024 * 1024
 RESULT_CAP = 40_000
 TIMEOUT = 600
 _LOCAL_MCP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "host.docker.internal"})
+_SID_RE = re.compile(r"\A(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -28,9 +30,29 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _validate_mcp_url(base_url: str) -> str:
     parsed = urllib.parse.urlsplit(base_url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "http" or host not in _LOCAL_MCP_HOSTS or parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if (
+        parsed.scheme != "http"
+        or host not in _LOCAL_MCP_HOSTS
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or "?" in base_url
+        or "#" in base_url
+    ):
         raise ValueError(f"LITKIT_MCP_URL must target local http:// host ({sorted(_LOCAL_MCP_HOSTS)}), got {base_url!r}")
     return base_url.rstrip("/")
+
+
+def _parse_json_dict(raw: bytes) -> dict[str, Any]:
+    if len(raw) > MAX_LINE:
+        return {"ok": False, "error": "upstream response exceeds maximum size"}
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return {"ok": False, "error": raw.decode("utf-8", errors="replace")[:400]}
+    return parsed if isinstance(parsed, dict) else {"ok": False, "error": "unexpected non-object upstream JSON"}
 
 
 def _http_json(method: str, url: str, token: str, payload: dict[str, Any] | None = None, session_id: str | None = None) -> tuple[int, dict[str, Any]]:
@@ -45,14 +67,12 @@ def _http_json(method: str, url: str, token: str, payload: dict[str, Any] | None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(req, timeout=TIMEOUT) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(MAX_LINE + 1)
+            if len(raw) > MAX_LINE:
+                return 502, {"ok": False, "error": "upstream response exceeds maximum size"}
+            return resp.status, _parse_json_dict(raw)
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            body = json.loads(raw)
-        except ValueError:
-            body = {"ok": False, "error": raw[:400]}
-        return e.code, body
+        return e.code, _parse_json_dict(e.read(MAX_LINE + 1))
 
 
 def _reply(msg_id: Any, *, result: Any = None, error: dict[str, Any] | None = None) -> None:
@@ -91,7 +111,12 @@ def handle_message(msg: dict[str, Any], *, base_url: str, token: str) -> tuple[A
         name = str(params.get("name") or "")
         arguments = params.get("arguments") or {}
         meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-        session_id = str(meta.get("ai.opencode/sessionID") or "").strip() or None
+        raw_sid = meta.get("ai.opencode/sessionID")
+        session_id: str | None = None
+        if raw_sid is not None:
+            if not isinstance(raw_sid, str) or (raw_sid.strip() and not _SID_RE.match(raw_sid.strip())):
+                return None, {"code": -32602, "message": "invalid OpenCode session ID"}
+            session_id = raw_sid.strip() or None
         code, body = _http_json("POST", f"{base_url}/agent-mcp/call", token, {"name": name, "arguments": arguments}, session_id=session_id)
         if code == 200 and body.get("ok"):
             text = json.dumps(body.get("result"), ensure_ascii=False, separators=(",", ":"))

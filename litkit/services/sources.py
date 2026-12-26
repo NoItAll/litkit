@@ -1,6 +1,7 @@
 """Source management service: metadata, slug rename, profiles, types, cards, studies, collections, works, removal."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
 import re
 import secrets
@@ -20,9 +21,9 @@ from ..db import (
     index_source,
     json_id_array,
     promote_record_to_human,
+    reindex_source_title,
     require_non_manuscript,
     require_write_permission,
-    upsert_search_unit,
 )
 from ..models import (
     Actor,
@@ -81,7 +82,7 @@ def _row(ws: Workspace, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any
     return dict(r) if r is not None else None
 
 
-def _require_source_quote(tx: Any, source_id: str, quote_id: str | None) -> None:
+def _require_source_quote(tx: Any, source_id: str, quote_id: str | None, *, actor: Actor = "human") -> None:
     if quote_id is None:
         return
     qrow = tx.fetch_one("quotes", {"id": quote_id})
@@ -89,6 +90,8 @@ def _require_source_quote(tx: Any, source_id: str, quote_id: str | None) -> None
         raise ValueError("quote does not belong to this source")
     if (qrow["label"] or "").strip().lower() == "critique":
         raise ValueError("critique passage cannot be used as supporting evidence")
+    if actor == "agent" and qrow["check_state"] == "rejected":
+        raise AuthorityError(f"quote {quote_id} was rejected by you and cannot be used as evidence")
 
 
 def normalize_pdf_page_labels(raw_labels: list[Any] | None, pages: int) -> list[str]:
@@ -270,8 +273,30 @@ def _propagate_source_rename(tx: Any, src: dict[str, Any], new: str) -> None:
         return
     link = re.compile(rf"(\[\[\s*(?:map:\s*)?){re.escape(old)}(?=\s*[\]|#])")
     ref = re.compile(rf"^((?:map:)?){re.escape(old)}(?=#|$)")
-    cite = re.compile(rf'"{re.escape(old)}(?="|#|, )')  # in JSON: "slug", "slug#p3", "slug, p. 3"
+    cite = re.compile(rf"^{re.escape(old)}(?=$|#|, )")
     like = f"%{old}%"
+
+    def _rewrite_citations(obj: Any) -> bool:
+        changed = False
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k == "citations" and isinstance(v, list):
+                    for idx, item in enumerate(v):
+                        if isinstance(item, str):
+                            nv = cite.sub(lambda _: new, item)
+                            if nv != item:
+                                v[idx] = nv
+                                changed = True
+                        elif _rewrite_citations(item):
+                            changed = True
+                elif _rewrite_citations(v):
+                    changed = True
+        elif isinstance(obj, list):
+            for item in obj:
+                if _rewrite_citations(item):
+                    changed = True
+        return changed
+
     for r in tx.conn.execute("SELECT * FROM notes WHERE body_md LIKE ? OR marks_json LIKE ?", (like, like)).fetchall():
         upd = {c: v for c in ("body_md", "marks_json") if (v := link.sub(rf"\g<1>{new}", r[c])) != r[c]}
         if upd:
@@ -281,8 +306,9 @@ def _propagate_source_rename(tx: Any, src: dict[str, Any], new: str) -> None:
         if (body := link.sub(rf"\g<1>{new}", r["body_md"])) != r["body_md"]:
             tx.update_row("note_versions", {"id": r["id"]}, {"body_md": body})
     for r in tx.conn.execute("SELECT id, spec_json FROM visualizations WHERE spec_json LIKE ?", (like,)).fetchall():
-        if (spec := cite.sub(f'"{new}', r["spec_json"])) != r["spec_json"]:
-            tx.update_row("visualizations", {"id": r["id"]}, {"spec_json": spec})
+        spec = json.loads(r["spec_json"])
+        if _rewrite_citations(spec):
+            tx.update_row("visualizations", {"id": r["id"]}, {"spec_json": dump_json(spec)})
     for tbl in _SCOPE_TABLES:
         for r in tx.conn.execute(f'SELECT id, scope_json FROM "{tbl}" WHERE scope_json LIKE ?', (like,)).fetchall():
             scope = json.loads(r["scope_json"])
@@ -307,42 +333,6 @@ def rename_source(ws: Workspace, ref: str, new_slug: str, *, actor: Actor = "hum
         _propagate_source_rename(tx, src, slug)
         index_source(tx, updated)
     return get_source(ws, src["id"])
-
-
-def _reindex_source_title(tx: Any, source_id: str, new_title: str) -> None:
-    """Rebuild search_units.embed_text, embed_hash, and search_fts when a non-manuscript source's title changes."""
-    srow = tx.conn.execute("SELECT kind FROM sources WHERE id = ?", (source_id,)).fetchone()
-    if srow is None or srow["kind"] == "manuscript":
-        return
-    rows = tx.conn.execute(
-        "SELECT * FROM search_units WHERE source_id = ? AND unit_type IN ('chunk', 'figure')",
-        (source_id,),
-    ).fetchall()
-    for r in rows:
-        u = dict(r)
-        if u["unit_type"] == "figure":
-            new_embed = f"{new_title} | {u['text']}" if new_title else u["text"]
-        elif u["unit_kind"] == "paragraph":
-            new_embed = f"{new_title} | {u['section']}\n{u['text']}"
-        else:
-            new_embed = f"{new_title}\n{u['text']}"
-        if new_embed != u["embed_text"]:
-            upsert_search_unit(
-                tx,
-                {
-                    "unit_id": u["unit_id"],
-                    "unit_type": u["unit_type"],
-                    "unit_kind": u["unit_kind"],
-                    "source_id": u["source_id"],
-                    "ref_id": u["ref_id"],
-                    "page": u["page"],
-                    "section": u["section"],
-                    "text": u["text"],
-                    "embed_text": new_embed,
-                    "is_blind": bool(u["is_blind"]),
-                    "is_active": bool(u["is_active"]),
-                },
-            )
 
 
 def _normalize_source_venue(tx: Any, source_id: str, raw_venue: str) -> tuple[str, str]:
@@ -410,7 +400,7 @@ def update_meta(
             updates["page_offset"] = off
         updated = tx.update_row("sources", {"id": src["id"]}, updates)
         if "title" in updates and updates["title"] != cur["title"]:
-            _reindex_source_title(tx, src["id"], updates["title"])
+            reindex_source_title(tx, src["id"], updates["title"])
         index_source(tx, updated)
         if actor == "human":
             promote_record_to_human(tx, "sources", {"id": src["id"]}, ts=ts)
@@ -478,7 +468,7 @@ def rename_from_meta(
             updates["approved_at"] = None
         updated = tx.update_row("sources", {"id": src["id"]}, updates)
         if new_title != src["title"]:
-            _reindex_source_title(tx, src["id"], new_title)
+            reindex_source_title(tx, src["id"], new_title)
         index_source(tx, updated)
         _propagate_source_rename(tx, src, final_slug)
         if promote_human:
@@ -546,7 +536,7 @@ def set_card(
                 "card_owner": prov.owner,
                 "card_origin_actor": cur.get("card_origin_actor") or prov.origin_actor,
                 "card_origin_model": cur.get("card_origin_model") if cur.get("card_origin_actor") else prov.origin_model,
-                "card_approved_at": prov.approved_at,
+                "card_approved_at": (cur.get("card_approved_at") or prov.approved_at) if actor == "human" else cur.get("card_approved_at"),
                 "updated_at": prov.updated_at,
             },
         )
@@ -556,6 +546,63 @@ def set_card(
 
 def _profile_sig(field: str, value: str, quote_id: str | None) -> str:
     return canonical_digest({"field": field, "value": value, "quote_id": quote_id})
+
+
+def _upsert_checked_source_record(
+    tx: Any,
+    table: str,
+    pk: dict[str, Any],
+    fields: dict[str, Any],
+    *,
+    prov: Any,
+    sig: str,
+    actor: Actor,
+    entity: str,
+    cascade_quote_ids: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Insert or update a checked source-level record, promoting ownership and cascading quotes when human."""
+    existing = tx.fetch_one(table, pk)
+    if existing is not None:
+        require_write_permission(existing, actor, entity=entity)
+        updates: dict[str, Any] = {
+            **fields,
+            "owner": prov.owner,
+            "updated_at": prov.updated_at,
+            "check_state": "checked" if actor == "human" else "unchecked",
+            "check_sig": sig if actor == "human" else None,
+        }
+        if actor == "human":
+            updates["approved_at"] = existing["approved_at"] or prov.approved_at
+            if existing["check_state"] == "rejected":
+                updates["check_note"] = ""
+        row = tx.update_row(table, pk, updates)
+    else:
+        row = tx.insert_row(
+            table,
+            {
+                **pk,
+                **fields,
+                "owner": prov.owner,
+                "origin_actor": prov.origin_actor,
+                "origin_model": prov.origin_model,
+                "created_at": prov.created_at,
+                "updated_at": prov.updated_at,
+                "approved_at": prov.approved_at,
+                "check_state": "checked" if actor == "human" else "unchecked",
+                "check_sig": sig if actor == "human" else None,
+            },
+            pk,
+        )
+    if actor == "human" and cascade_quote_ids:
+        row = promote_record_to_human(
+            tx,
+            table,
+            pk,
+            check_sig=sig,
+            cascade_quote_ids=cascade_quote_ids,
+            ts=prov.updated_at,
+        )
+    return row
 
 
 def set_profile_field(
@@ -572,51 +619,24 @@ def set_profile_field(
     if field not in PROFILE_FIELDS:
         raise ValueError(f"unknown profile field {field!r}; expected one of {PROFILE_FIELDS}")
     src = get_source(ws, ref)
+    clean_val = value.strip()
     prov = new_provenance(actor, model)
-    sig = _profile_sig(field, value.strip(), quote_id)
+    sig = _profile_sig(field, clean_val, quote_id)
+    pk = {"source_id": src["id"], "field": field}
     with ws.db.transaction(actor=actor, session_id=session_id, tool="paper_profile", summary=f"profile {src['slug']}:{field}") as tx:
         require_non_manuscript(tx.conn, src["id"], what="study profile")
-        _require_source_quote(tx, src["id"], quote_id)
-        existing = tx.fetch_one("source_profile_fields", {"source_id": src["id"], "field": field})
-        if existing:
-            require_write_permission(existing, actor, entity=f"profile {src['slug']}:{field}")
-            tx.update_row(
-                "source_profile_fields",
-                {"source_id": src["id"], "field": field},
-                {
-                    "value": value.strip(),
-                    "quote_id": quote_id,
-                    "owner": prov.owner,
-                    "updated_at": prov.updated_at,
-                    "approved_at": prov.approved_at if actor == "human" else existing["approved_at"],
-                    "check_state": "checked" if actor == "human" else "unchecked",
-                    "check_sig": sig if actor == "human" else None,
-                },
-            )
-            if actor == "human" and quote_id:
-                promote_record_to_human(tx, "source_profile_fields", {"source_id": src["id"], "field": field}, check_sig=sig, cascade_quote_ids=[quote_id], ts=prov.updated_at)
-        else:
-            tx.insert_row(
-                "source_profile_fields",
-                {
-                    "source_id": src["id"],
-                    "field": field,
-                    "value": value.strip(),
-                    "quote_id": quote_id,
-                    "owner": prov.owner,
-                    "origin_actor": prov.origin_actor,
-                    "origin_model": prov.origin_model,
-                    "created_at": prov.created_at,
-                    "updated_at": prov.updated_at,
-                    "approved_at": prov.approved_at,
-                    "check_state": "checked" if actor == "human" else "unchecked",
-                    "check_sig": sig if actor == "human" else None,
-                },
-                {"source_id": src["id"], "field": field},
-            )
-            if actor == "human" and quote_id:
-                promote_record_to_human(tx, "source_profile_fields", {"source_id": src["id"], "field": field}, check_sig=sig, cascade_quote_ids=[quote_id], ts=prov.updated_at)
-    return _row(ws, "SELECT * FROM source_profile_fields WHERE source_id = ? AND field = ?", (src["id"], field)) or {}
+        _require_source_quote(tx, src["id"], quote_id, actor=actor)
+        return _upsert_checked_source_record(
+            tx,
+            "source_profile_fields",
+            pk,
+            {"value": clean_val, "quote_id": quote_id},
+            prov=prov,
+            sig=sig,
+            actor=actor,
+            entity=f"profile {src['slug']}:{field}",
+            cascade_quote_ids=(quote_id,) if quote_id else (),
+        )
 
 
 def _check_source_record(
@@ -692,40 +712,25 @@ def set_source_type(
 ) -> dict[str, Any]:
     src = get_source(ws, ref)
     clean = label.strip().lower()
+    if not clean:
+        raise ValueError("source type label cannot be empty")
     prov = new_provenance(actor, model)
     sig = canonical_digest({"label": clean, "quote_id": quote_id})
+    pk = {"source_id": src["id"], "label": clean}
     with ws.db.transaction(actor=actor, session_id=session_id, tool="paper_type", summary=f"type {src['slug']}:{clean}") as tx:
         require_non_manuscript(tx.conn, src["id"], what="paper type")
-        _require_source_quote(tx, src["id"], quote_id)
-        existing = tx.fetch_one("source_types", {"source_id": src["id"], "label": clean})
-        if existing:
-            require_write_permission(existing, actor, entity=f"type {src['slug']}:{clean}")
-            tx.update_row(
-                "source_types",
-                {"source_id": src["id"], "label": clean},
-                {"quote_id": quote_id, "owner": prov.owner, "updated_at": prov.updated_at, "check_state": "checked" if actor == "human" else "unchecked", "check_sig": sig if actor == "human" else None},
-            )
-        else:
-            tx.insert_row(
-                "source_types",
-                {
-                    "source_id": src["id"],
-                    "label": clean,
-                    "quote_id": quote_id,
-                    "owner": prov.owner,
-                    "origin_actor": prov.origin_actor,
-                    "origin_model": prov.origin_model,
-                    "created_at": prov.created_at,
-                    "updated_at": prov.updated_at,
-                    "approved_at": prov.approved_at,
-                    "check_state": "checked" if actor == "human" else "unchecked",
-                    "check_sig": sig if actor == "human" else None,
-                },
-                {"source_id": src["id"], "label": clean},
-            )
-        if actor == "human":
-            promote_record_to_human(tx, "source_types", {"source_id": src["id"], "label": clean}, check_sig=sig, cascade_quote_ids=[quote_id] if quote_id else (), ts=prov.updated_at)
-    return _row(ws, "SELECT * FROM source_types WHERE source_id = ? AND label = ?", (src["id"], clean)) or {}
+        _require_source_quote(tx, src["id"], quote_id, actor=actor)
+        return _upsert_checked_source_record(
+            tx,
+            "source_types",
+            pk,
+            {"quote_id": quote_id},
+            prov=prov,
+            sig=sig,
+            actor=actor,
+            entity=f"type {src['slug']}:{clean}",
+            cascade_quote_ids=(quote_id,) if quote_id else (),
+        )
 
 
 def _collection_tree_meta(ws: Workspace) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], dict[str, set[str]]]:
@@ -998,8 +1003,14 @@ def _rewrite_collection_refs(
         changed = False
         if r["target_type"] == "collections":
             for key in ("add", "remove", "collections"):
-                if isinstance(after.get(key), list):
-                    updated_vals, did_change = rewrite_list(after[key])
+                val = after.get(key)
+                if isinstance(val, list):
+                    updated_vals, did_change = rewrite_list(val)
+                    if did_change:
+                        after[key] = updated_vals
+                        changed = True
+                elif isinstance(val, str):
+                    updated_vals, did_change = rewrite_list([val])
                     if did_change:
                         after[key] = updated_vals
                         changed = True
@@ -1008,7 +1019,9 @@ def _rewrite_collection_refs(
             if changed:
                 upd: dict[str, Any] = {"after_json": dump_json(after)}
                 if dismiss_empty_ts is not None and not any(
-                    isinstance(after.get(k), list) and len(after[k]) > 0 for k in ("add", "remove", "collections")
+                    (isinstance(after.get(k), list) and len(after[k]) > 0)
+                    or (isinstance(after.get(k), str) and bool(after[k].strip()))
+                    for k in ("add", "remove", "collections")
                 ):
                     upd["status"] = "dismissed"
                     upd["resolved_at"] = dismiss_empty_ts
@@ -1202,8 +1215,9 @@ def set_source_collections(
             if crow is None:
                 cid = _unique_collection_id(tx.conn, cref)
                 crow = tx.insert_row("collections", {"id": cid, "name": cref, "description": "", "updated_at": prov.created_at}, {"id": cid})
-            desired_ids.append(crow["id"])
-            id_to_name[crow["id"]] = str(crow["name"])
+            if crow["id"] not in id_to_name:
+                desired_ids.append(crow["id"])
+                id_to_name[crow["id"]] = str(crow["name"])
         desired_set = set(desired_ids)
 
         existing_rows = [
@@ -1326,7 +1340,7 @@ def add_to_collection(
     prov = new_provenance(actor, model)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="paper_collection", summary=f"add {src['slug']} to {clean}") as tx:
         require_non_manuscript(tx.conn, src["id"], what="collections")
-        crow = tx.conn.execute("SELECT * FROM collections WHERE name = ?", (clean,)).fetchone()
+        crow = tx.conn.execute("SELECT * FROM collections WHERE id = ? OR name = ?", (clean, clean)).fetchone()
         col = dict(crow) if crow is not None else None
         if col is None:
             cid = _unique_collection_id(tx.conn, clean)
@@ -1397,7 +1411,7 @@ def remove_from_collection(ws: Workspace, ref: str, collection_name: str, *, act
     src = get_source(ws, ref)
     clean = " ".join(str(collection_name or "").split())
     with ws.db.transaction(actor=actor, session_id=session_id, tool="paper_collection") as tx:
-        crow = tx.conn.execute("SELECT * FROM collections WHERE name = ?", (clean,)).fetchone()
+        crow = tx.conn.execute("SELECT * FROM collections WHERE id = ? OR name = ?", (clean, clean)).fetchone()
         if not crow:
             return
         existing = tx.fetch_one("source_collections", {"source_id": src["id"], "collection_id": crow["id"]})
@@ -1761,7 +1775,7 @@ def set_summary(ws: Workspace, ref: str, focus: str, summary: str, *, actor: Act
         existing = tx.fetch_one("source_summaries", {"source_id": src["id"], "focus_slug": fslug})
         if existing:
             require_write_permission(existing, actor, entity=f"summary {src['slug']}:{fslug}")
-            return tx.update_row("source_summaries", {"source_id": src["id"], "focus_slug": fslug}, {"focus": focus.strip(), "summary": summary.strip(), "owner": prov.owner, "updated_at": prov.updated_at, "approved_at": prov.approved_at if actor == "human" else existing["approved_at"]})
+            return tx.update_row("source_summaries", {"source_id": src["id"], "focus_slug": fslug}, {"focus": focus.strip(), "summary": summary.strip(), "owner": prov.owner, "updated_at": prov.updated_at, "approved_at": (existing["approved_at"] or prov.approved_at) if actor == "human" else existing["approved_at"]})
         return tx.insert_row(
             "source_summaries",
             {"source_id": src["id"], "focus_slug": fslug, "focus": focus.strip(), "summary": summary.strip(), "owner": prov.owner, "origin_actor": prov.origin_actor, "origin_model": prov.origin_model, "created_at": prov.created_at, "updated_at": prov.updated_at, "approved_at": prov.approved_at},
@@ -1779,7 +1793,7 @@ def add_paper_rq(ws: Workspace, ref: str, question: str, *, quote_id: str | None
     sig = canonical_digest({"question": clean_q, "quote_id": quote_id})
     with ws.db.transaction(actor=actor, session_id=session_id, tool="paper_rq_add", summary=f"paper-rq {src['slug']}") as tx:
         require_non_manuscript(tx.conn, src["id"], what="paper RQs")
-        _require_source_quote(tx, src["id"], quote_id)
+        _require_source_quote(tx, src["id"], quote_id, actor=actor)
         existing = tx.fetch_one("source_paper_rqs", {"id": pq_id})
         if existing:
             require_write_permission(existing, actor, entity=f"paper RQ {pq_id}")
@@ -1841,47 +1855,27 @@ def set_rq_coverage(ws: Workspace, ref: str, rq_id: str, coverage: str, *, note:
     qids = list(dict.fromkeys(quote_ids or []))
     if qids and coverage != "addressed":
         raise ValueError("passages need coverage='addressed'")
-    for qid in qids:
-        if ws.db.conn.execute("SELECT 1 FROM quotes WHERE id = ? AND source_id = ?", (qid, src["id"])).fetchone() is None:
-            raise ValueError(f"quote {qid} is not from {src['slug']}")
     sig = _coverage_sig(src["id"], rq_id, coverage, clean_note, qids)
+    pk = {"source_id": src["id"], "rq_id": rq_id}
     with ws.db.transaction(actor=actor, session_id=session_id, tool="paper_rq_coverage", summary=f"rq-cov {src['slug']}:{rq_id}") as tx:
         require_non_manuscript(tx.conn, src["id"], what="RQ coverage")
-        existing = tx.fetch_one("source_rq_coverage", {"source_id": src["id"], "rq_id": rq_id})
-        if existing:
-            require_write_permission(existing, actor, entity=f"RQ coverage {src['slug']}:{rq_id}")
-            return tx.update_row(
-                "source_rq_coverage",
-                {"source_id": src["id"], "rq_id": rq_id},
-                {
-                    "coverage": coverage,
-                    "note": clean_note,
-                    "quote_ids_json": dump_json(qids),
-                    "owner": prov.owner,
-                    "updated_at": prov.updated_at,
-                    "approved_at": prov.approved_at if actor == "human" else existing["approved_at"],
-                    "check_state": "checked" if actor == "human" else "unchecked",
-                    "check_sig": sig if actor == "human" else None,
-                },
-            )
-        return tx.insert_row(
+        rq = tx.fetch_one("items", {"id": rq_id})
+        if rq is None:
+            raise LookupError(f"question not found: {rq_id}")
+        if rq["kind"] != "question":
+            raise ValueError(f"item {rq_id} is not a question")
+        for qid in qids:
+            _require_source_quote(tx, src["id"], qid, actor=actor)
+        return _upsert_checked_source_record(
+            tx,
             "source_rq_coverage",
-            {
-                "source_id": src["id"],
-                "rq_id": rq_id,
-                "coverage": coverage,
-                "note": clean_note,
-                "quote_ids_json": dump_json(qids),
-                "owner": prov.owner,
-                "origin_actor": prov.origin_actor,
-                "origin_model": prov.origin_model,
-                "created_at": prov.created_at,
-                "updated_at": prov.updated_at,
-                "approved_at": prov.approved_at,
-                "check_state": "checked" if actor == "human" else "unchecked",
-                "check_sig": sig if actor == "human" else None,
-            },
-            {"source_id": src["id"], "rq_id": rq_id},
+            pk,
+            {"coverage": coverage, "note": clean_note, "quote_ids_json": dump_json(qids)},
+            prov=prov,
+            sig=sig,
+            actor=actor,
+            entity=f"RQ coverage {src['slug']}:{rq_id}",
+            cascade_quote_ids=qids,
         )
 
 
@@ -2041,30 +2035,77 @@ def _delete_orphaned_embeddings(ws: Workspace, tx: Any, removed_hashes: set[str]
     return deleted
 
 
+def unlink_quote_references(
+    tx: Any,
+    quote_ids: Iterable[str],
+    *,
+    skip_source_ids: Iterable[str] = (),
+) -> None:
+    """Remove or nullify non-item_quotes references to `quote_ids` (all logged for Undo)."""
+    qids = list(dict.fromkeys(str(q) for q in quote_ids if q))
+    if not qids:
+        return
+    qid_set = set(qids)
+    q_json = json_id_array(qids)
+    skip_list = list(dict.fromkeys(str(s) for s in skip_source_ids if s))
+    skip_clause = f" AND source_id NOT IN ({JSON_EACH_SQL})" if skip_list else ""
+    skip_params: list[Any] = [json_id_array(skip_list)] if skip_list else []
+
+    for r in tx.conn.execute(f"SELECT method_id, quote_id FROM method_quotes WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
+        tx.delete_row("method_quotes", {"method_id": r["method_id"], "quote_id": r["quote_id"]})
+    for r in tx.conn.execute(f"SELECT id FROM compare_evidence WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
+        tx.delete_row("compare_evidence", {"id": r["id"]})
+    for r in tx.conn.execute(f"SELECT code_id, quote_id FROM code_assignments WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
+        tx.delete_row("code_assignments", {"code_id": r["code_id"], "quote_id": r["quote_id"]})
+    for tbl, pk_cols in (
+        ("source_profile_fields", ("source_id", "field")),
+        ("source_types", ("source_id", "label")),
+        ("source_paper_rqs", ("id",)),
+    ):
+        sel = ", ".join(f'"{c}"' for c in pk_cols)
+        for r in tx.conn.execute(
+            f'SELECT {sel} FROM "{tbl}" WHERE quote_id IN ({JSON_EACH_SQL}){skip_clause}',
+            [q_json, *skip_params],
+        ).fetchall():
+            tx.update_row(tbl, {c: r[c] for c in pk_cols}, {"quote_id": None})
+    cov_skip_clause = f" AND c.source_id NOT IN ({JSON_EACH_SQL})" if skip_list else ""
+    for r in tx.conn.execute(
+        f"SELECT c.source_id, c.rq_id, c.quote_ids_json FROM source_rq_coverage c, json_each(c.quote_ids_json) j "
+        f"WHERE j.value IN ({JSON_EACH_SQL}){cov_skip_clause} GROUP BY c.source_id, c.rq_id",
+        [q_json, *skip_params],
+    ).fetchall():
+        kept = [q for q in json.loads(r["quote_ids_json"]) if q not in qid_set]
+        tx.update_row(
+            "source_rq_coverage",
+            {"source_id": r["source_id"], "rq_id": r["rq_id"]},
+            {"quote_ids_json": dump_json(kept)},
+        )
+
+
 def _delete_orphaned_compare_cell_proposals(
     tx: Any,
     *,
-    deleted_row_ids: set[str] = frozenset(),
-    deleted_col_ids: set[str] = frozenset(),
-    deleted_item_ids: set[str] = frozenset(),
-    deleted_quote_ids: set[str] = frozenset(),
+    deleted_row_ids: set[str] | frozenset[str] = frozenset(),
+    deleted_col_ids: set[str] | frozenset[str] = frozenset(),
+    deleted_item_ids: set[str] | frozenset[str] = frozenset(),
+    deleted_quote_ids: set[str] | frozenset[str] = frozenset(),
+    open_only: bool = False,
+    exclude_proposal_id: str | None = None,
 ) -> None:
     """Delete compare_cell proposals whose target row/column or referenced evidence was deleted."""
+    if not (deleted_row_ids or deleted_col_ids or deleted_item_ids or deleted_quote_ids):
+        return
+    status_clause = " AND status = 'open'" if open_only else ""
     rows = tx.conn.execute(
-        "SELECT id, target_id, after_json FROM proposals WHERE target_type = 'compare_cell'"
+        f"SELECT id, target_id, after_json FROM proposals WHERE target_type = 'compare_cell'{status_clause}"
     ).fetchall()
     for r in rows:
+        if exclude_proposal_id and r["id"] == exclude_proposal_id:
+            continue
         tid = str(r["target_id"] or "")
         row_id, _, col_id = tid.partition(":")
-        drop = False
-        if (
-            row_id in deleted_row_ids
-            or col_id in deleted_col_ids
-            or (row_id and tx.conn.execute("SELECT 1 FROM compare_rows WHERE id = ?", (row_id,)).fetchone() is None)
-            or (col_id and tx.conn.execute("SELECT 1 FROM compare_columns WHERE id = ?", (col_id,)).fetchone() is None)
-        ):
-            drop = True
-        elif deleted_item_ids or deleted_quote_ids:
+        drop = row_id in deleted_row_ids or col_id in deleted_col_ids
+        if not drop and (deleted_item_ids or deleted_quote_ids):
             try:
                 after = json.loads(r["after_json"] or "{}")
             except Exception:
@@ -2080,7 +2121,7 @@ def _delete_orphaned_compare_cell_proposals(
             tx.delete_row("proposals", {"id": r["id"]})
 
 
-def delete_item_rows(tx: Any, iid: str) -> None:
+def delete_item_rows(tx: Any, iid: str, *, open_only: bool = False) -> None:
     """Delete an item with every row that names it, all logged for Undo."""
     for r in tx.conn.execute("SELECT quote_id FROM item_quotes WHERE item_id = ?", (iid,)).fetchall():
         tx.delete_row("item_quotes", {"item_id": iid, "quote_id": r["quote_id"]})
@@ -2140,6 +2181,7 @@ def delete_item_rows(tx: Any, iid: str) -> None:
         deleted_row_ids=set(cmp_row_ids),
         deleted_col_ids=set(cmp_col_ids),
         deleted_item_ids={iid},
+        open_only=open_only,
     )
     for r in tx.conn.execute("SELECT id, questions_json FROM reviews WHERE EXISTS (SELECT 1 FROM json_each(questions_json) WHERE value = ?)", (iid,)).fetchall():
         tx.update_row("reviews", {"id": r["id"]}, {"questions_json": dump_json([q for q in json.loads(r["questions_json"]) if q != iid])})
@@ -2151,11 +2193,17 @@ def _delete_orphaned_proposals(
     tx: Any,
     source_refs: set[str],
     deleted_item_ids: set[str],
-    deleted_quote_ids: set[str] = frozenset(),
+    deleted_quote_ids: set[str] | frozenset[str] = frozenset(),
+    *,
+    open_only: bool = False,
+    exclude_proposal_id: str | None = None,
 ) -> None:
-    """Remove proposals whose targets no longer exist after deleting a source, its quotes, and selected items."""
-    rows = tx.conn.execute("SELECT id, kind, target_type, target_id, after_json FROM proposals").fetchall()
+    """Remove proposals whose targets no longer exist after deleting sources, quotes, or items."""
+    where = "WHERE status = 'open'" if open_only else ""
+    rows = tx.conn.execute(f"SELECT id, kind, target_type, target_id, after_json FROM proposals {where}").fetchall()
     for r in rows:
+        if exclude_proposal_id and r["id"] == exclude_proposal_id:
+            continue
         kind = str(r["kind"] or "")
         ttype = str(r["target_type"] or "")
         tid = str(r["target_id"] or "")
@@ -2173,17 +2221,17 @@ def _delete_orphaned_proposals(
                 if isinstance(after, dict):
                     if str(after.get("src_item_id") or "") in deleted_item_ids or str(after.get("dst_item_id") or "") in deleted_item_ids:
                         drop = True
-        elif kind == "refinement" or ttype in ("source_block", "refinement"):
+        elif source_refs and (kind == "refinement" or ttype in ("source_block", "refinement")):
             src_part = tid.split(":", 1)[0] if ":" in tid else tid
             if src_part in source_refs:
                 drop = True
-        elif ttype in ("source", "card", "collections") and tid in source_refs:
+        elif source_refs and ttype in ("source", "card", "collections") and tid in source_refs:
             drop = True
-        elif ttype == "profile" and ":" in tid and tid.split(":", 1)[0] in source_refs:
+        elif source_refs and ttype == "profile" and ":" in tid and tid.split(":", 1)[0] in source_refs:
             drop = True
-        elif ttype == "code_assignment" and ":" in tid and tid.split(":", 1)[1] in deleted_quote_ids:
+        elif deleted_quote_ids and ttype == "code_assignment" and ":" in tid and tid.split(":", 1)[1] in deleted_quote_ids:
             drop = True
-        elif (kind == "inclusion" or ttype in ("inclusion", "review_inclusion")) and ":" in tid:
+        elif source_refs and (kind == "inclusion" or ttype in ("inclusion", "review_inclusion")) and ":" in tid:
             left, right = tid.split(":", 1)
             if left in source_refs or right in source_refs:
                 drop = True
@@ -2193,6 +2241,8 @@ def _delete_orphaned_proposals(
         tx,
         deleted_item_ids=deleted_item_ids,
         deleted_quote_ids=deleted_quote_ids,
+        open_only=open_only,
+        exclude_proposal_id=exclude_proposal_id,
     )
 
 
@@ -2298,23 +2348,7 @@ def delete_source(ws: Workspace, ref: str, *, delete_item_ids: list[str] | None 
                 if r["item_id"] not in del_id_set:
                     quote_affected_items.add(r["item_id"])
                 tx.delete_row("item_quotes", {"item_id": r["item_id"], "quote_id": r["quote_id"]})
-            for r in tx.conn.execute(f"SELECT method_id, quote_id FROM method_quotes WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
-                tx.delete_row("method_quotes", {"method_id": r["method_id"], "quote_id": r["quote_id"]})
-            for r in tx.conn.execute(f"SELECT id FROM compare_evidence WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
-                tx.delete_row("compare_evidence", {"id": r["id"]})
-            for r in tx.conn.execute(f"SELECT code_id, quote_id FROM code_assignments WHERE quote_id IN ({JSON_EACH_SQL})", (q_json,)).fetchall():
-                tx.delete_row("code_assignments", {"code_id": r["code_id"], "quote_id": r["quote_id"]})
-            for tbl, pk_cols in (
-                ("source_profile_fields", ("source_id", "field")),
-                ("source_types", ("source_id", "label")),
-                ("source_paper_rqs", ("id",)),
-            ):
-                sel = ", ".join(f'"{c}"' for c in pk_cols)
-                for r in tx.conn.execute(
-                    f'SELECT {sel} FROM "{tbl}" WHERE quote_id IN ({JSON_EACH_SQL}) AND source_id NOT IN ({ph_owned})',
-                    [q_json, *owned_list],
-                ).fetchall():
-                    tx.update_row(tbl, {c: r[c] for c in pk_cols}, {"quote_id": None})
+            unlink_quote_references(tx, deleted_quote_ids, skip_source_ids=owned_list)
 
         # Flag surviving live claims that lost backing quotes from the deleted source (B1-6)
         for affected_iid in sorted(quote_affected_items):
@@ -2410,12 +2444,13 @@ def delete_source(ws: Workspace, ref: str, *, delete_item_ids: list[str] | None 
 
         for s_id in owned_list:
             delete_search_units_for_source(tx, s_id)
-            ws.embeddings.evict_manuscript(s_id)
         _delete_orphaned_embeddings(ws, tx, removed_hashes)
         _delete_orphaned_proposals(tx, source_refs, del_id_set, deleted_quote_id_set)
         for c in reversed(children):
             tx.delete_row("sources", {"id": c["id"]})
         tx.delete_row("sources", {"id": sid})
+    for s_id in owned_list:
+        ws.embeddings.evict_manuscript(s_id)
     for mdir in media_dirs:
         if mdir.exists():
             shutil.rmtree(mdir, ignore_errors=True)

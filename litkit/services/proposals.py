@@ -7,19 +7,18 @@ from typing import Any
 from .. import grounding, viz_engine, viz_spec
 from ..db import (
     AuthorityError,
-    delete_search_unit,
+    ManuscriptError,
+    index_block,
     index_source,
-    is_indexable_block,
     promote_record_to_human,
+    reindex_source_title,
     require_non_manuscript,
-    upsert_search_unit,
 )
-from ..models import Actor, forbid_user_keys, now_iso, short_id
+from ..models import Actor, GradeAssessment, forbid_user_keys, now_iso, short_id
 from .coding import delete_code_node, move_assignment, unassign_code, update_code_node
 from .comparisons import VALUES as COMPARE_VALUES, describe_cell, set_cell
-from .knowledge import drop_item, link_items, unlink_items, update_item
+from .knowledge import _flag_basis_change, drop_item, link_items, unlink_items, update_item
 from .sources import (
-    _reindex_source_title,
     add_to_collection,
     list_collections,
     remove_from_collection,
@@ -138,6 +137,31 @@ def _validate_compare_cell_after(after: dict[str, Any]) -> None:
                 raise ValueError(f"compare_cell proposal evidence[{idx}].{k} must be a string")
 
 
+def _extract_refinement_meta(after: dict[str, Any]) -> dict[str, Any]:
+    """Validate metadata refinement fields in `after` and return SQLite column updates for `sources`."""
+    meta_updates: dict[str, Any] = {}
+    if "title" in after:
+        if not isinstance(after["title"], str) or not after["title"].strip():
+            raise ValueError("refinement title must be a non-empty string")
+        meta_updates["title"] = after["title"].strip()
+    if "authors" in after:
+        raw_authors = after["authors"]
+        if not isinstance(raw_authors, list) or not all(isinstance(a, str) for a in raw_authors):
+            raise ValueError("refinement authors must be a list of strings")
+        meta_updates["authors_json"] = dump_json(raw_authors)
+    if "year" in after:
+        yr = after["year"]
+        if yr is not None and (not isinstance(yr, int) or isinstance(yr, bool)):
+            raise ValueError("refinement year must be an integer or null")
+        meta_updates["year"] = yr
+    for sfield in ("venue", "doi"):
+        if sfield in after:
+            if not isinstance(after[sfield], str):
+                raise ValueError(f"refinement {sfield} must be a string")
+            meta_updates[sfield] = after[sfield].strip()
+    return meta_updates
+
+
 def _validate_proposal(kind: str, target_type: str, target_id: str, after: Any) -> None:
     """Validate `(kind, target_type)`, allowed `after` keys, and structural invariants for Create and Accept."""
     if not isinstance(after, dict):
@@ -166,6 +190,21 @@ def _validate_proposal(kind: str, target_type: str, target_id: str, after: Any) 
             qids = after["quote_ids"]
             if not isinstance(qids, list) or not all(isinstance(q, str) for q in qids):
                 raise ValueError("item edit proposal 'quote_ids' must be a list of strings")
+        for sf in ("statement", "design", "sample_n", "scope_text", "method", "predicts", "model_type", "expected_answer", "free_text"):
+            if sf in after and not isinstance(after[sf], str):
+                raise ValueError(f"item edit proposal {sf!r} must be a string")
+        for nf in ("about_work_id", "about_source_id", "stance"):
+            if nf in after and after[nf] is not None and not isinstance(after[nf], str):
+                raise ValueError(f"item edit proposal {nf!r} must be a string or null")
+        if after.get("stance") is not None and after["stance"] not in ("supports", "contests", "mixed"):
+            raise ValueError(f"item edit proposal invalid 'stance': {after['stance']!r}")
+        if "model_type" in after and after["model_type"] not in ("", "explanation", "process"):
+            raise ValueError(f"item edit proposal invalid 'model_type': {after['model_type']!r}")
+        if "grade" in after and after["grade"] is not None:
+            if not isinstance(after["grade"], dict):
+                raise ValueError("item edit proposal 'grade' must be an object or null")
+            if after["grade"]:
+                GradeAssessment.model_validate(after["grade"])
     elif pair == ("edit", "profile"):
         if "value" not in after or not isinstance(after["value"], str):
             raise ValueError("profile proposal requires string 'value' in 'after'")
@@ -174,6 +213,15 @@ def _validate_proposal(kind: str, target_type: str, target_id: str, after: Any) 
     elif pair == ("edit", "card"):
         if not after:
             raise ValueError("card edit proposal requires at least one field in 'after'")
+        if "summary" in after and not isinstance(after["summary"], str):
+            raise ValueError("card edit proposal 'summary' must be a string")
+        if "main_result" in after and after["main_result"] is not None and not isinstance(after["main_result"], str):
+            raise ValueError("card edit proposal 'main_result' must be a string or null")
+        if "read_mode" in after and (not isinstance(after["read_mode"], str) or after["read_mode"] not in ("card", "full")):
+            raise ValueError(f"card edit proposal invalid 'read_mode': {after['read_mode']!r}")
+        for lf in ("touches_collections", "touches_questions"):
+            if lf in after and (not isinstance(after[lf], list) or not all(isinstance(x, str) for x in after[lf])):
+                raise ValueError(f"card edit proposal {lf!r} must be a list of strings")
     elif pair == ("edit", "collections"):
         add_list = _validate_str_or_str_list(after.get("add"), "collections proposal 'add'")
         rem_list = _validate_str_or_str_list(after.get("remove"), "collections proposal 'remove'")
@@ -259,6 +307,8 @@ def _validate_proposal(kind: str, target_type: str, target_id: str, after: Any) 
                 isinstance(after.get("block_id"), str) and after["block_id"].strip()
             ):
                 raise ValueError("text refinement requires target_id '<source_id>:<block_id>' or 'block_id'")
+        else:
+            _extract_refinement_meta(after)
     elif pair == ("cluster_label", "cluster"):
         label = after.get("label") if "label" in after else after.get("name")
         if not isinstance(label, str) or not label.strip():
@@ -366,6 +416,14 @@ def create_proposal(
                 ).fetchone()
                 if srow is not None:
                     require_non_manuscript(ws.db.conn, srow["id"], what="proposal")
+            if kind == "inclusion" and ":" in target_id:
+                rev_ref = target_id.split(":", 1)[0].strip()
+                rrow = ws.db.conn.execute(
+                    "SELECT slug, kind FROM reviews WHERE id = ? OR slug = ?",
+                    (rev_ref, rev_ref),
+                ).fetchone()
+                if rrow is not None and rrow["kind"] != "review":
+                    raise ManuscriptError(f"{rrow['slug']} is a manuscript evaluation and cannot be used in inclusion proposals")
     _validate_proposal(kind, target_type, target_id, after)
     if (kind, target_type) == ("edit", "viz") and isinstance(after.get("patch"), dict) and "spec" not in after:
         vrow = ws.db.conn.execute("SELECT spec_json FROM visualizations WHERE slug = ? OR id = ?", (target_id, target_id)).fetchone()
@@ -449,6 +507,13 @@ def _proposal_targets_manuscript(ws: Workspace, row: dict[str, Any]) -> bool:
             (cand, cand),
         ).fetchone()
         if hit is not None:
+            return True
+    if kind == "inclusion" and ":" in tid:
+        rev_ref = tid.split(":", 1)[0].strip()
+        if rev_ref and ws.db.conn.execute(
+            "SELECT 1 FROM reviews WHERE (id = ? OR slug = ?) AND kind != 'review'",
+            (rev_ref, rev_ref),
+        ).fetchone() is not None:
             return True
     if ttype == "item" and tid:
         hit = ws.db.conn.execute(
@@ -954,10 +1019,15 @@ def _target_exists(ws: Workspace, row: dict[str, Any]) -> bool:
             return True
         return has("items", "id = ?", src_ref) and has("items", "id = ?", dst_ref)
     if kind == "cluster_label":
-        cl = ws.db.conn.execute("SELECT groups_json FROM clusters WHERE ? IN (id, slug)", (head,)).fetchone()
-        return cl is not None and (not rest or _find_cluster_group(json.loads(cl["groups_json"] or "[]"), rest) is not None)
+        try:
+            after = json.loads(row["after_json"] or "{}")
+        except Exception:
+            after = {}
+        cid, gref, _ = _parse_cluster_target(tid, after if isinstance(after, dict) else {})
+        cl = ws.db.conn.execute("SELECT groups_json FROM clusters WHERE ? IN (id, slug)", (cid,)).fetchone()
+        return cl is not None and (not gref or _find_cluster_group(json.loads(cl["groups_json"] or "[]"), gref) is not None)
     if kind == "inclusion":
-        return has("reviews", "? IN (id, slug)", head) and has("sources", "? IN (id, slug)", rest)
+        return has("reviews", "? IN (id, slug) AND kind = 'review'", head) and has("sources", "? IN (id, slug)", rest)
     if ttype == "item":
         return has("items", "id = ?", tid)
     if ttype == "code_node":
@@ -973,10 +1043,17 @@ def _target_exists(ws: Workspace, row: dict[str, Any]) -> bool:
     return True
 
 
-def count_open(ws: Workspace) -> int:
+def count_open(ws: Workspace, *, include_manuscripts: bool = False) -> int:
     rows = ws.db.conn.execute("SELECT kind, target_type, target_id, after_json FROM proposals WHERE status = 'open'").fetchall()
     total = 0
     for r in rows:
+        d = dict(r)
+        if not include_manuscripts:
+            try:
+                if _proposal_targets_manuscript(ws, d):
+                    continue
+            except Exception:
+                continue
         try:
             if _target_exists(ws, r):
                 total += 1
@@ -990,7 +1067,7 @@ def list_proposals(
     *,
     status: str | None = "open",
     kind: str | None = None,
-    include_manuscripts: bool = True,
+    include_manuscripts: bool = False,
 ) -> list[dict[str, Any]]:
     clauses, params = [], []
     if status:
@@ -1052,9 +1129,24 @@ def accept_proposal(
             if ":" not in tid:
                 raise ValueError(f"profile proposal target_id must be 'source_id:field', got {tid!r}")
             src_id, field = tid.split(":", 1)
-            set_profile_field(ws, src_id, field, after["value"], quote_id=after.get("quote_id"), actor="human")
+            if "quote_id" in after:
+                qid = after["quote_id"]
+            else:
+                srow = tx.conn.execute("SELECT id FROM sources WHERE id = ? OR slug = ?", (src_id, src_id)).fetchone()
+                pf = (
+                    tx.fetch_one("source_profile_fields", {"source_id": srow["id"], "field": field})
+                    if srow is not None
+                    else None
+                )
+                qid = pf["quote_id"] if pf is not None else None
+            set_profile_field(ws, src_id, field, after["value"], quote_id=qid, actor="human")
         elif pair == ("edit", "card"):
-            set_card(ws, tid, after, actor="human")
+            srow = tx.conn.execute("SELECT card_json FROM sources WHERE id = ? OR slug = ?", (tid, tid)).fetchone()
+            if srow is None:
+                raise LookupError(f"source not found: {tid}")
+            raw_card = json.loads(srow["card_json"] or "{}")
+            existing_card = raw_card if isinstance(raw_card, dict) else {}
+            set_card(ws, tid, {**existing_card, **after}, actor="human")
         elif pair == ("edit", "compare_cell"):
             row_id, _, column_id = tid.partition(":")
             set_cell(ws, row_id, column_id, str(after["value"]), note=str(after.get("note") or ""), evidence=after.get("evidence") or [])
@@ -1099,7 +1191,7 @@ def accept_proposal(
             else:
                 link_items(ws, src_item_id, rel, dst_item_id, actor="human")
         elif pair == ("drop", "item"):
-            drop_item(ws, tid, actor="human")
+            drop_item(ws, tid, actor="human", _exclude_proposal_id=proposal_id)
         elif pair in (("inclusion", "review_inclusion"), ("inclusion", "inclusion")):
             if ":" not in tid:
                 raise ValueError(f"inclusion proposal target_id must be 'review_id:source_id', got {tid!r}")
@@ -1121,12 +1213,13 @@ def accept_proposal(
                 raise LookupError(f"source not found: {raw_src_id}")
             rev_id, src_id = rev_row["id"], src_row["id"]
             require_non_manuscript(tx.conn, src_id, what="review inclusion")
+            inc_reason = str(after.get("reason") or row["reason"] or "").strip()
             ts = now_iso()
             if tx.fetch_one("review_inclusions", {"review_id": rev_id, "source_id": src_id}):
                 tx.update_row(
                     "review_inclusions",
                     {"review_id": rev_id, "source_id": src_id},
-                    {"decision": decision, "reason": str(after.get("reason") or "").strip(), "updated_at": ts},
+                    {"decision": decision, "reason": inc_reason, "updated_at": ts},
                 )
                 promote_record_to_human(tx, "review_inclusions", {"review_id": rev_id, "source_id": src_id}, ts=ts)
             else:
@@ -1136,7 +1229,7 @@ def accept_proposal(
                         "review_id": rev_id,
                         "source_id": src_id,
                         "decision": decision,
-                        "reason": str(after.get("reason") or "").strip(),
+                        "reason": inc_reason,
                         "owner": "human",
                         "origin_actor": row["origin_actor"],
                         "origin_model": row["origin_model"],
@@ -1164,27 +1257,9 @@ def accept_proposal(
                 blk_updates: dict[str, Any] = {"text": new_text}
                 if isinstance(after.get("speaker"), str):
                     blk_updates["speaker"] = after["speaker"].strip()
-                tx.update_row("source_blocks", {"source_id": sid, "block_id": block_id}, blk_updates)
-                if is_indexable_block(new_text):
-                    upsert_search_unit(
-                        tx,
-                        {
-                            "unit_id": f"chunk:{sid}:{block_id}",
-                            "unit_type": "chunk",
-                            "unit_kind": blk["kind"] or "paragraph",
-                            "source_id": sid,
-                            "ref_id": block_id,
-                            "page": blk["page"] if blk["page"] is not None else blk["line_start"],
-                            "section": blk["section"] or "",
-                            "text": new_text,
-                            "embed_text": f"{src_row['title']} | {blk['section']}\n{new_text}".strip(),
-                            "is_blind": True,
-                            "is_active": True,
-                        },
-                    )
-                else:
-                    delete_search_unit(tx, f"chunk:{sid}:{block_id}")
+                updated_blk = tx.update_row("source_blocks", {"source_id": sid, "block_id": block_id}, blk_updates)
                 is_transcript = src_row["kind"] == "transcript"
+                index_block(tx, sid, str(src_row["title"] or ""), str(src_row["kind"] or ""), updated_blk)
                 old_fold = grounding.fold(blk["text"], lines=is_transcript)
                 new_fold = grounding.fold(new_text, lines=is_transcript)
                 qrows = tx.conn.execute("SELECT id, text, block_id, check_state FROM quotes WHERE source_id = ?", (sid,)).fetchall()
@@ -1203,6 +1278,7 @@ def accept_proposal(
                     ).fetchall():
                         if ir["check_state"] == "checked":
                             tx.update_row("items", {"id": ir["id"]}, {"check_state": "expired", "updated_at": ts})
+                            _flag_basis_change(tx, ir["id"], "edited")
                     for tbl, pk_cols in (
                         ("source_profile_fields", ("source_id", "field")),
                         ("source_types", ("source_id", "label")),
@@ -1243,33 +1319,13 @@ def accept_proposal(
                             )
                 tx.update_row("sources", {"id": sid}, {"updated_at": ts})
             else:
-                meta_updates: dict[str, Any] = {}
-                if isinstance(after.get("title"), str):
-                    clean_title = after["title"].strip()
-                    if not clean_title:
-                        raise ValueError("refinement title cannot be empty")
-                    meta_updates["title"] = clean_title
-                if "authors" in after and after["authors"] is not None:
-                    raw_authors = after["authors"]
-                    if not isinstance(raw_authors, list) or not all(isinstance(a, str) for a in raw_authors):
-                        raise ValueError("refinement authors must be a list of strings")
-                    meta_updates["authors_json"] = dump_json(raw_authors)
-                if "year" in after:
-                    yr = after["year"]
-                    if yr is None or (isinstance(yr, int) and not isinstance(yr, bool)):
-                        meta_updates["year"] = yr
-                    else:
-                        raise ValueError("refinement year must be an integer or null")
-                if isinstance(after.get("venue"), str):
-                    meta_updates["venue"] = after["venue"].strip()
-                if isinstance(after.get("doi"), str):
-                    meta_updates["doi"] = after["doi"].strip()
+                meta_updates = _extract_refinement_meta(after)
                 if meta_updates:
                     meta_updates["updated_at"] = ts
                     tx.update_row("sources", {"id": sid}, meta_updates)
                     updated = promote_record_to_human(tx, "sources", {"id": sid}, ts=ts)
                     if "title" in meta_updates and meta_updates["title"] != src_row["title"]:
-                        _reindex_source_title(tx, sid, meta_updates["title"])
+                        reindex_source_title(tx, sid, meta_updates["title"])
                     index_source(tx, updated)
         elif pair == ("drop", "code_node"):
             delete_code_node(ws, tid, actor="human")

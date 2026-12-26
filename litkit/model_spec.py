@@ -83,9 +83,11 @@ def _pos_int(raw):
         return raw
     if isinstance(raw, float) and raw.is_integer() and raw > 0:
         return int(raw)
-    if isinstance(raw, str) and raw.strip().isdigit():
-        val = int(raw.strip())
-        return val if val > 0 else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isascii() and s.isdigit() and len(s) <= 12:
+            val = int(s)
+            return val if val > 0 else None
     return None
 
 

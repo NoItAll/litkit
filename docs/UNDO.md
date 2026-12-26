@@ -18,9 +18,11 @@ How agent mutations are attributed, audited, and atomically undone via SQLite's 
 ## Atomic Undo (`litkit undo` / `POST /api/undo`)
 - **Human-only**: Undo requires `actor == "human"` (available via `bin/litkit-docker litkit undo <session_id...>` or
   `POST /api/undo` in `litdesk`; never exposed to agents).
-- **Session-scoped replay**: `undo_session(db, session_ids)` selects all non-reverted revisions where `actor = 'agent'`
-  and `session_id` is one of the given sessions or their subagents. A subagent writes under its own session; the agent
-  port stores its parent (`session_parents`) with its first write, so undoing a job or chat covers the whole tree.
+- **Session- and turn-scoped replay**: `undo_session(db, session_ids, after_rev_id?, max_rev_id?)` selects all
+  non-reverted revisions where `actor = 'agent'` and `session_id` is one of the given sessions or their subagents
+  (bounded to a single chat turn when `after_rev_id`/`max_rev_id` are provided). A subagent writes under its own
+  session; the agent port records its parent (`session_parents`), so undoing a job or chat turn covers its tree without
+  reverting unrelated sessions or earlier turns.
 - **Conflict refusal (later edits win)**: Undo scans all later non-reverted revisions, except earlier Undos. If you or
   another agent session changed a `(table, pk)` after the undone sessions did, Undo raises `UndoConflictError` (HTTP
   `409`) and leaves the database completely unchanged.
@@ -32,10 +34,10 @@ How agent mutations are attributed, audited, and atomically undone via SQLite's 
 - **Running work and restores**: Undo is refused while a job or chat turn of those sessions is running. Restoring a
   deleted row is skipped if its required parent is gone; nullable foreign keys are set to `NULL`. Search index rows
   (`search_units`, `search_fts`) are rebuilt for touched records.
-- **All-or-nothing transaction**: when conflict-free, Undo replays every delta in reverse chronological order inside a
-  single `BEGIN IMMEDIATE` transaction (`insert` -> `delete`, `delete` -> `insert` of `before`, `update` -> restore
-  `before`), records the Undo itself as a `human` revision (`tool = "undo"`), and marks each undone revision row with
-  `reverted_by_rev_id`.
+- **All-or-nothing, column-scoped transaction**: when conflict-free, Undo replays every delta in reverse chronological
+  order inside a single `BEGIN IMMEDIATE` transaction (`insert` -> `delete`, `delete` -> `insert` of `before`,
+  `update` -> restore ONLY columns that changed between `before` and `after`), records the Undo itself as a `human`
+  revision (`tool = "undo"`), and marks each undone revision row with `reverted_by_rev_id`.
 - **Immutable source media**: extracted files in `sources/` (`source.pdf`/`.txt`, `raw.md`, `tables/`) are
   immutable on disk, so Undo never performs risky 3-way file merges or touches PDFs/images.
 

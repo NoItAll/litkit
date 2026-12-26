@@ -756,10 +756,11 @@ export class WorkspaceStateService {
       const list = res.data as Record<string, unknown>[];
       this.reconcileJobNotifications(list);
       this.jobs.set(list);
-      this.scheduleJobsPoll();
       return list;
     } catch {
       return null;
+    } finally {
+      if (seq === this.jobsReqSeq) this.scheduleJobsPoll();
     }
   }
 

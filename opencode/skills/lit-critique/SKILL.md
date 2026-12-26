@@ -1,6 +1,6 @@
 ---
 name: lit-critique
-description: Record substantive methodological or interpretive critiques of a paper (extractor --only critique, or build /propose cells when review.appraisal is enabled).
+description: Use when recording substantive methodological or interpretive critiques of a paper (extractor --only critique, Reader chat litdesk-chat, or build /propose cells when review.appraisal is enabled).
 ---
 Input: `<source>` (papers only — skip transcripts and manuscripts).
 

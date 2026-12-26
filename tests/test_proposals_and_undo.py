@@ -165,7 +165,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
             kind="edit",
             target_type="item",
             target_id=sf["id"],
-            after={"grade": {"overall": "low", "notes": "Single study so far"}},
+            after={"grade": {"overall": "low", "notes": {"imprecision": "Single study so far"}}},
             reason="Initial GRADE",
             actor="agent",
             model="m/1",
@@ -497,6 +497,145 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
         ).fetchone()
         self.assertEqual(cell_row["check_state"], "expired")
         self.assertEqual(cov_row["check_state"], "expired")
+
+    def test_card_merge_profile_quote_transcript_refinement_inclusion_reason_cluster_and_drop_item(self) -> None:
+        src, (q1,) = self._transcript("wf", "Spaced retrieval boosted memory in all cohorts.")
+
+        # WS-4: accept ("edit", "card") merges into existing card_json
+        sources.set_card(self.ws, src["id"], {"summary": "Original summary", "main_result": "30% gain"}, actor="human")
+        p_card = proposals.create_proposal(
+            self.ws, kind="edit", target_type="card", target_id=src["id"],
+            after={"main_result": "35% gain"}, actor="agent", model="m/1",
+        )
+        proposals.accept_proposal(self.ws, p_card["id"], actor="human")
+        card = sources.get_source(self.ws, src["id"])["card"]
+        self.assertEqual(card["summary"], "Original summary")
+        self.assertEqual(card["main_result"], "35% gain")
+
+        # WS-5: accept ("edit", "profile") preserves existing quote_id when omitted, clears when explicit None
+        sources.set_profile_field(self.ws, src["id"], "design", "RCT", quote_id=q1["id"], actor="human")
+        p_prof = proposals.create_proposal(
+            self.ws, kind="edit", target_type="profile", target_id=f"{src['id']}:design",
+            after={"value": "Cluster RCT"}, actor="agent", model="m/1",
+        )
+        proposals.accept_proposal(self.ws, p_prof["id"], actor="human")
+        pf_row = self.ws.db.conn.execute(
+            "SELECT value, quote_id FROM source_profile_fields WHERE source_id = ? AND field = 'design'",
+            (src["id"],),
+        ).fetchone()
+        self.assertEqual((pf_row["value"], pf_row["quote_id"]), ("Cluster RCT", q1["id"]))
+        p_prof_clear = proposals.create_proposal(
+            self.ws, kind="edit", target_type="profile", target_id=f"{src['id']}:design",
+            after={"value": "Quasi-RCT", "quote_id": None}, actor="agent", model="m/1",
+        )
+        proposals.accept_proposal(self.ws, p_prof_clear["id"], actor="human")
+        pf_cleared = self.ws.db.conn.execute(
+            "SELECT quote_id FROM source_profile_fields WHERE source_id = ? AND field = 'design'",
+            (src["id"],),
+        ).fetchone()
+        self.assertIsNone(pf_cleared["quote_id"])
+
+        # WS-6: transcript block refinement indexes as unit_kind='line' with line_start, and skips heading blocks
+        tr_path = self.tmp / "tr_ref.txt"
+        tr_path.write_text("# Session Heading\n\nP1: Cafe\u0301 breaks improved alertness.\n", encoding="utf-8")
+        tr = ingest.ingest_transcript(self.ws, tr_path, title="Alertness Interview", actor="human")
+        hd_blk = self.ws.db.conn.execute(
+            "SELECT block_id FROM source_blocks WHERE source_id = ? AND kind = 'heading'", (tr["id"],)
+        ).fetchone()
+        ln_blk = self.ws.db.conn.execute(
+            "SELECT block_id, line_start FROM source_blocks WHERE source_id = ? AND kind != 'heading'", (tr["id"],)
+        ).fetchone()
+        self.assertIsNotNone(hd_blk)
+        self.assertIsNotNone(ln_blk)
+        p_hd = proposals.create_proposal(
+            self.ws, kind="refinement", target_type="source_block", target_id=f"{tr['id']}:{hd_blk['block_id']}",
+            after={"new_text": "Renamed Session Heading"}, actor="agent", model="m/1",
+        )
+        proposals.accept_proposal(self.ws, p_hd["id"], actor="human")
+        self.assertIsNone(
+            self.ws.db.conn.execute(
+                "SELECT 1 FROM search_units WHERE unit_id = ?", (f"chunk:{tr['id']}:{hd_blk['block_id']}",)
+            ).fetchone()
+        )
+        p_ln = proposals.create_proposal(
+            self.ws, kind="refinement", target_type="source_block", target_id=f"{tr['id']}:{ln_blk['block_id']}",
+            after={"new_text": "P1: Cafe\u0301 naps improved recall."}, actor="agent", model="m/1",
+        )
+        proposals.accept_proposal(self.ws, p_ln["id"], actor="human")
+        su_ln = self.ws.db.conn.execute(
+            "SELECT unit_kind, page, text, embed_text FROM search_units WHERE unit_id = ?",
+            (f"chunk:{tr['id']}:{ln_blk['block_id']}",),
+        ).fetchone()
+        self.assertIsNotNone(su_ln)
+        self.assertEqual(su_ln["unit_kind"], "line")
+        self.assertEqual(su_ln["page"], ln_blk["line_start"])
+        self.assertIn("Café naps improved recall.", su_ln["text"])
+        self.assertEqual(su_ln["embed_text"], f"Alertness Interview\n{su_ln['text']}")
+
+        # WS-10: inclusion proposal falls back to proposal.reason on both insert and update
+        rev = reviews.create_review(self.ws, "inc-rev", title="Inclusion Review", actor="human")
+        p_inc1 = proposals.create_proposal(
+            self.ws, kind="inclusion", target_type="review_inclusion", target_id=f"{rev['id']}:{src['id']}",
+            after={"decision": "include"}, reason="Meets PICO criteria", actor="agent", model="m/1",
+        )
+        proposals.accept_proposal(self.ws, p_inc1["id"], actor="human")
+        r_inc1 = self.ws.db.conn.execute(
+            "SELECT decision, reason FROM review_inclusions WHERE review_id = ? AND source_id = ?",
+            (rev["id"], src["id"]),
+        ).fetchone()
+        self.assertEqual((r_inc1["decision"], r_inc1["reason"]), ("include", "Meets PICO criteria"))
+        p_inc2 = proposals.create_proposal(
+            self.ws, kind="inclusion", target_type="review_inclusion", target_id=f"{rev['id']}:{src['id']}",
+            after={"decision": "exclude"}, reason="Wrong population", actor="agent", model="m/1",
+        )
+        proposals.accept_proposal(self.ws, p_inc2["id"], actor="human")
+        r_inc2 = self.ws.db.conn.execute(
+            "SELECT decision, reason FROM review_inclusions WHERE review_id = ? AND source_id = ?",
+            (rev["id"], src["id"]),
+        ).fetchone()
+        self.assertEqual((r_inc2["decision"], r_inc2["reason"]), ("exclude", "Wrong population"))
+
+        # WS-11: _target_exists checks group_id in after_json for cluster_label, and _validate_proposal rejects bad meta types
+        fn = knowledge.create_item(
+            self.ws, kind="finding", statement="Memory boosted.", source_id=src["id"], quote_ids=[q1["id"]], actor="human"
+        )
+        cl = synthesis.build_cluster(self.ws, "cl-grp", title="Groups")
+        groups = json.loads(self.ws.db.conn.execute("SELECT groups_json FROM clusters WHERE id = ?", (cl["id"],)).fetchone()["groups_json"])
+        gid = groups[0]["id"]
+        p_cl = proposals.create_proposal(
+            self.ws, kind="cluster_label", target_type="cluster", target_id=cl["id"],
+            after={"label": "Memory Group", "group_id": gid}, actor="agent", model="m/1",
+        )
+        self.assertTrue(any(p["id"] == p_cl["id"] for p in proposals.list_proposals(self.ws, status="open")))
+        with self.ws.db.transaction(actor="human") as tx:
+            tx.update_row("clusters", {"id": cl["id"]}, {"groups_json": "[]"})
+        self.assertFalse(any(p["id"] == p_cl["id"] for p in proposals.list_proposals(self.ws, status="open")))
+
+        for bad_after in (
+            {"authors": "Not A List"},
+            {"authors": [123]},
+            {"year": True},
+            {"year": "2024"},
+            {"venue": 42},
+            {"doi": ["10.1/x"]},
+        ):
+            with self.assertRaises(ValueError):
+                proposals.create_proposal(
+                    self.ws, kind="refinement", target_type="source", target_id=src["id"],
+                    after=bad_after, actor="agent", model="m/1",
+                )
+
+        # CS-8 wiring: accepting ("drop", "item") marks the accepted proposal accepted rather than deleting it
+        p_drop = proposals.create_proposal(
+            self.ws, kind="drop", target_type="item", target_id=fn["id"],
+            after={"action": "delete"}, reason="duplicate", actor="agent", model="m/1",
+        )
+        accepted = proposals.accept_proposal(self.ws, p_drop["id"], actor="human")
+        self.assertEqual(accepted["status"], "accepted")
+        self.assertIsNone(self.ws.db.conn.execute("SELECT 1 FROM items WHERE id = ?", (fn["id"],)).fetchone())
+        prow = self.ws.db.conn.execute("SELECT status FROM proposals WHERE id = ?", (p_drop["id"],)).fetchone()
+        self.assertIsNotNone(prow)
+        self.assertEqual(prow["status"], "accepted")
 
 
 if __name__ == "__main__":

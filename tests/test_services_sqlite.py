@@ -2179,6 +2179,202 @@ class TestPhase2Services(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_core_services_authority_rename_delete_and_collections(self) -> None:
+        from litkit.services import venues as venues_svc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p = ingest.ingest_pdf(
+                    ws,
+                    _make_pdf(Path(tmp) / "p.pdf", "Randomized trial of N = 120 adults. Recall rose by 18%."),
+                    title="Memory Trial",
+                    actor="human",
+                )
+                ms = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "ms.pdf", "Draft manuscript."), title="Draft", kind="manuscript", actor="human")
+                q_rej = knowledge.add_quote(ws, p["id"], "Randomized trial of N = 120 adults", page=1, actor="agent", model="m/1")
+                knowledge.check_quote(ws, q_rej["id"], "reject", note="bad quote", actor="human")
+                q_ok = knowledge.add_quote(ws, p["id"], "Recall rose by 18%", page=1, actor="agent", model="m/1")
+                q_crit = knowledge.add_quote(ws, p["id"], "Randomized trial of N = 120", page=1, label="critique", note="small sample", actor="human")
+                rq = knowledge.create_item(ws, kind="question", statement="Does recall improve?", actor="human")
+                fn = knowledge.create_item(ws, kind="finding", statement="Recall improved.", source_id=p["id"], quote_ids=[q_ok["id"]], actor="agent", model="m/1")
+
+                # CS-1: agent cannot use rejected quote in profile, type, paper_rq, or rq_coverage
+                with self.assertRaises(AuthorityError):
+                    sources.set_profile_field(ws, p["id"], "population", "120", quote_id=q_rej["id"], actor="agent", model="m/1")
+                with self.assertRaises(AuthorityError):
+                    sources.set_source_type(ws, p["id"], "rct", quote_id=q_rej["id"], actor="agent", model="m/1")
+                with self.assertRaises(AuthorityError):
+                    sources.add_paper_rq(ws, p["id"], "Does recall rise?", quote_id=q_rej["id"], actor="agent", model="m/1")
+                with self.assertRaises(AuthorityError):
+                    sources.set_rq_coverage(ws, p["id"], rq["id"], "addressed", quote_ids=[q_rej["id"]], actor="agent", model="m/1")
+
+                # CS-2: set_rq_coverage validates rq_id, rejects critique quotes, cascades quote ownership, preserves approved_at & clears stale check_note
+                with self.assertRaises(LookupError):
+                    sources.set_rq_coverage(ws, p["id"], "rq-missing", "addressed", actor="human")
+                with self.assertRaises(ValueError):
+                    sources.set_rq_coverage(ws, p["id"], fn["id"], "addressed", actor="human")
+                with self.assertRaises(ValueError):
+                    sources.set_rq_coverage(ws, p["id"], rq["id"], "addressed", quote_ids=[q_crit["id"]], actor="human")
+                sources.set_rq_coverage(ws, p["id"], rq["id"], "addressed", note="ai", quote_ids=[q_ok["id"]], actor="agent", model="m/1")
+                sources.check_rq_coverage(ws, p["id"], rq["id"], "reject", note="stale rejection", actor="human")
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-01-01T00:00:00Z"):
+                    cov1 = sources.set_rq_coverage(ws, p["id"], rq["id"], "addressed", note="human v1", quote_ids=[q_ok["id"]], actor="human")
+                self.assertEqual((cov1["owner"], cov1["check_state"], cov1["check_note"], cov1["approved_at"]), ("human", "checked", "", "2026-01-01T00:00:00Z"))
+                self.assertEqual(ws.db.conn.execute("SELECT owner FROM quotes WHERE id = ?", (q_ok["id"],)).fetchone()[0], "human")
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-02-02T00:00:00Z"):
+                    cov2 = sources.set_rq_coverage(ws, p["id"], rq["id"], "addressed", note="human v2", quote_ids=[q_ok["id"]], actor="human")
+                self.assertEqual(cov2["approved_at"], "2026-01-01T00:00:00Z")
+
+                # CS-11: immutable approved_at preserved on card/profile/type/summary; stale rejection check_note cleared; empty type rejected
+                with self.assertRaises(ValueError):
+                    sources.set_source_type(ws, p["id"], "   ", actor="human")
+                sources.set_source_type(ws, p["id"], "rct", actor="agent", model="m/1")
+                with ws.db.transaction(actor="human", tool="test", summary="reject type") as tx:
+                    tx.update_row("source_types", {"source_id": p["id"], "label": "rct"}, {"check_state": "rejected", "check_note": "not rct"})
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-01-01T00:00:00Z"):
+                    st1 = sources.set_source_type(ws, p["id"], "rct", quote_id=q_ok["id"], actor="human")
+                self.assertEqual((st1["check_note"], st1["approved_at"]), ("", "2026-01-01T00:00:00Z"))
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-02-02T00:00:00Z"):
+                    st2 = sources.set_source_type(ws, p["id"], "rct", quote_id=q_ok["id"], actor="human")
+                self.assertEqual(st2["approved_at"], "2026-01-01T00:00:00Z")
+
+                sources.set_profile_field(ws, p["id"], "outcome", "wrong", actor="agent", model="m/1")
+                sources.check_profile_field(ws, p["id"], "outcome", "reject", note="bad outcome", actor="human")
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-01-01T00:00:00Z"):
+                    pf1 = sources.set_profile_field(ws, p["id"], "outcome", "18% recall", actor="human")
+                self.assertEqual((pf1["check_note"], pf1["approved_at"]), ("", "2026-01-01T00:00:00Z"))
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-02-02T00:00:00Z"):
+                    pf2 = sources.set_profile_field(ws, p["id"], "outcome", "18% recall v2", actor="human")
+                self.assertEqual(pf2["approved_at"], "2026-01-01T00:00:00Z")
+
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-01-01T00:00:00Z"):
+                    c1 = sources.set_card(ws, p["id"], {"takeaway": "v1"}, actor="human")
+                    s1 = sources.set_summary(ws, p["id"], "methods", "v1", actor="human")
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-02-02T00:00:00Z"):
+                    c2 = sources.set_card(ws, p["id"], {"takeaway": "v2"}, actor="human")
+                    s2 = sources.set_summary(ws, p["id"], "methods", "v2", actor="human")
+                self.assertEqual(c2["card_approved_at"], c1["card_approved_at"])
+                self.assertEqual(s2["approved_at"], s1["approved_at"])
+
+                # CS-5: ingest_transcript refuses manuscript parent
+                tr_path = Path(tmp) / "tr.txt"
+                tr_path.write_text("Host: Hello.\n", encoding="utf-8")
+                with self.assertRaises(ManuscriptError):
+                    ingest.ingest_transcript(ws, tr_path, title="Talk", parent_source_id=ms["id"], actor="human")
+
+                # CS-6 & CS-10: set_source_collections deduplicates id+name; add/remove resolve by collection ID
+                col = sources.upsert_collection(ws, "Core Studies", actor="human")
+                updated_src = sources.set_source_collections(ws, p["id"], [col["id"], col["name"]], actor="human")
+                self.assertEqual(updated_src["collections"], ["Core Studies"])
+                sources.remove_from_collection(ws, p["id"], col["id"], actor="human")
+                self.assertEqual(sources.get_source(ws, p["id"])["collections"], [])
+                sources.add_to_collection(ws, p["id"], col["id"], actor="human")
+                self.assertEqual(sources.get_source(ws, p["id"])["collections"], ["Core Studies"])
+
+                # CS-9: search_source returns empty hits when query collapses to empty after normalization
+                self.assertEqual(
+                    ingest.search_source(ws, p["id"], "\u00ad\u00ad"),
+                    {"query": "", "total": 0, "pages_matched": 0, "truncated": False, "hits": []},
+                )
+
+                # CS-14: _match_pattern checks the segment enclosing the match, not the first matching segment
+                self.assertEqual(venues_svc.extract_venue_from_text("Paper Title\nBenchmarking CVPR Models | CVPR 2024\nAbstract")[0], "CVPR")
+            finally:
+                ws.close()
+
+    def test_delete_quote_drop_item_and_add_objection_integrity(self) -> None:
+        import json
+        from litkit.db import undo_session
+        from litkit.services import coding, comparisons, methods as methods_svc, proposals
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p = ingest.ingest_pdf(
+                    ws,
+                    _make_pdf(Path(tmp) / "p.pdf", "First verbatim finding sentence. Second verbatim finding sentence."),
+                    title="Dual Quote Paper",
+                    actor="human",
+                )
+                q1 = knowledge.add_quote(ws, p["id"], "First verbatim finding sentence", page=1, actor="agent", model="m/1", session_id="s-q")
+                q2 = knowledge.add_quote(ws, p["id"], "Second verbatim finding sentence", page=1, actor="agent", model="m/1", session_id="s-q")
+
+                # CS-4: cannot delete sole quote backing a finding or leaving agent synthesis ungrounded
+                fn_one = knowledge.create_item(ws, kind="finding", statement="Single-quote finding.", source_id=p["id"], quote_ids=[q1["id"]], actor="agent", model="m/1")
+                with self.assertRaises(ValueError):
+                    knowledge.delete_quote(ws, q1["id"], actor="human")
+                sf_one = knowledge.create_item(ws, kind="synthesized", statement="Quote-only synth.", quote_ids=[q2["id"]], actor="agent", model="m/1")
+                with self.assertRaises(ValueError):
+                    knowledge.delete_quote(ws, q2["id"], actor="agent")
+                knowledge.drop_item(ws, sf_one["id"], actor="human")
+
+                # Add q2 to fn_one so deleting q1 leaves fn_one backed by q2, plus reference q1 across child tables & proposals
+                knowledge.update_item(ws, fn_one["id"], {}, quote_ids=[q1["id"], q2["id"]], actor="agent", model="m/1")
+                rq = knowledge.create_item(ws, kind="question", statement="Main question?", actor="human")
+                sources.set_profile_field(ws, p["id"], "outcome", "val", quote_id=q1["id"], actor="agent", model="m/1")
+                sources.set_source_type(ws, p["id"], "empirical", quote_id=q1["id"], actor="agent", model="m/1")
+                prq = sources.add_paper_rq(ws, p["id"], "Paper aim?", quote_id=q1["id"], actor="agent", model="m/1")
+                sources.set_rq_coverage(ws, p["id"], rq["id"], "addressed", quote_ids=[q1["id"], q2["id"]], actor="agent", model="m/1")
+                meth = methods_svc.add_method(ws, p["id"], q1["id"], "M1", actor="agent", model="m/1")
+                cb = coding.create_codebook(ws, "CB", slug="cb")
+                cn = coding.add_code_node(ws, cb["id"], "Theme", actor="human")
+                coding.assign_code(ws, cb["id"], q1["id"], cn["id"], actor="agent", model="m/1")
+                proposals.create_proposal(ws, kind="drop", target_type="code_assignment", target_id=f"{cn['id']}:{q1['id']}", after={"action": "delete"}, actor="agent", model="m/1")
+                p_resolved_q = proposals.create_proposal(ws, kind="edit", target_type="code_assignment", target_id=f"{cn['id']}:{q1['id']}", after={"note": "history"}, actor="agent", model="m/1")
+                proposals.dismiss_proposal(ws, p_resolved_q["id"], actor="human")
+                cmp_res = comparisons.agent_set(ws, rq["id"], meth["id"], capability="Works", value="yes", evidence=[{"id": q1["id"]}], model="m/1")
+                proposals.create_proposal(ws, kind="edit", target_type="compare_cell", target_id=f"{cmp_res['row_id']}:{cmp_res['column_id']}", after={"value": "yes", "evidence": [{"id": q1["id"]}]}, actor="agent", model="m/1")
+
+                knowledge.delete_quote(ws, q1["id"], actor="agent", session_id="s-delq")
+                fn_after = knowledge.get_item(ws, fn_one["id"])
+                self.assertEqual(fn_after["quote_ids"], [q2["id"]])
+                self.assertTrue(any(o["who"] == "basis" and o["ref"] == q1["id"] and not o["settled"] for o in fn_after["objections"]))
+                self.assertIsNone(ws.db.conn.execute("SELECT quote_id FROM source_profile_fields WHERE source_id = ? AND field = 'outcome'", (p["id"],)).fetchone()[0])
+                self.assertIsNone(ws.db.conn.execute("SELECT quote_id FROM source_types WHERE source_id = ? AND label = 'empirical'", (p["id"],)).fetchone()[0])
+                self.assertIsNone(ws.db.conn.execute("SELECT quote_id FROM source_paper_rqs WHERE id = ?", (prq["id"],)).fetchone()[0])
+                self.assertEqual(json.loads(ws.db.conn.execute("SELECT quote_ids_json FROM source_rq_coverage WHERE source_id = ? AND rq_id = ?", (p["id"], rq["id"])).fetchone()[0]), [q2["id"]])
+                self.assertEqual(ws.db.conn.execute("SELECT COUNT(*) FROM method_quotes WHERE method_id = ?", (meth["id"],)).fetchone()[0], 0)
+                self.assertEqual(ws.db.conn.execute("SELECT COUNT(*) FROM compare_evidence WHERE quote_id = ?", (q1["id"],)).fetchone()[0], 0)
+                self.assertEqual(ws.db.conn.execute("SELECT COUNT(*) FROM code_assignments WHERE quote_id = ?", (q1["id"],)).fetchone()[0], 0)
+                self.assertEqual(ws.db.conn.execute("SELECT COUNT(*) FROM proposals WHERE status = 'open'").fetchone()[0], 0)
+                # Resolved proposal history referencing the deleted quote is preserved
+                self.assertEqual(
+                    ws.db.conn.execute("SELECT status FROM proposals WHERE id = ?", (p_resolved_q["id"],)).fetchone()["status"],
+                    "dismissed",
+                )
+                # Undo restores deleted quote & item_quotes cleanly
+                undo_session(ws.db, ["s-delq"])
+                self.assertEqual(set(knowledge.get_item(ws, fn_one["id"])["quote_ids"]), {q1["id"], q2["id"]})
+
+                # Human re-promotion of a rejected evaluation finding clears stale rejection check_note
+                dos = ingest.create_manuscript_dossier(ws, "Eval Note Clear MS", actor="human")
+                evf = reviews.record_eval_finding(ws, dos["evaluation_id"], category="quality", verdict_kind="issue", payload={"issue": "unclear method"}, ai_comment="check", actor="agent", model="m/1")
+                reviews.check_eval_finding(ws, evf["id"], "dismiss", comment="false positive", actor="human")
+                repromoted = reviews.record_eval_finding(ws, dos["evaluation_id"], category="quality", verdict_kind="issue", payload={"issue": "unclear method"}, actor="human")
+                self.assertEqual(repromoted["check_state"], "checked")
+                self.assertEqual(repromoted["check_note"], "")
+
+                # CS-7: add_objection nonce loop handles same-timestamp identical inputs without IntegrityError
+                with mock.patch("litkit.services.knowledge.now_iso", return_value="2026-01-01T00:00:00Z"):
+                    o1 = knowledge.add_objection(ws, fn_one["id"], "critic", "needs check", actor="agent")
+                    o2 = knowledge.add_objection(ws, fn_one["id"], "critic", "needs check", actor="agent")
+                self.assertNotEqual(o1["id"], o2["id"])
+
+                # CS-8: drop_item opens basis objection on surviving resting claims and cleans open edit/link/drop proposals except _exclude_proposal_id
+                fn_two = knowledge.create_item(ws, kind="finding", statement="Second finding.", source_id=p["id"], quote_ids=[q2["id"]], actor="human")
+                sf_rest = knowledge.create_item(ws, kind="synthesized", statement="Synthesis resting on both.", supports=[fn_one["id"], fn_two["id"]], actor="human")
+                p_edit = proposals.create_proposal(ws, kind="edit", target_type="item", target_id=fn_one["id"], after={"statement": "Edit."}, actor="agent", model="m/1")
+                p_link = proposals.create_proposal(ws, kind="link", target_type="item", target_id=fn_two["id"], after={"rel": "supports", "dst_item_id": fn_one["id"]}, actor="agent", model="m/1")
+                p_keep = proposals.create_proposal(ws, kind="drop", target_type="item", target_id=fn_one["id"], after={"action": "delete"}, actor="agent", model="m/1")
+                knowledge.drop_item(ws, fn_one["id"], actor="human", _exclude_proposal_id=p_keep["id"])
+                sf_after = knowledge.get_item(ws, sf_rest["id"])
+                self.assertTrue(any(o["who"] == "basis" and o["ref"] == fn_one["id"] and "deleted" in o["why"] and not o["settled"] for o in sf_after["objections"]))
+                rem_ids = {r["id"] for r in ws.db.conn.execute("SELECT id FROM proposals WHERE id IN (?, ?, ?)", (p_edit["id"], p_link["id"], p_keep["id"])).fetchall()}
+                self.assertEqual(rem_ids, {p_keep["id"]})
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

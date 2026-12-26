@@ -1,8 +1,18 @@
+import { NgTemplateOutlet } from '@angular/common';
 import { Component, DestroyRef, ElementRef, HostListener, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService } from '../../core/api.service';
+import {
+  CollectionSortBy,
+  UploadDateFilter,
+  UploadDatePreset,
+  isUploadDateFilterActive,
+  matchesUploadDateFilter,
+  sortCollectionSources,
+} from '../../core/collection-filter';
+import { formatDate, formatDateTime } from '../../core/date-format';
 import { EventsService } from '../../core/events.service';
 import { ToastService } from '../../core/toast.service';
 import { extractError, formatAuthorsShort } from '../../core/ui-utils';
@@ -37,7 +47,7 @@ interface SuggestedNewCollection {
 @Component({
   selector: 'lk-collections',
   standalone: true,
-  imports: [FormsModule, RouterLink, OwnerBadgeComponent],
+  imports: [FormsModule, NgTemplateOutlet, RouterLink, OwnerBadgeComponent],
   template: `
     <div class="col-workspace">
       <aside class="col-sidebar" aria-label="Collections tree">
@@ -282,10 +292,10 @@ interface SuggestedNewCollection {
                   <button
                     type="button"
                     class="primary sm"
-                    [disabled]="suggestingNew()"
-                    (click)="suggestNewCollections(selectedPaperIds().size > 0 ? Array.from(selectedPaperIds()) : unassignedIds(), null)"
+                    [disabled]="suggestingNew() || filteredUnassignedSources().length === 0"
+                    (click)="suggestNewCollections(visibleSelectedPaperIds().length > 0 ? visibleSelectedPaperIds() : unassignedIds(), null)"
                   >
-                    {{ suggestingNew() ? 'Suggesting…' : (selectedPaperIds().size > 0 ? 'Suggest new collections (' + selectedPaperIds().size + ')' : 'Suggest new collections') }}
+                    {{ suggestingNew() ? 'Suggesting…' : (visibleSelectedPaperIds().length > 0 ? 'Suggest new collections (' + visibleSelectedPaperIds().length + ')' : 'Suggest new collections') }}
                   </button>
                 }
                 @if (unassignedSources().length > 0 && collections().length > 0) {
@@ -298,6 +308,7 @@ interface SuggestedNewCollection {
                     <button
                       type="button"
                       class="sm"
+                      [disabled]="filteredUnassignedSources().length === 0"
                       (click)="suggestForSources(visibleSelectedPaperIds().length > 0 ? visibleSelectedPaperIds() : unassignedIds())"
                     >
                       {{ visibleSelectedPaperIds().length > 0 ? 'Match existing (' + visibleSelectedPaperIds().length + ')' : 'Match existing for all' }}
@@ -310,6 +321,19 @@ interface SuggestedNewCollection {
             @if (unassignedSources().length === 0) {
               <div class="empty">All sources in your library belong to at least one collection.</div>
             } @else {
+              <div class="row between filter-bar">
+                <ng-container *ngTemplateOutlet="sourceFilterControls; context: { prefix: 'unassigned' }" />
+                @if (hasActiveSourceFilter()) {
+                  <span class="muted tiny-txt">Showing {{ filteredUnassignedSources().length }} of {{ unassignedSources().length }}</span>
+                }
+              </div>
+
+              @if (filteredUnassignedSources().length === 0) {
+                <div class="empty">
+                  No unassigned sources match the current filters.
+                  <button type="button" class="link-btn" (click)="clearSourceFilters()">Clear filters</button>
+                </div>
+              } @else {
               <div class="table-wrap">
                 <table>
                   <thead>
@@ -318,17 +342,18 @@ interface SuggestedNewCollection {
                         <input
                           type="checkbox"
                           [checked]="allUnassignedSelected()"
-                          (change)="toggleSelectAll(unassignedSources(), $any($event.target).checked)"
+                          (change)="toggleSelectAll(filteredUnassignedSources(), $any($event.target).checked)"
                           aria-label="Select all unassigned sources"
                         />
                       </th>
                       <th>Source</th>
                       <th class="col-venue">Venue / Year</th>
+                      <th class="col-uploaded">Uploaded</th>
                       <th>Assign to</th>
                     </tr>
                   </thead>
                   <tbody>
-                    @for (src of unassignedSources(); track String(src['id'])) {
+                    @for (src of filteredUnassignedSources(); track String(src['id'])) {
                       <tr>
                         <td class="col-chk">
                           <input
@@ -348,6 +373,7 @@ interface SuggestedNewCollection {
                           </div>
                         </td>
                         <td class="muted col-venue">{{ venueYear(src) }}</td>
+                        <td class="muted col-uploaded nowrap" [title]="formatUploadedFull(src)">{{ formatUploaded(src) }}</td>
                         <td>
                           <select
                             class="assign-select"
@@ -365,6 +391,7 @@ interface SuggestedNewCollection {
                   </tbody>
                 </table>
               </div>
+              }
             }
           </div>
         } @else if (detail(); as col) {
@@ -501,14 +528,14 @@ interface SuggestedNewCollection {
                 <div class="row">
                   <h2>
                     Assigned Sources
-                    @if (paperSearch().trim()) {
+                    @if (hasActiveSourceFilter()) {
                       (Showing {{ filteredDetailPapers().length }} of {{ detailTotalPapers() }})
                     } @else {
                       ({{ filteredDetailPapers().length }})
                     }
                   </h2>
-                  @if (paperSearch().trim()) {
-                    <button type="button" class="ghost sm" (click)="paperSearch.set('')">Clear filter</button>
+                  @if (hasActiveSourceFilter()) {
+                    <button type="button" class="ghost sm" (click)="clearSourceFilters()">Clear filters</button>
                   }
                   @if (Number(col['child_count'] || 0) > 0) {
                     <label class="check-inline muted">
@@ -523,14 +550,6 @@ interface SuggestedNewCollection {
                 </div>
 
                 <div class="row sec-actions">
-                  <input
-                    type="search"
-                    [ngModel]="paperSearch()"
-                    (ngModelChange)="paperSearch.set($event)"
-                    name="colPaperSearch"
-                    placeholder="Filter sources…"
-                    class="paper-filter-in"
-                  />
                   @if (scanningCollection() && scanningCollectionId() === String(col['id'])) {
                     <span class="muted tiny-txt">
                       @if (scanProgress(); as sp) {
@@ -576,6 +595,12 @@ interface SuggestedNewCollection {
                   </button>
                 </div>
               </div>
+
+              @if (detailTotalPapers() > 0) {
+                <div class="row between filter-bar">
+                  <ng-container *ngTemplateOutlet="sourceFilterControls; context: { prefix: 'col' }" />
+                </div>
+              }
 
               @if (lastScanSummary(); as scanSum) {
                 @if (scanSum.collectionId === String(col['id']) && scanSum.matched > 0) {
@@ -664,9 +689,9 @@ interface SuggestedNewCollection {
 
               @if (filteredDetailPapers().length === 0) {
                 <div class="empty">
-                  @if (paperSearch().trim() && detailTotalPapers() > 0) {
-                    No sources match “{{ paperSearch().trim() }}”.
-                    <button type="button" class="link-btn" (click)="paperSearch.set('')">Clear filter</button>
+                  @if (hasActiveSourceFilter() && detailTotalPapers() > 0) {
+                    No sources match the current filters.
+                    <button type="button" class="link-btn" (click)="clearSourceFilters()">Clear filters</button>
                   } @else {
                     No sources assigned here yet. Click <strong>Scan library</strong> above to screen existing literature for this collection, or <strong>+ Assign Sources</strong> to pick manually.
                   }
@@ -686,6 +711,7 @@ interface SuggestedNewCollection {
                         </th>
                         <th>Title</th>
                         <th class="col-venue">Venue / Year</th>
+                        <th class="col-uploaded">Uploaded</th>
                         <th>Membership</th>
                         <th>Owner</th>
                         <th class="col-act"><span class="sr-only">Actions</span></th>
@@ -763,6 +789,7 @@ interface SuggestedNewCollection {
                             }
                           </td>
                           <td class="muted col-venue">{{ venueYear(src) }}</td>
+                          <td class="muted col-uploaded nowrap" [title]="formatUploadedFull(src)">{{ formatUploaded(src) }}</td>
                           <td>
                             <div class="row via-row">
                               @for (v of viaCollections(src); track v) {
@@ -846,6 +873,75 @@ interface SuggestedNewCollection {
         }
       </main>
     </div>
+
+    <ng-template #sourceFilterControls let-prefix="prefix">
+      <div class="row filter-controls">
+        <input
+          type="search"
+          [ngModel]="paperSearch()"
+          (ngModelChange)="paperSearch.set($event)"
+          [name]="prefix + 'PaperSearch'"
+          placeholder="Filter sources…"
+          class="paper-filter-in"
+          aria-label="Filter sources"
+        />
+        <select
+          [ngModel]="uploadPreset()"
+          (ngModelChange)="setUploadPreset($event)"
+          [name]="prefix + 'UploadPreset'"
+          class="date-select"
+          aria-label="Filter by upload date"
+        >
+          <option value="all">Any upload date</option>
+          <option value="today">Uploaded today</option>
+          <option value="7d">Uploaded last 7 days</option>
+          <option value="30d">Uploaded last 30 days</option>
+          <option value="custom">Custom date range…</option>
+        </select>
+        @if (uploadPreset() === 'custom') {
+          <label class="date-bound muted">
+            <span>From</span>
+            <input
+              type="date"
+              [ngModel]="uploadFrom()"
+              (ngModelChange)="uploadFrom.set($event)"
+              [max]="uploadTo() || null"
+              [name]="prefix + 'UploadFrom'"
+              class="date-in"
+              aria-label="Uploaded from date"
+            />
+          </label>
+          <label class="date-bound muted">
+            <span>To</span>
+            <input
+              type="date"
+              [ngModel]="uploadTo()"
+              (ngModelChange)="uploadTo.set($event)"
+              [min]="uploadFrom() || null"
+              [name]="prefix + 'UploadTo'"
+              class="date-in"
+              aria-label="Uploaded to date"
+            />
+          </label>
+        }
+        <select
+          [ngModel]="sourceSort()"
+          (ngModelChange)="sourceSort.set($event)"
+          [name]="prefix + 'SourceSort'"
+          class="date-select"
+          aria-label="Sort sources"
+        >
+          <option value="default">Default order</option>
+          <option value="uploaded_desc">Uploaded (newest)</option>
+          <option value="uploaded_asc">Uploaded (oldest)</option>
+          <option value="year_desc">Publication year</option>
+          <option value="title">Title (A–Z)</option>
+        </select>
+        @if (hasActiveSourceFilter()) {
+          <button type="button" class="ghost sm" (click)="clearSourceFilters()">Clear</button>
+        }
+      </div>
+    </ng-template>
   `,
   styles: [`
     :host { display: block; height: 100%; }
@@ -1139,6 +1235,13 @@ interface SuggestedNewCollection {
       resize: vertical;
     }
     .reason-edit-actions { gap: 0.35rem; }
+    .filter-bar { margin-bottom: 0.65rem; gap: 0.45rem; flex-wrap: wrap; align-items: center; }
+    .filter-controls { gap: 0.4rem; flex-wrap: wrap; align-items: center; }
+    .date-select { min-height: 30px; font-size: 0.82rem; padding: 0.2rem 0.45rem; }
+    .date-bound { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.78rem; }
+    .date-in { min-height: 30px; font-size: 0.8rem; padding: 0.15rem 0.35rem; }
+    .col-uploaded { font-size: 0.8rem; white-space: nowrap; }
+    .nowrap { white-space: nowrap; }
   `],
 })
 export class CollectionsComponent {
@@ -1173,6 +1276,10 @@ export class CollectionsComponent {
   readonly includeSubcollections = signal<boolean>(true);
   readonly treeFilter = signal<string>('');
   readonly paperSearch = signal<string>('');
+  readonly uploadPreset = signal<UploadDatePreset>('all');
+  readonly uploadFrom = signal<string>('');
+  readonly uploadTo = signal<string>('');
+  readonly sourceSort = signal<CollectionSortBy>('default');
   readonly assignSearch = signal<string>('');
   readonly collapsedIds = signal<Set<string>>(new Set());
   readonly selectedPaperIds = signal<Set<string>>(new Set());
@@ -1218,6 +1325,16 @@ export class CollectionsComponent {
   private loadSeq = 0;
   private detailLoadSeq = 0;
 
+  readonly uploadDateFilter = computed<UploadDateFilter>(() => ({
+    preset: this.uploadPreset(),
+    fromDate: this.uploadFrom(),
+    toDate: this.uploadTo(),
+  }));
+
+  readonly hasActiveSourceFilter = computed(
+    () => Boolean(this.paperSearch().trim()) || isUploadDateFilterActive(this.uploadDateFilter()),
+  );
+
   readonly unassignedSources = computed(() =>
     this.allSources().filter((s) => {
       const cols = (s['collections'] as string[] | undefined) ?? [];
@@ -1225,7 +1342,11 @@ export class CollectionsComponent {
     }),
   );
 
-  readonly unassignedIds = computed(() => this.unassignedSources().map((s) => String(s['id'])));
+  readonly filteredUnassignedSources = computed<Record<string, unknown>[]>(() =>
+    this.filterAndSortSources(this.unassignedSources(), false),
+  );
+
+  readonly unassignedIds = computed(() => this.filteredUnassignedSources().map((s) => String(s['id'])));
   readonly allSourceIds = computed(() => this.allSources().map((s) => String(s['id'])));
   readonly filteredDetailPaperIds = computed(() => this.filteredDetailPapers().map((s) => String(s['id'])));
   readonly selectedSuggestedNewCount = computed(
@@ -1271,27 +1392,42 @@ export class CollectionsComponent {
   readonly filteredDetailPapers = computed<Record<string, unknown>[]>(() => {
     const d = this.detail();
     const list = (d?.['sources'] as Record<string, unknown>[] | undefined) ?? [];
+    return this.filterAndSortSources(list, true);
+  });
+
+  private filterAndSortSources(
+    list: ReadonlyArray<Record<string, unknown>>,
+    includeCollectionMeta: boolean,
+  ): Record<string, unknown>[] {
     const tokens = this.paperSearch().trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return list;
-    return list.filter((s) => {
-      const hay = [
+    const dateFilter = this.uploadDateFilter();
+    const filtered = list.filter((s) => {
+      if (!matchesUploadDateFilter(s['created_at'], dateFilter)) return false;
+      if (tokens.length === 0) return true;
+      const parts = [
         String(s['title'] || ''),
         String(s['slug'] || ''),
         String(s['venue'] || ''),
         s['year'] !== null && s['year'] !== undefined ? String(s['year']) : '',
         ((s['authors'] as string[] | undefined) ?? []).join(' '),
-        ((s['via_collections'] as string[] | undefined) ?? []).join(' '),
-        ((s['collections'] as string[] | undefined) ?? []).join(' '),
-        String(s['collection_reason'] || ''),
-      ].join(' ').toLowerCase();
+      ];
+      if (includeCollectionMeta) {
+        parts.push(
+          ((s['via_collections'] as string[] | undefined) ?? []).join(' '),
+          ((s['collections'] as string[] | undefined) ?? []).join(' '),
+          String(s['collection_reason'] || ''),
+        );
+      }
+      const hay = parts.join(' ').toLowerCase();
       return tokens.every((t) => hay.includes(t));
     });
-  });
+    return sortCollectionSources(filtered, this.sourceSort());
+  }
 
   readonly visibleSelectedPaperIds = computed<string[]>(() => {
     const sel = this.selectedPaperIds();
     if (sel.size === 0) return [];
-    const visibleList = this.selectedId() === '__unassigned__' ? this.unassignedSources() : this.filteredDetailPapers();
+    const visibleList = this.selectedId() === '__unassigned__' ? this.filteredUnassignedSources() : this.filteredDetailPapers();
     return visibleList.map((s) => String(s['id'])).filter((id) => sel.has(id));
   });
 
@@ -1356,7 +1492,7 @@ export class CollectionsComponent {
   });
 
   readonly allUnassignedSelected = computed(() => {
-    const list = this.unassignedSources();
+    const list = this.filteredUnassignedSources();
     const sel = this.selectedPaperIds();
     return list.length > 0 && list.every((s) => sel.has(String(s['id'])));
   });
@@ -1514,7 +1650,7 @@ export class CollectionsComponent {
 
   private pruneSelectedPapers(): void {
     const visibleIds = new Set(
-      (this.selectedId() === '__unassigned__' ? this.unassignedSources() : this.filteredDetailPapers())
+      (this.selectedId() === '__unassigned__' ? this.filteredUnassignedSources() : this.filteredDetailPapers())
         .map((s) => String(s['id'])),
     );
     this.selectedPaperIds.update((prev) => {
@@ -1593,6 +1729,29 @@ export class CollectionsComponent {
       else next.add(id);
       return next;
     });
+  }
+
+  setUploadPreset(preset: UploadDatePreset): void {
+    this.uploadPreset.set(preset);
+    if (preset !== 'custom') {
+      this.uploadFrom.set('');
+      this.uploadTo.set('');
+    }
+  }
+
+  clearSourceFilters(): void {
+    this.paperSearch.set('');
+    this.uploadPreset.set('all');
+    this.uploadFrom.set('');
+    this.uploadTo.set('');
+  }
+
+  formatUploaded(src: Record<string, unknown>): string {
+    return formatDate(src['created_at'] as string | null | undefined) || '—';
+  }
+
+  formatUploadedFull(src: Record<string, unknown>): string {
+    return formatDateTime(src['created_at'] as string | null | undefined) || '';
   }
 
   toggleIncludeSub(checked: boolean): void {

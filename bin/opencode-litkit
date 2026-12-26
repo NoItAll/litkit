@@ -349,6 +349,19 @@ def valid_model_str(val):
     return s
 
 
+def _ollama_ports():
+    ports = {11434}
+    raw = (os.environ.get("LITKIT_OLLAMA_URL") or "").strip()
+    if raw:
+        try:
+            up = urllib.parse.urlsplit(raw)
+            if up.port:
+                ports.add(up.port)
+        except ValueError:
+            pass
+    return ports
+
+
 def _is_ollama_provider(pid, cfg):
     if pid.strip().lower() == "ollama":
         return True
@@ -358,7 +371,11 @@ def _is_ollama_provider(pid, cfg):
     if not raw:
         return False
     p = urllib.parse.urlsplit(resolve_env_str(raw) or raw)
-    return (p.hostname or "").lower() in LOCAL_OLLAMA_HOSTS and p.port == 11434
+    try:
+        port = p.port
+    except ValueError:
+        return False
+    return (p.hostname or "").lower() in LOCAL_OLLAMA_HOSTS and port in _ollama_ports()
 
 
 def sanitize_providers(raw):
@@ -609,10 +626,11 @@ def populate_discovered_models(merged):
             if pid_low == "ollama" and parsed.scheme in ("http", "https") and host_low in LOCAL_OLLAMA_HOSTS:
                 found, err = discover_ollama(base_url, pid=pid)
                 if not found and err is not None and host_low in ("localhost", "127.0.0.1", "::1") and _in_sandbox():
-                    fb_found, fb_err = discover_ollama("http://host.docker.internal:11434", pid=pid)
+                    fb_port = parsed.port or 11434
+                    fb_found, fb_err = discover_ollama(f"http://host.docker.internal:{fb_port}", pid=pid)
                     if fb_found:
                         found, err = fb_found, None
-                        _rewrite_base_url(cfg, "http://host.docker.internal:11434/v1")
+                        _rewrite_base_url(cfg, f"http://host.docker.internal:{fb_port}/v1")
                     elif fb_err is not None:
                         err = fb_err
                 if found:
@@ -803,19 +821,19 @@ for a in "$@"; do
     --server|--hostname|--host|-H|--port|-p|--log-level|--model|-m|--agent|--cors|--title|-f|--file) _skip=1 ;;
     -*) ;;
     *)
-      [ "$a" != serve ] || _has_serve=1
+      case "$a" in serve|web) _has_serve=1 ;; esac
       if [ -z "$_sub" ]; then _sub="$a"; elif [ -z "$_sub2" ]; then _sub2="$a"; fi ;;
   esac
 done
 case "$_sub" in
-  serve|attach|acp|service|upgrade|update|uninstall|pair|reload|machine) standalone= ;;
+  serve|web|attach|acp|service|upgrade|update|uninstall|pair|reload|machine) standalone= ;;
   debug) case "$_sub2" in config|agents) ;; *) standalone= ;; esac ;;
 esac
 [ -z "$_has_serve" ] || standalone=
 # Any command that can listen (serve, web, ...) is checked by its flags, not by name, and needs the password.
 _listen="$_has_serve"
 for a in "$@"; do
-  case "$a" in --hostname|--hostname=*|--host|--host=*|-H|-H?*|--mdns|--mdns=*) _listen=1 ;; esac
+  case "$a" in --hostname|--hostname=*|--host|--host=*|-H|-H?*|--port|--port=*|-p|-p?*|--mdns|--mdns=*) _listen=1 ;; esac
 done
 if [ -n "$_listen" ]; then
   _pw="${OPENCODE_SERVER_PASSWORD:-}"

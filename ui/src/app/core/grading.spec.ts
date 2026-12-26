@@ -8,7 +8,7 @@ import {
   ɵEffectScheduler,
 } from '@angular/core';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
-import { of } from 'rxjs';
+import { BehaviorSubject, of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiService } from './api.service';
 import { CiteModalService } from './cite-modal.service';
@@ -350,6 +350,8 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
   ): {
     comp: GradingComponent;
     toast: ToastService;
+    paramMap$: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
+    flushEffects: () => void;
   } {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : null;
@@ -376,6 +378,16 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     const toast = new ToastService();
     const cite = new CiteModalService();
     const destroyRef = { onDestroy: () => () => {} };
+    const effects = new Set<{ run(): void }>();
+    const effectScheduler = {
+      add: (e: { run(): void }) => effects.add(e),
+      schedule: (e: { run(): void }) => effects.add(e),
+      remove: (e: { run(): void }) => effects.delete(e),
+      flush: () => {
+        for (const e of [...effects]) e.run();
+      },
+    };
+    const paramMap$ = new BehaviorSubject(convertToParamMap({}));
     const events = runInInjectionContext(
       Injector.create({ providers: [{ provide: ApiService, useValue: api }] }),
       () => new EventsService(),
@@ -398,7 +410,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       providers: [
         { provide: DestroyRef, useValue: destroyRef },
         { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
-        { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
+        { provide: ɵEffectScheduler, useValue: effectScheduler },
         { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
         { provide: ApiService, useValue: api },
         { provide: EventsService, useValue: events },
@@ -409,7 +421,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
           provide: ActivatedRoute,
           useValue: {
             url: of([]),
-            paramMap: of(convertToParamMap({})),
+            paramMap: paramMap$.asObservable(),
             queryParamMap: of(convertToParamMap({})),
           },
         },
@@ -417,7 +429,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       ],
     });
     const comp = runInInjectionContext(injector, () => new GradingComponent());
-    return { comp, toast };
+    return { comp, toast, paramMap$, flushEffects: () => effectScheduler.flush() };
   }
 
   it('patches chatSmallModel optimistically and rolls back on error without clobbering concurrent messages', async () => {
@@ -696,5 +708,85 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
 
     await comp.docChat.sendTurn(baseEv);
     expect(turnBodies[1]?.['small_model']).toBeNull();
+  });
+
+  it('reactively recomputes editingRubricUsageCount when editingRubricId changes (FF-1)', () => {
+    const { comp } = createGrading(() => new Response(JSON.stringify({}), { status: 200 }));
+    comp.dossiers.set([
+      { source_id: 's1', rubric_id: 'rb-1' },
+      { source_id: 's2', rubric_id: 'rb-1' },
+      { source_id: 's3', rubric_id: 'rb-2' },
+    ]);
+    expect(comp.editingRubricUsageCount()).toBe(0);
+
+    comp.editRubric({ id: 'rb-1', slug: 'thesis-rb', title: 'Thesis', scale: ['1.0', '2.0'], criteria: [] });
+    expect(comp.editingRubricId()).toBe('rb-1');
+    expect(comp.editingRubricUsageCount()).toBe(2);
+
+    comp.editRubric({ id: 'rb-2', slug: 'seminar-rb', title: 'Seminar', scale: ['1.0'], criteria: [] });
+    expect(comp.editingRubricUsageCount()).toBe(1);
+
+    comp.cancelRubricForm();
+    expect(comp.editingRubricId()).toBe('');
+    expect(comp.editingRubricUsageCount()).toBe(0);
+  });
+
+  it('discards stale saveRubricMark responses after dossier switch and handles network errors (FF-9)', async () => {
+    let resolveMarkSave: ((res: Response) => void) | null = null;
+    let shouldThrow = false;
+    const dossierGets: string[] = [];
+    const { comp, toast, paramMap$, flushEffects } = createGrading((url, method) => {
+      if (method === 'POST' && url.includes('/rubric-mark')) {
+        if (shouldThrow) return Promise.reject(new Error('offline'));
+        return new Promise<Response>((resolve) => {
+          resolveMarkSave = resolve;
+        });
+      }
+      if (method === 'GET' && url.includes('/api/dossiers/')) {
+        dossierGets.push(url);
+        return new Response(
+          JSON.stringify({
+            evaluation: { id: 'ev-b' },
+            manuscript: { id: 'ms-b', slug: 'dossier-b' },
+            rubric_marks: [{ criterion_key: 'clarity', mark: '3.0', comment: 'B note' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    paramMap$.next(convertToParamMap({ slug: 'dossier-a' }));
+    flushEffects();
+    await new Promise((r) => setTimeout(r, 0));
+    comp.dossierData.set({
+      evaluation: { id: 'ev-a' },
+      manuscript: { id: 'ms-a', slug: 'dossier-a' },
+      rubric_marks: [{ criterion_key: 'clarity', mark: '2.0', comment: '' }],
+    });
+    comp.setMarkDraft('clarity', '1.3');
+    const inFlight = comp.saveRubricMark('clarity', true);
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Switch to dossier B while dossier A's save is in flight
+    paramMap$.next(convertToParamMap({ slug: 'dossier-b' }));
+    flushEffects();
+    await new Promise((r) => setTimeout(r, 0));
+    const getsBeforeResolve = dossierGets.length;
+
+    resolveMarkSave?.(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await inFlight;
+
+    // Dossier B's rubric marks must NOT be overwritten by dossier A's stale save, nor reload triggered
+    expect(comp.rubricMarks()).toEqual([{ criterion_key: 'clarity', mark: '3.0', comment: 'B note' }]);
+    expect(dossierGets.length).toBe(getsBeforeResolve);
+
+    // Network error shows toast and clears saving indicator
+    shouldThrow = true;
+    const toastSpy = vi.spyOn(toast, 'show');
+    comp.setMarkDraft('clarity', '1.0');
+    await comp.saveRubricMark('clarity', true);
+    expect(toastSpy).toHaveBeenCalledWith('Could not save mark', 'error');
+    expect(comp.criterionStatus('clarity')).toBe('unsaved');
   });
 });

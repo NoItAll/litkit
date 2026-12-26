@@ -64,7 +64,7 @@ function baseAngularProviders(destroyRef: DestroyRef) {
     { provide: ɵEffectScheduler, useValue: { add: () => {}, flush: () => {}, remove: () => {} } },
     {
       provide: ɵAfterRenderManager,
-      useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} },
+      useValue: { impl: { register: () => ({ destroy: () => {} }), unregister: () => {} }, execute: () => {} },
     },
   ];
 }
@@ -531,5 +531,121 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
     expect(critQuote?.body?.['label']).toBe('critique');
     expect(critQuote?.body?.['note']).toBe('Sample size is too small.');
     expect(requests.filter((r) => r.url.includes('/api/knowledge/items') && r.method === 'POST').length).toBe(itemsBefore);
+  });
+
+  it('forwards quote query param on line, page, and quote-only jumps and clears it from URL (FF-5)', () => {
+    const effects = new Set<{ run(): void }>();
+    const effectScheduler = {
+      add: (e: { run(): void }) => effects.add(e),
+      schedule: (e: { run(): void }) => effects.add(e),
+      remove: (e: { run(): void }) => effects.delete(e),
+      flush: () => {
+        for (const e of [...effects]) e.run();
+      },
+    };
+    globalThis.fetch = vi.fn(async () => jsonResponse([])) as unknown as typeof fetch;
+    const paramMap$ = new BehaviorSubject(convertToParamMap({ slug: 'smith-2024' }));
+    const queryParamMap$ = new BehaviorSubject(convertToParamMap({ page: '3', quote: 'Exact finding.' }));
+    const router = { navigate: vi.fn(() => Promise.resolve(true)) };
+    const route = { paramMap: paramMap$.asObservable(), queryParamMap: queryParamMap$.asObservable() };
+    const injector = Injector.create({
+      providers: [
+        { provide: DestroyRef, useValue: destroyRef },
+        { provide: ɵChangeDetectionScheduler, useValue: { notify: () => {}, runningTick: false } },
+        { provide: ɵEffectScheduler, useValue: effectScheduler },
+        { provide: ɵAfterRenderManager, useValue: { impl: { register: () => ({ destroy: () => {} }) }, execute: () => {} } },
+        ApiService,
+        ToastService,
+        EventsService,
+        WorkspaceStateService,
+        CiteModalService,
+        CheckService,
+        { provide: Router, useValue: router },
+        { provide: ActivatedRoute, useValue: route },
+      ],
+    });
+    const comp = runInInjectionContext(injector, () => new PapersComponent());
+    comp.sources.set([{ id: 's1', slug: 'smith-2024', title: 'Smith', pages: 10 }]);
+
+    // Page + quote jump
+    effectScheduler.flush();
+    expect(comp.viewerJump()).toMatchObject({ page: 3, quote: 'Exact finding.' });
+    expect(router.navigate).toHaveBeenLastCalledWith([], {
+      relativeTo: route,
+      queryParams: { page: null, line: null, quote: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+
+    // Line + quote jump
+    queryParamMap$.next(convertToParamMap({ line: '18', quote: 'Line passage.' }));
+    effectScheduler.flush();
+    expect(comp.viewerJump()).toMatchObject({ line: 18, quote: 'Line passage.' });
+
+    // Quote-only jump (no page or line)
+    queryParamMap$.next(convertToParamMap({ quote: 'Standalone quote.' }));
+    effectScheduler.flush();
+    expect(comp.viewerJump()).toMatchObject({ quote: 'Standalone quote.' });
+    expect(comp.viewerJump()?.page).toBeUndefined();
+    expect(comp.viewerJump()?.line).toBeUndefined();
+    expect(router.navigate).toHaveBeenLastCalledWith([], {
+      relativeTo: route,
+      queryParams: { page: null, line: null, quote: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+
+    // Invalid line or page alongside a valid quote falls through to quote jump
+    queryParamMap$.next(convertToParamMap({ line: '0', quote: 'Fallback line quote.' }));
+    effectScheduler.flush();
+    expect(comp.viewerJump()).toMatchObject({ quote: 'Fallback line quote.' });
+    expect(comp.viewerJump()?.line).toBeUndefined();
+
+    queryParamMap$.next(convertToParamMap({ page: '-2', quote: 'Fallback page quote.' }));
+    effectScheduler.flush();
+    expect(comp.viewerJump()).toMatchObject({ quote: 'Fallback page quote.' });
+    expect(comp.viewerJump()?.page).toBeUndefined();
+  });
+
+  it('cancels in-flight runBulkSuggestCollections loop and suppresses post-destroy toasts on destroy (FF-10)', async () => {
+    const requestedIds: string[] = [];
+    let releaseFirst: ((res: Response) => void) | null = null;
+    const { injector } = makePapersInjector(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      if (url.includes('/suggest-collections-batch')) {
+        const body = req ? (await req.clone().json()) as { source_ids: string[] } : JSON.parse(String(init?.body ?? '{}'));
+        requestedIds.push(...body.source_ids);
+        if (requestedIds.length === 1) {
+          return new Promise<Response>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return jsonResponse({ created: [] });
+      }
+      return jsonResponse([]);
+    }) as unknown as typeof fetch);
+
+    const comp = runInInjectionContext(injector, () => new PapersComponent());
+    const toast = injector.get(ToastService);
+    const toastSpy = vi.spyOn(toast, 'show');
+    comp.sources.set([
+      { id: 's1', slug: 'p1', title: 'P1', kind: 'paper' },
+      { id: 's2', slug: 'p2', title: 'P2', kind: 'paper' },
+      { id: 's3', slug: 'p3', title: 'P3', kind: 'paper' },
+    ]);
+    comp.selectedIds.set(new Set(['s1', 's2', 's3']));
+
+    const runPromise = comp.runBulkSuggestCollections();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(requestedIds).toEqual(['s1']);
+
+    // Destroy component injector while first item is in flight
+    (injector as unknown as { destroy(): void }).destroy();
+    releaseFirst?.(jsonResponse({ created: [] }));
+    await runPromise;
+
+    expect(requestedIds).toEqual(['s1']);
+    expect(toastSpy).not.toHaveBeenCalled();
   });
 });

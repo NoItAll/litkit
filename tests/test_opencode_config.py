@@ -10,6 +10,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OC = ROOT / "opencode"
 
+SYNTH_PROPOSE_SKILLS = frozenset({
+    "lit-propose-synthesis",
+    "lit-propose-compare",
+    "lit-propose-clusters",
+    "lit-propose-summary",
+})
+SYNTH_SKILLS = frozenset({"lit-ask"}) | SYNTH_PROPOSE_SKILLS
+READER_PROPOSE_SKILLS = frozenset({
+    "lit-read",
+    "lit-read-rq",
+    "lit-critique",
+    "lit-code",
+    "lit-propose-summary",
+})
+READER_SKILLS = frozenset({"lit-ask"}) | READER_PROPOSE_SKILLS
+MANUSCRIPT_SKILLS = frozenset({"lit-manuscript-chat"})
+
 
 def _parse_agent_permissions(path: Path) -> list[dict[str, str]]:
     text = path.read_text(encoding="utf-8")
@@ -102,7 +119,8 @@ class TestOpenCodeConfig(unittest.TestCase):
         self.assertIsNotNone(mc_fm)
         self.assertRegex(mc_fm.group(1), r"(?m)^hidden:\s*true\s*$")
         mc_rules = _parse_agent_permissions(mc_path)
-        for mut in ("litkit_eval_record", "litkit_k_add", "litkit_propose", "litkit_quote"):
+        self.assertEqual(self._effective(mc_rules, "litkit_eval_record", "*"), "allow")
+        for mut in ("litkit_k_add", "litkit_propose", "litkit_quote", "litkit_note_write"):
             self.assertEqual(self._effective(mc_rules, mut, "*"), "deny", mut)
         self.assertEqual(self._effective(mc_rules, "subagent", "visualizer"), "deny")
 
@@ -114,7 +132,8 @@ class TestOpenCodeConfig(unittest.TestCase):
     def test_analyst_read_only_and_analyst_propose_split(self) -> None:
         an_rules = _parse_agent_permissions(OC / "agents" / "analyst.md")
         self.assertEqual(self._effective(an_rules, "skill", "lit-ask"), "allow")
-        self.assertEqual(self._effective(an_rules, "skill", "lit-propose"), "deny")
+        for sk in SYNTH_PROPOSE_SKILLS:
+            self.assertEqual(self._effective(an_rules, "skill", sk), "deny", f"analyst must deny skill {sk}")
         synth_mut = (
             "litkit_k_add",
             "litkit_k_link",
@@ -136,8 +155,10 @@ class TestOpenCodeConfig(unittest.TestCase):
         self.assertRegex(ap_fm.group(1), r"(?m)^mode:\s*primary\s*$")
         self.assertRegex(ap_fm.group(1), r"(?m)^hidden:\s*true\s*$")
         ap_rules = _parse_agent_permissions(ap_path)
-        self.assertEqual(self._effective(ap_rules, "skill", "lit-ask"), "allow")
-        self.assertEqual(self._effective(ap_rules, "skill", "lit-propose"), "allow")
+        for sk in SYNTH_SKILLS:
+            self.assertEqual(self._effective(ap_rules, "skill", sk), "allow", f"analyst-propose must allow skill {sk}")
+        for denied_sk in ("lit-review-screen", "lit-review-cells", "lit-propose-note-claims", "lit-read", "lit-read-rq"):
+            self.assertEqual(self._effective(ap_rules, "skill", denied_sk), "deny", f"analyst-propose must deny skill {denied_sk}")
         for tool in synth_mut:
             self.assertEqual(self._effective(ap_rules, tool, "*"), "allow", f"analyst-propose must allow {tool}")
         for forbidden in ("litkit_quote", "litkit_k_drop", "litkit_eval_record", "litkit_code_assign"):
@@ -224,49 +245,88 @@ class TestOpenCodeConfig(unittest.TestCase):
         m = re.match(r"^---\n(.*?)\n---\n", code_cmd, re.S)
         self.assertIsNotNone(m)
         self.assertRegex(m.group(1), r"(?m)^agent:\s*coder\s*$")
-        for skill in ("lit-ask", "lit-read", "lit-verify-manuscript"):
+        for skill in ("lit-ask", "lit-read", "lit-read-rq", "lit-verify-manuscript", "lit-manuscript-chat"):
             txt = (OC / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("litkit_source_read", txt, skill)
         lit_code = (OC / "skills" / "lit-code" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("<code_id>:<quote_id>", lit_code)
 
     def test_progressive_flat_skills_and_zero_forbidden_tool_bleed(self) -> None:
+        from litkit.api.agent_app import AGENT_TOOL_ALLOWLIST
+
         expected_skills = {
             "lit-ask",
             "lit-code",
             "lit-read",
+            "lit-read-rq",
             "lit-critique",
-            "lit-propose",
-            "lit-propose-review",
+            "lit-propose-synthesis",
+            "lit-propose-compare",
+            "lit-propose-clusters",
+            "lit-propose-summary",
+            "lit-propose-note-claims",
+            "lit-review-screen",
+            "lit-review-cells",
             "lit-verify-claims",
             "lit-verify-blind-grid",
             "lit-verify-blind-audit",
             "lit-verify-note",
             "lit-verify-manuscript",
+            "lit-manuscript-chat",
             "lit-viz",
         }
         actual_skills = {p.parent.name for p in (OC / "skills").glob("*/SKILL.md")}
         self.assertEqual(actual_skills, expected_skills)
-        self.assertFalse((OC / "skills" / "lit-verify").exists())
+        for retired in ("lit-verify", "lit-propose", "lit-propose-review"):
+            self.assertFalse((OC / "skills" / retired).exists(), f"retired skill {retired} must not exist")
 
+        # Built-in agents (build, general, plan) inherit `skill: *` in opencode.json by user decision
+        # and are intentionally excluded from this custom-agent skill matrix and tool-bleed check.
         agent_skill_map = {
-            "extractor": {"lit-read", "lit-critique"},
+            "extractor": {"lit-read", "lit-read-rq", "lit-critique"},
             "coder": {"lit-code"},
             "verifier": {"lit-verify-claims"},
             "second-reader": {"lit-verify-blind-grid"},
             "blind-auditor": {"lit-verify-blind-audit"},
             "point-checker": {"lit-verify-note"},
             "verify": {"lit-verify-manuscript"},
-            "manuscript-chat": {"lit-verify-manuscript"},
+            "manuscript-chat": set(MANUSCRIPT_SKILLS),
             "analyst": {"lit-ask"},
-            "analyst-propose": {"lit-ask", "lit-propose"},
+            "analyst-propose": set(SYNTH_SKILLS),
+            "litdesk-chat": set(READER_SKILLS),
             "visualizer": {"lit-viz"},
+            "helper": set(),
+            "inbox": set(),
+            "lint": set(),
         }
         for ag, allowed_sk in agent_skill_map.items():
             rules = _parse_agent_permissions(OC / "agents" / f"{ag}.md")
             for sk in expected_skills:
                 want = "allow" if sk in allowed_sk else "deny"
                 self.assertEqual(self._effective(rules, "skill", sk), want, f"{ag} skill {sk}")
+
+        # verify must deny litkit_objection
+        verify_rules = _parse_agent_permissions(OC / "agents" / "verify.md")
+        self.assertEqual(self._effective(verify_rules, "litkit_objection", "*"), "deny")
+        self.assertNotIn("objection", AGENT_TOOL_ALLOWLIST["verify"])
+
+        # Universal zero-tool-bleed: every concrete litkit_* tool mentioned in any skill allowed to a
+        # custom agent must be present in AGENT_TOOL_ALLOWLIST[agent] (globs like litkit_viz_* skipped).
+        for ag, allowed_sk in agent_skill_map.items():
+            allowed_tools = AGENT_TOOL_ALLOWLIST[ag]
+            for sk in sorted(allowed_sk):
+                txt = (OC / "skills" / sk / "SKILL.md").read_text(encoding="utf-8")
+                mentioned = set(re.findall(r"\blitkit_([a-z][a-z0-9_]*)\b(?!\*)", txt))
+                bleed = sorted(mentioned - allowed_tools)
+                self.assertEqual(bleed, [], f"skill {sk} mentions tool(s) denied to {ag}: {bleed}")
+
+        # Build-only proposal/review skills must only mention tools in AGENT_TOOL_ALLOWLIST["build"]
+        build_tools = AGENT_TOOL_ALLOWLIST["build"]
+        for sk in ("lit-review-screen", "lit-review-cells", "lit-propose-note-claims"):
+            txt = (OC / "skills" / sk / "SKILL.md").read_text(encoding="utf-8")
+            mentioned = set(re.findall(r"\blitkit_([a-z][a-z0-9_]*)\b(?!\*)", txt))
+            bleed = sorted(mentioned - build_tools)
+            self.assertEqual(bleed, [], f"build skill {sk} mentions tool(s) denied to build: {bleed}")
 
         # Blind skills must never mention forbidden non-blind tools
         forbidden_blind = (
@@ -284,11 +344,14 @@ class TestOpenCodeConfig(unittest.TestCase):
         self.assertNotIn("litkit_blind_claims", (OC / "skills" / "lit-verify-blind-grid" / "SKILL.md").read_text(encoding="utf-8"))
         self.assertNotIn("litkit_blind_write", (OC / "skills" / "lit-verify-blind-audit" / "SKILL.md").read_text(encoding="utf-8"))
 
-        # lit-propose must not reference tools denied to analyst-propose or tell build to invoke verifier directly
-        lp = (OC / "skills" / "lit-propose" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertNotIn("litkit_review_include", lp)
-        self.assertNotIn("or invoke `verifier`", lp)
-        self.assertIn("Suggest `/verify` on the new `mo-` ID", lp)
+        # lit-propose-synthesis must not reference tools denied to analyst-propose or invoke verifier directly
+        lps = (OC / "skills" / "lit-propose-synthesis" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("litkit_review_include", lps)
+        self.assertNotRegex(lps, r"or invoke `?verifier`?")
+        self.assertRegex(lps, r"Suggest `/verify` on the new `?mo-`? ID")
+
+        # opencode/AGENTS.md must not list Skills: globally
+        self.assertNotIn("Skills:", (OC / "AGENTS.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

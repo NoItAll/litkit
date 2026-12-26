@@ -697,6 +697,148 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertIn("Sleep Memory Review", target.read_text(encoding="utf-8"))
         self.assertIn("exported 1 file(s)", out.getvalue())
 
+    def test_api1_serve_dual_shared_signal_and_hub_close(self) -> None:
+        import asyncio
+        import signal
+        import sys
+        from typing import Any
+
+        ws = Workspace(self.tmp / "serve-ws")
+        created_srvs: list[Any] = []
+        order: list[str] = []
+
+        class _FakeBaseServer:
+            def __init__(self, config: Any) -> None:
+                self.config = config
+                self.should_exit = False
+                self.force_exit = False
+                self._started = asyncio.Event()
+                created_srvs.append(self)
+
+            async def serve(self) -> None:
+                self._started.set()
+                while not self.should_exit and not self.force_exit:
+                    await asyncio.sleep(0.005)
+
+        fake_uvicorn = mock.MagicMock()
+        fake_uvicorn.Server = _FakeBaseServer
+        fake_uvicorn.Config = lambda app, **kw: {"app": app, **kw}
+
+        fake_sock = mock.MagicMock()
+        fake_sock.stop.side_effect = lambda: order.append("sock.stop")
+        orig_ws_close = ws.close
+        ws_close_mock = mock.MagicMock(side_effect=lambda: (order.append("ws.close"), orig_ws_close()))
+
+        installed_handlers: dict[int, Any] = {}
+
+        async def _run_case() -> None:
+            loop = asyncio.get_running_loop()
+            orig_add = loop.add_signal_handler
+            orig_rem = loop.remove_signal_handler
+
+            def _fake_add(sig: int, cb: Any, *args: Any) -> None:
+                installed_handlers[sig] = cb
+
+            def _fake_rem(sig: int) -> bool:
+                return installed_handlers.pop(sig, None) is not None
+
+            human_app_holder: list[Any] = []
+            orig_create_human = cli.create_human_app
+
+            def _wrap_create_human(*a: Any, **kw: Any) -> Any:
+                app = orig_create_human(*a, **kw)
+                orig_hub_close = app.state.runner.hub.close
+                app.state.runner.hub.close = lambda: (order.append("hub.close"), orig_hub_close())
+                human_app_holder.append(app)
+                return app
+
+            with (
+                mock.patch.dict(sys.modules, {"uvicorn": fake_uvicorn}),
+                mock.patch.object(cli, "CLISocketServer", return_value=fake_sock),
+                mock.patch.object(cli, "create_human_app", side_effect=_wrap_create_human),
+                mock.patch.object(ws, "close", side_effect=ws_close_mock),
+                mock.patch.object(loop, "add_signal_handler", side_effect=_fake_add),
+                mock.patch.object(loop, "remove_signal_handler", side_effect=_fake_rem),
+            ):
+                task = asyncio.create_task(
+                    cli._serve_dual(ws, host="127.0.0.1", human_port=18765, agent_port=18766, public_port=18765, opencode_url="http://127.0.0.1:4096")
+                )
+                while len(created_srvs) < 2:
+                    await asyncio.sleep(0.005)
+                await created_srvs[0]._started.wait()
+                await created_srvs[1]._started.wait()
+                # capture_signals is a no-op context manager on both servers
+                with created_srvs[0].capture_signals(), created_srvs[1].capture_signals():
+                    pass
+                self.assertIn(signal.SIGINT, installed_handlers)
+                self.assertIn(signal.SIGTERM, installed_handlers)
+                # First signal sets should_exit on both; second sets force_exit on both
+                installed_handlers[signal.SIGTERM]()
+                self.assertTrue(created_srvs[0].should_exit and created_srvs[1].should_exit)
+                self.assertFalse(created_srvs[0].force_exit or created_srvs[1].force_exit)
+                installed_handlers[signal.SIGTERM]()
+                self.assertTrue(created_srvs[0].force_exit and created_srvs[1].force_exit)
+                await task
+
+        asyncio.run(_run_case())
+        self.assertEqual(order, ["hub.close", "sock.stop", "ws.close"])
+
+    def test_api7_cli_socket_threading_timeout_and_delete_undo_coherence(self) -> None:
+        import socket as _socket
+        from litkit.db import UndoConflictError
+        from litkit.services import ingest, knowledge, notes_chats
+
+        # 1. Hung client does not block a concurrent CLI request and times out cleanly
+        sock_path = self.tmp / "threaded-cli.sock"
+        srv = CLISocketServer(lambda argv, stdin: {"exit": 0, "stdout": f"ok:{argv}", "stderr": ""}, sock_path=sock_path, read_timeout=0.15)
+        srv.start()
+        self.addCleanup(srv.stop)
+
+        hung = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        self.addCleanup(hung.close)
+        hung.connect(str(sock_path))  # deliberately send nothing
+
+        resp = call_cli_socket(["k", "list"], sock_path=sock_path, connect_timeout=1.0)
+        self.assertEqual(resp, {"exit": 0, "stdout": "ok:['k', 'list']", "stderr": ""})
+        hung.settimeout(1.0)
+        self.assertEqual(hung.recv(1024), b"")  # server closed hung peer after read_timeout
+
+        # 2. CLI delete calls runner.forget_chat for tied chats, and CLI undo enforces running-job & active-chat guards
+        ws = Workspace(self.tmp / "cli-coherence-ws")
+        self.addCleanup(ws.close)
+        pdf = self.tmp / "p.pdf"
+        import pymupdf
+        doc = pymupdf.open()
+        doc.new_page().insert_text((72, 72), "CLI coherence paper body text.")
+        doc.save(str(pdf))
+        doc.close()
+        src = ingest.ingest_pdf(ws, pdf, title="Coherence Paper", actor="human")
+        ch = notes_chats.create_chat(ws, kind="reader", title="Reader", source_id=src["id"], session_id="ses-rd-1")
+
+        # Seed a session revision + running job to verify CLI undo blocks without runner and with active chat runner
+        q = knowledge.add_quote(ws, src["id"], text="CLI coherence paper body text.", actor="agent", session_id="ses-job-1")
+        ws.db.conn.execute(
+            "INSERT INTO jobs (id, cmd, args_text, status, session_id, started_at, output_md, tools_json) "
+            "VALUES ('job-run-1', 'read', '', 'running', 'ses-job-1', '2026-01-01T00:00:00Z', '', '[]')"
+        )
+        ws.db.conn.commit()
+        with self.assertRaises(UndoConflictError):
+            cli._run_against_ws(ws, ["undo", "ses-job-1"], out=io.StringIO(), err=io.StringIO())
+
+        ws.db.conn.execute("UPDATE jobs SET status = 'done' WHERE id = 'job-run-1'")
+        ws.db.conn.commit()
+        fake_runner = mock.MagicMock()
+        fake_runner.has_active_chat_session.return_value = True
+        with self.assertRaises(UndoConflictError):
+            cli._run_against_ws(ws, ["undo", "ses-job-1"], out=io.StringIO(), err=io.StringIO(), runner=fake_runner)
+
+        fake_runner.has_active_chat_session.return_value = False
+        cli._run_against_ws(ws, ["undo", "ses-job-1"], out=io.StringIO(), err=io.StringIO(), runner=fake_runner)
+        self.assertIsNone(ws.db.conn.execute("SELECT 1 FROM quotes WHERE id = ?", (q["id"],)).fetchone())
+
+        cli._run_against_ws(ws, ["delete", src["id"]], out=io.StringIO(), err=io.StringIO(), runner=fake_runner)
+        fake_runner.forget_chat.assert_called_once_with(ch["id"], session_id="ses-rd-1", stop_session=True)
+
 
 if __name__ == "__main__":
     unittest.main()

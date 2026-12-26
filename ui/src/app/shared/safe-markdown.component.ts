@@ -179,7 +179,7 @@ import { SafeMermaidComponent } from './safe-mermaid.component';
             <hr class="md-hr" />
           }
           @default {
-            @for (target of figures(b.tokens); track target) {
+            @for (target of figures(b.tokens); track $index) {
               @defer { <lk-record-figure [target]="target" /> } @placeholder { <p class="muted">Loading…</p> }
             } @empty {
               <p>

@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import cleanup
 from ..models.common import now_iso
 from .connection import Database, JSON_EACH_SQL, Tx, json_id_array
 from .guards import require_non_manuscript
@@ -96,7 +97,7 @@ def format_source_search_fields(source: dict[str, Any]) -> tuple[str, str]:
         except Exception:
             raw_card = None
     if isinstance(raw_card, dict):
-        for k in ("summary", "takeaway", "contribution", "thesis", "question"):
+        for k in ("summary", "main_result", "takeaway", "contribution", "thesis", "question"):
             v = raw_card.get(k)
             if isinstance(v, str) and v.strip():
                 card_bits.append(v.strip())
@@ -176,6 +177,125 @@ def index_figure(tx: Tx, source_id: str, title: str, fig: dict[str, Any]) -> Non
     )
 
 
+def index_block(
+    tx: Tx,
+    source_id: str,
+    title: str,
+    source_kind: str,
+    block: dict[str, Any] | None,
+    *,
+    block_id: str | None = None,
+) -> None:
+    """Index or remove one non-manuscript source_block in search_units/search_fts."""
+    if source_kind == "manuscript":
+        return
+    bid = str(block_id or (block.get("block_id") if block is not None else "") or "")
+    if not bid:
+        return
+    is_tr = source_kind == "transcript"
+    text = str((block or {}).get("text") or "")
+    if block is None or (is_tr and block.get("kind") == "heading") or not is_indexable_block(text):
+        delete_search_unit(tx, f"chunk:{source_id}:{bid}")
+        return
+    section = block.get("section") or ""
+    if is_tr:
+        search_text = cleanup.chars(unicodedata.normalize("NFC", text))
+        unit_kind = "line"
+        page = block.get("line_start")
+        embed_text = f"{title}\n{search_text}".strip()
+    else:
+        search_text = text
+        unit_kind = block.get("kind") or "paragraph"
+        page = block.get("page") if block.get("page") is not None else block.get("line_start")
+        embed_text = (
+            f"{title} | {section}\n{search_text}".strip()
+            if unit_kind == "paragraph"
+            else f"{title}\n{search_text}".strip()
+        )
+    upsert_search_unit(
+        tx,
+        {
+            "unit_id": f"chunk:{source_id}:{bid}",
+            "unit_type": "chunk",
+            "unit_kind": unit_kind,
+            "source_id": source_id,
+            "ref_id": bid,
+            "page": page,
+            "section": section,
+            "text": search_text,
+            "embed_text": embed_text,
+            "is_blind": True,
+            "is_active": True,
+        },
+    )
+
+
+def reindex_source_title(tx: Tx, source_id: str, new_title: str) -> None:
+    """Rebuild search_units.embed_text, embed_hash, and search_fts when a non-manuscript source's title changes."""
+    srow = tx.conn.execute("SELECT kind FROM sources WHERE id = ?", (source_id,)).fetchone()
+    if srow is None or srow["kind"] == "manuscript":
+        return
+    for r in tx.conn.execute(
+        "SELECT * FROM search_units WHERE source_id = ? AND unit_type IN ('chunk', 'figure')",
+        (source_id,),
+    ).fetchall():
+        u = dict(r)
+        if u["unit_type"] == "figure":
+            new_embed = f"{new_title} | {u['text']}" if new_title else u["text"]
+        elif u["unit_kind"] == "paragraph":
+            new_embed = f"{new_title} | {u['section']}\n{u['text']}".strip()
+        else:
+            new_embed = f"{new_title}\n{u['text']}".strip()
+        if new_embed != u["embed_text"]:
+            upsert_search_unit(
+                tx,
+                {
+                    "unit_id": u["unit_id"],
+                    "unit_type": u["unit_type"],
+                    "unit_kind": u["unit_kind"],
+                    "source_id": u["source_id"],
+                    "ref_id": u["ref_id"],
+                    "page": u["page"],
+                    "section": u["section"],
+                    "text": u["text"],
+                    "embed_text": new_embed,
+                    "is_blind": bool(u["is_blind"]),
+                    "is_active": bool(u["is_active"]),
+                },
+            )
+
+
+def index_item(tx: Tx, item: dict[str, Any]) -> None:
+    """Make an item's current statement and structured fields searchable."""
+    iid = str(item["id"])
+    text = " | ".join(
+        p
+        for p in (
+            item["statement"],
+            item.get("design", ""),
+            item.get("scope_text", ""),
+            item.get("method", ""),
+            item.get("predicts", ""),
+            item.get("free_text", ""),
+        )
+        if p
+    )
+    upsert_search_unit(
+        tx,
+        {
+            "unit_id": f"item:{iid}",
+            "unit_type": "item",
+            "unit_kind": item["kind"],
+            "source_id": item["source_id"],
+            "ref_id": iid,
+            "text": text,
+            "embed_text": text,
+            "is_blind": False,
+            "is_active": not bool(item["retracted"]) and item["check_state"] != "rejected",
+        },
+    )
+
+
 def upsert_search_unit(tx: Tx, unit: dict[str, Any]) -> None:
     """Insert or replace one searchable unit (refuses manuscripts) and sync FTS5."""
     source_id = unit.get("source_id")
@@ -183,7 +303,6 @@ def upsert_search_unit(tx: Tx, unit: dict[str, Any]) -> None:
         require_non_manuscript(tx.conn, source_id, what="search index")
     uid = unit["unit_id"]
     ehash = unit.get("embed_hash") or text_hash(unit["embed_text"])
-    existed = tx.conn.execute("SELECT 1 FROM search_units WHERE unit_id = ?", (uid,)).fetchone() is not None
     tx.conn.execute(
         """INSERT OR REPLACE INTO search_units
            (unit_id, unit_type, unit_kind, source_id, ref_id, page, section, text, embed_text, embed_hash, is_blind, is_active)
@@ -203,8 +322,7 @@ def upsert_search_unit(tx: Tx, unit: dict[str, Any]) -> None:
             1 if unit.get("is_active", True) else 0,
         ),
     )
-    if existed:
-        tx.conn.execute("DELETE FROM search_fts WHERE unit_id = ?", (uid,))
+    tx.conn.execute("DELETE FROM search_fts WHERE unit_id = ?", (uid,))
     fts_body = _norm_search_text(unit.get("embed_text") or unit["text"])
     tx.conn.execute("INSERT INTO search_fts(unit_id, text) VALUES (?, ?)", (uid, fts_body))
     tx.touched_tables.update({"search_units", "search_fts"})
@@ -427,8 +545,8 @@ class EmbeddingStore:
                 batch_dim = int(arr.size)
             elif int(arr.size) != batch_dim:
                 raise ValueError(f"dimension mismatch for {provider}/{model}: expected {batch_dim}, got {arr.size}")
-            norm = float(np.linalg.norm(arr))
-            unit_vec = (arr / max(norm, 1e-12)).astype("<f4", copy=False)
+            norm = float(np.linalg.norm(arr.astype(np.float64)))
+            unit_vec = (arr.astype(np.float64) / max(norm, 1e-12)).astype("<f4", copy=False)
             rows_to_insert.append((key, provider, model, batch_dim, unit_vec.tobytes(), stamp))
         assert batch_dim is not None
         existing_dims = [
@@ -485,42 +603,48 @@ class EmbeddingStore:
                 self._cache.pop(cache_key)
                 self._cache[cache_key] = cached
                 return cached[0], cached[1], cached[2]
-            with self._db._lock:
-                emb_epoch = self._db.embeddings_epoch
-                rows = self._db.conn.execute(
-                    "SELECT key, dim, vec FROM embeddings WHERE provider = ? AND model = ?",
-                    (provider, model),
-                ).fetchall()
+        # Never acquire _db._lock while holding _cache_lock (prevents AB-BA deadlock).
+        with self._db._lock:
+            emb_epoch = self._db.embeddings_epoch
+            rows = self._db.conn.execute(
+                "SELECT key, dim, vec FROM embeddings WHERE provider = ? AND model = ?",
+                (provider, model),
+            ).fetchall()
+        if not rows:
+            idx_map: dict[str, int] = {}
+            mat = np.zeros((0, 0), dtype=np.float32)
+        else:
+            dims = {int(r["dim"]) for r in rows}
+            if len(dims) > 1:
+                raise ValueError(f"mixed embedding dimensions for {provider}/{model}: {sorted(dims)}")
+            dim = next(iter(dims))
+            expected_bytes = dim * 4
+            idx_map = {}
+            mat = np.empty((len(rows), dim), dtype=np.float32)
+            for i, r in enumerate(rows):
+                blob = r["vec"]
+                if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != expected_bytes:
+                    raise ValueError(
+                        f"corrupted embedding vector for {provider}/{model}: expected {expected_bytes} bytes"
+                    )
+                idx_map[r["key"]] = i
+                mat[i] = np.frombuffer(blob, dtype="<f4")
+            if not np.all(np.isfinite(mat)):
+                raise ValueError(f"corrupted non-finite embedding vector for {provider}/{model}")
+        with self._cache_lock:
+            if self._db.embeddings_epoch != emb_epoch:
+                return emb_epoch, idx_map, mat
             # Evict stale-epoch cache entries so switching models frees memory
             for ck in [k for k, v in self._cache.items() if v[0] != emb_epoch]:
                 del self._cache[ck]
             for ek in [k for k, v in self._ehash_cache.items() if v[0] != emb_epoch]:
                 del self._ehash_cache[ek]
             # Bound cache to at most _MAX_CACHED_MODELS (evicting least-recently-used models)
-            while len(self._cache) >= _MAX_CACHED_MODELS:
+            while len(self._cache) >= _MAX_CACHED_MODELS and cache_key not in self._cache:
                 evicted_ck = next(iter(self._cache))
                 del self._cache[evicted_ck]
                 for ek in [k for k in self._ehash_cache if k[:2] == evicted_ck]:
                     del self._ehash_cache[ek]
-            if not rows:
-                empty = np.zeros((0, 0), dtype=np.float32)
-                self._cache[cache_key] = (emb_epoch, {}, empty)
-                return emb_epoch, {}, empty
-            dims = {int(r["dim"]) for r in rows}
-            if len(dims) > 1:
-                raise ValueError(f"mixed embedding dimensions for {provider}/{model}: {sorted(dims)}")
-            dim = next(iter(dims))
-            expected_bytes = dim * 4
-            idx_map: dict[str, int] = {}
-            mat = np.empty((len(rows), dim), dtype=np.float32)
-            for i, r in enumerate(rows):
-                blob = r["vec"]
-                if len(blob) != expected_bytes:
-                    raise ValueError(
-                        f"corrupted embedding vector for {provider}/{model}: expected {expected_bytes} bytes, got {len(blob)}"
-                    )
-                idx_map[r["key"]] = i
-                mat[i] = np.frombuffer(blob, dtype="<f4")
             self._cache[cache_key] = (emb_epoch, idx_map, mat)
             return emb_epoch, idx_map, mat
 
@@ -532,10 +656,10 @@ class EmbeddingStore:
         embed_hashes: list[str],
     ) -> tuple[np.ndarray, list[int]]:
         """Map unit embed_hashes to cached matrix row indices (-1 when missing), caching hashes per embeddings_epoch."""
+        emb_epoch, idx_map, mat = self._load_model_matrix(provider, model)
+        if mat.size == 0 or not embed_hashes:
+            return mat, [-1] * len(embed_hashes)
         with self._cache_lock:
-            emb_epoch, idx_map, mat = self._load_model_matrix(provider, model)
-            if mat.size == 0 or not embed_hashes:
-                return mat, [-1] * len(embed_hashes)
             ek = (provider, model, doc_prefix)
             eh_entry = self._ehash_cache.get(ek)
             if eh_entry is None or eh_entry[0] != emb_epoch:
@@ -752,7 +876,7 @@ class EmbeddingStore:
                 return _format_lexical_hits(fb_hits), "lexical"
             return _format_lexical_hits(lex_by_uid[uids[idx]] for idx in lex_order[:eff_limit]), "lexical"
 
-        q = q / max(float(np.linalg.norm(q)), 1e-12)
+        q = (q.astype(np.float64) / max(float(np.linalg.norm(q.astype(np.float64))), 1e-12)).astype(np.float32)
         if q.size != mat.shape[1]:
             raise ValueError(f"query vector dim {q.size} != index dim {mat.shape[1]}")
 

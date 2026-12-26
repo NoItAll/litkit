@@ -33,7 +33,6 @@ permissions:
   - { action: litkit_eval_read, resource: "*", effect: allow }
   - { action: litkit_manuscript_grep, resource: "*", effect: allow }
   - { action: litkit_eval_record, resource: "*", effect: allow }
-  - { action: litkit_objection, resource: "*", effect: allow }
   - { action: shell, resource: "*", effect: deny }
   - { action: websearch, resource: "*", effect: deny }
   - { action: webfetch, resource: "*", effect: deny }

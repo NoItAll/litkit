@@ -26,10 +26,12 @@ class EventBus:
     def publish(self, event: dict[str, Any]) -> None:
         """Thread-safe publish (callable from SQLite commit listeners on worker threads)."""
         loop = self._loop
-        if loop is not None and loop.is_running():
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return
+        try:
             loop.call_soon_threadsafe(self._enqueue_on_loop, event)
-        else:
-            self._fan_out(event)
+        except RuntimeError:
+            return
 
     def _enqueue_on_loop(self, event: dict[str, Any]) -> None:
         if self._coalesce_seconds > 0 and event.get("t") == "change":

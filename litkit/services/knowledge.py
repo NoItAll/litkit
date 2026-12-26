@@ -13,15 +13,16 @@ from ..db import (
     JSON_EACH_SQL,
     ManuscriptError,
     delete_search_unit,
+    index_item,
     json_id_array,
     promote_record_to_human,
     require_non_manuscript,
     require_quote_writable,
     require_write_permission,
-    upsert_search_unit,
 )
 from ..models import (
     Actor,
+    GradeAssessment,
     canonical_digest,
     compute_check_state,
     new_provenance,
@@ -29,7 +30,7 @@ from ..models import (
     short_id,
 )
 from . import _passage
-from .sources import delete_item_rows, format_page_ref, get_source, open_basis_objection, resolve_page_labels
+from .sources import _delete_orphaned_proposals, delete_item_rows, format_page_ref, get_source, open_basis_objection, resolve_page_labels, unlink_quote_references
 from .workspace import Workspace, dump_json
 
 ITEM_PREFIX = {
@@ -362,6 +363,10 @@ def add_quote(
                 final_sig = canonical_digest({"source_id": src["id"], "text": existing["text"], "label": final_label})
                 return promote_record_to_human(tx, "quotes", {"id": qid}, check_sig=final_sig, ts=prov.updated_at)
             if existing["owner"] == "agent" and existing["check_state"] != "rejected":
+                try:
+                    require_quote_writable(tx.conn, qid, actor)
+                except AuthorityError:
+                    return existing
                 upd = {}
                 if clean_label and not existing["label"]:
                     upd["label"] = clean_label
@@ -424,12 +429,83 @@ def check_quote(
             return promote_record_to_human(tx, "quotes", {"id": quote_id}, check_sig=sig, check_note=note.strip())
         if tx.conn.execute("SELECT 1 FROM item_quotes WHERE quote_id = ?", (quote_id,)).fetchone():
             raise ValueError("this passage backs a claim; reject the claim instead")
-        return tx.update_row("quotes", {"id": quote_id}, {"check_state": "rejected", "check_sig": sig, "check_note": note.strip(), "updated_at": now_iso()})
+        ts = now_iso()
+        res = tx.update_row("quotes", {"id": quote_id}, {"check_state": "rejected", "check_sig": sig, "check_note": note.strip(), "updated_at": ts})
+        for tbl, pk_cols in (
+            ("source_profile_fields", ("source_id", "field")),
+            ("source_types", ("source_id", "label")),
+            ("source_paper_rqs", ("id",)),
+            ("code_assignments", ("code_id", "quote_id")),
+        ):
+            cols_sql = ", ".join(pk_cols)
+            for row in tx.conn.execute(
+                f"SELECT {cols_sql} FROM {tbl} WHERE quote_id = ? AND check_state = 'checked'",
+                (quote_id,),
+            ).fetchall():
+                tx.update_row(tbl, {c: row[c] for c in pk_cols}, {"check_state": "expired", "updated_at": ts})
+        for row in tx.conn.execute(
+            "SELECT c.source_id, c.rq_id FROM source_rq_coverage c, json_each(c.quote_ids_json) j "
+            "WHERE j.value = ? AND c.check_state = 'checked'",
+            (quote_id,),
+        ).fetchall():
+            tx.update_row(
+                "source_rq_coverage",
+                {"source_id": row["source_id"], "rq_id": row["rq_id"]},
+                {"check_state": "expired", "updated_at": ts},
+            )
+        for cc in tx.conn.execute(
+            "SELECT DISTINCT cc.row_id, cc.column_id FROM compare_evidence ce "
+            "JOIN compare_cells cc ON cc.row_id = ce.row_id AND cc.column_id = ce.column_id "
+            "WHERE ce.quote_id = ? AND cc.check_state = 'checked'",
+            (quote_id,),
+        ).fetchall():
+            tx.update_row(
+                "compare_cells",
+                {"row_id": cc["row_id"], "column_id": cc["column_id"]},
+                {"check_state": "expired", "updated_at": ts},
+            )
+        return res
 
 
 def delete_quote(ws: Workspace, quote_id: str, *, actor: Actor = "human", session_id: str | None = None) -> dict[str, Any]:
     with ws.db.transaction(actor=actor, session_id=session_id, tool="quote_delete", summary=f"delete {quote_id}") as tx:
         require_quote_writable(tx.conn, quote_id, actor)
+        if tx.fetch_one("quotes", {"id": quote_id}) is None:
+            raise LookupError(f"quote not found: {quote_id}")
+        citing_rows = tx.conn.execute(
+            "SELECT i.id, i.kind, i.source_id FROM item_quotes iq JOIN items i ON i.id = iq.item_id WHERE iq.quote_id = ?",
+            (quote_id,),
+        ).fetchall()
+        for r in citing_rows:
+            iid, kind, item_sid = r["id"], r["kind"], r["source_id"]
+            other_rows = tx.conn.execute(
+                "SELECT iq.quote_id, q.source_id FROM item_quotes iq JOIN quotes q ON q.id = iq.quote_id "
+                "WHERE iq.item_id = ? AND iq.quote_id != ?",
+                (iid, quote_id),
+            ).fetchall()
+            other_qids = [oq["quote_id"] for oq in other_rows]
+            if kind in ("finding", "cited"):
+                if not other_qids:
+                    raise ValueError(f"cannot delete quote {quote_id}: {kind} item {iid} would have no backing quotes")
+                if item_sid and not any(oq["source_id"] == item_sid for oq in other_rows):
+                    raise ValueError(f"cannot delete quote {quote_id}: {kind} item {iid} would have no quote from its own source")
+            if actor == "agent" and kind in DERIVED:
+                claims = [
+                    cr["dst_item_id"]
+                    for cr in tx.conn.execute(
+                        "SELECT dst_item_id FROM item_relations WHERE src_item_id = ? AND rel IN ('supports', 'contests')",
+                        (iid,),
+                    ).fetchall()
+                ]
+                _require_grounded(tx, kind, other_qids, claims)
+        ts = now_iso()
+        for r in citing_rows:
+            iid = r["id"]
+            tx.delete_row("item_quotes", {"item_id": iid, "quote_id": quote_id})
+            open_basis_objection(tx, iid, f"backing quote {quote_id} was deleted", quote_id, ts)
+            _flag_basis_change(tx, iid, "edited")
+        unlink_quote_references(tx, [quote_id])
+        _delete_orphaned_proposals(tx, set(), set(), {quote_id}, open_only=True)
         return tx.delete_row("quotes", {"id": quote_id})
 
 
@@ -501,34 +577,8 @@ def _sync_item_search(tx: Any, item_id: str) -> None:
     row = tx.fetch_one("items", {"id": item_id})
     if row is None:
         delete_search_unit(tx, f"item:{item_id}")
-        return
-    text = " | ".join(
-        p
-        for p in (
-            row["statement"],
-            row["design"],
-            row["scope_text"],
-            row["method"],
-            row["predicts"],
-            row["free_text"],
-        )
-        if p
-    )
-    active = not bool(row["retracted"]) and row["check_state"] != "rejected"
-    upsert_search_unit(
-        tx,
-        {
-            "unit_id": f"item:{item_id}",
-            "unit_type": "item",
-            "unit_kind": row["kind"],
-            "source_id": row["source_id"],
-            "ref_id": item_id,
-            "text": text,
-            "embed_text": text,
-            "is_blind": False,
-            "is_active": active,
-        },
-    )
+    else:
+        index_item(tx, row)
 
 
 def _critiques_of(ws: Workspace, quotes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1036,8 +1086,10 @@ def update_item(
                 updates["statement"] = clean_stmt
             elif k == "grade":
                 grade_val = None if (v is None or (isinstance(v, dict) and not v)) else v
-                if grade_val is not None and existing["kind"] not in DERIVED:
-                    raise ValueError("GRADE assessment is only valid on synthesized findings and models")
+                if grade_val is not None:
+                    if existing["kind"] not in DERIVED:
+                        raise ValueError("GRADE assessment is only valid on synthesized findings and models")
+                    grade_val = GradeAssessment.model_validate(grade_val).model_dump()
                 updates["grade_json"] = dump_json(grade_val) if grade_val is not None else None
             else:
                 updates[k] = v
@@ -1070,7 +1122,8 @@ def update_item(
                 tx.update_row("items", {"id": item_id}, {"check_sig": sig, "updated_at": updates["updated_at"]})
             else:
                 cur_q = [r["quote_id"] for r in tx.conn.execute("SELECT quote_id FROM item_quotes WHERE item_id = ?", (item_id,)).fetchall()]
-                promote_record_to_human(tx, "items", {"id": item_id}, check_sig=sig, cascade_quote_ids=cur_q, ts=updates["updated_at"])
+                clear_rej_note = "" if existing["check_state"] == "rejected" else None
+                promote_record_to_human(tx, "items", {"id": item_id}, check_sig=sig, check_note=clear_rej_note, cascade_quote_ids=cur_q, ts=updates["updated_at"])
                 _settle_basis_objections(tx, item_id, f"evidence {item_id} was rejected")
                 if existing["check_state"] == "rejected" and not bool(existing["retracted"]):
                     _reopen_contests_by(tx, item_id, updates["updated_at"])
@@ -1228,6 +1281,17 @@ def unlink_items(ws: Workspace, src_id: str, rel: str, dst_id: str, *, actor: Ac
         src = tx.fetch_one("items", {"id": src_id})
         if src is not None:
             require_write_permission(src, actor, entity=f"item {src_id}")
+            if actor == "agent" and rel in ("supports", "contests") and src["kind"] in DERIVED:
+                cur_q = [r["quote_id"] for r in tx.conn.execute("SELECT quote_id FROM item_quotes WHERE item_id = ?", (src_id,)).fetchall()]
+                rem_claims = [
+                    r["dst_item_id"]
+                    for r in tx.conn.execute(
+                        "SELECT dst_item_id FROM item_relations WHERE src_item_id = ? AND rel IN ('supports', 'contests') "
+                        "AND NOT (rel = ? AND dst_item_id = ?)",
+                        (src_id, rel, dst_id),
+                    ).fetchall()
+                ]
+                _require_grounded(tx, src["kind"], cur_q, rem_claims)
         keep_sig = actor == "human" and _keep_sig(ws, src)
         tx.delete_row("item_relations", {"src_item_id": src_id, "rel": rel, "dst_item_id": dst_id})
         if rel == "contests":
@@ -1288,12 +1352,25 @@ def add_objection(ws: Workspace, item_id: str, who: str, why: str, *, ref: str =
     if who.strip() == "basis":
         raise ValueError("'basis' objections are raised by litkit only")
     ts = now_iso()
-    oid = short_id("obj", {"item_id": item_id, "who": who, "why": why, "ref": ref, "ts": ts})
     with ws.db.transaction(actor=actor, session_id=session_id, tool="objection", summary=f"objection on {item_id}") as tx:
+        oid = short_id("obj", {"item_id": item_id, "who": who, "why": why, "ref": ref, "ts": ts})
+        nonce = 2
+        while tx.fetch_one("item_objections", {"id": oid}) is not None:
+            oid = short_id("obj", {"item_id": item_id, "who": who, "why": why, "ref": ref, "ts": ts, "n": nonce})
+            nonce += 1
         return tx.insert_row("item_objections", {"id": oid, "item_id": item_id, "who": who.strip(), "why": why.strip(), "ref": ref.strip(), "sig": compute_item_sig(ws, item_id), "settled": 0, "created_at": ts}, {"id": oid})
 
 
-def drop_item(ws: Workspace, item_id: str, *, reason: str = "", actor: Actor = "human", model: str | None = None, session_id: str | None = None) -> dict[str, Any]:
+def drop_item(
+    ws: Workspace,
+    item_id: str,
+    *,
+    reason: str = "",
+    actor: Actor = "human",
+    model: str | None = None,
+    session_id: str | None = None,
+    _exclude_proposal_id: str | None = None,
+) -> dict[str, Any]:
     """Delete an item; if an agent tries to drop a human-owned or linked item, queue a drop proposal instead."""
     ts = now_iso()
     with ws.db.transaction(actor=actor, session_id=session_id, tool="k_drop", summary=f"drop {item_id}") as tx:
@@ -1355,7 +1432,16 @@ def drop_item(ws: Workspace, item_id: str, *, reason: str = "", actor: Actor = "
                     {"id": pid},
                 )
                 return {"proposed": True, "proposal_id": pid, "item_id": item_id}
-        delete_item_rows(tx, item_id)
+        _flag_basis_change(tx, item_id, "deleted")
+        delete_item_rows(tx, item_id, open_only=True)
+        _delete_orphaned_proposals(
+            tx,
+            set(),
+            {item_id},
+            set(),
+            open_only=True,
+            exclude_proposal_id=_exclude_proposal_id,
+        )
     return {"proposed": False, "deleted": True, "item_id": item_id}
 
 

@@ -13,8 +13,10 @@ Your highlights hold working thoughts; notes default to working thoughts and can
   or **+ Review note** (Grading) to add a review note to the report.
 
 ## Notes
-- Stored in `notes` + `note_versions`, edited in **Synth & Notes** (`/synth`, `/notes`; *Note | Split | Chat*, projects,
-  *Highlights*; `PUT`/`DELETE /api/notes/{slug}`). Reader attaches notes to chat context and supports **→ Note**.
+- Stored in `notes` + `note_versions` + hierarchical `note_folders` (workspace-wide folder tree orthogonal to Synth
+  Projects; `/api/note-folders`, `PATCH /api/notes/{ref}`, drag-and-drop move, nested GFM export under `notes/`),
+  edited in **Synth & Notes** (`/synth`, `/notes`; *Note | Split | Chat*, projects, *Highlights*). Reader attaches
+  notes to chat context and supports **→ Note**.
 - **Live Preview & auto-save**: CodeMirror 6 (`EditorView.cspNonce`) renders Markdown live (headings, callouts, tasks,
   wikilinks, math, Mermaid) while revealing raw syntax on the active line; auto-save debounces ~450 ms (`Live`,
   `Split` = raw Markdown source + rendered preview, `Source`, `Preview`).
@@ -40,7 +42,8 @@ Your highlights hold working thoughts; notes default to working thoughts and can
 
 ## Discussion & Sparring (`/discuss`)
 - Chat uses one read-only-by-default agent per view (`litdesk-chat`, `analyst-propose`, `manuscript-chat`; live
-  `Propose`/`Allow annotations` and `Search library` gating without session resets). Type `/` for `/discuss`,
+  `Propose`/`Allow annotations & review notes` and `Search library` gating without session resets; Grading review notes
+  stay confined to the active dossier and never land on Desk). Type `/` for `/discuss`,
   `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`, `/viz` (Research chats only — delegates to the `visualizer`
   subagent without needing `Allow proposals`, renders figures inline, and uses 1-click **Apply** proposals for
   human-owned figures), or `/compact` (OpenCode session compaction). Follow-up messages can be enqueued while a turn runs.

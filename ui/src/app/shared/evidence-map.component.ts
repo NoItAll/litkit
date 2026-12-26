@@ -235,9 +235,15 @@ export class EvidenceMapComponent {
 
   private async load(root: string, expand: string[]): Promise<void> {
     const seq = ++this.seq;
-    const res = await this.api.client.GET('/api/knowledge/map', { params: { query: { root, expand } } });
-    if (seq !== this.seq) return;
-    this.error.set(res.error ? extractError(res.error, 'The map could not be loaded') : '');
-    this.data.set(res.error ? null : (res.data as unknown as EvidenceMap));
+    try {
+      const res = await this.api.client.GET('/api/knowledge/map', { params: { query: { root, expand } } });
+      if (seq !== this.seq) return;
+      this.error.set(res.error ? extractError(res.error, 'The map could not be loaded') : '');
+      this.data.set(res.error ? null : (res.data as unknown as EvidenceMap));
+    } catch (err) {
+      if (seq !== this.seq) return;
+      this.error.set(extractError(err, 'The map could not be loaded'));
+      this.data.set(null);
+    }
   }
 }

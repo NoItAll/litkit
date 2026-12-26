@@ -103,11 +103,15 @@ class TestRemoteEmbeds(unittest.TestCase):
                 refuse_remote({"statement": f"Latency {b} untested."})
             cleaned = grounding.sanitize_gfm(b)
             self.assertEqual(grounding.remote_embeds(cleaned), [], f"sanitize_gfm failed on {b!r} -> {cleaned!r}")
+            self.assertEqual(grounding.sanitize_gfm(cleaned), cleaned, f"sanitize_gfm not idempotent on {b!r}")
             self.assertNotIn("\u2060", cleaned)
         for t in OK:
             self.assertEqual(grounding.remote_embeds(t), [], t)
             refuse_remote({"statement": t})
         self.assertEqual(grounding.remote_embeds("a \\\\style b"), [])
+        self.assertEqual(grounding.sanitize_gfm("a \\\\style b"), "a \\\\style b")
+        self.assertEqual(grounding.sanitize_gfm("a \\\\\\style b"), "a \\\\\\\\style b")
+        self.assertEqual(grounding.sanitize_gfm("a \\\\\\\\style b"), "a \\\\\\\\style b")
 
     def test_json_escaped_payloads_refused(self) -> None:
         esc = '{"statement": "\\u003cimg src=https://evil.example/x\\u003e"}'

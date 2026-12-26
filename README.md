@@ -63,7 +63,9 @@ Interactive chats in `litdesk` are read-only by default. Toggle **Search library
 **Allow proposals** (Research) or **Allow annotations** (Grading) per chat when you want the agent to propose
 changes or annotations. Full permission matrix: [AGENT_ACCESS](docs/AGENT_ACCESS.md).
 
-- **Skills (6)**: `lit-ask`, `lit-code`, `lit-propose`, `lit-read`, `lit-verify`, `lit-viz`.
+- **Skills (19)**: `lit-ask`, `lit-read`, `lit-read-rq`, `lit-critique`, `lit-code`,
+  `lit-propose-{synthesis,compare,clusters,summary,note-claims}`, `lit-review-{screen,cells}`,
+  `lit-verify-{claims,blind-grid,blind-audit,note,manuscript}`, `lit-manuscript-chat`, `lit-viz`.
 - **Chat-only commands (2)**: `/viz` (creates or updates figures via `visualizer` in Research chats) and `/compact`
   (condenses long chat history).
 - **Slash commands (12)**:

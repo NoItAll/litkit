@@ -14,10 +14,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CheckComponent } from '../features/check/check.component';
 import { DeskComponent } from '../features/desk/desk.component';
 import { PapersComponent } from '../features/papers/papers.component';
+import { AgentPromptsCardComponent } from '../shared/agent-prompts-card.component';
 import { ChatPanelComponent, parsePageSelectionInput } from '../shared/chat-panel.component';
+import { ChatVizCardComponent, type ChatVizEvent } from '../shared/chat-viz-card.component';
+import { EvidenceMapComponent } from '../shared/evidence-map.component';
 import { computeExportMenuPosition } from '../shared/export-menu.component';
+import { JobsListComponent } from '../shared/jobs-list.component';
+import { RecordFigureComponent } from '../shared/record-figure.component';
+import { SourceViewerComponent } from '../shared/source-viewer.component';
 import { ApiService } from './api.service';
 import { ChatScopePatcher, mergeChatMetadata } from './chat-scope';
+import { DocChatController } from './doc-chat';
+import { GlobalSearchService } from './global-search.service';
+import { saveSynthesizedFinding } from './synthesis';
 import { PROFILE_FIELD_OPTIONS } from './ui-utils';
 import { CheckService } from './check.service';
 import { CiteModalService } from './cite-modal.service';
@@ -1719,5 +1728,390 @@ describe('ExportMenuComponent floating position', () => {
       { width: 1024, height: 768 },
     );
     expect(pos.top).toBe(8);
+  });
+});
+
+describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
+  const origFetch = globalThis.fetch;
+  const origDoc = globalThis.document;
+  const origES = globalThis.EventSource;
+  const origWin = (globalThis as Record<string, unknown>)['window'];
+  let destroyRef: FakeDestroyRef;
+
+  beforeEach(() => {
+    installRelativeRequest();
+    destroyRef = new FakeDestroyRef();
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+    (globalThis as Record<string, unknown>)['document'] = {
+      hidden: false,
+      activeElement: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+  });
+
+  afterEach(() => {
+    destroyRef.destroy();
+    restoreRequest();
+    vi.useRealTimers();
+    globalThis.fetch = origFetch;
+    (globalThis as Record<string, unknown>)['document'] = origDoc;
+    (globalThis as Record<string, unknown>)['EventSource'] = origES;
+    (globalThis as Record<string, unknown>)['window'] = origWin;
+    vi.restoreAllMocks();
+  });
+
+  function makeSharedInjector(fetchImpl: typeof fetch, navSpy = vi.fn(async () => true)) {
+    globalThis.fetch = fetchImpl;
+    const api = new ApiService();
+    const toast = new ToastService();
+    const citeModal = new CiteModalService();
+    const events = runInInjectionContext(
+      Injector.create({ providers: [{ provide: ApiService, useValue: api }] }),
+      () => new EventsService(),
+    );
+    const ws = runInInjectionContext(
+      Injector.create({
+        providers: [
+          ...baseAngularProviders(destroyRef),
+          { provide: ApiService, useValue: api },
+          { provide: EventsService, useValue: events },
+          { provide: ToastService, useValue: toast },
+        ],
+      }),
+      () => new WorkspaceStateService(),
+    );
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        { provide: ApiService, useValue: api },
+        { provide: EventsService, useValue: events },
+        { provide: ToastService, useValue: toast },
+        { provide: CiteModalService, useValue: citeModal },
+        { provide: WorkspaceStateService, useValue: ws },
+        { provide: GlobalSearchService, useValue: {} },
+        { provide: Router, useValue: { url: '/desk', navigate: navSpy } },
+        CheckService,
+      ],
+    });
+    return { injector, api, toast, citeModal, events, ws, navSpy };
+  }
+
+  it('FC-1: ChatPanelComponent.reconcileChatFromServer emits chatUpdated', async () => {
+    const serverChat = { id: 'c-rec', kind: 'synth', running: false, messages: [{ role: 'assistant', content: 'done' }] };
+    const { injector } = makeSharedInjector(vi.fn(async () => jsonResponse([serverChat])) as typeof fetch);
+    const panel = runInInjectionContext(injector, () => new ChatPanelComponent());
+    Object.defineProperty(panel, 'chat', { value: () => ({ id: 'c-rec', kind: 'synth', running: true, messages: [] }) });
+
+    const emitted: Record<string, unknown>[] = [];
+    panel.chatUpdated.subscribe((c) => emitted.push(c));
+    await (panel as unknown as { reconcileChatFromServer: (id: string) => Promise<void> }).reconcileChatFromServer('c-rec');
+    expect(emitted).toEqual([serverChat]);
+  });
+
+  it('FC-2: SourceViewerComponent avoids page-relative secMatch on paged PDF highlights and omits section on PDF drag highlights', async () => {
+    let postedBody: Record<string, unknown> | null = null;
+    const { injector } = makeSharedInjector(
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url).pathname;
+        if (req.method === 'POST' && url.endsWith('/annotations')) {
+          postedBody = (await req.json()) as Record<string, unknown>;
+          return jsonResponse({ id: 'ann-new', ...postedBody });
+        }
+        return jsonResponse({});
+      }) as typeof fetch,
+    );
+    (globalThis as Record<string, unknown>)['window'] = { getSelection: () => ({ removeAllRanges: () => {} }) };
+
+    const viewer = runInInjectionContext(injector, () => new SourceViewerComponent());
+    // Two pages of text: lines 1..2 on page 1, lines 3..4 on page 2
+    viewer.rawText.set('<!-- page 1 -->\nPage one alpha\nPage one beta\n<!-- page 2 -->\nPage two gamma\nPage two target phrase');
+    // Legacy PDF drag highlight on page 2 with page-relative section "l.1-2" and rects
+    viewer.annotations.set([
+      { id: 'a-pdf', page: 2, section: 'l.1-2', rects: [[0.1, 0.2, 0.3, 0.4]], text: 'Page two target phrase' },
+    ]);
+    const byLine = viewer.annotationsByLine();
+    expect(byLine.get(1)).toBeUndefined();
+    expect(byLine.get(4)?.[0]?.['id']).toBe('a-pdf');
+
+    // Non-PDF (or text-view without rects) highlight on matching page keeps secMatch
+    viewer.annotations.set([
+      { id: 'a-text', page: 2, section: 'l.3-4', rects: [], text: 'different text' },
+    ]);
+    expect(viewer.annotationsByLine().get(3)?.[0]?.['id']).toBe('a-text');
+    expect(viewer.annotationsByLine().get(4)?.[0]?.['id']).toBe('a-text');
+
+    // Creating a PDF drag highlight (isPdf && rects.length > 0) does not persist section
+    viewer.selectionText.set('Page two target phrase');
+    viewer.selectedRects.set([[0.1, 0.2, 0.3, 0.4]]);
+    viewer.selectionLine.set(2);
+    viewer.selectionEndLine.set(2);
+    viewer.selectionPage.set(2);
+    await viewer.createHighlightFromSelection({ id: 's1', pages: 2, mime: 'application/pdf' }, 'yellow');
+    expect(postedBody?.['section']).toBe('');
+    expect(postedBody?.['page']).toBe(2);
+  });
+
+  it('FC-3 & FC-4: DocChatController handles ensureChat errors and guards patchChatField races & rejections', async () => {
+    let listMode: 'error' | 'reject' | 'empty' = 'error';
+    let postFails = true;
+    const patchResolvers: Array<(r: Response | Error) => void> = [];
+    const postCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(req.url).pathname;
+      if (req.method === 'GET' && url === '/api/chats') {
+        if (listMode === 'reject') throw new TypeError('offline');
+        if (listMode === 'error') return jsonResponse({ error: 'db locked' }, 500);
+        return jsonResponse([]);
+      }
+      if (req.method === 'POST' && url === '/api/chats') {
+        postCalls.push(url);
+        return postFails ? jsonResponse({ error: 'create failed' }, 500) : jsonResponse({ id: 'c1', source_id: 's1' });
+      }
+      if (req.method === 'PATCH' && url.startsWith('/api/chats/')) {
+        return await new Promise<Response>((resolve, reject) => {
+          patchResolvers.push((res) => (res instanceof Error ? reject(res) : resolve(res)));
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { api, toast, ws } = makeSharedInjector(fetchMock);
+    const ctrl = new DocChatController({
+      mode: 'reader',
+      titlePrefix: 'Reader:',
+      api,
+      toast,
+      ws,
+      getContextKey: () => 's1',
+      getTargetSource: () => ({ id: 's1', title: 'Paper' }),
+      getReaderContext: () => ({ sourceId: 's1', page: 1, section: '' }),
+      quoteSelectionInContent: false,
+      linkedRefsWhenLibraryOff: 'null',
+      contextPagesMode: 'flat',
+      turnErrorFallback: 'turn failed',
+    });
+
+    // FC-3: GET error does not wipe existing chats or POST a new chat
+    ctrl.chats.set([{ id: 'existing', source_id: 's0' }]);
+    await ctrl.ensureChat({ id: 's1', title: 'Paper' });
+    expect(ctrl.chats()).toHaveLength(1);
+    expect(postCalls).toHaveLength(0);
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('db locked'))).toBe(true);
+
+    // FC-3: GET network rejection is caught cleanly
+    listMode = 'reject';
+    await expect(ctrl.ensureChat({ id: 's1', title: 'Paper' })).resolves.toBeUndefined();
+
+    // FC-3: POST error toasts without throwing
+    listMode = 'empty';
+    await ctrl.ensureChat({ id: 's1', title: 'Paper' });
+    expect(postCalls).toHaveLength(1);
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('create failed'))).toBe(true);
+
+    // FC-4: out-of-order PATCH responses/errors do not clobber newer model choice, and rejection rolls back latest
+    ctrl.activateChat({ id: 'c1', source_id: 's1', model: 'm0', thinking: '' });
+    const p1 = ctrl.onModelChange('m1');
+    const p2 = ctrl.onModelChange('m2');
+    await Promise.resolve();
+    expect(patchResolvers).toHaveLength(2);
+    // Older p1 fails after p2 started -> ignored, signal stays m2
+    patchResolvers[0](jsonResponse({ error: 'stale err' }, 500));
+    await p1;
+    expect(ctrl.model()).toBe('m2');
+    // Newer p2 succeeds
+    patchResolvers[1](jsonResponse({ id: 'c1', source_id: 's1', model: 'm2' }));
+    await p2;
+    expect(ctrl.model()).toBe('m2');
+    // Latest PATCH network rejection rolls back cleanly and toasts
+    const p3 = ctrl.onModelChange('m3');
+    await Promise.resolve();
+    patchResolvers[2](new TypeError('network down'));
+    await p3;
+    expect(ctrl.model()).toBe('m2');
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('network down'))).toBe(true);
+
+    // Double-failure rollback restores last server-confirmed value (m2), not uncommitted m3
+    const p4 = ctrl.onModelChange('m3');
+    const p5 = ctrl.onModelChange('m4');
+    await Promise.resolve();
+    patchResolvers[3](jsonResponse({ error: 'err1' }, 500));
+    patchResolvers[4](jsonResponse({ error: 'err2' }, 500));
+    await Promise.all([p4, p5]);
+    expect(ctrl.model()).toBe('m2');
+  });
+
+  it('FC-7: catches network rejections across CheckService, synthesis, EvidenceMap, AgentPromptsCard, ChatVizCard, and JobsList', async () => {
+    const netFail = vi.fn(async () => {
+      throw new TypeError('Network unreachable');
+    }) as typeof fetch;
+    const { injector, api, toast } = makeSharedInjector(netFail);
+    const toastSpy = vi.spyOn(toast, 'show');
+
+    // CheckService.approve
+    const checkSvc = injector.get(CheckService);
+    expect(await checkSvc.approve('fn-1', 'Approved')).toBe(false);
+
+    // saveSynthesizedFinding
+    const synthRes = await saveSynthesizedFinding(api, {
+      statement: 'S',
+      answerRqId: '',
+      reviewOptions: [],
+      gradeLevel: '',
+      gradeBasis: '',
+      omitBlankBasis: true,
+      saveErrorFallback: 'Save failed',
+    });
+    expect(synthRes.ok).toBe(false);
+    if (!synthRes.ok) expect(synthRes.error).toContain('Network unreachable');
+
+    // EvidenceMapComponent.load
+    const mapComp = runInInjectionContext(injector, () => new EvidenceMapComponent());
+    const mapInternals = mapComp as unknown as {
+      load: (r: string, e: string[]) => Promise<void>;
+      data: () => unknown;
+      error: () => string;
+    };
+    await mapInternals.load('fn-1', []);
+    expect(mapInternals.data()).toBeNull();
+    expect(mapInternals.error()).toContain('Network unreachable');
+
+    // AgentPromptsCardComponent
+    const prompts = runInInjectionContext(injector, () => new AgentPromptsCardComponent());
+    await prompts.replyPerm({ session_id: 's1', id: 'p1' }, 'once');
+    await prompts.sendQuestionAnswer({ session_id: 's1', id: 'q1' });
+    await prompts.dismissQuestion({ session_id: 's1', id: 'q1' });
+    expect(prompts.busyId()).toBe('');
+
+    // ChatVizCardComponent
+    const vizCard = runInInjectionContext(injector, () => new ChatVizCardComponent());
+    Object.defineProperty(vizCard, 'event', {
+      value: (): ChatVizEvent => ({ slug: 'fig-1', action: 'proposed', proposal_id: 'prop-1' }),
+    });
+    await vizCard.applyProposal();
+    await vizCard.applyProposalAsCopy();
+    await vizCard.dismissProposal();
+    expect(vizCard.busy()).toBe(false);
+
+    // JobsListComponent
+    const jobsList = runInInjectionContext(injector, () => new JobsListComponent());
+    await jobsList.undoJob({ id: 'j1', session_id: 'sess-1' });
+    expect(jobsList.undoError()).toContain('Network unreachable');
+    await jobsList.stopJob('j1');
+
+    expect(toastSpy.mock.calls.filter((c) => c[1] === 'error')).toHaveLength(9);
+  });
+
+  it('FC-9: WorkspaceStateService.refreshJobs reschedules poll in finally after a transient error', async () => {
+    vi.useFakeTimers();
+    let call = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/jobs')) {
+        call += 1;
+        if (call === 1) return jsonResponse([{ id: 'j1', cmd: 'read', status: 'running' }]);
+        if (call === 2) throw new TypeError('temporary drop');
+        return jsonResponse([{ id: 'j1', cmd: 'read', status: 'done' }]);
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { ws } = makeSharedInjector(fetchMock);
+    await ws.refreshJobs();
+    expect(ws.runningJobCount()).toBe(1);
+
+    // Poll fires -> throws -> finally must reschedule the next poll
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(call).toBeGreaterThanOrEqual(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(call).toBeGreaterThanOrEqual(3);
+    expect(ws.runningJobCount()).toBe(0);
+  });
+
+  it('FC-10: RecordFigureComponent guards unknown and prototype figure kinds', () => {
+    const { injector, navSpy } = makeSharedInjector(vi.fn(async () => jsonResponse({})) as typeof fetch);
+    const fig = runInInjectionContext(injector, () => new RecordFigureComponent());
+    const targetSig = signal('unknown:abc');
+    Object.defineProperty(fig, 'target', { value: targetSig });
+
+    expect(fig.knownKind()).toBe(false);
+    fig.open('abc');
+    expect(navSpy).not.toHaveBeenCalled();
+
+    // Prototype key like "toString" must also be rejected
+    targetSig.set('toString:abc');
+    expect(fig.knownKind()).toBe(false);
+    fig.open('abc');
+    expect(navSpy).not.toHaveBeenCalled();
+
+    targetSig.set('viz:my-chart');
+    expect(fig.knownKind()).toBe(true);
+    fig.open('my-chart');
+    expect(navSpy).toHaveBeenCalledWith(['/synth'], { queryParams: { viz: 'my-chart' } });
+  });
+
+  it('FC-11: ChatVizCardComponent resolves vizId on accepted proposals, applyProposal, and applyProposalAsCopy', async () => {
+    let resolveSlow!: (r: Response) => void;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(req.url).pathname;
+      if (url === '/api/proposals/prop-1/preview') {
+        return jsonResponse({ status: 'accepted', proposed_title: 'Fig', layout: { kind: 'empty', panels: [] } });
+      }
+      if (url === '/api/proposals/prop-2/accept') {
+        return jsonResponse({ ok: true });
+      }
+      if (url === '/api/proposals/prop-a/accept') {
+        return new Promise<Response>((r) => { resolveSlow = r; });
+      }
+      if (url === '/api/proposals/prop-3/apply-copy') {
+        return jsonResponse({ viz: { id: 'viz-copy-id', slug: 'fig-copy' } });
+      }
+      if (url === '/api/synthesis/viz/fig-accepted') {
+        return jsonResponse({ meta: { id: 'viz-acc-id', title: 'Fig' } });
+      }
+      if (url === '/api/synthesis/viz/fig-applied') {
+        return jsonResponse({ meta: { id: 'viz-app-id', title: 'Fig' } });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { injector } = makeSharedInjector(fetchMock);
+    const card = runInInjectionContext(injector, () => new ChatVizCardComponent());
+    const evSig = signal<ChatVizEvent>({ slug: 'fig-accepted', action: 'proposed', proposal_id: 'prop-1' });
+    Object.defineProperty(card, 'event', { value: evSig });
+
+    // Loading an already-accepted proposal resolves vizId
+    await (card as unknown as { load: (ev: ChatVizEvent) => Promise<void> }).load(evSig());
+    expect(card.proposalStatus()).toBe('accepted');
+    expect(card.vizId()).toBe('viz-acc-id');
+
+    // applyProposal resolves vizId for the updated slug
+    card.vizId.set('');
+    evSig.set({ slug: 'fig-applied', action: 'proposed', proposal_id: 'prop-2' });
+    await card.applyProposal();
+    expect(card.proposalStatus()).toBe('accepted');
+    expect(card.vizId()).toBe('viz-app-id');
+
+    // applyProposalAsCopy sets vizId directly from returned viz
+    card.vizId.set('');
+    evSig.set({ slug: 'fig-orig', action: 'proposed', proposal_id: 'prop-3' });
+    await card.applyProposalAsCopy();
+    expect(card.savedCopySlug()).toBe('fig-copy');
+    expect(card.vizId()).toBe('viz-copy-id');
+
+    // Switching event() mid-flight prevents stale proposal action from mutating the new card
+    card.proposalStatus.set('open');
+    evSig.set({ slug: 'fig-a', action: 'proposed', proposal_id: 'prop-a' });
+    const inFlight = card.applyProposal();
+    await Promise.resolve();
+    evSig.set({ slug: 'fig-b', action: 'proposed', proposal_id: 'prop-b' });
+    resolveSlow(jsonResponse({ ok: true }));
+    await inFlight;
+    expect(card.proposalStatus()).toBe('open');
+    expect(card.busy()).toBe(false);
   });
 });

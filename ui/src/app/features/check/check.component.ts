@@ -548,6 +548,7 @@ export class CheckComponent {
   draft = '';
   reason = '';
   private seq = 0;
+  private showSeq = 0;
   private queueSeq = 0;
 
   constructor() {
@@ -703,6 +704,7 @@ export class CheckComponent {
 
   private async load(id: string): Promise<void> {
     const seq = ++this.seq;
+    ++this.showSeq;
     this.item.set(null);
     this.loadError.set('');
     this.supportingBasis.set([]);
@@ -710,97 +712,114 @@ export class CheckComponent {
     this.refItems.set({});
     this.claimSource.set(null);
     this.mode.set('');
-    const res = await this.api.client.GET('/api/knowledge/items/{item_id}', { params: { path: { item_id: id } } });
-    if (seq !== this.seq) return;
-    if (res.error) {
-      if (res.response.status === 404) {
-        this.queueMetaById.update((prev) => ({
+    try {
+      const res = await this.api.client.GET('/api/knowledge/items/{item_id}', { params: { path: { item_id: id } } });
+      if (seq !== this.seq) return;
+      if (res.error) {
+        if (res.response.status === 404) {
+          this.queueMetaById.update((prev) => ({
+            ...prev,
+            [id]: {
+              sourceId: prev[id]?.sourceId ?? '',
+              sourceTitle: prev[id]?.sourceTitle ?? '',
+              statement: prev[id]?.statement || 'Claim removed or unavailable',
+            },
+          }));
+          this.next('missing');
+        } else {
+          const msg = extractError(res.error, 'Could not load the claim');
+          this.loadError.set(msg);
+          this.toast.show(msg, 'error');
+        }
+        return;
+      }
+      const it = res.data as Rec;
+      const quote = this.list(it, 'quotes')[0];
+      if (quote) {
+        await this.show(quote, seq);
+        if (seq !== this.seq) return;
+        this.claimSource.set(this.source());
+      } else {
+        this.source.set(null);
+        const itemSourceId = String(it['source_id'] ?? it['about_source_id'] ?? '').trim();
+        if (itemSourceId) {
+          const sRes = await this.api.client.GET('/api/sources/{ref}', { params: { path: { ref: itemSourceId } } });
+          if (seq !== this.seq) return;
+          this.claimSource.set((sRes.data as Rec | undefined) ?? null);
+        }
+      }
+
+      const rels = this.list(it, 'relations');
+      const supportIds = rels.filter((r) => r['rel'] === 'supports').map((r) => String(r['dst_item_id'] ?? '')).filter(Boolean);
+      const contestIds = rels.filter((r) => r['rel'] === 'contests').map((r) => String(r['dst_item_id'] ?? '')).filter(Boolean);
+      const objRefIds = this.list(it, 'objections')
+        .filter((o) => !o['settled'])
+        .map((o) => this.objectionRefId(o))
+        .filter(Boolean);
+      const allIds = [...new Set([...supportIds, ...contestIds, ...objRefIds])];
+      const fetched = await Promise.allSettled(
+        allIds.map((rid) => this.api.client.GET('/api/knowledge/items/{item_id}', { params: { path: { item_id: rid } } })),
+      );
+      if (seq !== this.seq) return;
+      const byId: Record<string, Rec> = {};
+      for (let i = 0; i < allIds.length; i++) {
+        const resItem = fetched[i];
+        const data = resItem.status === 'fulfilled' ? (resItem.value.data as Rec | undefined) : undefined;
+        if (data) byId[allIds[i]] = data;
+      }
+      this.refItems.set(byId);
+      this.supportingBasis.set(supportIds.map((rid) => byId[rid]).filter((x): x is Rec => Boolean(x)));
+      this.contestingBasis.set(contestIds.map((rid) => byId[rid]).filter((x): x is Rec => Boolean(x)));
+      const loadedSrc = this.claimSource();
+      const loadedSourceId = String(
+        loadedSrc?.['id'] ?? it['source_id'] ?? it['about_source_id'] ?? quote?.['source_id'] ?? '',
+      ).trim();
+      const loadedSourceTitle = String(
+        loadedSrc?.['title'] ?? loadedSrc?.['slug'] ?? it['source_title'] ?? loadedSourceId,
+      ).trim();
+      const loadedStatement = String(it['statement'] ?? '').trim();
+      this.queueMetaById.update((prev) => {
+        const cur = prev[id];
+        const nextSourceId = cur?.sourceId || loadedSourceId;
+        const nextSourceTitle = cur?.sourceTitle || loadedSourceTitle;
+        const nextStatement = loadedStatement || cur?.statement || '';
+        if (cur && cur.sourceId === nextSourceId && cur.sourceTitle === nextSourceTitle && cur.statement === nextStatement) {
+          return prev;
+        }
+        return {
           ...prev,
           [id]: {
-            sourceId: prev[id]?.sourceId ?? '',
-            sourceTitle: prev[id]?.sourceTitle ?? '',
-            statement: prev[id]?.statement || 'Claim removed or unavailable',
+            sourceId: nextSourceId,
+            sourceTitle: nextSourceTitle,
+            statement: nextStatement,
           },
-        }));
-        this.next('missing');
-      } else {
-        const msg = extractError(res.error, 'Could not load the claim');
-        this.loadError.set(msg);
-        this.toast.show(msg, 'error');
-      }
-      return;
-    }
-    const it = res.data as Rec;
-    const quote = this.list(it, 'quotes')[0];
-    if (quote) {
-      await this.show(quote, seq);
+        };
+      });
+      this.item.set(it);
+    } catch (err) {
       if (seq !== this.seq) return;
-      this.claimSource.set(this.source());
-    } else {
-      this.source.set(null);
-      const itemSourceId = String(it['source_id'] ?? it['about_source_id'] ?? '').trim();
-      if (itemSourceId) {
-        const sRes = await this.api.client.GET('/api/sources/{ref}', { params: { path: { ref: itemSourceId } } });
-        if (seq !== this.seq) return;
-        this.claimSource.set((sRes.data as Rec | undefined) ?? null);
-      }
+      const msg = extractError(err, 'Could not load the claim');
+      this.loadError.set(msg);
+      this.toast.show(msg, 'error');
     }
-
-    const rels = this.list(it, 'relations');
-    const supportIds = rels.filter((r) => r['rel'] === 'supports').map((r) => String(r['dst_item_id'] ?? '')).filter(Boolean);
-    const contestIds = rels.filter((r) => r['rel'] === 'contests').map((r) => String(r['dst_item_id'] ?? '')).filter(Boolean);
-    const objRefIds = this.list(it, 'objections')
-      .filter((o) => !o['settled'])
-      .map((o) => this.objectionRefId(o))
-      .filter(Boolean);
-    const allIds = [...new Set([...supportIds, ...contestIds, ...objRefIds])];
-    const fetched = await Promise.all(
-      allIds.map((rid) => this.api.client.GET('/api/knowledge/items/{item_id}', { params: { path: { item_id: rid } } })),
-    );
-    if (seq !== this.seq) return;
-    const byId: Record<string, Rec> = {};
-    for (let i = 0; i < allIds.length; i++) {
-      const data = fetched[i]?.data as Rec | undefined;
-      if (data) byId[allIds[i]] = data;
-    }
-    this.refItems.set(byId);
-    this.supportingBasis.set(supportIds.map((rid) => byId[rid]).filter((x): x is Rec => Boolean(x)));
-    this.contestingBasis.set(contestIds.map((rid) => byId[rid]).filter((x): x is Rec => Boolean(x)));
-    const loadedSrc = this.claimSource();
-    const loadedSourceId = String(
-      loadedSrc?.['id'] ?? it['source_id'] ?? it['about_source_id'] ?? quote?.['source_id'] ?? '',
-    ).trim();
-    const loadedSourceTitle = String(
-      loadedSrc?.['title'] ?? loadedSrc?.['slug'] ?? it['source_title'] ?? loadedSourceId,
-    ).trim();
-    const loadedStatement = String(it['statement'] ?? '').trim();
-    this.queueMetaById.update((prev) => {
-      const cur = prev[id];
-      const nextSourceId = cur?.sourceId || loadedSourceId;
-      const nextSourceTitle = cur?.sourceTitle || loadedSourceTitle;
-      const nextStatement = loadedStatement || cur?.statement || '';
-      if (cur && cur.sourceId === nextSourceId && cur.sourceTitle === nextSourceTitle && cur.statement === nextStatement) {
-        return prev;
-      }
-      return {
-        ...prev,
-        [id]: {
-          sourceId: nextSourceId,
-          sourceTitle: nextSourceTitle,
-          statement: nextStatement,
-        },
-      };
-    });
-    this.item.set(it);
   }
 
   async show(q: Rec, seq = this.seq): Promise<void> {
+    const myShowSeq = ++this.showSeq;
     const sid = String(q['source_id']);
     if (this.source()?.['id'] !== sid) {
-      const res = await this.api.client.GET('/api/sources/{ref}', { params: { path: { ref: sid } } });
-      if (seq !== this.seq) return;
-      this.source.set((res.data as Rec | undefined) ?? null);
+      try {
+        const res = await this.api.client.GET('/api/sources/{ref}', { params: { path: { ref: sid } } });
+        if (seq !== this.seq || myShowSeq !== this.showSeq) return;
+        this.source.set((res.data as Rec | undefined) ?? null);
+      } catch {
+        if (seq !== this.seq || myShowSeq !== this.showSeq) return;
+        this.source.set(null);
+        this.toast.show('Could not load source', 'error');
+        return;
+      }
     }
+    if (seq !== this.seq || myShowSeq !== this.showSeq) return;
     this.quoteId.set(String(q['id']));
     let line = 0;
     try {
@@ -848,24 +867,38 @@ export class CheckComponent {
     if (this.reason.trim()) await this.verdict({ verdict: 'reject', note: this.reason.trim(), settle_objections: false }, 'rejected');
   }
 
+  private isCurrentItem(id: string, seq: number): boolean {
+    return seq === this.seq && String(this.item()?.['id'] ?? '') === id;
+  }
+
   async saveEdit(): Promise<void> {
     const statement = this.draft.trim();
     if (!statement || this.busy()) return;
-    const itemId = String(this.item()?.['id'] ?? '');
-    if (!itemId) return;
+    const id = String(this.item()?.['id'] ?? '');
+    if (!id) return;
+    const seq = this.seq;
     this.busy.set(true);
-    const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', { params: { path: { item_id: itemId } }, body: { statement } });
-    this.busy.set(false);
-    if (res.error) { this.toast.show(extractError(res.error, 'Could not save the change'), 'error'); return; }
-    this.queueMetaById.update((prev) => ({
-      ...prev,
-      [itemId]: {
-        sourceId: prev[itemId]?.sourceId ?? '',
-        sourceTitle: prev[itemId]?.sourceTitle ?? '',
-        statement,
-      },
-    }));
-    const updatedSig = (res.data as Rec | undefined)?.['current_sig'] ? String((res.data as Rec)['current_sig']) : null;
+    let updatedSig: string | null = null;
+    try {
+      const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', { params: { path: { item_id: id } }, body: { statement } });
+      if (!this.isCurrentItem(id, seq)) return;
+      if (res.error) { this.toast.show(extractError(res.error, 'Could not save the change'), 'error'); return; }
+      this.queueMetaById.update((prev) => ({
+        ...prev,
+        [id]: {
+          sourceId: prev[id]?.sourceId ?? '',
+          sourceTitle: prev[id]?.sourceTitle ?? '',
+          statement,
+        },
+      }));
+      updatedSig = (res.data as Rec | undefined)?.['current_sig'] ? String((res.data as Rec)['current_sig']) : null;
+    } catch (err) {
+      if (!this.isCurrentItem(id, seq)) return;
+      this.toast.show(extractError(err, 'Could not save the change'), 'error');
+      return;
+    } finally {
+      this.busy.set(false);
+    }
     await this.verdict({ verdict: 'accept', note: '', settle_objections: this.openObjections().length > 0 }, 'edited', updatedSig);
   }
 
@@ -875,27 +908,36 @@ export class CheckComponent {
     overrideSig?: string | null,
   ): Promise<void> {
     if (this.busy()) return;
-    this.busy.set(true);
     const cur = this.item();
     const id = String(cur?.['id'] ?? '');
+    if (!id) return;
+    const seq = this.seq;
     const expectedSig = overrideSig !== undefined
       ? overrideSig
       : (cur?.['current_sig'] ? String(cur['current_sig']) : null);
-    const res = await this.api.client.POST('/api/knowledge/items/{item_id}/check', {
-      params: { path: { item_id: id } },
-      body: { ...body, expected_sig: expectedSig },
-    });
-    this.busy.set(false);
-    if (res.error) {
-      if (res.response.status === 409) {
-        this.toast.show('This claim changed while you were reading it — reloaded.', 'error');
-        void this.load(id);
-      } else {
-        this.toast.show(extractError(res.error, 'Could not save the check'), 'error');
+    this.busy.set(true);
+    try {
+      const res = await this.api.client.POST('/api/knowledge/items/{item_id}/check', {
+        params: { path: { item_id: id } },
+        body: { ...body, expected_sig: expectedSig },
+      });
+      if (!this.isCurrentItem(id, seq)) return;
+      if (res.error) {
+        if (res.response.status === 409) {
+          this.toast.show('This claim changed while you were reading it — reloaded.', 'error');
+          void this.load(id);
+        } else {
+          this.toast.show(extractError(res.error, 'Could not save the check'), 'error');
+        }
+        return;
       }
-      return;
+      this.next(outcome);
+    } catch (err) {
+      if (!this.isCurrentItem(id, seq)) return;
+      this.toast.show(extractError(err, 'Could not save the check'), 'error');
+    } finally {
+      this.busy.set(false);
     }
-    this.next(outcome);
   }
 
   leave(): void {

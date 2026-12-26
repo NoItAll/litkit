@@ -141,6 +141,7 @@ class RQCoverage(StrictModel):
     rq_id: str
     coverage: RQCoverageStatus
     note: str = ""
+    quote_ids: list[str] = Field(default_factory=list)
     provenance: Provenance
     check: CheckInfo
 
@@ -233,6 +234,7 @@ class KnowledgeItem(StrictModel):
     scope_text: str = ""
     method: str = ""
     predicts: str = ""
+    model_type: ModelType | Literal[""] = ""
     expected_answer: str = ""
     study_id: str | None = None
     review_id: str | None = None
@@ -385,6 +387,8 @@ class UserNote(StrictModel):
     body_md: str = ""
     marks: list[dict[str, Any]] = Field(default_factory=list)
     project_id: str | None = None
+    folder_id: str | None = None
+    folder_path: str = ""
     include_in_evidence: bool = False
     version_count: int = 0
     owner: Actor = "human"

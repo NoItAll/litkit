@@ -288,7 +288,16 @@ function readRailCollapsed(): boolean {
         @if (hasPendingInput()) {
           <div class="waiting-strip" role="status">
             <span>Agent waiting for input ({{ pendingInputCount() }})</span>
-            <a routerLink="/desk" class="waiting-link">Go to Desk →</a>
+            @if (researchPendingInputCount() > 0) {
+              <a routerLink="/desk" class="waiting-link">
+                Go to Desk @if (gradingPendingInputCount() > 0) { ({{ researchPendingInputCount() }}) } →
+              </a>
+            }
+            @if (gradingPendingInputCount() > 0) {
+              <a routerLink="/grading" class="waiting-link">
+                Go to Grading @if (researchPendingInputCount() > 0) { ({{ gradingPendingInputCount() }}) } →
+              </a>
+            }
           </div>
         }
         <main class="shell-main">
@@ -632,7 +641,19 @@ export class AppComponent {
   readonly manuscriptsCount = computed(() => Number(this.ws.summary()?.['manuscripts'] ?? 0));
   readonly itemsCount = computed(() => Number(this.ws.summary()?.['items'] ?? 0));
   readonly reviewsCount = computed(() => Number(this.ws.summary()?.['reviews'] ?? 0));
-  readonly pendingInputCount = computed(() => this.ws.permissions().length + this.ws.questions().length);
+  readonly researchPendingInputCount = computed(
+    () =>
+      this.ws.permissions().filter((p) => !p['is_grading']).length +
+      this.ws.questions().filter((q) => !q['is_grading']).length,
+  );
+  readonly gradingPendingInputCount = computed(
+    () =>
+      this.ws.permissions().filter((p) => Boolean(p['is_grading'])).length +
+      this.ws.questions().filter((q) => Boolean(q['is_grading'])).length,
+  );
+  readonly pendingInputCount = computed(
+    () => this.researchPendingInputCount() + this.gradingPendingInputCount(),
+  );
   readonly hasPendingInput = computed(() => this.pendingInputCount() > 0);
   readonly agentStatusTitle = computed(() => {
     if (this.ws.online()) return 'OpenCode connected';

@@ -1613,6 +1613,16 @@ export class CodingComponent {
     void this.router.navigate(['/coding', slug]);
   }
 
+  private syncCodeQueryParam(codeId: string | null, extra?: Record<string, string | null>): void {
+    if (!this.routeSlug()) return;
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { code: codeId || null, ...extra },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+  }
+
   selectNode(id: string): void {
     this.selectedNodeId.set(id);
     this.editingNodeId.set('');
@@ -1622,14 +1632,7 @@ export class CodingComponent {
     this.confirmDeleteNodeId.set('');
     this.confirmUnassignKey.set('');
     this.synthOpen.set(false);
-    if (this.routeSlug()) {
-      void this.router.navigate([], {
-        relativeTo: this.route,
-        queryParams: { code: id },
-        queryParamsHandling: 'merge',
-        replaceUrl: true,
-      });
-    }
+    this.syncCodeQueryParam(id);
   }
 
   clearPassageFilters(): void {
@@ -1819,7 +1822,11 @@ export class CodingComponent {
       this.cancelAddNode();
       await this.loadCodebookDetail(cbId);
       await this.loadAll();
-      if (created['id']) this.selectedNodeId.set(String(created['id']));
+      if (created['id']) {
+        const nextId = String(created['id']);
+        this.selectedNodeId.set(nextId);
+        this.syncCodeQueryParam(nextId);
+      }
       this.toast.show(`Added code "${name}"`, 'success');
     } finally {
       this.mutating.set(false);
@@ -1912,8 +1919,9 @@ export class CodingComponent {
         return;
       }
       this.cancelMerge();
-      this.selectedNodeId.set(targetId);
       await this.loadCodebookDetail(cbId);
+      this.selectedNodeId.set(targetId);
+      this.syncCodeQueryParam(targetId);
       await this.loadAll();
       this.toast.show('Merged code into target leaf', 'success');
     } finally {
@@ -1935,6 +1943,7 @@ export class CodingComponent {
       this.confirmDeleteNodeId.set('');
       this.selectedNodeId.set('');
       await this.loadCodebookDetail(cbId);
+      this.syncCodeQueryParam(this.selectedNodeId() || null);
       await this.loadAll();
       this.toast.show('Code deleted', 'info');
     } finally {
@@ -2142,7 +2151,8 @@ export class CodingComponent {
   jumpFromMatrix(codeId: string, sourceId: string): void {
     this.selectedNodeId.set(codeId);
     this.sourceFilterId.set(sourceId);
-    this.setViewMode('tree');
+    this.viewMode.set('tree');
+    this.syncCodeQueryParam(codeId, { view: 'tree' });
   }
 
   openSourceInReader(slug: string): void {

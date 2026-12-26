@@ -123,6 +123,7 @@ def create_review(
         raise ValueError("literature review cannot have a manuscript_source_id")
     if doc_type not in _VALID_DOC_TYPES:
         raise ValueError(f"invalid doc_type: {doc_type!r}")
+    resolved_rubric_id = _resolve_rubric_id(ws, rubric_id)
     resolved_cols = (
         _validate_review_columns(list(columns))
         if columns
@@ -146,7 +147,7 @@ def create_review(
                 "leads_json": "[]",
                 "appraisal": 1 if appraisal else 0,
                 "manuscript_source_id": resolved_ms_id,
-                "rubric_id": rubric_id,
+                "rubric_id": resolved_rubric_id,
                 "draft_label": draft_label,
                 "doc_type": doc_type,
                 "overall_grade": "",
@@ -157,6 +158,18 @@ def create_review(
             {"id": rid},
         )
     return get_review(ws, rid)
+
+
+def _resolve_rubric_id(ws: Workspace, rubric_id: str | None) -> str | None:
+    if rubric_id is None:
+        return None
+    clean_rubric = rubric_id.strip()
+    if not clean_rubric:
+        return None
+    rrow = ws.db.conn.execute("SELECT id FROM rubrics WHERE id = ? OR slug = ?", (clean_rubric, clean_rubric)).fetchone()
+    if rrow is None:
+        raise LookupError(f"rubric not found: {clean_rubric}")
+    return str(rrow["id"])
 
 
 def _hydrate_review(row: dict[str, Any]) -> dict[str, Any]:
@@ -234,13 +247,7 @@ def _collect_review_meta_updates(
     if overall_comment is not None:
         updates["overall_comment"] = overall_comment.strip()
     if rubric_id is not None:
-        if not (clean_rubric := rubric_id.strip()):
-            updates["rubric_id"] = None
-        else:
-            rrow = ws.db.conn.execute("SELECT id FROM rubrics WHERE id = ? OR slug = ?", (clean_rubric, clean_rubric)).fetchone()
-            if rrow is None:
-                raise LookupError(f"rubric not found: {clean_rubric}")
-            updates["rubric_id"] = rrow["id"]
+        updates["rubric_id"] = _resolve_rubric_id(ws, rubric_id)
     return updates
 
 
@@ -418,7 +425,7 @@ def set_inclusion(
             row = tx.update_row(
                 "review_inclusions",
                 {"review_id": rev["id"], "source_id": src["id"]},
-                {"decision": decision, "reason": clean_reason, "owner": prov.owner, "updated_at": prov.updated_at, "approved_at": prov.approved_at if actor == "human" else existing["approved_at"]},
+                {"decision": decision, "reason": clean_reason, "updated_at": prov.updated_at},
             )
             if actor == "human":
                 row = promote_record_to_human(tx, "review_inclusions", {"review_id": rev["id"], "source_id": src["id"]}, ts=prov.updated_at)
@@ -1104,14 +1111,18 @@ def record_eval_finding(
                 raise ValueError(f"citation {cit_id} does not belong to manuscript {rev['manuscript_source_id']}")
             if crow["finding_id"]:
                 linked_existing = tx.fetch_one("evaluation_findings", {"id": crow["finding_id"]})
-        existing = tx.fetch_one("evaluation_findings", {"id": fid}) or linked_existing
-        if existing:
-            require_write_permission(existing, actor, entity=f"evaluation finding {existing['id']}")
+        by_id = tx.fetch_one("evaluation_findings", {"id": fid})
+        if linked_existing:
+            require_write_permission(linked_existing, actor, entity=f"evaluation finding {linked_existing['id']}")
+        if by_id and (linked_existing is None or by_id["id"] != linked_existing["id"]):
+            require_write_permission(by_id, actor, entity=f"evaluation finding {by_id['id']}")
+        existing = linked_existing or by_id
         if actor == "agent":
             _verify_eval_payload_quotes(ws, rev, payload, cit_id)
         if existing:
             clean_ai_comment = ai_comment.strip()
             upd: dict[str, Any] = {
+                "category": category,
                 "verdict_kind": verdict_kind,
                 "ai_comment": clean_ai_comment if (clean_ai_comment or actor != "human") else existing["ai_comment"],
                 "payload_json": dump_json(payload),
@@ -1120,11 +1131,14 @@ def record_eval_finding(
             }
             if actor == "human":
                 upd["owner"] = "human"
-                upd["approved_at"] = prov.approved_at
+                upd["approved_at"] = existing.get("approved_at") or prov.approved_at
                 upd["check_state"] = "checked"
                 upd["check_sig"] = sig
-                if check_note:
-                    upd["check_note"] = check_note.strip()
+                clean_check_note = check_note.strip()
+                if clean_check_note:
+                    upd["check_note"] = clean_check_note
+                elif existing["check_state"] == "rejected":
+                    upd["check_note"] = ""
             row = tx.update_row("evaluation_findings", {"id": existing["id"]}, upd)
             if crow is not None:
                 tx.update_row("manuscript_citations", {"id": cit_id}, {"finding_id": existing["id"]})
