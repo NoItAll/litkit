@@ -1,0 +1,24 @@
+#!/bin/sh
+# Run litkit's tests (POSIX sh): tests/run [unittest arguments]; default: the whole suite.
+#   tests/run                          tests/run tests.test_sbx                          tests/run -k policy
+# The tests need the packages of requirements.txt. This installs them by itself, hash-locked from PyPI (wheels only),
+# into a venv outside the checkout (~/.venvs/litkit-dev): on first use, and again when requirements.txt changes.
+set -eu
+root="$(cd -P "$(dirname "$0")/.." && pwd)"
+venv="$HOME/.venvs/litkit-dev"
+py="$venv/bin/python"
+want="$(cksum < "$root/requirements.txt")"
+if [ ! -x "$py" ] || [ "$(cat "$venv/.requirements" 2> /dev/null || :)" != "$want" ]; then
+  echo "tests/run: installing requirements.txt into $venv" >&2
+  if command -v uv > /dev/null 2>&1; then
+    [ -x "$py" ] || uv venv --quiet "$venv"
+    uv pip install --quiet --python "$py" --only-binary=:all: --require-hashes -r "$root/requirements.txt"
+  else
+    [ -x "$py" ] || python3 -m venv "$venv"
+    PIP_CONFIG_FILE=/dev/null "$py" -m pip install --quiet --only-binary=:all: --require-hashes -r "$root/requirements.txt"
+  fi
+  printf '%s\n' "$want" > "$venv/.requirements"
+fi
+cd "$root"
+case "${1:-}" in ''|-*) set -- discover -s tests -t . "$@" ;; esac
+PATH="$venv/bin:$PATH" exec "$py" -m unittest "$@"

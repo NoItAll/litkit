@@ -1,0 +1,423 @@
+#!/bin/sh
+# litkit's frontend in Docker (POSIX sh; symlink-safe): litdesk + CLI on an --internal network behind litkit-gate
+# (127.0.0.1:LITKIT_PORT -> litdesk; OpenCode HTTP allowlist + gate-held Basic Auth; Ollama GET /api/tags & POST /api/embed).
+#   bin/litkit-docker [up] [--docling|--no-docling|--no-build]  build (cached), replace containers, open litdesk
+#   bin/litkit-docker open | url | stop | logs | shell open/url: print (and open) the litdesk link
+#   bin/litkit-docker litkit ARGS...                   run bin/litkit ARGS inside
+#   bin/litkit-docker build [--docling|--no-docling] [--fresh]  build image (--fresh: --no-cache)
+# Env: LITKIT_WORKSPACE (or LITKIT_VAULT; required; outside <project>), LITKIT_PORT (8765), LITKIT_MCP_PORT (8766), LITKIT_OPENCODE_PORT (4096), LITKIT_STATE_DIR, LITKIT_INSTANCE, LITKIT_NO_OLLAMA, LITKIT_NO_BUILD, LITKIT_NO_OPEN.
+# Model endpoint/keys live only in the sbx sandbox; OPENCODE_SERVER_PASSWORD and LITKIT_AGENT_TOKEN go to litkit-gate only.
+set -eu
+unset CDPATH
+LC_ALL=C; export LC_ALL
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname -- "$self")/$link" ;; esac
+done
+BIN="$(cd -P -- "$(dirname -- "$self")" && pwd)"
+case "${1:-}" in -h|--help|help) sed -n '2,9s/^# \{0,1\}//p' "$self"; exit 0 ;; esac
+. "$BIN/_env.sh"
+
+die() { echo "litkit-docker: $*" >&2; exit 1; }
+. "${BIN:-$ROOT/bin}/_common.sh"
+
+IMAGE=litkit GATE_IMAGE=litkit-gate
+INST="${LITKIT_INSTANCE:-}"
+if [ -n "$INST" ]; then
+  validate_instance_name "$INST" LITKIT_INSTANCE
+  SB="${LITDESK_SANDBOX:-litkit-$INST}"
+  NAME="litkit-docker-$INST"
+  GATE="litkit-gate-$INST"
+  NET="litkit-internal-$INST"
+  GATE_NET="litkit-gate-net-$INST"
+else
+  SB="${LITDESK_SANDBOX:-litkit}"
+  NAME=litkit-docker
+  GATE=litkit-gate
+  NET=litkit-internal
+  GATE_NET=litkit-gate-net
+fi
+validate_sandbox_name "$SB" LITDESK_SANDBOX
+PORT="${LITKIT_PORT:-8765}" MCP_PORT="${LITKIT_MCP_PORT:-8766}"
+folder() { mkdir -p -- "$1" && cd -P -- "$1" && pwd; }
+# $1 is still the real directory it resolved to (no link, no swapped parent).
+same_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(cd -P -- "$1" 2> /dev/null && pwd)" = "$1" ]; }
+vault_hash() {
+  if command -v sha256sum > /dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -c 1-16
+  elif command -v shasum > /dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | cut -c 1-16
+  else
+    printf '%s' "$1" | cksum | cut -d ' ' -f 1
+  fi
+}
+vault_sha1() {
+  if command -v sha1sum > /dev/null 2>&1; then
+    printf '%s' "$1" | sha1sum | cut -c 1-10
+  elif command -v shasum > /dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 1 | cut -c 1-10
+  else
+    vault_hash "$1"
+  fi
+}
+read_vault_id() {
+  _vid=""
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  [ ! -L "$1" ] && [ -f "$1" ] || die "vault .litkit/vault-id must be a regular file"
+  [ -s "$1" ] || die "vault .litkit/vault-id is empty; remove or repair it"
+  _extra="" _has_extra=""
+  { IFS= read -r _vid || [ -n "$_vid" ] || _vid=""
+    if IFS= read -r _extra || [ -n "$_extra" ]; then _has_extra=1; fi
+  } < "$1"
+  [ -z "$_has_extra" ] || die "invalid vault .litkit/vault-id; remove or repair it"
+  _cr="$(printf '\r')"; _vid="${_vid%"$_cr"}"; unset _cr _extra _has_extra
+  case "$_vid" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+    case "$_vid" in *[!0-9a-f]*) die "invalid vault .litkit/vault-id; remove or repair it" ;; esac
+    [ "${#_vid}" -le 32 ] || die "invalid vault .litkit/vault-id; remove or repair it"
+    _vid="$(printf '%s' "$_vid" | cut -c 1-16)" ;;
+    *) die "invalid vault .litkit/vault-id; remove or repair it" ;;
+  esac
+}
+write_vault_id() {
+  [ ! -L "$2/.litkit" ] || die "vault .litkit cannot be a symlink"
+  _vid="$(od -An -tx1 -N8 /dev/urandom 2> /dev/null | tr -d ' \n\t' || true)"
+  case "$_vid" in ????????????????) ;; *) _vid="$(vault_hash "$2:$$")" ;; esac
+  _vtmp="$(mktemp "$2/.litkit/.vault-id.XXXXXX")" || die "cannot write vault .litkit/vault-id"
+  printf '%s\n' "$_vid" > "$_vtmp" && chmod 644 "$_vtmp" && mv -f "$_vtmp" "$1" ||
+    { rm -f "$_vtmp"; die "cannot write vault .litkit/vault-id"; }
+  unset _vtmp
+}
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2> /dev/null)" = true ]; }
+need_running() { running || die "litkit is not running: start it with bin/litkit-docker up"; }
+running_port() {
+  _rp="$(docker port "$GATE" 8765/tcp 2> /dev/null | sed -nE 's/^.*:([0-9]+)$/\1/p' | head -n 1 || true)"
+  case "$_rp" in
+    ''|*[!0-9]*)
+      parse_port "LITKIT_PORT" "$PORT" 1 ;;
+    *) printf '%s\n' "$_rp" ;;
+  esac
+  unset _rp
+}
+_litdesk_log_url() {
+  docker logs "$NAME" 2>/dev/null | grep -Ex '[[:space:]]*http://127\.0\.0\.1:[0-9]+/\?token=[A-Za-z0-9_-]+[[:space:]]*' | head -n 1 | tr -d ' \t\r'
+}
+_open_browser() {
+  if [ "$IS_DARWIN" = 1 ]; then
+    open "$1" || true
+  elif command -v xdg-open > /dev/null 2>&1; then
+    xdg-open "$1" > /dev/null 2>&1 || true
+  fi
+}
+open_url() {
+  need_running
+  _do_open="$1"
+  url="$(_litdesk_log_url || true)"
+  [ -n "$url" ] || die "cannot find the litdesk URL in container logs (try: bin/litkit-docker logs)"
+  _port="$(running_port)"
+  url="http://127.0.0.1:$_port/${url#http://127.0.0.1:*/}"
+  printf '%s\n' "$url"
+  if [ "$_do_open" = 1 ]; then _open_browser "$url"; fi
+  unset _do_open _port
+}
+
+build() {
+  docling=""
+  fresh=0
+  for _arg in "$@"; do
+    case "$_arg" in
+      "") ;;
+      --docling) docling=1 ;;
+      --no-docling) docling=0 ;;
+      --fresh) fresh=1 ;;
+      *) die "unknown option $_arg (--docling, --no-docling, --fresh)" ;;
+    esac
+  done
+  unset _arg
+  if [ -z "$docling" ]; then
+    docling="$(docker image inspect -f '{{index .Config.Labels "litkit.docling"}}' "$IMAGE" 2> /dev/null || true)"
+  fi
+  [ "$docling" = 0 ] || docling=1
+  set --
+  if [ "$fresh" = 1 ]; then set -- --no-cache; fi
+  docker build "$@" -t "$IMAGE" --build-arg HOST_UID="$(id -u)" --build-arg HOST_GID="$(id -g)" \
+    --build-arg WITH_DOCLING="$docling" "$ROOT" || die "the image did not build (see above)"
+  docker build "$@" --target gate -t "$GATE_IMAGE" "$ROOT" || die "the gate image did not build"
+}
+
+check_network() {
+  name="$1"; expected="$2"; shift 2
+  fmt='{{.Driver}} {{.Internal}} {{.EnableIPv6}} {{len .Containers}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}'
+  if ! result="$(docker network inspect -f "$fmt" "$name" 2> /dev/null)"; then
+    docker network create --driver bridge --ipv6=false "$@" "$name" > /dev/null || die "cannot create Docker network $name"
+    result="$(docker network inspect -f "$fmt" "$name")" || die "cannot inspect Docker network $name"
+  fi
+  [ "${result% }" = "$expected" ] || die "unexpected settings or attached containers on Docker network $name (got '${result% }', want '$expected'; if upgrading, stop litkit and run 'docker network rm $name')"
+}
+
+up() {
+  # Validate options, ports, workspace syntax, and build BEFORE removing any running containers,
+  # so typos, bad ports, or failed builds never disrupt a running litdesk.
+  build_option="" no_build="${LITKIT_NO_BUILD:-0}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --docling|--no-docling)
+        [ -z "$build_option" ] || die "cannot combine $build_option and $1"
+        build_option="$1"; shift ;;
+      --no-build) no_build=1; shift ;;
+      *) die "unknown option $1 (usage: bin/litkit-docker [up] [--docling|--no-docling|--no-build])" ;;
+    esac
+  done
+  if [ "$no_build" = 1 ] && [ -n "$build_option" ]; then
+    die "cannot combine --no-build with $build_option"
+  fi
+  PORT="$(parse_port "LITKIT_PORT" "$PORT" 1024)"
+  MCP_PORT="$(parse_port "LITKIT_MCP_PORT" "$MCP_PORT" 1024)"
+  [ "$MCP_PORT" != 8765 ] || die "LITKIT_MCP_PORT cannot be 8765 (litdesk's internal port)"
+  [ "$MCP_PORT" != "$PORT" ] || die "LITKIT_MCP_PORT must differ from LITKIT_PORT ($PORT)"
+  if [ -z "${LITDESK_AGENT_URL:-}" ]; then
+    if [ -n "${LITKIT_OPENCODE_PORT:-}" ]; then
+      _oc_p="$(parse_port "LITKIT_OPENCODE_PORT" "$LITKIT_OPENCODE_PORT" 1)"
+      export LITDESK_AGENT_URL="http://127.0.0.1:$_oc_p"
+      unset _oc_p
+    elif command -v sbx > /dev/null 2>&1; then
+      _sb_out="$(sbx port ls "$SB" 2> /dev/null || true)"
+      _sb_rc=0
+      _sb_port="$(printf '%s\n' "$_sb_out" | parse_sbx_port_4096 --single-port)" || _sb_rc=$?
+      case "$_sb_rc" in
+        0)
+          _sb_port="$(parse_port "loopback publication of $SB port 4096" "$_sb_port" 1)"
+          export LITDESK_AGENT_URL="http://127.0.0.1:$_sb_port" ;;
+        2) die "sandbox '$SB' has a non-loopback or unrecognized port publication; unpublish unsafe binds and run 'bin/litkit-sbx setup'" ;;
+        3) die "sandbox '$SB' publishes port 4096 on multiple host ports; set LITDESK_AGENT_URL or re-run 'bin/litkit-sbx setup'" ;;
+        *)
+          if [ -n "${LITDESK_SANDBOX:-}" ]; then
+            die "sandbox '$SB' does not publish port 4096 on loopback: run 'bin/litkit-sbx setup' (or set LITDESK_AGENT_URL)"
+          fi ;;
+      esac
+      unset _sb_out _sb_rc _sb_port
+    elif [ -n "${LITDESK_SANDBOX:-}" ]; then
+      die "cannot resolve the sandbox port without sbx; set LITDESK_AGENT_URL"
+    fi
+  fi
+  # Gate forwards: OpenCode (HTTP allowlist + gate-held Basic Auth), optional Ollama (GET /api/tags & POST /api/embed), and agent-mcp.
+  ap="$(local_http_port "${LITDESK_AGENT_URL:-http://127.0.0.1:4096}" 4096 LITDESK_AGENT_URL 1)" || exit 1
+  if [ "${LITKIT_NO_OLLAMA:-0}" = 1 ]; then
+    op=""
+  else
+    op="$(local_http_port "${LITKIT_OLLAMA_URL:-http://127.0.0.1:11434}" 11434 LITKIT_OLLAMA_URL 1)" || exit 1
+  fi
+  if [ -n "$ap" ]; then
+    [ "$ap" != 8765 ] || die "port 8765 is litdesk's own inside: give OpenCode or Ollama another port"
+    [ "$ap" -ge 1024 ] || die "OpenCode port ($ap) cannot be a privileged port (<1024)"
+  fi
+  if [ -n "$op" ]; then
+    [ "$op" != 8765 ] || die "port 8765 is litdesk's own inside: give OpenCode or Ollama another port"
+    [ "$op" -ge 1024 ] || die "Ollama port ($op) cannot be a privileged port (<1024)"
+    [ "$op" != "$ap" ] || die "OpenCode and Ollama ports cannot be the same ($op)"
+  fi
+  [ "$PORT" != "$ap" ] && { [ -z "$op" ] || [ "$PORT" != "$op" ]; } || die "LITKIT_PORT cannot be an upstream port"
+  [ "$MCP_PORT" != "$ap" ] && { [ -z "$op" ] || [ "$MCP_PORT" != "$op" ]; } || die "LITKIT_MCP_PORT ($MCP_PORT) cannot collide with OpenCode or Ollama ports"
+  select_workspace_var
+  [ -n "$WORKSPACE_RAW" ] || die "set LITKIT_WORKSPACE (or LITKIT_VAULT) to your workspace folder (outside $ROOT), e.g. in $ENVFILE (see .env.example)"
+  require_abs_or_tilde "$WORKSPACE_VAR_NAME" "$WORKSPACE_RAW"
+  # Validate workspace and LITKIT_STATE_DIR path confinement BEFORE load_bridge_env so rejected paths
+  # never receive bridge secrets (post-rm checks below re-verify against TOCTOU and symlink attacks).
+  _v_pre="$(resolve_path "$WORKSPACE_RAW")" || die "cannot resolve workspace path $WORKSPACE_RAW ($WORKSPACE_VAR_NAME)"
+  check_safe_dir vault "the workspace ($WORKSPACE_VAR_NAME)" "$_v_pre"
+  if [ -n "${LITKIT_STATE_DIR:-}" ]; then
+    require_abs_or_tilde LITKIT_STATE_DIR "$LITKIT_STATE_DIR"
+    _s_pre="$(resolve_path "$LITKIT_STATE_DIR")" || die "cannot resolve LITKIT_STATE_DIR"
+    check_safe_dir state "LITKIT_STATE_DIR" "$_s_pre" "$_v_pre"
+    unset _s_pre
+  fi
+  unset _v_pre
+  if [ -n "${XDG_STATE_HOME:-}" ]; then
+    resolve_host_state_dir > /dev/null || die "cannot resolve XDG_STATE_HOME"
+  fi
+  # Load or initialize host-side bridge credentials for litkit-gate (never passed to litkit-docker).
+  load_bridge_env "$SB"
+  if [ "$no_build" = 1 ]; then
+    docker image inspect "$IMAGE" > /dev/null 2>&1 || die "image '$IMAGE' not found (--no-build); run 'bin/litkit-docker build' first"
+    docker image inspect "$GATE_IMAGE" > /dev/null 2>&1 || die "image '$GATE_IMAGE' not found (--no-build); run 'bin/litkit-docker build' first"
+  else
+    build "$build_option"
+  fi
+  if running; then
+    printf '%s\n' "litkit-docker: note: replacing running litdesk (use 'bin/litkit-docker open' to reopen the browser tab without restarting)" >&2
+  fi
+  # Remove old containers BEFORE workspace/state/volume/network checks so a compromised one cannot race them.
+  docker rm -f "$GATE" "$NAME" > /dev/null 2>&1 || true
+  _v_raw="$(resolve_path "$WORKSPACE_RAW")" || die "cannot resolve workspace path $WORKSPACE_RAW ($WORKSPACE_VAR_NAME)"
+  [ ! -e "$_v_raw" ] || [ -d "$_v_raw" ] || die "the workspace ($WORKSPACE_VAR_NAME) ($_v_raw) must be a directory"
+  check_safe_dir vault "the workspace ($WORKSPACE_VAR_NAME)" "$_v_raw"
+  check_workspace_contents "$_v_raw" "the workspace" 0
+  for marker in .litkit sources sources/papers sources/manuscripts inbox exports; do
+    [ ! -L "$_v_raw/$marker" ] || die "the workspace contains a linked $marker; use a real directory"
+  done
+  vault="$(folder "$_v_raw")" || die "cannot create the workspace folder $_v_raw"
+  check_safe_dir vault "the workspace ($WORKSPACE_VAR_NAME)" "$vault"
+  warn_cloud_sync_workspace "$vault" litkit-docker
+  (umask 077 && mkdir -p "$vault/.litkit") || die "cannot initialize the workspace"
+  mkdir -p "$vault/sources/papers" "$vault/sources/manuscripts" "$vault/inbox" "$vault/exports" || die "cannot initialize the workspace"
+  read_vault_id "$vault/.litkit/vault-id"
+  # state (litdesk's jobs, undo, settings, caches) per vault: host folder LITKIT_STATE_DIR or named Docker volume
+  if [ -n "${LITKIT_STATE_DIR:-}" ]; then
+    _s_raw="$(resolve_path "$LITKIT_STATE_DIR")" || die "cannot resolve LITKIT_STATE_DIR"
+    [ ! -e "$_s_raw" ] || [ -d "$_s_raw" ] || die "LITKIT_STATE_DIR ($_s_raw) must be a directory"
+    check_safe_dir state "LITKIT_STATE_DIR" "$_s_raw" "$vault"
+    if [ -d "$_s_raw" ] && [ -n "$(ls -A "$_s_raw" 2> /dev/null)" ]; then
+      [ ! -L "$_s_raw/.litkit-state" ] || die "LITKIT_STATE_DIR contains a linked .litkit-state; use a real directory"
+      if [ ! -f "$_s_raw/.litkit-state" ] && [ ! -d "$_s_raw/share/litdesk" ] && [ ! -d "$_s_raw/share/litkit" ]; then
+        die "LITKIT_STATE_DIR ($_s_raw) is non-empty and does not look like a litkit state folder; use an empty or dedicated folder"
+      fi
+    fi
+    state_vol="$(folder "$_s_raw")" || die "cannot create LITKIT_STATE_DIR"
+    check_safe_dir state "LITKIT_STATE_DIR" "$state_vol" "$vault"
+    [ ! -L "$state_vol/.litkit-state" ] && { [ ! -e "$state_vol/.litkit-state" ] || [ -f "$state_vol/.litkit-state" ]; } ||
+      die "LITKIT_STATE_DIR/.litkit-state must be a regular file"
+    [ -f "$state_vol/.litkit-state" ] || : > "$state_vol/.litkit-state" || die "cannot mark LITKIT_STATE_DIR"
+    _v1="$(vault_sha1 "$vault")"
+    if [ -z "$_vid" ] && [ ! -d "$state_vol/share/litdesk/$_v1" ] && [ ! -d "$state_vol/share/litkit/cache/$_v1" ]; then
+      write_vault_id "$vault/.litkit/vault-id" "$vault"
+    fi
+    unset _v1
+    state_desc="$state_vol (host folder)"
+  else
+    _legacy="litkit-state-$(vault_hash "$vault")"
+    if [ -z "$_vid" ] && docker volume inspect "$_legacy" > /dev/null 2>&1; then
+      state_vol="$_legacy"
+    else
+      [ -n "$_vid" ] || write_vault_id "$vault/.litkit/vault-id" "$vault"
+      state_vol="litkit-state-$_vid"
+    fi
+    unset _legacy
+    state_desc="Docker volume $state_vol"
+    fmt='{{.Driver}} {{len .Options}} {{index .Labels "litkit.keep"}}'
+    if vol_config="$(docker volume inspect -f "$fmt" "$state_vol" 2> /dev/null)"; then
+      [ "$vol_config" = 'local 0 1' ] || die "unexpected driver, options, or label on $state_vol"
+    else
+      _prev="$(docker volume ls -q -f name=litkit-state- 2> /dev/null || true)"
+      if [ -n "$_prev" ]; then
+        echo "litkit-docker: creating new state volume $state_vol (existing: $(printf '%s' "$_prev" | tr '\n' ' '))" >&2
+      fi
+      docker volume create --label litkit.keep=1 "$state_vol" > /dev/null || die "cannot create Docker volume $state_vol"
+      unset _prev
+    fi
+  fi
+  unset _vid
+  set --
+  # Allow-listed env vars for the app container (never LITELLM_*, LITDESK_MODEL, LITKIT_SMALL_MODEL, LITKIT_EMBED_PROVIDER, or OPENCODE_SERVER_PASSWORD):
+  for v in OPENCODE_SERVER_USERNAME LITDESK_SANDBOX LITKIT_EMBED_MODEL LITKIT_QUERY_PREFIX \
+    LITKIT_DOC_PREFIX LITKIT_EXTRACTOR LITKIT_AUTO_NAME_ON_UPLOAD LITKIT_EXTRACT_ON_ADD; do
+    eval "[ -z \"\${$v:-}\" ]" || set -- "$@" -e "$v"
+  done
+  if [ -f "$vault/.litkit/vault-id" ] && [ ! -L "$vault/.litkit/vault-id" ]; then
+    set -- "$@" -v "$vault/.litkit/vault-id:$vault/.litkit/vault-id:ro"
+  fi
+  if [ -n "${LITKIT_STATE_DIR:-}" ] && [ -f "$state_vol/.litkit-state" ] && [ ! -L "$state_vol/.litkit-state" ]; then
+    set -- "$@" -v "$state_vol/.litkit-state:/home/litkit/.local/.litkit-state:ro"
+  fi
+  # Re-verify workspace and state integrity immediately before mounting.
+  same_dir "$vault" || die "workspace changed before mount; aborting"
+  same_dir "$vault/sources" || die "workspace sources/ changed before mount; aborting"
+  for marker in .litkit sources sources/papers sources/manuscripts inbox exports; do
+    [ ! -L "$vault/$marker" ] || die "the workspace contains a linked $marker; aborting"
+  done
+  read_vault_id "$vault/.litkit/vault-id"
+  unset _vid
+  if [ -n "${LITKIT_STATE_DIR:-}" ]; then
+    same_dir "$state_vol" && [ ! -L "$state_vol/.litkit-state" ] && [ -f "$state_vol/.litkit-state" ] ||
+      die "LITKIT_STATE_DIR changed before mount; aborting"
+  fi
+  check_network "$NET" 'bridge true false 0 isolated' --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated
+  check_network "$GATE_NET" 'bridge false false 0'
+  run_uid="$(id -u)"; run_gid="$(id -g)"; [ "$run_uid" != 0 ] || run_uid=1000; [ "$run_gid" != 0 ] || run_gid=1000
+  [ -z "$op" ] || set -- "$@" -e "LITKIT_OLLAMA_URL=http://host.docker.internal:$op"
+  docker run -d --name "$NAME" --hostname litdesk --init --read-only --tmpfs /tmp:noexec,nosuid,nodev,size=1g --pids-limit 256 \
+    --memory 4g --memory-swap 4g --cpus 2 --user "$run_uid:$run_gid" \
+    --cap-drop ALL --security-opt no-new-privileges --network "$NET" \
+    -e LITKIT_DOCKER_GATE=1 -e LITKIT_SBX_WORKDIR=/workspace -e "LITKIT_PUBLIC_PORT=$PORT" -e "LITDESK_AGENT_URL=http://host.docker.internal:$ap" -e "LITKIT_OPENCODE_URL=http://host.docker.internal:$ap" \
+    -v "$vault:$vault" -e "LITKIT_VAULT=$vault" -e "LITKIT_WORKSPACE=$vault" -v "$state_vol:/home/litkit/.local" "$@" "$IMAGE" > /dev/null ||
+    die "the container did not start (see above)"
+  app_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "'"$NET"'").IPAddress}}' "$NAME")" || app_ip=
+  case "$app_ip" in ""|*[!0-9.]*)
+    docker rm -f "$NAME" > /dev/null 2>&1 || true
+    die "cannot determine the app address on $NET" ;;
+  esac
+  # Gate env: receives OPENCODE_SERVER_PASSWORD/USERNAME (or LITKIT_AGENT_PASSWORD) and LITKIT_AGENT_TOKEN (kept out of litkit-docker).
+  set --
+  for v in OPENCODE_SERVER_USERNAME OPENCODE_SERVER_PASSWORD LITKIT_AGENT_PASSWORD LITKIT_AGENT_TOKEN; do
+    eval "[ -z \"\${$v:-}\" ]" || set -- "$@" -e "$v"
+  done
+  set -- "$@" -e "LITKIT_GATE_CLIENT=$app_ip" "$GATE_IMAGE" "8765:$app_ip:8765" "agent-mcp:$MCP_PORT:$app_ip:8766"
+  [ -z "$ap" ] || set -- "$@" "opencode:$ap:host.docker.internal:$ap"
+  [ -z "$op" ] || set -- "$@" "ollama:$op:host.docker.internal:$op"
+  # The host's loopback (sbx publishes OpenCode there): the engine's own host.docker.internal (Docker Desktop
+  # 192.168.65.254; Lima-based Rancher Desktop and Colima 192.168.5.2, where host-gateway is the VM's 172.17.0.1 and
+  # refuses), else host-gateway (Docker on Linux names no host).
+  hgw="$(docker run --rm --network "$GATE_NET" --user 65534:65534 --cap-drop ALL --read-only --entrypoint /usr/bin/python3 \
+    "$GATE_IMAGE" -I -S -c 'import socket; print(socket.gethostbyname("host.docker.internal"))' 2> /dev/null)" || hgw=
+  case "$hgw" in *[!0-9.]*) hgw= ;; esac
+  printf '%s' "$hgw" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}' || hgw=host-gateway
+  # Gate has no mounts and runs as nobody (65534:65534).
+  docker run -d --name "$GATE" --init --pids-limit 256 --memory 256m --memory-swap 256m --cpus 1 --user 65534:65534 \
+    --cap-drop ALL --security-opt no-new-privileges --read-only \
+    --network "$GATE_NET" -p "127.0.0.1:$PORT:8765" -p "127.0.0.1:$MCP_PORT:$MCP_PORT" --add-host "host.docker.internal:$hgw" "$@" > /dev/null ||
+    { docker rm -f "$NAME" > /dev/null 2>&1 || true; die "the gate did not start (port $PORT or $MCP_PORT taken?)"; }
+  docker network connect --alias host.docker.internal "$NET" "$GATE" ||
+    { docker rm -f "$GATE" "$NAME" > /dev/null 2>&1 || true; die "cannot connect the gate to $NET"; }
+  i=0
+  until url="$(_litdesk_log_url)" && [ -n "$url" ]; do
+    i=$((i + 1))
+    if ! running || [ "$i" -ge 120 ]; then docker logs "$NAME" >&2; die "litdesk did not start (its output above)"; fi
+    sleep 1
+  done
+  url="http://127.0.0.1:$PORT/${url#http://127.0.0.1:*/}"
+  echo "litdesk: $url"
+  echo "  vault: $vault   (stop: bin/litkit-docker stop; your terminal inside: bin/litkit-docker shell)"
+  echo "  state: $state_desc   (survives docker rm; set LITKIT_STATE_DIR for a host folder immune to Docker volume prune)"
+  [ "${LITKIT_NO_OPEN:-0}" = 1 ] || _open_browser "$url"
+}
+
+case "${1:-}" in
+  --docling|--no-docling|--no-build) cmd=up ;;
+  *) cmd="${1:-up}"; [ $# -eq 0 ] || shift ;;
+esac
+case "$cmd" in -h | --help | help) sed -n '2,9s/^# \{0,1\}//p' "$self"; exit 0 ;; esac
+command -v docker > /dev/null 2>&1 ||
+  die "docker not found: install Docker Desktop (https://docs.docker.com/desktop/), start it, try again"
+daemon="${DOCKER_HOST:-}"
+if [ -z "$daemon" ]; then
+  daemon="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" || die "cannot inspect the Docker context"
+fi
+case "$daemon" in unix:///*) ;; *) die "use a local Unix-socket Docker context" ;; esac
+docker info > /dev/null 2>&1 || die "Docker does not answer: start Docker Desktop, wait until it runs, try again"
+case "$cmd" in
+  up) up "$@" ;;
+  open) open_url 1 ;;
+  url) open_url 0 ;;
+  build) build "$@" ;;
+  stop)
+    if _stop_err="$(docker stop "$GATE" "$NAME" 2>&1)"; then
+      echo "litkit-docker: stopped"
+    else
+      if running || [ "$(docker inspect -f '{{.State.Running}}' "$GATE" 2> /dev/null || true)" = true ]; then
+        die "failed to stop containers: $_stop_err"
+      fi
+      case "$_stop_err" in
+        *[Pp]ermission\ denied*|*[Dd]aemon*|*[Cc]annot\ connect*)
+          die "failed to stop containers: $_stop_err" ;;
+      esac
+      echo "litkit-docker: stopped"
+    fi ;;
+  logs) docker logs "$NAME" ;;
+  shell | litkit)
+    need_running
+    # litkit runs in the workspace's exports/, so `-o paper.md` lands there (/app is read-only)
+    if [ "$cmd" = shell ]; then set -- /app bash; else set -- "" /app/bin/litkit "$@"; fi
+    tty=-i
+    if [ -t 0 ] && [ -t 1 ]; then tty=-it; fi
+    exec docker exec "$tty" "$NAME" sh -c 'umask 022 && target="${1:-$LITKIT_WORKSPACE/exports}" && { [ -d "$target" ] || mkdir -p "$target"; } && cd "$target" && shift && exec "$@"' sh "$@" ;;
+  *) die "unknown command $cmd (up, open, url, stop, logs, shell, litkit ARGS, build; -h)" ;;
+esac

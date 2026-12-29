@@ -1,0 +1,526 @@
+#!/bin/sh
+# Manage litkit's Docker sbx sandbox (POSIX sh; symlink-safe; run on the host):
+#   bin/litkit-sbx setup [--kit KIT]  create/configure sandbox (sources/papers/:ro), publish port, allow MCP (+ Ollama)
+#   bin/litkit-sbx [serve]            start OpenCode v2 server through the sandbox's kit (default)
+#   bin/litkit-sbx tui [ARGS...]      attach OpenCode TUI in sbx to http://127.0.0.1:4096
+#   bin/litkit-sbx check              verify sandbox preflight and litkit agents
+#   bin/litkit-sbx shell              open a login shell inside sbx
+# Provider/LLM auth, models, OpenCode binary, and sbx network policy belong to the user / sbx kit.
+set -eu
+unset CDPATH
+LC_ALL=C; export LC_ALL
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname -- "$self")/$link" ;; esac
+done
+BIN="$(cd -P -- "$(dirname -- "$self")" && pwd)"
+. "$BIN/_env.sh"
+
+die() { printf 'litkit-sbx: %s\n' "$*" >&2; exit 1; }
+. "${BIN:-$ROOT/bin}/_common.sh"
+
+cmd="${1:-serve}"; [ $# -eq 0 ] || shift
+case "$cmd" in -h|--help|help) sed -n '2,8s/^# \{0,1\}//p' "$self"; exit 0 ;; esac
+
+if [ -n "${SANDBOX_NAME:-}${IS_SANDBOX:-}${SANDBOX_ID:-}" ]; then
+  die "run this on your host machine, not inside sbx (type 'exit' first)"
+fi
+command -v sbx > /dev/null 2>&1 ||
+  die "sbx not found on PATH: install Docker Sandboxes (the sbx CLI; README, Setup), or if you are inside the sandbox, type 'exit' first"
+
+INST="${LITKIT_INSTANCE:-}"
+if [ -n "$INST" ]; then
+  validate_instance_name "$INST" LITKIT_INSTANCE
+  SB="${LITDESK_SANDBOX:-litkit-$INST}"
+else
+  SB="${LITDESK_SANDBOX:-litkit}"
+fi
+validate_sandbox_name "$SB" LITDESK_SANDBOX
+case "$ROOT" in *:*|*[[:cntrl:]]*) die "repo path ($ROOT) cannot contain ':' or control characters" ;; esac
+
+UI_PORT="$(parse_port "LITKIT_PORT" "${LITKIT_PORT:-8765}" 1024)"
+MCP_PORT="$(parse_port "LITKIT_MCP_PORT" "${LITKIT_MCP_PORT:-8766}" 1024)"
+MCP_HOST="localhost:$MCP_PORT"
+if [ -n "${LITKIT_OPENCODE_PORT:-}" ]; then
+  OPENCODE_HOST_PORT="$(parse_port "LITKIT_OPENCODE_PORT" "$LITKIT_OPENCODE_PORT" 1024)"
+elif [ -n "${LITDESK_AGENT_URL:-}" ]; then
+  OPENCODE_HOST_PORT="$(local_http_port "$LITDESK_AGENT_URL" 4096 LITDESK_AGENT_URL 1024)"
+else
+  OPENCODE_HOST_PORT=4096
+fi
+[ "$OPENCODE_HOST_PORT" != 8765 ] && [ "$OPENCODE_HOST_PORT" != "$UI_PORT" ] ||
+  die "OpenCode host port ($OPENCODE_HOST_PORT) cannot collide with UI port ($UI_PORT / 8765)"
+[ "$MCP_PORT" != 8765 ] && [ "$MCP_PORT" != "$UI_PORT" ] ||
+  die "LITKIT_MCP_PORT ($MCP_PORT) cannot collide with UI port ($UI_PORT / 8765)"
+[ "$OPENCODE_HOST_PORT" != "$MCP_PORT" ] ||
+  die "OpenCode host port ($OPENCODE_HOST_PORT) cannot equal LITKIT_MCP_PORT ($MCP_PORT)"
+
+NO_OLLAMA="${LITKIT_NO_OLLAMA:-0}"
+OLLAMA_PORT=""
+OLLAMA=""
+if [ "$NO_OLLAMA" != 1 ]; then
+  OLLAMA_PORT="$(local_http_port "${LITKIT_OLLAMA_URL:-}" 11434 LITKIT_OLLAMA_URL 1024)"
+  OLLAMA="localhost:$OLLAMA_PORT"
+  [ "$OLLAMA_PORT" != 8765 ] && [ "$OLLAMA_PORT" != "$UI_PORT" ] ||
+    die "Ollama port ($OLLAMA_PORT) cannot collide with UI port ($UI_PORT / 8765)"
+  [ "$OPENCODE_HOST_PORT" != "$OLLAMA_PORT" ] ||
+    die "OpenCode host port ($OPENCODE_HOST_PORT) cannot equal Ollama port ($OLLAMA_PORT)"
+  [ "$MCP_PORT" != "$OLLAMA_PORT" ] ||
+    die "LITKIT_MCP_PORT ($MCP_PORT) cannot equal Ollama port ($OLLAMA_PORT)"
+fi
+
+RECORDED_WORKSPACE=""
+sandbox_workspace_file() {
+  _sw_dir="$(resolve_host_state_dir)" || return 1
+  printf '%s/sbx-work-%s.workspace\n' "$_sw_dir" "$SB"
+  unset _sw_dir
+}
+record_sandbox_workspace() {
+  _wf="$1" _wval="$2"
+  [ ! -L "$_wf" ] || die "sandbox workspace marker ($_wf) cannot be a symlink"
+  (
+    umask 077
+    mkdir -p "$(dirname -- "$_wf")" || exit 1
+    _wt="$(mktemp "$_wf.XXXXXX")" || exit 1
+    printf '%s\n' "$_wval" > "$_wt" && chmod 600 "$_wt" && mv -f "$_wt" "$_wf" || { rm -f "$_wt"; exit 1; }
+  ) || die "cannot write sandbox workspace marker $_wf"
+  unset _wf _wval
+}
+check_sandbox_workspace() {
+  RECORDED_WORKSPACE=""
+  select_workspace_var
+  _cfg_ws=""
+  if [ -n "$WORKSPACE_RAW" ]; then
+    require_abs_or_tilde "$WORKSPACE_VAR_NAME" "$WORKSPACE_RAW"
+    _cfg_ws="$(resolve_path "$WORKSPACE_RAW")" || die "cannot resolve workspace path $WORKSPACE_RAW ($WORKSPACE_VAR_NAME)"
+  fi
+  _wf=""
+  if [ -n "${XDG_STATE_HOME:-}${HOME:-}" ]; then
+    case "${XDG_STATE_HOME:-}" in
+      "~/"*) [ -n "${HOME:-}" ] || die "cannot expand ~ in XDG_STATE_HOME (HOME is not set)" ;;
+    esac
+    _wf="$(sandbox_workspace_file)" || exit 1
+  fi
+  if [ -n "$_wf" ] && { [ -e "$_wf" ] || [ -L "$_wf" ]; }; then
+    [ ! -L "$_wf" ] && [ -f "$_wf" ] || die "sandbox workspace marker ($_wf) must be a regular file"
+    _rec=""
+    IFS= read -r _rec < "$_wf" || [ -n "$_rec" ] || _rec=""
+    _cr="$(printf '\r')"; _rec="${_rec%"$_cr"}"; unset _cr
+    if [ -n "$_rec" ]; then
+      RECORDED_WORKSPACE="$_rec"
+      if [ -n "$_cfg_ws" ] && [ "$(norm_case "$_cfg_ws")" != "$(norm_case "$_rec")" ]; then
+        die "sandbox '$SB' reads $_rec, your settings say $_cfg_ws: recreate it with 'sbx rm $SB && bin/litkit-sbx setup' (docs/DATA_ACCESS.md#sandbox-recovery)"
+      fi
+    fi
+    unset _rec
+  else
+    printf 'litkit-sbx: note: no recorded workspace path for existing sandbox %s; if you changed %s, recreate it: sbx rm %s && bin/litkit-sbx setup\n' "$SB" "$WORKSPACE_VAR_NAME" "$SB" >&2
+  fi
+  unset _cfg_ws _wf
+}
+
+safe_vault_dir() {
+  check_safe_dir vault "the workspace (${WORKSPACE_VAR_NAME:-LITKIT_WORKSPACE})" "$1"
+}
+
+validate_vault_for_create() {
+  require_abs_or_tilde "${WORKSPACE_VAR_NAME:-LITKIT_WORKSPACE}" "$1"
+  _v_raw="$(resolve_path "$1")" || die "cannot resolve workspace path $1 (${WORKSPACE_VAR_NAME:-LITKIT_WORKSPACE})"
+  [ ! -e "$_v_raw" ] || [ -d "$_v_raw" ] || die "the vault ($_v_raw) must be a directory"
+  safe_vault_dir "$_v_raw"
+  check_workspace_contents "$_v_raw" "the vault" 1
+  for _marker in .litkit sources exports papers inbox .git sources/papers sources/manuscripts; do
+    [ ! -L "$_v_raw/$_marker" ] || die "the vault contains a linked $_marker; use a real vault directory"
+  done
+  mkdir -p "$_v_raw" || die "cannot create the vault folder $_v_raw"
+  _v_real="$(cd -P -- "$_v_raw" && pwd)" || die "cannot resolve the vault folder $_v_raw"
+  safe_vault_dir "$_v_real"
+  for _marker in .litkit sources exports papers inbox .git sources/papers sources/manuscripts; do
+    [ ! -L "$_v_real/$_marker" ] || die "the vault contains a linked $_marker; use a real vault directory"
+  done
+  printf '%s\n' "$_v_real"
+  unset _v_raw _v_real _marker
+}
+
+validate_kit_name() {
+  _k="$1"
+  [ -n "$_k" ] && [ "${#_k}" -le 128 ] || die "bad --kit name: '$_k'"
+  case "$_k" in
+    -*|*..*|*[!A-Za-z0-9._:@/-]*|*[[:cntrl:]]*) die "bad --kit name: '$_k'" ;;
+  esac
+  unset _k
+}
+
+SBX_LAST_ERR=""
+exists() {
+  SBX_LAST_ERR=""
+  if _ex_err="$(sbx exec "$SB" true 2>&1 > /dev/null)"; then
+    unset _ex_err
+    return 0
+  fi
+  SBX_LAST_ERR="$(printf '%s' "$_ex_err" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  unset _ex_err
+  return 1
+}
+require_sandbox() {
+  exists && return 0
+  if [ -n "$SBX_LAST_ERR" ]; then
+    die "cannot reach sandbox '$SB': $SBX_LAST_ERR. If it was never created, run 'bin/litkit-sbx setup'"
+  fi
+  die "cannot reach sandbox '$SB'; if it was never created, run 'bin/litkit-sbx setup'"
+}
+
+ports_status() {
+  _po="$(sbx port ls "$SB" 2>/dev/null || true)"
+  printf '%s\n' "$_po" | parse_sbx_port_4096
+}
+loopback_host_targets() {
+  _po="$(sbx port ls "$SB" 2>/dev/null || true)"
+  printf '%s\n' "$_po" | parse_sbx_port_4096 --targets || true
+}
+require_loopback_port() {
+  _rc=0; ports_status || _rc=$?
+  case "$_rc" in
+    0) return 0 ;;
+    2) die "sandbox '$SB' has a non-loopback or unrecognized port publication; inspect 'sbx port ls $SB', unpublish unsafe binds, and run 'sbx port publish $SB 127.0.0.1:${OPENCODE_HOST_PORT}:4096'" ;;
+    *) die "sandbox '$SB' does not publish port 4096 on loopback; run 'bin/litkit-sbx setup'" ;;
+  esac
+}
+
+same_dir() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(cd -P -- "$1" 2> /dev/null && pwd)" = "$1" ]
+}
+
+require_safe_vault() {
+  _sv="$(sbx exec "$SB" pwd 2> /dev/null || true)"
+  case "$_sv" in /*) ;; *) die "cannot determine the sandbox workspace path" ;; esac
+  case "$_sv" in *[[:cntrl:]]*) die "sandbox returned unsafe workspace path containing control characters" ;; esac
+  case "$_sv" in
+    /workspace|/workspace/sources|/workspace/sources/papers|*/litkit/sbx-work-"$SB")
+      VAULT_Q="$(sh_quote "/workspace")" ;;
+    *)
+      die "sandbox '$SB' uses unsupported workspace mount '$_sv' (only empty sbx-work-$SB + /workspace/sources/papers:ro are allowed); recreate it: sbx rm $SB && bin/litkit-sbx setup (docs/DATA_ACCESS.md#sandbox-recovery)" ;;
+  esac
+  unset _sv
+}
+
+check_code_mount() {
+  sbx exec "$SB" test -x /opt/litkit/bin/opencode-litkit > /dev/null 2>&1 ||
+    die "sandbox $SB has no litkit code at /opt/litkit (setup mounts it read-only on create); recreate it: sbx rm $SB && bin/litkit-sbx setup"
+  require_ro_code
+}
+require_ro_code() {
+  _ro="$(sbx exec "$SB" sh -c 'if test -w /opt/litkit/bin || test -w /opt/litkit/litkit || test -w /opt/litkit/opencode; then echo rw-code; elif ! test -d /workspace/sources/papers; then echo no-papers; elif test -w /workspace/sources/papers; then echo rw-papers; elif test -e /workspace/sources/manuscripts || test -L /workspace/sources/manuscripts; then echo manuscripts-exposed; elif test -e /workspace/.litkit || test -L /workspace/.litkit; then echo db-exposed; elif test -e /workspace/inbox || test -L /workspace/inbox; then echo inbox-exposed; elif test -e /workspace/exports || test -L /workspace/exports; then echo exports-exposed; elif [ "$PWD" != "/workspace" ] && [ "$PWD" != "/workspace/sources" ] && [ "$PWD" != "/workspace/sources/papers" ] && { test -e .litkit || test -e sources || test -e inbox || test -e exports; }; then echo vault-exposed; else echo ro; fi' 2> /dev/null | tr -d '\r')"
+  case "$_ro" in
+    ro) ;;
+    rw-code) die "/opt/litkit (the host's code) is writable inside sandbox $SB; recreate it with :ro mounts (docs/DATA_ACCESS.md#sandbox-recovery)" ;;
+    no-papers) die "/workspace/sources/papers is missing inside sandbox $SB; recreate it: sbx rm $SB && bin/litkit-sbx setup" ;;
+    rw-papers) die "/workspace/sources/papers is writable inside sandbox $SB; recreate it so sources/papers/ is mounted :ro" ;;
+    manuscripts-exposed) die "/workspace/sources/manuscripts is visible inside sandbox $SB; recreate it mounting only sources/papers/:ro (sbx rm $SB && bin/litkit-sbx setup)" ;;
+    db-exposed) die "/workspace/.litkit is visible inside sandbox $SB; recreate it mounting only sources/papers/:ro" ;;
+    inbox-exposed) die "/workspace/inbox is visible inside sandbox $SB; recreate it mounting only sources/papers/:ro" ;;
+    exports-exposed) die "/workspace/exports is visible inside sandbox $SB; recreate it mounting only sources/papers/:ro" ;;
+    vault-exposed) die "sandbox $SB primary workspace exposes vault data; recreate it: sbx rm $SB && bin/litkit-sbx setup" ;;
+    *) die "sandbox $SB did not verify read-only mounts (sbx exec failed), so nothing starts; try again" ;;
+  esac
+  unset _ro
+}
+
+validate_tui_args() {
+  for _a in "$@"; do
+    case "$_a" in
+      *[[:cntrl:]]*) die "tui argument contains control characters" ;;
+      serve|web|acp|service|pair|machine|upgrade|update|uninstall|reload)
+        die "tui refuses server/service subcommand '$_a' (use 'bin/litkit-sbx serve' for server mode)" ;;
+      --hostname|--hostname=*|--host|--host=*|-H|-H*|--port|--port=*|-p|-p*|--cors|--cors=*|--server|--server=*|--mdns|--mdns=*|--mdns-domain|--mdns-domain=*)
+        die "tui refuses network/server flag '$_a'" ;;
+    esac
+  done
+  unset _a
+}
+
+# Deliver bridge secrets into sbx via stdin into a 0700/0600 one-shot file (unlinked by opencode-litkit before exec).
+write_bridge_env_in_sbx() {
+  _wbe_mode="${1:-full}"
+  _wbe_path="$(
+    {
+      printf 'OPENCODE_SERVER_PASSWORD=%s\n' "$OPENCODE_SERVER_PASSWORD"
+      if [ "$_wbe_mode" = full ]; then
+        printf 'LITKIT_AGENT_TOKEN=%s\n' "$LITKIT_AGENT_TOKEN"
+      fi
+    } | sbx exec -i "$SB" sh -c '
+      set -eu
+      umask 077
+      case "${XDG_RUNTIME_DIR:-}" in
+        /*) _base="$XDG_RUNTIME_DIR" ;;
+        *)
+          case "${HOME:-}" in
+            /*)
+              _h="$HOME"
+              while [ "$_h" != / ]; do
+                case "$_h" in */) _h="${_h%/}" ;; *) break ;; esac
+              done
+              [ ! -L "$_h" ] || exit 1
+              _base="${_h%/}/.cache" ;;
+            *) _base="/tmp/.litkit-cache-$(id -u)" ;;
+          esac ;;
+      esac
+      while [ "$_base" != / ]; do
+        case "$_base" in */) _base="${_base%/}" ;; *) break ;; esac
+      done
+      [ "$_base" != / ] && [ ! -L "$_base" ] || exit 1
+      if [ "$_base" = "/tmp/.litkit-cache-$(id -u)" ]; then
+        if [ -e "$_base" ]; then
+          [ -d "$_base" ] && [ -O "$_base" ] || exit 1
+        else
+          mkdir -p "$_base"
+        fi
+        chmod 700 "$_base"
+      fi
+      _dir="$_base/litkit"
+      [ ! -L "$_dir" ] || exit 1
+      if [ -e "$_dir" ]; then
+        [ -d "$_dir" ] && [ -O "$_dir" ] || exit 1
+      else
+        mkdir -p "$_dir"
+      fi
+      chmod 700 "$_dir"
+      _f="$(mktemp "$_dir/bridge.XXXXXX")"
+      chmod 600 "$_f" || { rm -f "$_f"; exit 1; }
+      cat > "$_f" || { rm -f "$_f"; exit 1; }
+      printf "%s\n" "$_f"
+    ' 2>/dev/null | tr -d '\r'
+  )" || die "failed to deliver bridge secrets into sandbox '$SB'"
+  case "$_wbe_path" in
+    /*) case "$_wbe_path" in *[[:cntrl:]]*) die "sandbox returned unsafe bridge file path" ;; esac ;;
+    *) die "sandbox did not return a valid bridge file path" ;;
+  esac
+  printf '%s\n' "$_wbe_path"
+  unset _wbe_mode _wbe_path
+}
+
+do_setup() {
+  kit="${LITKIT_SBX_KIT:-opencode}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --kit)
+        [ $# -ge 2 ] || die "--kit requires a kit name argument"
+        kit="$2"; shift 2 ;;
+      --kit=*)
+        kit="${1#*=}"; shift ;;
+      *) die "unknown setup option: $1 (usage: bin/litkit-sbx setup [--kit KIT])" ;;
+    esac
+  done
+  validate_kit_name "$kit"
+
+  select_workspace_var
+  raw_vault="$WORKSPACE_RAW"
+  if ! exists; then
+    case "$SBX_LAST_ERR" in
+      *[Nn]ot\ logged\ in*|*sbx\ login*|*[Dd]aemon*|*[Cc]annot\ connect*|*[Pp]ermission\ denied*)
+        die "cannot reach sbx: $SBX_LAST_ERR" ;;
+    esac
+    [ -n "$raw_vault" ] || die "set LITKIT_WORKSPACE (or LITKIT_VAULT) to your workspace folder (outside $ROOT), e.g. in $ENVFILE (see .env.example)"
+    vault="$(validate_vault_for_create "$raw_vault")"
+    warn_cloud_sync_workspace "$vault" litkit-sbx
+    _sw_dir="$(resolve_host_state_dir)" || die "cannot determine host state folder (HOME or XDG_STATE_HOME must be set)"
+    _sw_raw="$_sw_dir/sbx-work-$SB"
+    [ ! -L "$_sw_raw" ] || die "sandbox workdir ($_sw_raw) cannot be a symlink"
+    sbx_work="$(resolve_path "$_sw_raw")" || die "cannot resolve sandbox workdir"
+    case "$sbx_work" in *:*|*[[:cntrl:]]*) die "sandbox workdir ($sbx_work) cannot contain ':' or control characters" ;; esac
+    _sw_dc="$(norm_case "$_sw_dir")" _sw_c="$(norm_case "$sbx_work")" _vc="$(norm_case "$vault")" _rc="$(norm_case "$ROOT")"
+    case "$_sw_dc/" in "$_vc"/*|"$_rc"/*) die "sandbox state dir ($_sw_dir) cannot be inside the workspace or litkit repo" ;; esac
+    case "$_vc/" in "$_sw_dc"/*) die "sandbox state dir ($_sw_dir) cannot contain the workspace" ;; esac
+    case "$_rc/" in "$_sw_dc"/*) die "sandbox state dir ($_sw_dir) cannot contain litkit's repo" ;; esac
+    case "$_sw_c/" in "$_vc"/*|"$_rc"/*) die "sandbox workdir ($sbx_work) cannot be inside the workspace or litkit repo" ;; esac
+    case "$_vc/" in "$_sw_c"/*) die "sandbox workdir ($sbx_work) cannot contain the workspace" ;; esac
+    case "$_rc/" in "$_sw_c"/*) die "sandbox workdir ($sbx_work) cannot contain litkit's repo" ;; esac
+    if [ -n "${LITKIT_STATE_DIR:-}" ]; then
+      _lsd_r="$(resolve_path "$LITKIT_STATE_DIR" 2> /dev/null || printf '%s' "$LITKIT_STATE_DIR")"
+      _lsd_c="$(norm_case "$_lsd_r")"
+      case "$_sw_dc/" in "$_lsd_c"/*) die "sandbox state dir ($_sw_dir) cannot overlap LITKIT_STATE_DIR ($LITKIT_STATE_DIR)" ;; esac
+      case "$_lsd_c/" in "$_sw_dc"/*) die "sandbox state dir ($_sw_dir) cannot overlap LITKIT_STATE_DIR ($LITKIT_STATE_DIR)" ;; esac
+      unset _lsd_r _lsd_c
+    fi
+    [ ! -L "$sbx_work" ] || die "sandbox workdir ($sbx_work) cannot be a symlink"
+    (umask 077 && mkdir -p "$sbx_work") || die "cannot create sandbox workdir $sbx_work"
+    sbx_work="$(cd -P -- "$sbx_work" && pwd)" || die "cannot resolve sandbox workdir $sbx_work"
+    for _sm in .litkit-state .litkit sources inbox exports; do
+      [ ! -e "$sbx_work/$_sm" ] && [ ! -L "$sbx_work/$_sm" ] ||
+        die "sandbox workdir ($sbx_work) contains unexpected $_sm; remove it before running setup"
+    done
+    [ -z "$(ls -A "$sbx_work" 2>/dev/null)" ] ||
+      die "sandbox workdir ($sbx_work) is not empty (contains unexpected files); remove its contents before running setup"
+    unset _sw_dir _sw_raw _sw_dc _sw_c _vc _rc _sm
+    (umask 077 && mkdir -p "$vault/.litkit") || die "cannot initialize workspace folders in $vault"
+    mkdir -p "$vault/sources/papers" "$vault/sources/manuscripts" || die "cannot initialize workspace folders in $vault"
+    same_dir "$vault" && same_dir "$vault/sources" && same_dir "$vault/sources/papers" && same_dir "$sbx_work" ||
+      die "workspace or sandbox mount path changed before sandbox creation; aborting"
+    sbx create --name "$SB" "$kit" "$sbx_work" \
+      "$vault/sources/papers:/workspace/sources/papers:ro" \
+      "$ROOT/bin:/opt/litkit/bin:ro" \
+      "$ROOT/litkit:/opt/litkit/litkit:ro" \
+      "$ROOT/opencode:/opt/litkit/opencode:ro" ||
+      die "failed to create sandbox $SB"
+    record_sandbox_workspace "${sbx_work}.workspace" "$vault"
+  else
+    require_safe_vault
+    check_sandbox_workspace
+    vault=""
+    if [ -n "$RECORDED_WORKSPACE" ]; then
+      vault="$RECORDED_WORKSPACE"
+    elif [ -n "$raw_vault" ]; then
+      vault="$(resolve_path "$raw_vault" 2>/dev/null || home "$raw_vault")"
+    fi
+    [ -z "$vault" ] || warn_cloud_sync_workspace "$vault" litkit-sbx
+  fi
+
+  check_code_mount
+  sbx exec "$SB" bash -lc '
+    set -eu
+    command -v python3 >/dev/null 2>&1 || { echo "litkit-sbx: system python3 required inside sandbox" >&2; exit 1; }
+    die() { echo "litkit-sbx: $*" >&2; exit 1; }
+    . /opt/litkit/bin/_common.sh
+    is_opencode_v2 || { echo "litkit-sbx: OpenCode v2 (opencode --version) required inside sandbox" >&2; exit 1; }
+  ' || die "sandbox '$SB' is missing required runtime (python3 + OpenCode v2)"
+
+  _prc=0; ports_status || _prc=$?
+  case "$_prc" in
+    0) ;;
+    2) die "sandbox '$SB' has a non-loopback or unrecognized port publication; inspect 'sbx port ls $SB', unpublish unsafe binds, and run 'sbx port publish $SB 127.0.0.1:${OPENCODE_HOST_PORT}:4096'" ;;
+    *)
+      sbx port publish "$SB" "127.0.0.1:${OPENCODE_HOST_PORT}:4096" > /dev/null ||
+        die "failed to publish 127.0.0.1:${OPENCODE_HOST_PORT}:4096 on sandbox $SB (port ${OPENCODE_HOST_PORT} may be in use): pick a free port with LITKIT_OPENCODE_PORT=4097"
+      require_loopback_port ;;
+  esac
+
+  sbx policy allow network --sandbox "$SB" "$MCP_HOST" > /dev/null ||
+    die "sbx did not allow $MCP_HOST (litkit-gate agent-mcp) for sandbox $SB"
+  sbx policy deny network --sandbox "$SB" "localhost:$UI_PORT" > /dev/null 2>&1 || true
+  if [ "$NO_OLLAMA" != 1 ]; then
+    sbx policy allow network --sandbox "$SB" "$OLLAMA" > /dev/null ||
+      die "sbx did not allow $OLLAMA for sandbox $SB"
+  fi
+
+  load_bridge_env "$SB"
+
+  eff_vault="${RECORDED_WORKSPACE:-$vault}"
+  _pub_target="$(loopback_host_targets | head -n 1 || true)"
+  if [ -n "$_pub_target" ]; then
+    _pub_host="${_pub_target%% *}" _pub_port="${_pub_target##* }"
+    case "$_pub_host" in *:*) _pub_hp="[$_pub_host]:$_pub_port" ;; *) _pub_hp="$_pub_host:$_pub_port" ;; esac
+  else
+    _pub_hp="127.0.0.1:${OPENCODE_HOST_PORT}" _pub_port="$OPENCODE_HOST_PORT"
+  fi
+  printf 'litkit-sbx: sandbox %s ready (workspace: %s; port: %s)\n' "$(sh_quote "$SB")" "${eff_vault:-/workspace}" "$_pub_hp"
+  echo "litkit-sbx: providers, auth & network policy are managed in sbx / your kit (configure via: bin/litkit-sbx shell)"
+  echo "litkit-sbx: start OpenCode: bin/litkit-sbx serve"
+  _url_hint=""
+  [ "$_pub_port" = 4096 ] || _url_hint="LITDESK_AGENT_URL=http://127.0.0.1:$_pub_port "
+  if [ -n "$eff_vault" ]; then
+    printf 'litkit-sbx: start UI with: %sLITKIT_WORKSPACE=%s bin/litkit-docker\n' "$_url_hint" "$(sh_quote "$eff_vault")"
+  else
+    printf 'litkit-sbx: start UI with: %sLITKIT_WORKSPACE=<workspace> bin/litkit-docker\n' "$_url_hint"
+  fi
+  unset _pub_target _pub_host _pub_port _pub_hp _url_hint _prc
+}
+
+preflight_sandbox() {
+  _pf_port=0
+  for _pf_a in "$@"; do
+    case "$_pf_a" in --require-port) _pf_port=1 ;; esac
+  done
+  require_sandbox
+  if [ "$_pf_port" = 1 ]; then require_loopback_port; fi
+  require_safe_vault
+  check_sandbox_workspace
+  check_code_mount
+  unset _pf_port _pf_a
+}
+
+exec_oc_in_sbx() {
+  _eo_exec=1 _eo_mode=full
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-exec) _eo_exec=0; shift ;;
+      --mode=*) _eo_mode="${1#*=}"; shift ;;
+      *) break ;;
+    esac
+  done
+  _eo_cmd="$1"; shift
+
+  load_bridge_env "$SB"
+  _eo_bf="$(write_bridge_env_in_sbx "$_eo_mode")"
+  _eo_env="LITKIT_BRIDGE_ENV_FILE=$(sh_quote "$_eo_bf") LITKIT_VAULT=$VAULT_Q LITKIT_MCP_URL=$(sh_quote "http://host.docker.internal:$MCP_PORT")"
+  if [ "$NO_OLLAMA" = 1 ]; then
+    _eo_env="$_eo_env LITKIT_NO_OLLAMA=1"
+  else
+    _eo_env="$_eo_env LITKIT_OLLAMA_URL=$(sh_quote "http://host.docker.internal:$OLLAMA_PORT")"
+  fi
+  if [ "$_eo_exec" = 1 ]; then
+    if [ $# -gt 0 ]; then
+      exec sbx exec "$tty" "$SB" bash -lc "unset LITKIT_ENV; $_eo_env exec $OC $_eo_cmd \"\$@\"" -- "$@"
+    fi
+    exec sbx exec "$tty" "$SB" bash -lc "unset LITKIT_ENV; $_eo_env exec $OC $_eo_cmd"
+  fi
+  sbx exec "$tty" "$SB" bash -lc "unset LITKIT_ENV; $_eo_env exec $OC $_eo_cmd"
+  unset _eo_exec _eo_mode _eo_cmd _eo_bf _eo_env
+}
+
+serve_in_sbx() {
+  load_bridge_env "$SB"
+  if [ "$NO_OLLAMA" = 1 ]; then
+    _ollama_env="LITKIT_NO_OLLAMA=1"
+  else
+    _ollama_env="LITKIT_OLLAMA_URL=$(sh_quote "http://host.docker.internal:$OLLAMA_PORT")"
+  fi
+  _serve_cfg="$(sbx exec "$SB" bash -lc "unset LITKIT_ENV; LITKIT_VAULT=$VAULT_Q $_ollama_env exec $OC --prepare-config")" ||
+    die "failed to prepare OpenCode configuration in sandbox '$SB'"
+  case "$_serve_cfg" in *[[:cntrl:]]*) die "sandbox returned an invalid OpenCode config path" ;; esac
+  case "${_serve_cfg%/*}" in
+    /*/litkit) ;;
+    *) die "sandbox returned an invalid OpenCode config path" ;;
+  esac
+  case "${_serve_cfg##*/}" in
+    *[!a-zA-Z0-9_-]*) die "sandbox returned an invalid OpenCode config path" ;;
+    serve-config-????????) ;;
+    *) die "sandbox returned an invalid OpenCode config path" ;;
+  esac
+  trap 'sbx exec "$SB" rm -r -- "$_serve_cfg" >/dev/null 2>&1 || true' EXIT
+
+  # Reattach by name so sbx uses the existing kit. Bare --env names forward the
+  # bridge secrets only to this launch and do not put their values on argv.
+  # The overlay already ingested the original overrides; the kit can supply new inline config when it launches.
+  sbx --no-input run --name "$SB" --workdir /workspace \
+    --env OPENCODE_SERVER_PASSWORD --env LITKIT_AGENT_TOKEN \
+    --env "OPENCODE_CONFIG_DIR=$_serve_cfg" --env OPENCODE_CONFIG= --env 'OPENCODE_CONFIG_CONTENT={}' \
+    --env OPENCODE_DISABLE_PROJECT_CONFIG=1 --env OPENCODE_DISABLE_CLAUDE_CODE=1 \
+    --env LITKIT_ENV= --env LITKIT_HOME=/opt/litkit --env LITKIT_CONFIG=/opt/litkit/opencode --env LITKIT_VAULT=/workspace \
+    --env "LITKIT_MCP_URL=http://host.docker.internal:$MCP_PORT" \
+    -- serve --hostname 0.0.0.0 --port 4096
+}
+
+tty=-i
+[ -t 0 ] && [ -t 1 ] && tty=-it
+OC=/opt/litkit/bin/opencode-litkit
+
+case "$cmd" in
+  setup) do_setup "$@" ;;
+  serve)
+    [ $# -eq 0 ] || die "serve takes no arguments (always binds 0.0.0.0:4096 inside sbx)"
+    preflight_sandbox --require-port
+    serve_in_sbx ;;
+  tui)
+    validate_tui_args "$@"
+    preflight_sandbox
+    exec_oc_in_sbx --mode=password "--server http://127.0.0.1:4096" "$@" ;;
+  check)
+    [ $# -eq 0 ] || die "check takes no arguments"
+    preflight_sandbox --require-port
+    exec_oc_in_sbx --no-exec --mode=full "debug agents" ;;
+  shell)
+    require_sandbox
+    exec sbx exec "$tty" "$SB" bash -l ;;
+  *) die "unknown command $cmd (setup, serve, tui, check, shell; -h)" ;;
+esac

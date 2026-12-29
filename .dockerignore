@@ -1,0 +1,17 @@
+# Allow-list for the image build context: runtime code + Angular UI sources only (never vault/, .env, .git, .venv, tests, docs).
+*
+!LICENSE
+!pyproject.toml
+!requirements.txt
+!requirements-docling.txt
+!bin
+!docker
+!litkit
+!ui
+ui/node_modules
+ui/.angular
+ui/dist
+**/__pycache__
+**/*.pyc
+**/.DS_Store
+**/.env*

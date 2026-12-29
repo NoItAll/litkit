@@ -1,0 +1,27 @@
+#!/bin/sh
+# litkit's CLI entry point (POSIX sh; may be symlinked), used inside litkit's Docker container (bin/litkit-docker
+# litkit ARGS..., litdesk) and inside the sbx sandbox (OpenCode starts `bin/litkit mcp`). Loads optional settings from
+# .env or $LITKIT_ENV (bin/_env.sh) and runs the CLI with $LITKIT_PYTHON, which the image and bin/litkit-sbx set.
+unset CDPATH
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname -- "$self")/$link" ;; esac
+done
+BIN="$(cd -P -- "$(dirname -- "$self")" && pwd)"
+. "$BIN/_env.sh"
+PY="${LITKIT_PYTHON:-}"
+if [ -z "$PY" ] && [ "${1:-}" = "mcp" ]; then
+  PY="$(command -v python3 2>/dev/null || true)"
+fi
+[ -n "$PY" ] || { echo "litkit: LITKIT_PYTHON is not set (the Docker image and opencode-litkit set it); run the CLI as bin/litkit-docker litkit <command>" >&2; exit 127; }
+[ -x "$PY" ] && [ ! -d "$PY" ] || { echo "litkit: LITKIT_PYTHON=$PY is not an executable Python" >&2; exit 127; }
+# Not `python -m litkit`, and always `-I` (isolated: implies `-E`, `-P`, `-s`) with scrubbed Python env vars:
+# OpenCode starts `bin/litkit mcp` in the vault, where an agent could drop `sitecustomize.py`, `usercustomize.py`,
+# `litkit/__init__.py` or `json.py`, or abuse `PYTHONUSERBASE` / `$HOME/.local`.
+unset PYTHONPATH PYTHONINSPECT PYTHONUSERBASE
+if [ "${1:-}" = "mcp" ]; then
+  unset OPENCODE_CONFIG_CONTENT OPENCODE_SERVER_PASSWORD LITKIT_AGENT_PASSWORD
+  exec "$PY" -I -c 'import os, sys; here = os.path.realpath("."); sys.path[:] = [sys.argv.pop(1)] + [p for p in sys.path if os.path.isabs(p) and os.path.realpath(p) != here]; from litkit.mcp_proxy import serve_stdio; raise SystemExit(serve_stdio())' "$ROOT"
+fi
+exec "$PY" -I -c 'import os, sys; here = os.path.realpath("."); sys.path[:] = [sys.argv.pop(1)] + [p for p in sys.path if os.path.isabs(p) and os.path.realpath(p) != here]; from litkit.cli import main; raise SystemExit(main())' "$ROOT" "$@"

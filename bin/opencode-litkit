@@ -1,0 +1,157 @@
+#!/bin/sh
+# OpenCode v2 for litkit (POSIX sh; may be symlinked) inside litkit's sbx sandbox. Runs OpenCode in the
+# workspace ($LITKIT_VAULT, required; never inside <project>) with litkit's config from
+# <project>/opencode (OPENCODE_CONFIG_DIR); the vault's own OpenCode config (opencode.json, .opencode/, AGENTS.md,
+# skills) and ~/.claude are ignored. Refuses to start when the workspace would not be OpenCode's project root (agents
+# read sources/papers/* read-only and mutate state only via MCP): a workspace inside an enclosing git/hg repo is refused.
+# Bridge secrets arrive via one-shot LITKIT_BRIDGE_ENV_FILE (parsed safely and unlinked immediately before exec) or env.
+# Providers, plugins, and models come from OpenCode's own config / sbx kit: because OPENCODE_CONFIG_DIR replaces
+# ~/.config/opencode in OpenCode v2, _opencode_cfg.py builds an ephemeral 0700 overlay OPENCODE_CONFIG_DIR that
+# symlinks the kit's plugins/package.json/node_modules/themes + litkit's :ro assets and writes a merged 0600
+# opencode.json keeping litkit's policies, permissions, agents, skills, and MCP authoritative. Uses `opencode` v2+.
+# --prepare-config prints a dedicated overlay path for bin/litkit-sbx serve to pass to the kit's launcher.
+unset CDPATH
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname -- "$self")/$link" ;; esac
+done
+BIN="$(cd -P -- "$(dirname -- "$self")" && pwd)"
+if [ -n "${LITKIT_BRIDGE_ENV_FILE:-}" ]; then
+  _bf="$LITKIT_BRIDGE_ENV_FILE"
+  unset LITKIT_BRIDGE_ENV_FILE
+  if [ -L "$_bf" ] || [ ! -f "$_bf" ]; then
+    echo "opencode-litkit: LITKIT_BRIDGE_ENV_FILE must be an existing regular file (not a symlink)" >&2
+    exit 2
+  fi
+  _bcr="$(printf '\r')"
+  while IFS= read -r _bln || [ -n "$_bln" ]; do
+    _bln="${_bln%"$_bcr"}"
+    case "$_bln" in
+      OPENCODE_SERVER_PASSWORD=*) export OPENCODE_SERVER_PASSWORD="${_bln#OPENCODE_SERVER_PASSWORD=}" ;;
+      LITKIT_AGENT_PASSWORD=*) [ -n "${OPENCODE_SERVER_PASSWORD:-}" ] || export OPENCODE_SERVER_PASSWORD="${_bln#LITKIT_AGENT_PASSWORD=}" ;;
+      LITKIT_AGENT_TOKEN=*) export LITKIT_AGENT_TOKEN="${_bln#LITKIT_AGENT_TOKEN=}" ;;
+    esac
+  done < "$_bf"
+  unset _bcr _bln
+  rm -f -- "$_bf" 2>/dev/null || true
+  unset _bf
+fi
+. "$BIN/_env.sh"
+die() { echo "opencode-litkit: $*" >&2; exit 2; }
+. "${BIN:-$ROOT/bin}/_common.sh"
+# OpenCode pastes these values into the JSON text of opencode.json: a quote, a backslash or a control
+# character would break it (and its error message would show the key). Never print the values.
+case "$ROOT" in *"\""*|*"\\"*|*[[:cntrl:]]*)
+  die "litkit's folder path contains a quote, a backslash or a control character, which opencode.json cannot take" ;;
+esac
+# Scrub inherited Git overrides so an ambient GIT_WORK_TREE/GIT_DIR/GIT_CONFIG* cannot widen OpenCode's root or run code.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG \
+  GIT_EXTERNAL_DIFF GIT_EXEC_PATH GIT_TEMPLATE_DIR GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS
+LITKIT_VAULT="${LITKIT_VAULT:-${LITKIT_WORKSPACE:-}}"
+[ -n "${LITKIT_VAULT:-}" ] || die "set LITKIT_WORKSPACE (or LITKIT_VAULT) to your workspace folder (outside $ROOT), e.g. in $ENVFILE (see .env.example)"
+_vault_in="$(home "$LITKIT_VAULT")" || die "cannot expand ~ in $LITKIT_VAULT (HOME is not set)"
+vault="$(cd -P -- "$_vault_in" 2> /dev/null && pwd)" || die "no vault folder at $LITKIT_VAULT; set LITKIT_VAULT"
+unset _vault_in
+if { [ "$vault" = "/workspace/sources" ] || [ "$vault" = "/workspace/sources/papers" ]; } && [ -d /workspace ] && [ ! -w "$vault" ]; then
+  vault="/workspace"
+fi
+check_safe_dir opencode "the vault" "$vault"
+[ ! -L "$vault/.git" ] && [ ! -L "$vault/.hg" ] || die "the vault's project marker cannot be a symlink"
+# OpenCode's project root is the nearest folder upwards with a .git or .hg, else the folder it starts in;
+# refuse starting inside an enclosing VCS work tree so OpenCode never widens its root past the workspace.
+if [ ! -e "$vault/.git" ] && [ ! -e "$vault/.hg" ]; then
+  d="$vault"
+  while [ "$d" != / ]; do
+    d="$(dirname -- "$d")"
+    if [ -e "$d/.git" ] || [ -L "$d/.git" ] || [ -e "$d/.hg" ] || [ -L "$d/.hg" ]; then
+      die "the vault $vault is inside $d (a git or hg work tree), so OpenCode would widen its project root to $d; move the workspace out of $d"
+    fi
+  done
+fi
+_caller_pwd="$(pwd)"
+_PRE_OPENCODE_CONFIG_DIR="${OPENCODE_CONFIG_DIR:-}"
+case "$_PRE_OPENCODE_CONFIG_DIR" in
+  ""|/*|"~"|"~/"*) ;;
+  *) _PRE_OPENCODE_CONFIG_DIR="${_caller_pwd%/}/$_PRE_OPENCODE_CONFIG_DIR" ;;
+esac
+case "${OPENCODE_CONFIG:-}" in
+  ""|/*|"~"|"~/"*) ;;
+  *) OPENCODE_CONFIG="${_caller_pwd%/}/$OPENCODE_CONFIG"; export OPENCODE_CONFIG ;;
+esac
+unset _caller_pwd
+cd -- "$vault" || exit 1
+command -v opencode >/dev/null 2>&1 || {
+  echo "opencode-litkit: opencode is not on PATH; install OpenCode v2 in your sandbox/kit" >&2
+  exit 127
+}
+is_opencode_v2 || die "expected OpenCode v2 on PATH (check 'opencode --version')"
+export LITKIT_VAULT="$vault" LITKIT_HOME="$ROOT" LITKIT_CONFIG="$ROOT/opencode" \
+  OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1
+if [ -n "${SANDBOX_NAME:-}${IS_SANDBOX:-}${SANDBOX_ID:-}" ] && [ -w "$ROOT/litkit" ]; then
+  echo "opencode-litkit: warning: $ROOT/litkit is writable inside the sandbox; mount code and sources/ read-only" >&2
+fi
+# Find subcommands (even after leading flags) to skip Ollama probe on non-serving/attached commands and enforce rules.
+standalone=1 _sub="" _sub2="" _skip="" _has_serve="" _no_ollama=""
+for a in "$@"; do
+  if [ -n "$_skip" ]; then _skip=""; continue; fi
+  case "$a" in
+    --server) _no_ollama=1; standalone=; _skip=1 ;;
+    --server=*) _no_ollama=1; standalone= ;;
+    --standalone) standalone= ;;
+    --help|-h|--version|-v) _no_ollama=1 ;;
+    --hostname|--host|-H|--port|-p|--log-level|--model|-m|--agent|--cors|--title|-f|--file) _skip=1 ;;
+    -*) ;;
+    *)
+      case "$a" in serve|web) _has_serve=1 ;; esac
+      if [ -z "$_sub" ]; then _sub="$a"; elif [ -z "$_sub2" ]; then _sub2="$a"; fi ;;
+  esac
+done
+case "$_sub" in
+  help|version|debug) _no_ollama=1 ;;
+esac
+_py="${LITKIT_PYTHON:-}"
+[ -n "$_py" ] && [ -x "$_py" ] && [ ! -d "$_py" ] || _py="$(command -v python3 2>/dev/null || true)"
+[ -n "$_py" ] && [ -x "$_py" ] && [ ! -d "$_py" ] || die "python3 is required to build OpenCode overlay config"
+export LITKIT_PYTHON="$_py"
+if [ "$#" -eq 1 ] && [ "$1" = --prepare-config ]; then
+  unset OPENCODE_SERVER_PASSWORD LITKIT_AGENT_PASSWORD LITKIT_AGENT_TOKEN
+  exec "$_py" -I "$BIN/_opencode_cfg.py" prepare "$_PRE_OPENCODE_CONFIG_DIR" "$ROOT/opencode"
+fi
+_overlay="$(
+  unset OPENCODE_SERVER_PASSWORD LITKIT_AGENT_PASSWORD LITKIT_AGENT_TOKEN
+  [ -z "$_no_ollama" ] || export LITKIT_NO_OLLAMA=1
+  exec "$_py" -I "$BIN/_opencode_cfg.py" overlay "$_PRE_OPENCODE_CONFIG_DIR" "$ROOT/opencode"
+)" || die "failed to build OpenCode overlay config"
+unset _PRE_OPENCODE_CONFIG_DIR _py _no_ollama OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
+export OPENCODE_CONFIG_DIR="$_overlay"
+unset _overlay
+case "$_sub" in
+  serve|web|attach|acp|service|upgrade|update|uninstall|pair|reload|machine) standalone= ;;
+  debug) case "$_sub2" in config|agents) ;; *) standalone= ;; esac ;;
+esac
+[ -z "$_has_serve" ] || standalone=
+# Any command that can listen (serve, web, ...) is checked by its flags, not by name, and needs the password.
+_listen="$_has_serve"
+for a in "$@"; do
+  case "$a" in --hostname|--hostname=*|--host|--host=*|-H|-H?*|--port|--port=*|-p|-p?*|--mdns|--mdns=*) _listen=1 ;; esac
+done
+if [ -n "$_listen" ]; then
+  _pw="${OPENCODE_SERVER_PASSWORD:-${LITKIT_AGENT_PASSWORD:-}}"
+  [ -n "${OPENCODE_SERVER_PASSWORD:-}" ] || [ -z "$_pw" ] || export OPENCODE_SERVER_PASSWORD="$_pw"
+  [ "${#_pw}" -ge 16 ] || die "serving requires OPENCODE_SERVER_PASSWORD (>= 16 chars)"
+  case "$_pw" in
+    *[[:space:]]*|*[[:cntrl:]]*)
+      die "OPENCODE_SERVER_PASSWORD cannot contain whitespace or control characters" ;;
+    replace-with-random-24-char-secret|*REPLACE-ME*|*replace-with-*)
+      die "OPENCODE_SERVER_PASSWORD is still a placeholder; set a real secret (>= 16 chars)" ;;
+  esac
+  unset _pw
+fi
+unset _sub _sub2 _skip _has_serve _listen
+for a in "$@"; do
+  case "$a" in --server|--server=*|--standalone) standalone= ;; esac
+done
+[ -n "$standalone" ] && exec opencode --standalone "$@"
+exec opencode "$@"
