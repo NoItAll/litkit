@@ -105,12 +105,12 @@ import { SettingsSearchComponent } from './settings-search.component';
                     </p>
                   }
                   <p class="field-hint muted">
-                    Secondary LLM for all /read extractions (both search and full mode, including --for and critique), manuscript checks (/verify --manuscript unless Verifier override is set), review Fill cells, blind second-reader &amp; Compare blind, full-source chat briefs (also configurable per chat), abstract screening, inbox, and auto-naming. Claim/note verification uses the Primary LLM unless overridden below. On single-GPU Ollama setups, leave unset to avoid model swapping.
+                    Secondary LLM for all /read extractions (both search and full mode, including --for and critique), manuscript checks (/verify --manuscript unless Verifier override is set), review Fill cells, blind second-reader &amp; Compare blind, full-source chat briefs (also configurable per chat), abstract screening, inbox, auto-naming, and PDF figure image descriptions (unless overridden below). Claim/note verification uses the Primary LLM unless overridden below. On single-GPU Ollama setups, leave unset to avoid model swapping.
                   </p>
                 </div>
 
                 <details class="adv-models">
-                  <summary class="muted">Verification model overrides (defaults to Primary LLM)</summary>
+                  <summary class="muted">Model overrides (verification &amp; image descriptions)</summary>
                   <div class="adv-models-body">
                     <div class="field-block">
                       <label class="field-row">
@@ -142,6 +142,24 @@ import { SettingsSearchComponent } from './settings-search.component';
                         <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Not in available models.</p>
                       }
                     </div>
+                    <div class="field-block">
+                      <label class="field-row">
+                        <span>Image description LLM</span>
+                        <lk-model-picker
+                          [model]="String(cfg['vision_model'] || '')"
+                          placeholder="Use Primary LLM"
+                          ariaLabel="Image description LLM"
+                          [syncRev]="modelSyncRev()"
+                          (modelChange)="savePatch({ vision_model: $event })"
+                        />
+                      </label>
+                      @if (ws.isModelUnavailable(String(cfg['vision_model'] || ''))) {
+                        <p class="unavailable-hint"><span class="unavailable-badge">(unavailable)</span> Not in available models.</p>
+                      }
+                      <p class="field-hint muted">
+                        Optional LLM override for describing extracted PDF figure images. By default, figure images are sent to your configured LLM (Primary LLM, or Secondary LLM if unset, remote or local Ollama via OpenCode). Descriptions are leads only and never quotable evidence.
+                      </p>
+                    </div>
                   </div>
                 </details>
               </div>
@@ -162,6 +180,14 @@ import { SettingsSearchComponent } from './settings-search.component';
                     (change)="saveBoolSetting('auto_name_inspect_more', $event)"
                   />
                   <span>Allow auto-name to inspect more pages if page 1 lacks metadata</span>
+                </label>
+                <label class="check-row">
+                  <input
+                    type="checkbox"
+                    [checked]="Boolean(cfg['describe_figures_on_upload'])"
+                    (change)="saveBoolSetting('describe_figures_on_upload', $event)"
+                  />
+                  <span>Describe PDF figure images automatically on upload</span>
                 </label>
                 <label class="check-row">
                   <input

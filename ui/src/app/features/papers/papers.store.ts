@@ -68,6 +68,7 @@ import {
   SourceKind,
   ReaderTab,
   UploadSummary,
+  buildSourceClaimsSubtabs,
   computeFixedPopoverPos,
   quoteToDraftFields,
   resolveUploadCollections,
@@ -84,7 +85,6 @@ export interface PapersHostHooks {
   loadReaderSource?: (src: Record<string, unknown>) => Promise<void>;
   focusAddColName?: () => void;
   focusCodeFilter?: () => void;
-  focusNewAim?: () => void;
 }
 
 @Injectable()
@@ -166,6 +166,7 @@ export class PapersStore {
 
   readonly claimFocusTick = signal(0);
   readonly chatFocusTick = signal(0);
+  readonly newAimFocusTick = signal(0);
   readonly standardizingVenues = signal(false);
   readonly bulkSuggestingCols = signal(false);
   readonly bulkMatchProgress = signal<{ current: number; total: number } | null>(null);
@@ -221,6 +222,9 @@ export class PapersStore {
   readonly leftPanePct = signal<number>(readSplitPct(PAPER_SPLIT_STORAGE_KEY, PAPER_SPLIT_DEFAULT_PCT));
   readonly splitDragging = signal(false);
   readonly readerTab = signal<ReaderTab>('chat');
+  readonly claimsSubtab = signal<string>('all');
+  readonly describingFigures = signal(false);
+  readonly describingFigId = signal('');
   readonly drawer = signal<DrawerKind>(null);
   readonly extractOpen = signal(false);
   readonly extractFor = signal(false);
@@ -1574,6 +1578,18 @@ export class PapersStore {
   async loadReaderSource(src: Record<string, unknown>): Promise<void> {
     const sid = String(src['id']);
     this.selectedDetail.set(src);
+    const validSubtabs = buildSourceClaimsSubtabs({
+      isTranscript: this.isTranscript(src),
+      claims: [],
+      aims: this.paperQuestions(src),
+      methods: [],
+      quotes: [],
+      figures: sourceFigures(src),
+      customClaimTypes: this.ws.customClaimTypes(),
+    });
+    if (!validSubtabs.some((t) => t.id === this.claimsSubtab())) {
+      this.claimsSubtab.set('all');
+    }
     this.sourceClaims.set([]);
     this.sourceQuotes.set([]);
     this.sourceMethods.set([]);
@@ -2845,8 +2861,59 @@ export class PapersStore {
   }
 
   openAddPaperAim(): void {
+    this.claimsSubtab.set('paper_rqs');
     this.addingAim.set(true);
-    queueMicrotask(() => this.hostHooks?.focusNewAim?.());
+    this.newAimFocusTick.update((n) => n + 1);
+  }
+
+  async describeFigures(sel: Record<string, unknown>, figId?: string, force = false): Promise<void> {
+    if (this.describingFigures() || !this.ws.online()) return;
+    const sid = String(sel['id'] ?? '');
+    if (!sid) return;
+    this.describingFigures.set(true);
+    this.describingFigId.set(figId ?? '');
+    try {
+      const body: { fig_id?: string | null; model?: string | null; force: boolean } = { force: Boolean(force) };
+      if (figId) body.fig_id = figId;
+      const res = await this.api.client.POST('/api/sources/{ref}/figures/describe', {
+        params: { path: { ref: sid } },
+        body,
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Could not describe figure images'), 'error');
+        return;
+      }
+      const data = (res.data ?? {}) as Record<string, unknown>;
+      const described = Number(data['described'] ?? 0);
+      const skipped = Number(data['skipped'] ?? 0);
+      const errors = Array.isArray(data['errors'])
+        ? (data['errors'] as Array<Record<string, unknown>>)
+        : [];
+      const firstErr = String(errors[0]?.['error'] ?? '').trim() || 'Could not describe figure images';
+      if (errors.length > 0 && described === 0) {
+        this.toast.show(firstErr, 'error');
+      } else if (errors.length > 0 && described > 0) {
+        this.toast.show(
+          `Described ${described} figure image${described === 1 ? '' : 's'}; ${errors.length} failed (${firstErr})`,
+          'info',
+        );
+      } else if (described > 0) {
+        this.toast.show(
+          figId ? 'Figure image described' : `Described ${described} figure image${described === 1 ? '' : 's'}`,
+          'success',
+        );
+      } else if (skipped > 0) {
+        this.toast.show('Figure images are already described', 'info');
+      } else {
+        this.toast.show('No cropped figure images available to describe', 'info');
+      }
+      await this.invokeRefreshReaderPanels(sid);
+    } catch (e) {
+      this.toast.show(extractError(e, 'Could not describe figure images'), 'error');
+    } finally {
+      this.describingFigures.set(false);
+      this.describingFigId.set('');
+    }
   }
 
   async addPaperAim(sel: Record<string, unknown>): Promise<void> {

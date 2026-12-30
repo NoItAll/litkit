@@ -1,5 +1,7 @@
-import { formatAuthorsShort, parseAuthors } from '../../core/ui-utils';
-import type { SourceClaimKind } from '../../core/extraction-types';
+import { type CustomClaimType, formatAuthorsShort, formatClaimTypeSlug, parseAuthors } from '../../core/ui-utils';
+import { SOURCE_EXTRACT_ENTRIES, type SourceClaimKind } from '../../core/extraction-types';
+import type { SubtabItem } from '../../shared/subtab-bar.component';
+import { matchesClaimKindFilter } from '../knowledge/knowledge-helpers';
 
 export type SourceKind = 'paper' | 'transcript';
 export type ReaderTab = 'chat' | 'codes' | 'highlights' | 'profile' | 'claims';
@@ -79,6 +81,14 @@ export const PASSAGE_GROUPS: Array<{ label: string; match: string }> = [
   { label: 'Critique', match: 'critique' },
 ];
 
+const STANDARD_PASSAGE_MATCHES = new Set(PASSAGE_GROUPS.map((g) => g.match));
+
+function passageGroupKey(label: unknown): string {
+  const tag = String(label ?? '').trim();
+  if (!tag) return '';
+  return tag.split('/')[0].trim() || tag;
+}
+
 export const READER_PANEL_TABLES = new Set([
   'items',
   'item_quotes',
@@ -99,6 +109,179 @@ export const READER_PANEL_TABLES = new Set([
 
 export function sourceFigures(sel: Record<string, unknown>): Record<string, unknown>[] {
   return (sel['figures'] as Record<string, unknown>[] | undefined) ?? [];
+}
+
+export function labeledPassagesForSource(
+  quotes: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+  return quotes.filter((q) => {
+    const tag = String(q['label'] ?? '').trim();
+    return Boolean(tag) && q['check_state'] !== 'rejected' && !['finding', 'cited', 'question'].includes(tag);
+  });
+}
+
+export function passagesForGroupMatch(
+  quotes: readonly Record<string, unknown>[],
+  match: string,
+): Record<string, unknown>[] {
+  return labeledPassagesForSource(quotes).filter((q) => passageGroupKey(q['label']) === match);
+}
+
+export function extraPassageGroupTags(quotes: readonly Record<string, unknown>[]): string[] {
+  const seen = new Set<string>();
+  const extra: string[] = [];
+  for (const q of labeledPassagesForSource(quotes)) {
+    const key = passageGroupKey(q['label']);
+    if (!key || STANDARD_PASSAGE_MATCHES.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    extra.push(key);
+  }
+  return extra;
+}
+
+export function buildSourceClaimsSubtabs(opts: {
+  isTranscript: boolean;
+  claims: readonly Record<string, unknown>[];
+  aims: readonly Record<string, unknown>[];
+  methods: readonly Record<string, unknown>[];
+  quotes: readonly Record<string, unknown>[];
+  figures: readonly Record<string, unknown>[];
+  customClaimTypes: readonly CustomClaimType[];
+}): SubtabItem[] {
+  const { isTranscript, claims, aims, methods, quotes, figures, customClaimTypes } = opts;
+  const labeledPassages = labeledPassagesForSource(quotes);
+  const totalAll = claims.length + aims.length + methods.length + labeledPassages.length + figures.length;
+
+  const hintByKind = new Map<string, string>(SOURCE_EXTRACT_ENTRIES.map((e) => [e.claimKind, e.extractHint]));
+  const tabs: SubtabItem[] = [
+    { id: 'all', label: 'All', count: totalAll, empty: totalAll === 0 },
+  ];
+
+  const findingCount = claims.filter((it) => matchesClaimKindFilter(it, 'finding')).length;
+  tabs.push({
+    id: 'finding',
+    label: 'Findings',
+    count: findingCount,
+    title: hintByKind.get('finding'),
+    empty: findingCount === 0,
+  });
+
+  const citedCount = claims.filter((it) => matchesClaimKindFilter(it, 'cited')).length;
+  if (!isTranscript || citedCount > 0) {
+    tabs.push({
+      id: 'cited',
+      label: 'Cited',
+      count: citedCount,
+      title: hintByKind.get('cited'),
+      empty: citedCount === 0,
+    });
+  }
+
+  const questionCount = claims.filter((it) => matchesClaimKindFilter(it, 'question')).length;
+  tabs.push({
+    id: 'question',
+    label: 'Questions',
+    count: questionCount,
+    title: hintByKind.get('question'),
+    empty: questionCount === 0,
+  });
+
+  const configuredSlugs = new Set<string>();
+  for (const ct of customClaimTypes) {
+    const slug = ct.slug.trim().toLowerCase();
+    if (!slug || configuredSlugs.has(slug)) continue;
+    configuredSlugs.add(slug);
+    const id = `custom:${slug}`;
+    const count = claims.filter((it) => matchesClaimKindFilter(it, id)).length;
+    tabs.push({
+      id,
+      label: ct.label,
+      count,
+      title: ct.description || undefined,
+      empty: count === 0,
+    });
+  }
+
+  const removedSlugs: string[] = [];
+  const seenRemoved = new Set<string>();
+  for (const it of claims) {
+    if (String(it['kind'] ?? '') !== 'finding') continue;
+    const rawCt = String(it['claim_type'] ?? '').trim().toLowerCase();
+    const slug = rawCt.startsWith('custom:') ? rawCt.slice(7) : rawCt;
+    if (!slug || slug === 'finding' || configuredSlugs.has(slug) || seenRemoved.has(slug)) continue;
+    seenRemoved.add(slug);
+    removedSlugs.push(slug);
+  }
+  for (const slug of removedSlugs) {
+    const id = `custom:${slug}`;
+    const count = claims.filter((it) => matchesClaimKindFilter(it, id)).length;
+    tabs.push({
+      id,
+      label: `${formatClaimTypeSlug(slug)} (removed)`,
+      count,
+      empty: count === 0,
+    });
+  }
+
+  const synthCount = claims.filter((it) => matchesClaimKindFilter(it, 'synthesized')).length;
+  if (synthCount > 0) {
+    tabs.push({ id: 'synthesized', label: 'Syntheses', count: synthCount, empty: false });
+  }
+  const modelCount = claims.filter((it) => matchesClaimKindFilter(it, 'model')).length;
+  if (modelCount > 0) {
+    tabs.push({ id: 'model', label: 'Explanations & Processes', count: modelCount, empty: false });
+  }
+
+  if (!isTranscript || aims.length > 0) {
+    tabs.push({
+      id: 'paper_rqs',
+      label: 'Aims',
+      count: aims.length,
+      title: hintByKind.get('paper_rq'),
+      empty: aims.length === 0,
+    });
+  }
+
+  tabs.push({
+    id: 'method',
+    label: 'Methods',
+    count: methods.length,
+    title: hintByKind.get('method'),
+    empty: methods.length === 0,
+  });
+
+  for (const g of PASSAGE_GROUPS) {
+    const count = passagesForGroupMatch(quotes, g.match).length;
+    if (g.match === 'limitation' && isTranscript && count === 0) continue;
+    tabs.push({
+      id: g.match,
+      label: g.label,
+      count,
+      title: hintByKind.get(g.match),
+      empty: count === 0,
+    });
+  }
+
+  for (const tag of extraPassageGroupTags(quotes)) {
+    const count = passagesForGroupMatch(quotes, tag).length;
+    tabs.push({
+      id: `passage:${tag}`,
+      label: formatClaimTypeSlug(tag),
+      count,
+      empty: count === 0,
+    });
+  }
+
+  if (!isTranscript || figures.length > 0) {
+    tabs.push({
+      id: 'figures',
+      label: 'Figures & Tables',
+      count: figures.length,
+      empty: figures.length === 0,
+    });
+  }
+
+  return tabs;
 }
 
 export function sourceAuthors(src: Record<string, unknown>): string[] {

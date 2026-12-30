@@ -1,24 +1,25 @@
-import { Component, ElementRef, afterRenderEffect, inject, viewChild } from '@angular/core';
+import { Component, ElementRef, afterRenderEffect, computed, inject, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
+import { SubtabBarComponent, type SubtabItem } from '../../shared/subtab-bar.component';
+import type { FindingCategory } from './grading-helpers';
 import { GradingStore } from './grading.store';
 
 @Component({
   selector: 'lk-grading-findings-tab',
   standalone: true,
-  imports: [FormsModule, OwnerBadgeComponent, CheckBadgeComponent],
+  imports: [FormsModule, OwnerBadgeComponent, CheckBadgeComponent, SubtabBarComponent],
   template: `
     <div class="panel-scroll stack">
       <div class="row between">
-        <div class="row filter-pills">
-          <button type="button" class="pill" [class.active]="store.findingFilter() === 'all'" (click)="store.findingFilter.set('all')">All</button>
-          <button type="button" class="pill" [class.active]="store.findingFilter() === 'quality'" (click)="store.findingFilter.set('quality')">Critique</button>
-          <button type="button" class="pill" [class.active]="store.findingFilter() === 'cited_claims'" (click)="store.findingFilter.set('cited_claims')">Citations</button>
-          <button type="button" class="pill" [class.active]="store.findingFilter() === 'materials'" (click)="store.findingFilter.set('materials')">Materials</button>
-          <button type="button" class="pill" [class.active]="store.findingFilter() === 'own_results'" (click)="store.findingFilter.set('own_results')">Results</button>
-          <button type="button" class="pill" [class.active]="store.findingFilter() === 'draft_followup'" (click)="store.findingFilter.set('draft_followup')">Follow-up</button>
-        </div>
+        <lk-subtab-bar
+          class="grow"
+          [tabs]="findingTabs()"
+          [activeId]="store.findingFilter()"
+          ariaLabel="Review note categories"
+          (activeIdChange)="setFindingFilter($event)"
+        />
         <button
           type="button"
           class="primary sm"
@@ -49,9 +50,6 @@ import { GradingStore } from './grading.store';
               <button type="button" class="ghost sm" (click)="store.clearCommentTargetAttachment()">Unbind attachment</button>
             </div>
           }
-          @if (store.newCommentQuote) {
-            <div class="quote-snippet">“{{ store.newCommentQuote }}”</div>
-          }
           <textarea
             #reviewNoteTextarea
             [(ngModel)]="store.newCommentText"
@@ -62,6 +60,9 @@ import { GradingStore } from './grading.store';
             (keydown)="store.onReviewNoteKeydown($event)"
             required
           ></textarea>
+          @if (store.newCommentQuote) {
+            <div class="lk-quote-box quote-snippet">“{{ store.newCommentQuote }}”</div>
+          }
           <div class="row end">
             <button type="button" class="ghost sm" (click)="store.clearCommentForm()">Cancel</button>
             <button type="submit" class="primary sm" [disabled]="store.commentSaving() || !store.newCommentText.trim()">
@@ -114,7 +115,7 @@ import { GradingStore } from './grading.store';
               @for (ex of store.findingQuotes(f); track $index) {
                 <button
                   type="button"
-                  class="quote-snippet quote-jump-btn"
+                  class="lk-quote-box lk-quote-box-btn quote-snippet quote-jump-btn"
                   (click)="store.jumpToFindingQuote(f, ex)"
                   [title]="ex.citedSource ? 'Inspect passage in cited library paper' : 'Jump to this passage in text'"
                 >
@@ -161,7 +162,6 @@ import { GradingStore } from './grading.store';
   styles: [`
     :host { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
     .panel-scroll { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0.9rem 1rem 1.5rem; }
-    .filter-pills { gap: 0.25rem; }
     .sub-card { padding: 0.8rem 0.9rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); }
     .sm-select { min-height: 28px; font-size: 0.8rem; padding: 0 0.45rem; }
     .small-in { width: 120px; min-height: 28px; font-size: 0.82rem; }
@@ -180,22 +180,10 @@ import { GradingStore } from './grading.store';
     }
     .human-note { padding: 0.35rem 0.55rem; background: var(--ok-bg); color: var(--ok-fg); border-radius: var(--radius-sm); font-size: 0.83rem; }
     .quote-snippet {
-      padding: 0.42rem 0.6rem;
-      border: 0;
-      border-left: 2px solid var(--border-strong);
-      border-radius: 0 4px 4px 0;
-      background: var(--surface-2);
-      font-family: var(--font-read);
-      font-size: 0.82rem;
       display: flex;
       flex-direction: column;
       gap: 0.18rem;
-      text-align: left;
-      white-space: normal;
-      width: 100%;
     }
-    .quote-jump-btn { cursor: pointer; color: var(--text); min-height: 0; font-weight: 400; transition: border-color 110ms ease, background-color 110ms ease; }
-    .quote-jump-btn:hover, .quote-jump-btn:focus-visible { border-left-color: var(--accent); background: var(--hover); }
     .quote-snippet-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; width: 100%; font-family: var(--font-ui); }
     .quote-jump-hint { font-size: 0.72rem; font-weight: 550; color: var(--accent); opacity: 0.85; }
     .quote-jump-btn:hover .quote-jump-hint { opacity: 1; text-decoration: underline; }
@@ -206,6 +194,24 @@ export class GradingFindingsTabComponent {
   readonly store = inject(GradingStore);
   readonly String = String;
   readonly reviewNoteTextarea = viewChild<ElementRef<HTMLTextAreaElement>>('reviewNoteTextarea');
+
+  readonly findingTabs = computed<SubtabItem[]>(() => {
+    const all = this.store.findings();
+    const countCat = (cat: string) => all.reduce((n, f) => n + (String(f['category'] ?? '') === cat ? 1 : 0), 0);
+    const defs: Array<{ id: FindingCategory; label: string; count: number }> = [
+      { id: 'all', label: 'All', count: all.length },
+      { id: 'quality', label: 'Critique', count: countCat('quality') },
+      { id: 'cited_claims', label: 'Citations', count: countCat('cited_claims') },
+      { id: 'materials', label: 'Materials', count: countCat('materials') },
+      { id: 'own_results', label: 'Results', count: countCat('own_results') },
+      { id: 'draft_followup', label: 'Follow-up', count: countCat('draft_followup') },
+    ];
+    return defs.map((d) => ({ id: d.id, label: d.label, count: d.count, empty: d.count === 0 }));
+  });
+
+  setFindingFilter(id: string): void {
+    this.store.findingFilter.set(id as FindingCategory);
+  }
 
   constructor() {
     let lastTick = 0;

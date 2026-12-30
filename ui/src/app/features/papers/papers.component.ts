@@ -133,7 +133,6 @@ export class PapersComponent {
       loadReaderSource: (src) => this.loadReaderSource(src),
       focusAddColName: () => this.libraryView()?.focusAddColName(),
       focusCodeFilter: () => this.readerView()?.focusCodeFilter(),
-      focusNewAim: () => this.readerView()?.focusNewAim(),
     });
   }
 

@@ -50,7 +50,11 @@ import { WorkspaceStateService } from '../core/workspace-state.service';
 import { AnnotationNotePopoverComponent } from './annotation-note-popover.component';
 import { SourcePageStageComponent } from './source-page-stage.component';
 import { SourceSearchBarComponent } from './source-search-bar.component';
-import { SourceTextViewComponent } from './source-text-view.component';
+import {
+  SourceTextViewComponent,
+  type SourceTextLineRow,
+  parseSourceTextLines,
+} from './source-text-view.component';
 
 export type { HlColor } from '../core/annotations.service';
 export { findQuoteMatchInRows } from '../core/pdf-word-geometry';
@@ -142,15 +146,6 @@ export interface CodedLinePill {
   path: string;
   owner: string;
   check_state: string;
-}
-
-interface TranscriptLineRow {
-  lineNo: number;
-  text: string;
-  speaker: string;
-  isTurnStart: boolean;
-  pageNo: number | null;
-  isPageStart: boolean;
 }
 
 export interface SourceJumpTarget {
@@ -976,76 +971,21 @@ export class SourceViewerComponent implements OnDestroy {
     this.sourceBlocks().some((b) => Boolean(String(b['speaker'] ?? '').trim())),
   );
 
-  readonly displayLines = computed<TranscriptLineRow[]>(() => {
-    const orig = this.rawOrig();
-    const blocks = this.sourceBlocks();
-    const speakerByLine = new Map<number, { speaker: string; isStart: boolean }>();
-    for (const b of blocks) {
-      const sp = String(b['speaker'] ?? '').trim();
-      const ls = Number(b['line_start'] ?? 0);
-      const le = Number(b['line_end'] ?? ls);
-      if (sp && ls >= 1) {
-        for (let ln = ls; ln <= Math.max(ls, le); ln++) {
-          speakerByLine.set(ln, { speaker: sp, isStart: ln === ls });
-        }
-      }
-    }
-    if (orig) {
-      const lines = orig.split(/\r\n|\r|\n/);
-      if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-      return lines.map((text, idx) => {
-        const lineNo = idx + 1;
-        const info = speakerByLine.get(lineNo);
-        return {
-          lineNo,
-          text,
-          speaker: info?.speaker ?? '',
-          isTurnStart: Boolean(info?.isStart),
-          pageNo: null,
-          isPageStart: false,
-        };
-      });
-    }
-    const md = this.rawText();
-    if (!md) return [];
-    const out: TranscriptLineRow[] = [];
-    const hasLineMarkers = /^<!--\s*line\s+\d+\s*-->$/im.test(md);
-    let currentPage: number | null = null;
-    let nextIsPageStart = false;
-    let lineNo = 0;
-    let pendingLineNo: number | null = null;
-    for (const rawLine of md.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      const pageMatch = trimmed.match(/^<!--\s*page\s+(\d+)\s*-->$/i);
-      if (pageMatch) {
-        currentPage = Number(pageMatch[1]);
-        nextIsPageStart = true;
-        continue;
-      }
-      const lineMatch = trimmed.match(/^<!--\s*line\s+(\d+)\s*-->$/i);
-      if (lineMatch) {
-        pendingLineNo = Number(lineMatch[1]);
-        continue;
-      }
-      if (hasLineMarkers && pendingLineNo === null && trimmed === '') {
-        continue;
-      }
-      const candidate = pendingLineNo ?? (lineNo + 1);
-      const rowLineNo = candidate > lineNo ? candidate : lineNo + 1;
-      lineNo = rowLineNo;
-      pendingLineNo = null;
-      const info = speakerByLine.get(rowLineNo);
-      out.push({
-        lineNo: rowLineNo,
-        text: rawLine,
-        speaker: info?.speaker ?? '',
-        isTurnStart: Boolean(info?.isStart),
-        pageNo: currentPage,
-        isPageStart: nextIsPageStart,
-      });
-      nextIsPageStart = false;
-    }
-    return out;
+  readonly displayLines = computed<SourceTextLineRow[]>(() => {
+    const src = this.effectiveSource();
+    const loaded = this.loadedSourceMeta();
+    const srcFigs = Array.isArray(src?.['figures']) ? (src!['figures'] as Record<string, unknown>[]) : [];
+    const loadedFigs =
+      loaded && src && String(loaded['id'] ?? '') === String(src['id'] ?? '') && Array.isArray(loaded['figures'])
+        ? (loaded['figures'] as Record<string, unknown>[])
+        : [];
+    const figs = srcFigs.length > 0 ? srcFigs : loadedFigs;
+    return parseSourceTextLines({
+      orig: this.rawOrig(),
+      md: this.rawText(),
+      blocks: this.sourceBlocks(),
+      figures: figs,
+    });
   });
 
   readonly annotationsByLine = computed<Map<number, Record<string, unknown>[]>>(() => {
@@ -2767,26 +2707,39 @@ export class SourceViewerComponent implements OnDestroy {
     const container = this.textScrollContainer()?.nativeElement;
     if (!container || !container.contains(range.commonAncestorContainer)) return;
 
+    const startEl = range.startContainer instanceof HTMLElement ? range.startContainer : range.startContainer.parentElement;
+    const endEl = range.endContainer instanceof HTMLElement ? range.endContainer : range.endContainer.parentElement;
+    if (startEl?.closest('.fig-vlm-block') && endEl?.closest('.fig-vlm-block')) {
+      this.clearWordSelection();
+      return;
+    }
+
     const frag = range.cloneContents();
+    frag
+      .querySelectorAll('.fig-vlm-block, .text-page-sep, .line-no, .line-codes, .line-speaker')
+      .forEach((el) => el.remove());
     const bodies = Array.from(frag.querySelectorAll('.line-body'));
+    if (bodies.length === 0 && (startEl?.closest('.fig-vlm-block') || endEl?.closest('.fig-vlm-block'))) {
+      this.clearWordSelection();
+      return;
+    }
     const txt = (bodies.length > 0 ? bodies.map((el) => el.textContent ?? '').join('\n') : (frag.textContent ?? '')).trim();
     if (!txt) {
       this.clearWordSelection();
       return;
     }
 
-    const startEl = range.startContainer instanceof HTMLElement ? range.startContainer : range.startContainer.parentElement;
-    const endEl = range.endContainer instanceof HTMLElement ? range.endContainer : range.endContainer.parentElement;
     const startLineEl = startEl?.closest<HTMLElement>('.text-line[data-line]');
     const endLineEl = endEl?.closest<HTMLElement>('.text-line[data-line]');
-    const startLine = startLineEl ? (Number(startLineEl.dataset['line'] ?? 0) || null) : null;
+    const primaryLineEl = startLineEl ?? endLineEl;
+    const startLine = primaryLineEl ? (Number(primaryLineEl.dataset['line'] ?? 0) || null) : null;
     let endLine = endLineEl ? (Number(endLineEl.dataset['line'] ?? 0) || startLine) : startLine;
     // Triple-click places endContainer at offset 0 of the next line; step back by 1 line.
     if (startLine && endLine && endLine > startLine && range.endOffset === 0) {
       endLine -= 1;
     }
-    const linePage = startLineEl?.dataset['page'] ? (Number(startLineEl.dataset['page']) || null) : null;
-    const speaker = startLineEl?.dataset['speaker'] ?? '';
+    const linePage = primaryLineEl?.dataset['page'] ? (Number(primaryLineEl.dataset['page']) || null) : null;
+    const speaker = primaryLineEl?.dataset['speaker'] ?? '';
 
     this.selectionPage.set(linePage);
     this.selectionLine.set(startLine);

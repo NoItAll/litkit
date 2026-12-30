@@ -261,7 +261,6 @@ export class PaperReaderComponent {
 
   readonly docChatPane = viewChild(DocChatPaneComponent);
   readonly codePopover = viewChild(PaperCodePopoverComponent);
-  readonly claimsTab = viewChild(PaperClaimsTabComponent);
 
   constructor() {
     let lastChatTick = 0;
@@ -278,9 +277,5 @@ export class PaperReaderComponent {
 
   focusCodeFilter(): void {
     this.codePopover()?.focusFilter();
-  }
-
-  focusNewAim(): void {
-    this.claimsTab()?.focusNewAim();
   }
 }
