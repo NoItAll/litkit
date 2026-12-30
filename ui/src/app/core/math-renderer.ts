@@ -183,6 +183,13 @@ function cloneSafeMathNode(src: Node, doc: Document): Node | null {
     const c = cloneSafeMathNode(child, doc);
     if (c) out.appendChild(c);
   }
+  if (tag === 'mi' && out.getAttribute('mathvariant') !== 'normal') {
+    const txt = (out.textContent ?? '').trim();
+    if (/^[a-zA-Z\u0370-\u03FF]$/u.test(txt)) {
+      const existingCls = out.getAttribute('class');
+      out.setAttribute('class', existingCls ? `${existingCls} lk-mi-italic` : 'lk-mi-italic');
+    }
+  }
   return out;
 }
 

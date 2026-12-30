@@ -78,22 +78,26 @@ export const READER_SHELL_STYLES = `
   .panel-head {
     flex: 0 0 auto;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     border-bottom: 1px solid var(--border);
     background: var(--surface-2);
-    padding-right: 0.4rem;
+    padding: 0 0.4rem 0 0;
     gap: 0.25rem;
     flex-wrap: nowrap;
+  }
+  .panel-head > :not(.panel-tabs) {
+    flex: 0 0 auto;
+    padding-top: 0.2rem;
   }
   .panel-tabs {
     flex: 1 1 auto;
     min-width: 0;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     padding: 0 0.35rem;
-    gap: 2px;
-    overflow-x: auto;
+    gap: 0 2px;
   }
   .panel-tabs button {
     border: 0;
@@ -101,9 +105,9 @@ export const READER_SHELL_STYLES = `
     border-radius: 0;
     background: transparent;
     color: var(--muted);
-    min-height: 36px;
-    padding: 0.35rem 0.5rem;
-    font-size: 0.8rem;
+    min-height: 32px;
+    padding: 0.28rem 0.42rem;
+    font-size: 0.78rem;
     font-weight: 550;
     white-space: nowrap;
     flex: 0 0 auto;
@@ -114,6 +118,6 @@ export const READER_SHELL_STYLES = `
     border-bottom-color: var(--accent);
   }
   @media (max-width: 1180px) {
-    .panel-tabs button { padding: 0.32rem 0.38rem; font-size: 0.75rem; }
+    .panel-tabs button { padding: 0.26rem 0.36rem; font-size: 0.75rem; }
   }
 `;

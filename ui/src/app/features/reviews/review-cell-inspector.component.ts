@@ -36,7 +36,7 @@ type StanceValue = 'supports' | 'contests' | 'mixed' | '';
           >✕</button>
         </div>
 
-        @if (sc.colKind === 'profile') {
+        @if (sc.colKind === 'profile' && store.currentFindingCells().length === 0) {
           @let pcell = store.currentProfileCell();
           @let pKey = 'profile:' + sc.sourceId + ':' + sc.colKey;
           @if (editingProfileCell()) {

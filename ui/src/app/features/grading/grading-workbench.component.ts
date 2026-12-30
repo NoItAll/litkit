@@ -524,11 +524,20 @@ import { GradingStore } from './grading.store';
       .doc-strip { flex: 1 1 auto; min-width: 108px; gap: 0.3rem; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
       .doc-strip::-webkit-scrollbar { display: none; }
       .doc-tabs { gap: 0.3rem; flex-wrap: nowrap; }
-      .doc-pill { min-height: 24px; padding: 0.1rem 0.5rem; font-size: 0.75rem; flex: 0 0 auto; }
+      .doc-pill {
+        display: inline-block;
+        min-height: 24px;
+        max-width: 220px;
+        padding: 0.1rem 0.55rem;
+        font-size: 0.75rem;
+        line-height: 20px;
+        flex: 0 0 auto;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
       .empty-doc { padding: 2rem; margin: auto; max-width: 480px; }
 
-      .panel-tabs { scrollbar-width: none; }
-      .panel-tabs::-webkit-scrollbar { display: none; }
       .panel-tabs button:focus-visible { outline-offset: -2px; }
       .panel-check-anchor { position: relative; flex: 0 0 auto; }
       .panel-check-btn { white-space: nowrap; font-size: 0.78rem; }
@@ -578,7 +587,7 @@ import { GradingStore } from './grading.store';
       .note-modal-foot { flex-wrap: wrap; gap: 0.5rem; padding-top: 0.25rem; }
 
       @media (max-width: 1380px) {
-        .panel-tabs button { padding: 0.32rem 0.34rem; font-size: 0.74rem; }
+        .panel-tabs button { padding: 0.26rem 0.36rem; font-size: 0.75rem; }
         .panel-check-btn { padding: 0.12rem 0.42rem; font-size: 0.74rem; }
       }
       @media (max-width: 960px) {

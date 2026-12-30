@@ -132,6 +132,7 @@ export class PapersStore {
   readonly uploadSummary = signal<UploadSummary | null>(null);
   readonly autoNamingActive = signal(false);
   private autoNamingJobId = '';
+  private readonly completedJobIds = new Set<string>();
 
   readonly inboxBusy = signal(false);
   readonly inboxRowBusy = signal('');
@@ -596,6 +597,20 @@ export class PapersStore {
       this.autoNameInspectMore.set(Boolean(cfg['auto_name_inspect_more']));
     });
 
+    effect(() => {
+      const jobs = typeof this.ws.jobs === 'function' ? this.ws.jobs() : [];
+      if (!this.autoNamingActive()) return;
+      const trackedId = this.autoNamingJobId;
+      const match = trackedId ? jobs.find((j) => String(j['id'] ?? '') === trackedId) : undefined;
+      const st = match ? String(match['status'] ?? '') : '';
+      if (st === 'done' || st === 'error' || st === 'stopped') {
+        this.autoNamingActive.set(false);
+        this.autoNamingJobId = '';
+        this.uploadSummary.update((u) => (u && u.autoNamingRunning ? { ...u, autoNamingRunning: false } : u));
+        void this.invokeLoadLibrary(true);
+      }
+    });
+
     const onScroll = () => {
       if (this.rowMenuId()) this.rowMenuId.set('');
       if (this.addColOpen()) this.addColOpen.set(false);
@@ -605,12 +620,21 @@ export class PapersStore {
       document.addEventListener('scroll', onScroll, { capture: true, passive: true });
     }
     const jobSub = this.events.jobEvents$.subscribe((je) => {
+      const et = String(je.event['t'] ?? '');
+      const isTerminal = et === 'done' || et === 'error' || et === 'stopped';
+      if (isTerminal && je.job_id) {
+        this.completedJobIds.add(je.job_id);
+        if (this.completedJobIds.size > 64) {
+          const oldest = this.completedJobIds.values().next().value;
+          if (oldest) this.completedJobIds.delete(oldest);
+        }
+      }
       if (!this.autoNamingActive()) return;
       if (this.autoNamingJobId && je.job_id !== this.autoNamingJobId) return;
-      const et = String(je.event['t'] ?? '');
-      if (et === 'done' || et === 'error' || et === 'stopped') {
+      if (isTerminal) {
         this.autoNamingActive.set(false);
         this.autoNamingJobId = '';
+        this.uploadSummary.update((u) => (u && u.autoNamingRunning ? { ...u, autoNamingRunning: false } : u));
         void this.invokeLoadLibrary(true);
       }
     });
@@ -1039,6 +1063,16 @@ export class PapersStore {
           }
         }
       }
+      const currentJobs = typeof this.ws.jobs === 'function' ? this.ws.jobs() : [];
+      const trackedJob = autoNamingJobId ? currentJobs.find((j) => String(j['id'] ?? '') === autoNamingJobId) : undefined;
+      const trackedStatus = trackedJob ? String(trackedJob['status'] ?? '') : '';
+      if (
+        autoNamingRunning &&
+        autoNamingJobId &&
+        (this.completedJobIds.has(autoNamingJobId) || trackedStatus === 'done' || trackedStatus === 'error' || trackedStatus === 'stopped')
+      ) {
+        autoNamingRunning = false;
+      }
       if (autoNamingRunning) {
         this.autoNamingActive.set(true);
         this.autoNamingJobId = autoNamingJobId;
@@ -1155,9 +1189,12 @@ export class PapersStore {
         const detail = errs.map((e) => `${String(e['filename'] ?? e['inbox_id'] ?? 'file')} (${String(e['error'] ?? 'failed')})`).join('; ');
         this.toast.show(`Filed ${filedLen}. Not filed: ${detail}`, 'error');
       } else {
-        this.autoNamingActive.set(true);
         const jobId = data['id'] ?? data['job_id'] ?? (data['job'] as Record<string, unknown> | undefined)?.['id'];
-        if (jobId) this.autoNamingJobId = String(jobId);
+        const jobIdStr = jobId ? String(jobId) : '';
+        if (!jobIdStr || !this.completedJobIds.has(jobIdStr)) {
+          this.autoNamingActive.set(true);
+          if (jobIdStr) this.autoNamingJobId = jobIdStr;
+        }
         this.toast.show('Started /inbox auto-naming job in background', 'success');
       }
       await this.invokeLoadLibrary();

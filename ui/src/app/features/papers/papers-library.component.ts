@@ -140,7 +140,7 @@ import { PapersStore } from './papers.store';
                 @if (us.added > 0) { <strong>Added {{ us.added }}.</strong> }
                 @if (us.staged > 0) {
                   <strong>Staged {{ us.staged }} into Inbox.</strong>
-                  @if (us.autoNamingRunning) {
+                  @if (us.autoNamingRunning && store.autoNamingActive()) {
                     <span> Auto-naming is running in the background (<a routerLink="/desk">View on Desk</a>).</span>
                   }
                 }

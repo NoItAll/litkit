@@ -186,7 +186,7 @@ import type { AssignFilter } from './coding-helpers';
             [ngModel]="passageSearch()"
             (ngModelChange)="passageSearchChange.emit($event)"
             name="passSearch"
-            placeholder="Search passages by text, speaker, source, or study…"
+            placeholder="Search passages…"
             aria-label="Search passages"
           />
           @if (availablePassageSources().length > 0) {

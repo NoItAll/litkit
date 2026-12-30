@@ -604,9 +604,9 @@ def _build_grid_rows(
             ckey = col["key"]
             if col.get("kind") == "profile":
                 pf = prof_map.get(ckey)
-                qid = pf.get("quote_id") if pf else None
-                cells[ckey] = (
-                    {
+                if pf:
+                    qid = pf.get("quote_id")
+                    cells[ckey] = {
                         "value": pf["value"],
                         "owner": pf["owner"],
                         "check_state": pf["check_state"],
@@ -614,9 +614,9 @@ def _build_grid_rows(
                         "quote_id": qid,
                         "quote": profile_quotes_by_id.get(str(qid)) if qid else None,
                     }
-                    if pf
-                    else None
-                )
+                else:
+                    linked = findings_by_cell.get((sid, ckey), [])
+                    cells[ckey] = linked if linked else None
             else:
                 cells[ckey] = findings_by_cell.get((sid, ckey), [])
         row_entry: dict[str, Any] = {

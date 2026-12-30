@@ -804,7 +804,7 @@ interface PendingSend {
     .slash-hint { font-size: 0.76rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .composer textarea {
       width: 100%;
-      min-height: 54px;
+      min-height: 68px;
       max-height: 180px;
       background: var(--surface);
       resize: none;

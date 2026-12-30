@@ -593,11 +593,11 @@ function readRailCollapsed(): boolean {
     }
     .toast-stack {
       position: fixed;
-      top: 0.9rem;
+      bottom: 0.9rem;
       left: 50%;
       transform: translateX(-50%);
       display: flex;
-      flex-direction: column;
+      flex-direction: column-reverse;
       align-items: center;
       gap: 0.45rem;
       z-index: 120;
@@ -633,7 +633,7 @@ export class AppComponent {
   readonly toast = inject(ToastService);
 
   readonly isMac = isMacPlatform();
-  readonly searchShortcutBadge = this.isMac ? '⌘⇧F' : 'Ctrl+⇧F';
+  readonly searchShortcutBadge = this.isMac ? '⌘⇧F' : 'Ctrl+Shift+F';
   readonly searchEverywhereShortcut = this.isMac ? '⌘⇧F' : 'Ctrl+Shift+F';
   readonly collapsed = signal<boolean>(readRailCollapsed());
   readonly currentUrl = signal<string>(this.router.url);

@@ -91,7 +91,11 @@ const FILTER_PREFIXES: ReadonlyArray<{ prefix: string; label: string }> = [
               [attr.aria-expanded]="dueMenuOpen()"
               title="Add or set TODO deadline (@due(YYYY-MM-DD))"
             >
-              📅 Due ▾
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                <rect x="2" y="3" width="12" height="11" rx="1.5" />
+                <path d="M5 1.75v2.5M11 1.75v2.5M2 6.5h12" />
+              </svg>
+              Due ▾
             </button>
             @if (dueMenuOpen()) {
               <div class="due-dropdown" role="menu" (click)="$event.stopPropagation()">

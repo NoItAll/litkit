@@ -416,12 +416,16 @@ const UNDECIDED_STATUS: ScreeningStatus = {
       .focused-row td { background: var(--accent-soft); }
       .row-error { display: inline-flex; align-items: center; gap: 0.35rem; margin-top: 0.25rem; padding: 0.2rem 0.45rem; border-radius: var(--radius-sm); background: var(--danger-bg); color: var(--danger-fg); font-size: 0.78rem; }
       .screen-workspace { display: block; }
-      .screen-workspace.with-card { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 1rem; align-items: start; }
+      .screen-workspace.with-card { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 0.75rem; align-items: start; }
       .source-card-drawer { position: sticky; top: 0.75rem; max-height: calc(100vh - 110px); overflow-y: auto; }
       @media (max-width: 1200px) {
         .screen-workspace.with-card { grid-template-columns: minmax(0, 1fr); }
         .source-card-drawer { position: static; max-height: none; }
       }
+      .screen-workspace table th:first-child,
+      .screen-workspace table td:first-child { min-width: 240px; }
+      .screen-workspace.with-card table th:first-child,
+      .screen-workspace.with-card table td:first-child { min-width: 220px; }
       .src-head-line { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.45rem; }
       .src-title-btn { flex: 1 1 auto; }
       .card-open-btn { flex: 0 0 auto; font-size: 0.74rem; min-height: 22px; padding: 0.08rem 0.45rem; }
@@ -435,7 +439,8 @@ const UNDECIDED_STATUS: ScreeningStatus = {
       .status-icon.included { color: var(--ok-fg); background: var(--ok-bg); border: 1px solid transparent; }
       .status-icon.excluded { color: var(--danger-fg); background: var(--danger-bg); border: 1px solid transparent; }
       .status-icon.proposed-include, .status-icon.proposed-exclude, .status-icon.proposed-maybe { color: var(--warn-fg); background: var(--warn-bg); border: 1.5px dashed var(--warn-fg); }
-      .reason-col { min-width: 260px; }
+      .reason-col { min-width: 240px; }
+      .screen-workspace.with-card .reason-col { min-width: 155px; }
       textarea.inline-reason { width: 100%; min-height: 4.2rem; padding: 0.35rem 0.5rem; background: transparent; border-color: transparent; font-size: 0.84rem; line-height: 1.45; resize: vertical; field-sizing: content; }
       textarea.inline-reason:hover { border-color: var(--border); background: var(--surface); }
       textarea.inline-reason:focus { border-color: var(--accent); background: var(--surface); }
