@@ -31,8 +31,8 @@ Annotations hold working thoughts; notes default to working thoughts and opt int
   (`/api/references/suggest`); clicking opens `CiteModalComponent`. Standalone `[[map:<id>]]`, `[[compare:<rq-id>]]`,
   `[[viz:<slug>]]` render live.
 - **Math & Mermaid (offline, CSP-safe)**: `$…$`/`$$…$$` render via offline **Temml** (`\` autocomplete, **Symbols**
-  `Cmd/Ctrl+Shift+M`); ```` ```mermaid ```` renders sanitized SVG (`securityLevel: 'stricter'`); chat/job Mermaid stays
-  inert and exports run `grounding.sanitize_gfm`.
+  `Cmd/Ctrl+Shift+M`); ```` ```mermaid ```` renders sanitized SVG (`securityLevel: 'stricter'`) with full-screen
+  fit/zoom/pan viewing; chat/job Mermaid stays inert and exports run `grounding.sanitize_gfm`.
 - **Versions & search**: **Save version** snapshots `/api/notes/{ref}/versions` (diffs, rename, restore). Search indexes
   notes (`unit_type = "note"`). With **Allow proposals**, agents can draft AI notes (`litkit_note_write`) but never
   overwrite human notes or versions.

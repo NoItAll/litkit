@@ -26,7 +26,16 @@ import { MATH_SYMBOLS, MERMAID_TEMPLATES, filterMathSymbols } from './math-symbo
 import { computePrefixLinesChanges, computeWrapEdit } from './markdown-ast';
 import { applySafeSvgCssom, isAllowedSvgAttr, sanitizeSvgCss, scopeSvgCss } from './mermaid-sanitizer';
 import { computeTextDiff, diffWords } from './text-diff';
+import { ThemeService } from './theme.service';
 import { expandCollectionDescendants, extractError, kindLabel, slugify } from './ui-utils';
+import {
+  MODAL_MAX_SCALE,
+  MODAL_MIN_SCALE,
+  SafeMermaidComponent,
+  cloneSvgWithUniqueIds,
+  computeFitScale,
+  parseSvgNaturalSize,
+} from '../shared/safe-mermaid.component';
 
 describe('math safety & symbol catalog', () => {
   it('blocks dangerous LaTeX macros while allowing standard math', () => {
@@ -710,6 +719,407 @@ describe('SynthComponent rightPaneMode transitions (UI-SYNTH-1)', () => {
       await new Promise((r) => setTimeout(r, 10));
     } finally {
       synth.ngOnDestroy();
+    }
+  });
+});
+
+describe('SafeMermaidComponent fullscreen scaling, zoom/fit, and CSP-safe cloning', () => {
+  interface MockStyle {
+    length: number;
+    [idx: number]: string;
+    width: string;
+    height: string;
+    display: string;
+    getPropertyValue(prop: string): string;
+    setProperty(prop: string, val: string): void;
+    removeProperty(prop: string): string;
+  }
+
+  function createMockStyle(initial: Record<string, string> = {}): MockStyle {
+    const entries = new Map<string, string>(Object.entries(initial));
+    const syncKeys = (obj: Record<string, unknown>) => {
+      for (const k of Object.keys(obj)) {
+        if (/^\d+$/.test(k)) delete obj[k];
+      }
+      let i = 0;
+      for (const k of entries.keys()) {
+        obj[String(i++)] = k;
+      }
+      obj['length'] = entries.size;
+    };
+    const styleObj: Record<string, unknown> = {
+      length: 0,
+      width: '',
+      height: '',
+      display: '',
+      getPropertyValue(prop: string): string {
+        return entries.get(prop) ?? '';
+      },
+      setProperty(prop: string, val: string): void {
+        entries.set(prop, val);
+        syncKeys(styleObj);
+      },
+      removeProperty(prop: string): string {
+        const prev = entries.get(prop) ?? '';
+        entries.delete(prop);
+        syncKeys(styleObj);
+        return prev;
+      },
+    };
+    syncKeys(styleObj);
+    return styleObj as unknown as MockStyle;
+  }
+
+  interface MockSvgNode {
+    localName: string;
+    textContent: string;
+    style: MockStyle;
+    children: MockSvgNode[];
+    readonly attributes: Array<{ name: string; value: string }>;
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    hasAttribute(name: string): boolean;
+    removeAttribute(name: string): void;
+    querySelectorAll(selector: string): MockSvgNode[];
+    cloneNode(deep?: boolean): MockSvgNode;
+  }
+
+  function createMockSvgNode(opts: {
+    localName: string;
+    attrs?: Record<string, string>;
+    styles?: Record<string, string>;
+    textContent?: string;
+    children?: MockSvgNode[];
+  }): MockSvgNode {
+    const attrMap = new Map<string, string>(Object.entries(opts.attrs ?? {}));
+    const style = createMockStyle(opts.styles ?? {});
+    const kids = [...(opts.children ?? [])];
+    const node: MockSvgNode = {
+      localName: opts.localName,
+      textContent: opts.textContent ?? '',
+      style,
+      children: kids,
+      get attributes() {
+        return Array.from(attrMap.entries()).map(([name, value]) => ({ name, value }));
+      },
+      getAttribute(name: string): string | null {
+        return attrMap.get(name) ?? null;
+      },
+      setAttribute(name: string, value: string): void {
+        attrMap.set(name, value);
+      },
+      hasAttribute(name: string): boolean {
+        return attrMap.has(name);
+      },
+      removeAttribute(name: string): void {
+        attrMap.delete(name);
+      },
+      querySelectorAll(selector: string): MockSvgNode[] {
+        if (selector !== '*') return [];
+        const out: MockSvgNode[] = [];
+        const walk = (list: MockSvgNode[]) => {
+          for (const c of list) {
+            out.push(c);
+            walk(c.children);
+          }
+        };
+        walk(node.children);
+        return out;
+      },
+      cloneNode(deep = true): MockSvgNode {
+        const clonedStyles: Record<string, string> = {};
+        for (let i = 0; i < node.style.length; i++) {
+          const prop = node.style[i];
+          clonedStyles[prop] = node.style.getPropertyValue(prop);
+        }
+        return createMockSvgNode({
+          localName: node.localName,
+          attrs: Object.fromEntries(attrMap.entries()),
+          styles: clonedStyles,
+          textContent: node.textContent,
+          children: deep ? node.children.map((c) => c.cloneNode(true)) : [],
+        });
+      },
+    };
+    return node;
+  }
+
+  it('parseSvgNaturalSize parses viewBox, falls back to numeric width/height, and ignores percentage dimensions', () => {
+    const withViewBox = createMockSvgNode({
+      localName: 'svg',
+      attrs: { viewBox: '0 0 520 300', width: '100%', height: '100%' },
+    });
+    expect(parseSvgNaturalSize(withViewBox as unknown as SVGSVGElement)).toEqual({ width: 520, height: 300 });
+
+    const withCommaViewBox = createMockSvgNode({
+      localName: 'svg',
+      attrs: { viewBox: '-10, -20, 640.5, 480.25' },
+    });
+    expect(parseSvgNaturalSize(withCommaViewBox as unknown as SVGSVGElement)).toEqual({
+      width: 640.5,
+      height: 480.25,
+    });
+
+    const withNumericDims = createMockSvgNode({
+      localName: 'svg',
+      attrs: { width: '600px', height: '400' },
+    });
+    expect(parseSvgNaturalSize(withNumericDims as unknown as SVGSVGElement)).toEqual({ width: 600, height: 400 });
+
+    const withPercentOnly = createMockSvgNode({
+      localName: 'svg',
+      attrs: { width: '100%', height: '100%' },
+    });
+    expect(parseSvgNaturalSize(withPercentOnly as unknown as SVGSVGElement)).toBeNull();
+
+    const withInvalidViewBoxFallback = createMockSvgNode({
+      localName: 'svg',
+      attrs: { viewBox: '0 0 0 0', width: '320', height: '180' },
+    });
+    expect(parseSvgNaturalSize(withInvalidViewBoxFallback as unknown as SVGSVGElement)).toEqual({
+      width: 320,
+      height: 180,
+    });
+
+    expect(parseSvgNaturalSize(null)).toBeNull();
+  });
+
+  it('computeFitScale scales small diagrams up, huge diagrams down, and clamps to [0.25, 4]', () => {
+    // Small diagram scales up to fill 1200x800 viewport (avail: 1136x736)
+    const up = computeFitScale(400, 300, 1200, 800);
+    expect(up).toBeCloseTo(736 / 300, 4);
+    expect(up).toBeGreaterThan(2);
+
+    // Large diagram scales down to fit 1000x600 viewport (avail: 936x536)
+    const down = computeFitScale(2000, 1000, 1000, 600);
+    expect(down).toBeCloseTo(936 / 2000, 4);
+    expect(down).toBeLessThan(1);
+
+    // Tiny diagram clamps at MODAL_MAX_SCALE (4)
+    expect(computeFitScale(50, 50, 1600, 1200)).toBe(MODAL_MAX_SCALE);
+
+    // Huge diagram clamps at MODAL_MIN_SCALE (0.25)
+    expect(computeFitScale(10000, 8000, 1000, 800)).toBe(MODAL_MIN_SCALE);
+
+    // Non-positive dimensions fall back safely to 1
+    expect(computeFitScale(0, 300, 1000, 800)).toBe(1);
+    expect(computeFitScale(400, 300, 0, 800)).toBe(1);
+  });
+
+  it('cloneSvgWithUniqueIds strips root max-width, rewrites IDs/refs, removes style attrs, and preserves CSP nonce', () => {
+    const styleEl = createMockSvgNode({
+      localName: 'style',
+      textContent: '#mmd-1 .node { fill: url(#grad-1); stroke: #333; }',
+    });
+    const pathEl = createMockSvgNode({
+      localName: 'path',
+      attrs: { id: 'edge-1', 'marker-end': 'url(#arrow-1)' },
+      styles: { stroke: 'url(#grad-1)' },
+    });
+    const gradEl = createMockSvgNode({
+      localName: 'linearGradient',
+      attrs: { id: 'grad-1' },
+    });
+    const markerEl = createMockSvgNode({
+      localName: 'marker',
+      attrs: { id: 'arrow-1' },
+    });
+    const rootSvg = createMockSvgNode({
+      localName: 'svg',
+      attrs: { id: 'mmd-1', viewBox: '0 0 520 300', width: '100%' },
+      styles: { 'max-width': '520px', '--_mb': '#ececff' },
+      children: [styleEl, gradEl, markerEl, pathEl],
+    });
+    rootSvg.setAttribute('style', 'max-width: 520px; --_mb: #ececff');
+
+    const { clone, pendingStyles } = cloneSvgWithUniqueIds(
+      rootSvg as unknown as SVGSVGElement,
+      'lk-mmd-fs-1-',
+      'nonce-abc123',
+    );
+    const cloned = clone as unknown as MockSvgNode;
+
+    // Root max-width stripped from CSSOM and NOT present in pendingStyles, while Mermaid custom var stays
+    expect(cloned.style.getPropertyValue('max-width')).toBe('');
+    expect(cloned.hasAttribute('style')).toBe(false);
+    const rootPending = pendingStyles.find((p) => p.el === clone);
+    expect(rootPending).toBeDefined();
+    expect(rootPending!.cssText).not.toContain('max-width');
+    expect(rootPending!.cssText).toContain('--_mb: #ececff');
+
+    // Original SVG is untouched
+    expect(rootSvg.style.getPropertyValue('max-width')).toBe('520px');
+
+    // IDs and fragment references rewritten with unique prefix, and <style> gets CSP nonce
+    expect(cloned.getAttribute('id')).toBe('lk-mmd-fs-1-mmd-1');
+    const [clonedStyle, clonedGrad, clonedMarker, clonedPath] = cloned.children;
+    expect(clonedStyle.getAttribute('nonce')).toBe('nonce-abc123');
+    expect(clonedStyle.textContent).toContain('#lk-mmd-fs-1-mmd-1 .node');
+    expect(clonedStyle.textContent).toContain('url(#lk-mmd-fs-1-grad-1)');
+    expect(clonedGrad.getAttribute('id')).toBe('lk-mmd-fs-1-grad-1');
+    expect(clonedMarker.getAttribute('id')).toBe('lk-mmd-fs-1-arrow-1');
+    expect(clonedPath.getAttribute('id')).toBe('lk-mmd-fs-1-edge-1');
+    expect(clonedPath.getAttribute('marker-end')).toBe('url(#lk-mmd-fs-1-arrow-1)');
+    const pathPending = pendingStyles.find((p) => p.el === (clonedPath as unknown as SVGElement));
+    expect(pathPending?.cssText).toContain('url(#lk-mmd-fs-1-grad-1)');
+  });
+
+  it('SafeMermaidComponent manages fullscreen lifecycle, zoom/fit transitions, shortcuts, pan, and ngOnDestroy overflow cleanup', () => {
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    const mockBodyStyle = { overflow: 'auto' };
+    const mockDoc = {
+      body: { style: mockBodyStyle },
+      activeElement: null,
+      querySelector: () => null,
+    };
+    const mockWin = {
+      innerWidth: 1200,
+      innerHeight: 848,
+    };
+
+    (globalThis as Record<string, unknown>)['document'] = mockDoc;
+    (globalThis as Record<string, unknown>)['window'] = mockWin;
+
+    try {
+      const injector = Injector.create({
+        providers: [
+          ...baseAngularProviders(),
+          { provide: ThemeService, useValue: { mode: signal('light'), isDark: signal(false) } },
+          { provide: ToastService, useValue: { show: vi.fn() } },
+        ],
+      });
+
+      const comp = runInInjectionContext(injector, () => new SafeMermaidComponent());
+
+      // Opening without an SVG is a no-op
+      comp.openFullscreen();
+      expect(comp.fullscreen()).toBe(false);
+      expect(mockBodyStyle.overflow).toBe('auto');
+
+      // Set rendered SVG and open fullscreen
+      const svg = createMockSvgNode({
+        localName: 'svg',
+        attrs: { id: 'mmd-9', viewBox: '0 0 500 300', width: '100%' },
+        styles: { 'max-width': '500px' },
+      });
+      comp.lastSvg.set(svg as unknown as SVGSVGElement);
+      comp.openFullscreen();
+
+      expect(comp.fullscreen()).toBe(true);
+      expect(comp.modalFit()).toBe(true);
+      expect(mockBodyStyle.overflow).toBe('hidden');
+      const expectedFit = computeFitScale(500, 300, 1200, 800);
+      expect(comp.effectiveModalScale()).toBeCloseTo(expectedFit, 4);
+
+      // Window resize while in fit mode updates fit scale
+      mockWin.innerWidth = 900;
+      mockWin.innerHeight = 648;
+      comp.onWindowResize();
+      const resizedFit = computeFitScale(500, 300, 900, 600);
+      expect(comp.effectiveModalScale()).toBeCloseTo(resizedFit, 4);
+
+      // Clicking + exits fit mode starting from current rendered scale
+      comp.modalZoomIn();
+      expect(comp.modalFit()).toBe(false);
+      expect(comp.effectiveModalScale()).toBeCloseTo(Number((resizedFit + 0.25).toFixed(2)), 2);
+
+      // Window resize while in manual mode preserves manual scale
+      const manualScale = comp.effectiveModalScale();
+      mockWin.innerWidth = 1400;
+      mockWin.innerHeight = 948;
+      comp.onWindowResize();
+      expect(comp.effectiveModalScale()).toBe(manualScale);
+
+      // Keyboard shortcuts: 0 -> 100%, + -> 125%, - -> 100%, f -> Fit
+      const makeKey = (key: string, targetTag = 'div') => ({
+        key,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        target: { tagName: targetTag },
+        preventDefault: vi.fn(),
+      });
+      const k0 = makeKey('0');
+      comp.onWindowKeydown(k0 as unknown as KeyboardEvent);
+      expect(k0.preventDefault).toHaveBeenCalled();
+      expect(comp.modalFit()).toBe(false);
+      expect(comp.effectiveModalScale()).toBe(1);
+
+      // Shortcuts ignored when focus is in an input or textarea
+      const kInput = makeKey('+', 'INPUT');
+      comp.onWindowKeydown(kInput as unknown as KeyboardEvent);
+      expect(kInput.preventDefault).not.toHaveBeenCalled();
+      expect(comp.effectiveModalScale()).toBe(1);
+
+      const kPlus = makeKey('=');
+      comp.onWindowKeydown(kPlus as unknown as KeyboardEvent);
+      expect(comp.effectiveModalScale()).toBe(1.25);
+
+      const kMinus = makeKey('-');
+      comp.onWindowKeydown(kMinus as unknown as KeyboardEvent);
+      expect(comp.effectiveModalScale()).toBe(1);
+
+      const kFit = makeKey('f');
+      comp.onWindowKeydown(kFit as unknown as KeyboardEvent);
+      expect(comp.modalFit()).toBe(true);
+      expect(comp.effectiveModalScale()).toBeCloseTo(computeFitScale(500, 300, 1400, 900), 4);
+
+      // Bounds clamping on repeated zoom out / zoom in
+      for (let i = 0; i < 30; i++) comp.modalZoomOut();
+      expect(comp.effectiveModalScale()).toBe(MODAL_MIN_SCALE);
+      for (let i = 0; i < 30; i++) comp.modalZoomIn();
+      expect(comp.effectiveModalScale()).toBe(MODAL_MAX_SCALE);
+
+      // Ctrl+wheel zooms in/out; plain wheel does not
+      comp.modalResetZoom();
+      const plainWheel = { ctrlKey: false, metaKey: false, deltaY: -100, preventDefault: vi.fn() };
+      comp.onModalWheel(plainWheel as unknown as WheelEvent);
+      expect(plainWheel.preventDefault).not.toHaveBeenCalled();
+      expect(comp.effectiveModalScale()).toBe(1);
+
+      const ctrlWheel = { ctrlKey: true, metaKey: false, deltaY: -100, preventDefault: vi.fn() };
+      comp.onModalWheel(ctrlWheel as unknown as WheelEvent);
+      expect(ctrlWheel.preventDefault).toHaveBeenCalled();
+      expect(comp.effectiveModalScale()).toBe(1.2);
+
+      // Close restores previous body overflow
+      comp.closeFullscreen();
+      expect(comp.fullscreen()).toBe(false);
+      expect(mockBodyStyle.overflow).toBe('auto');
+
+      // ngOnDestroy restores body overflow if destroyed while fullscreen is open
+      comp.openFullscreen();
+      expect(mockBodyStyle.overflow).toBe('hidden');
+      comp.ngOnDestroy();
+      expect(mockBodyStyle.overflow).toBe('auto');
+
+      // Drag-to-pan ignores clicks on scrollbar track (outside clientWidth / clientHeight)
+      const bodyEl = {
+        clientLeft: 0,
+        clientTop: 0,
+        clientWidth: 400,
+        clientHeight: 300,
+        scrollWidth: 800,
+        scrollHeight: 600,
+        scrollLeft: 0,
+        scrollTop: 0,
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 416, height: 316 }),
+        setPointerCapture: vi.fn(),
+      };
+      Object.defineProperty(comp, 'modalBodyRef', { value: () => ({ nativeElement: bodyEl }) });
+      const scrollbarEv = { button: 0, pointerId: 1, clientX: 408, clientY: 120, preventDefault: vi.fn() };
+      comp.onModalPointerDown(scrollbarEv as unknown as PointerEvent);
+      expect(scrollbarEv.preventDefault).not.toHaveBeenCalled();
+      expect(comp.modalPanning()).toBe(false);
+
+      const innerEv = { button: 0, pointerId: 2, clientX: 120, clientY: 120, preventDefault: vi.fn() };
+      comp.onModalPointerDown(innerEv as unknown as PointerEvent);
+      expect(innerEv.preventDefault).toHaveBeenCalled();
+      expect(comp.modalPanning()).toBe(true);
+    } finally {
+      (globalThis as Record<string, unknown>)['document'] = origDoc;
+      (globalThis as Record<string, unknown>)['window'] = origWin;
     }
   });
 });
