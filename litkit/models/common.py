@@ -144,6 +144,11 @@ def canonical_digest(payload: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def quote_check_sig(source_id: str, text: str, label: str = "") -> str:
+    """Canonical verification signature for a quote row."""
+    return canonical_digest({"source_id": source_id, "text": text, "label": label})
+
+
 def short_id(prefix: str, payload: Any, length: int = 8) -> str:
     """Deterministic prefixed hex ID derived from canonical SHA-256."""
     return f"{prefix}-{canonical_digest(payload)[:length]}"
@@ -217,7 +222,7 @@ def forbid_user_keys(obj: Any, where: str = "payload") -> None:
     """Recursively reject forged authority/check keys and non-finite floats inside untrusted agent payloads."""
     if isinstance(obj, Mapping):
         for k, v in obj.items():
-            if str(k).lower() in FORGED_USER_KEYS:
+            if str(k).strip().lower() in FORGED_USER_KEYS:
                 raise ValueError(f"forbidden authority key {k!r} in {where}")
             forbid_user_keys(v, f"{where}.{k}")
     elif isinstance(obj, (list, tuple)):

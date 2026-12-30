@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from ..models.common import Actor, canonical_digest, now_iso
+from ..models.common import Actor, now_iso, quote_check_sig
 
 
 class AuthorityError(PermissionError):
@@ -222,11 +222,7 @@ def promote_record_to_human(
             qrows.append((qid, qrow))
     updated = tx.update_row(table, pk, updates)
     for qid, qrow in qrows:
-        qsig = canonical_digest({
-            "source_id": qrow["source_id"],
-            "text": qrow["text"],
-            "label": qrow.get("label") or "",
-        })
+        qsig = quote_check_sig(qrow["source_id"], qrow["text"], qrow.get("label") or "")
         if qrow["owner"] != "human" or qrow["check_state"] != "checked" or qrow.get("check_sig") != qsig:
             tx.update_row(
                 "quotes",

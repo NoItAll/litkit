@@ -136,21 +136,11 @@ REF_LINK = re.compile(
 AUTOLINK = re.compile(r"<([^<>\s\r\n][^<>\r\n]*)>")
 LOADS = re.compile(r"<(?:img|image|picture|source|svg|video|audio|track|iframe|frame|object|embed|link|script|style"
                    r"|meta|base|form)(?![^\s/>])", re.I)
-_ON_EVENT = (
-    r"on(?:abort|after|anim|aux|before|begin|blur|bounce|cancel|canplay|change|click|close|command|composition|"
-    r"content|context|copy|cue|cut|dbl|drag|drop|duration|emptied|encrypted|end|error|finish|focus|form|fullscreen|"
-    r"gotpointer|hash|input|invalid|key|language|load|lostpointer|message|mouse|offline|online|open|overscroll|page|paste|"
-    r"pause|play|pointer|popstate|progress|ratechange|ready|rejection|repeat|reset|resize|scroll|search|security|"
-    r"seek|select|show|slot|stalled|start|storage|submit|suspend|time|toggle|touch|transition|unhandled|unload|"
-    r"volume|waiting|webkit|wheel)[a-z]*"
-)
-_ANY_ON_ATTR = re.compile(r"(?<![\w-])on[a-z]{3,}\s*=", re.I)
 ATTR = re.compile(
-    rf"(?<![\w-])(?:(?:src|srcset|background|poster|lowsrc|dynsrc|ping|formaction|xlink:href|{_ON_EVENT})\s*=|"
-    r"style\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]*)|"
-    r"href\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]*))",
+    r"(?<![\w-])(src|srcset|background|poster|lowsrc|dynsrc|ping|formaction|xlink:href|on[a-z]{3,}|style|href)[ \t\r\n\f]*=",
     re.I,
 )
+ATTR_VAL = re.compile(r"""[ \t\r\n\f]*("[^"]*(?:"|$)|'[^']*(?:'|$)|[^ \t\r\n\f>]*)""")
 CSS = re.compile(r"\\|@import|(?:url|src|image|image-set|cross-fade|element)\s*\(", re.I)
 HREF_BAD = re.compile(r"^(?:javascript|vbscript|data):", re.I)
 TEX = re.compile(
@@ -183,30 +173,68 @@ def _plain(info):
 
 
 def _tag_mask(text):
-    """Return a bytearray where nonzero bytes lie inside some HTML open tag `<[a-z]...>` (strictly O(N))."""
+    """Return a bytearray of HTML5 start-tag state bits inside `<[a-z]...>` (strictly O(N)).
+
+    Bits: 1=TAG_NAME, 2=BEFORE_NAME, 4=IN_NAME, 8=AFTER_NAME, 16=AFTER_EQ, 32=IN_UNQUOTED, 64=IN_DQ, 128=IN_SQ.
+    """
     n = len(text)
     mask = bytearray(n)
+    ws = " \t\r\n\f"
     for m in re.finditer(r"<[a-z]", text, re.I):
-        i, q, after_eq = m.start() + 2, "", False
+        i, state = m.start() + 1, 1
         while i < n:
-            bit = 4 if q == '"' else (8 if q == "'" else (2 if after_eq else 1))
-            if mask[i] & bit:
+            if mask[i] & state:
                 break
-            mask[i] |= bit
+            mask[i] |= state
             ch = text[i]
-            if q:
-                if ch == q:
-                    q = ""
-            elif ch == "=":
-                after_eq = True
-            elif ch in " \t\r\n\f":
-                pass
-            elif after_eq and ch in ('"', "'"):
-                q, after_eq = ch, False
-            elif ch == ">":
-                break
-            else:
-                after_eq = False
+            if state == 1:  # TAG_NAME
+                if ch in ws or ch == "/":
+                    state = 2
+                elif ch == ">":
+                    break
+            elif state == 2:  # BEFORE_NAME
+                if ch == ">":
+                    break
+                if ch not in ws and ch != "/":
+                    state = 4
+            elif state == 4:  # IN_NAME
+                if ch == "=":
+                    state = 16
+                elif ch in ws:
+                    state = 8
+                elif ch == "/":
+                    state = 2
+                elif ch == ">":
+                    break
+            elif state == 8:  # AFTER_NAME
+                if ch == "=":
+                    state = 16
+                elif ch == "/":
+                    state = 2
+                elif ch == ">":
+                    break
+                elif ch not in ws:
+                    state = 4
+            elif state == 16:  # AFTER_EQ
+                if ch == '"':
+                    state = 64
+                elif ch == "'":
+                    state = 128
+                elif ch == ">":
+                    break
+                elif ch not in ws:
+                    state = 32
+            elif state == 32:  # IN_UNQUOTED
+                if ch in ws:
+                    state = 2
+                elif ch == ">":
+                    break
+            elif state == 64:  # IN_DQ
+                if ch == '"':
+                    state = 2
+            else:  # 128: IN_SQ
+                if ch == "'":
+                    state = 2
             i += 1
     return mask
 
@@ -215,27 +243,24 @@ def _attr_hits(text, tags):
     """Offsets of dangerous HTML attributes (loading attrs, event handlers, CSS url/@import, dangerous hrefs)."""
     if not tags:
         return []
-    first_tag = tags[0]
-    hits: set[int] = set()
-    for m in ATTR.finditer(text):
-        if m.start() <= first_tag:
+    mask = _tag_mask(text)
+    hits: list[int] = []
+    for m in ATTR.finditer(text, tags[0] + 2):
+        if not (mask[m.start()] & (2 | 4 | 8)):
             continue
-        style_val, href_val = m.group(1), m.group(2)
-        if style_val is not None:
-            if CSS.search(html.unescape(style_val)):
-                hits.add(m.start())
-        elif href_val is not None:
-            cleaned = re.sub(r"[\x00-\x20\x7f]+", "", html.unescape(href_val.strip("\"'")))
+        name = m.group(1).lower()
+        if name == "style":
+            val = ATTR_VAL.match(text, m.end()).group(1)
+            if CSS.search(html.unescape(val)):
+                hits.append(m.start())
+        elif name == "href":
+            val = ATTR_VAL.match(text, m.end()).group(1)
+            cleaned = re.sub(r"[\x00-\x20\x7f]+", "", html.unescape(val.strip("\"'")))
             if HREF_BAD.match(cleaned):
-                hits.add(m.start())
+                hits.append(m.start())
         else:
-            hits.add(m.start())
-    if _ANY_ON_ATTR.search(text, first_tag + 2):
-        mask = _tag_mask(text)
-        for m in _ANY_ON_ATTR.finditer(text, first_tag + 2):
-            if mask[m.start()]:
-                hits.add(m.start())
-    return sorted(hits)
+            hits.append(m.start())
+    return hits
 
 
 def _embeds(text, drawn=True):

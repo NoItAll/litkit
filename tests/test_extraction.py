@@ -440,5 +440,65 @@ class TestExtractDefaults(unittest.TestCase):
         ])
 
 
+class TestDoclingHelpers(unittest.TestCase):
+    def test_cap_id_distinguishes_extended_data_tables_and_figures(self) -> None:
+        from litkit import docling_md
+
+        cases = [
+            ("Extended Data Table 1. Summary", "tab-ed1"),
+            ("Extended Data Tab. S2: Metrics", "tab-eds2"),
+            ("Extended Data Figure 3. Overview", "fig-ed3"),
+            ("Extended Data Fig. 4: Details", "fig-ed4"),
+            ("Table 2. Baseline", "tab-2"),
+            ("Figure 1: Architecture", "fig-1"),
+        ]
+        for caption, expected in cases:
+            with self.subTest(caption=caption):
+                m = docling_md.CAP_LABEL.match(caption)
+                self.assertIsNotNone(m)
+                self.assertEqual(docling_md._cap_id(m), expected)
+
+    def test_pages_guards_load_and_convert_with_pdfium_lock(self) -> None:
+        from litkit import anchor, docling_md
+
+        events: list[str] = []
+
+        class _SpyLock:
+            def __enter__(self) -> None:
+                events.append("enter")
+
+            def __exit__(self, *args: object) -> None:
+                events.append("exit")
+
+        fake_doc = mock.MagicMock()
+        fake_doc.iterate_items.return_value = []
+        fake_res = mock.MagicMock(status="success", document=fake_doc)
+        fake_res.has_timeout_errors.return_value = False
+        fake_conv = mock.MagicMock()
+
+        def _fake_convert(path: str) -> object:
+            events.append("convert")
+            return fake_res
+
+        def _fake_load() -> tuple[object, dict[str, str]]:
+            events.append("load")
+            return fake_conv, {"name": "docling"}
+
+        fake_conv.convert.side_effect = _fake_convert
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "sample.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            with (
+                mock.patch.dict("os.environ", {"LITKIT_EXTRACTOR": "docling"}),
+                mock.patch.object(docling_md, "PDFIUM_LOCK", _SpyLock()),
+                mock.patch.object(docling_md, "_load", side_effect=_fake_load),
+            ):
+                got_chunks, meta = docling_md.pages(pdf, 1)
+        self.assertEqual(meta, {"name": "docling"})
+        self.assertEqual(len(got_chunks), 1)
+        self.assertEqual(events, ["enter", "load", "convert", "exit"])
+        self.assertIs(docling_md.PDFIUM_LOCK, anchor.PDFIUM_LOCK)
+
+
 if __name__ == "__main__":
     unittest.main()

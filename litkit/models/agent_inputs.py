@@ -118,8 +118,8 @@ class AgentItemCreateInput(StrictModel):
     )
     statement: str = Field(min_length=1)
     source_id: str | None = None
-    about_work_id: str | None = None
-    about_source_id: str | None = None
+    about_work_id: _NonBlankOptStr = None
+    about_source_id: _NonBlankOptStr = None
     stance: Stance | None = None
     design: str = ""
     sample_n: str = ""
@@ -133,11 +133,11 @@ class AgentItemCreateInput(StrictModel):
         default="", description="Optional workspace custom claim type slug (kind=finding only; discover via workspace_list(kind='claim_types'))"
     )
     expected_answer: str = ""
-    study_id: str | None = None
+    study_id: _NonBlankOptStr = None
     review_id: str | None = None
     review_col: str = ""
     project_id: str | None = Field(default=None, description="Optional synthesis project id or slug to attach the item to")
-    from_note_id: str | None = None
+    from_note_id: _NonBlankOptStr = None
     from_text: str = ""
     quote_ids: list[str] = Field(default_factory=list)
     supports: list[str] = Field(default_factory=list)
@@ -157,8 +157,8 @@ class AgentItemCreateInput(StrictModel):
 
 class AgentItemUpdateInput(StrictModel):
     statement: str | None = None
-    about_work_id: str | None = None
-    about_source_id: str | None = None
+    about_work_id: _NonBlankOptStr = None
+    about_source_id: _NonBlankOptStr = None
     stance: Stance | None = None
     design: str | None = None
     sample_n: str | None = None
@@ -325,8 +325,8 @@ class AgentVizSaveInput(StrictModel):
     title: str | None = None
     spec: Annotated[dict[str, Any] | None, _forbid_keys_field("spec/patch")] = None
     patch: Annotated[dict[str, Any] | None, _forbid_keys_field("spec/patch")] = None
-    source_id: str | None = None
-    collection_id: str | None = None
+    source_id: _NonBlankOptStr = None
+    collection_id: _NonBlankOptStr = None
     prompt: str = ""
     reason: str = ""
 

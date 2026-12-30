@@ -20,8 +20,6 @@ def is_remote_ollama_model(model_id: str | None) -> bool:
     low = str(model_id or "").strip().lower()
     return (
         any(tok in low for tok in REMOTE_OLLAMA_PARTS)
-        or low.endswith("-cloud")
-        or low.startswith("cloud/")
         or ("/" in low and any(c in low.split("/", 1)[0] for c in (".", ":")))
     )
 

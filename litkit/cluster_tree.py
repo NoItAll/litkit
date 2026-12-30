@@ -79,7 +79,7 @@ def cluster_label_from_texts(texts: list[str], *, fallback: str = "Theme") -> st
     counts: Counter[str] = Counter()
     df: Counter[str] = Counter()
     for t in texts:
-        toks = [w for w in words(t) if w not in STOP and len(w) > 2 and not w.isdigit()]
+        toks = [w for w in words(t) if w not in STOP and (len(w) > 2 or _CJK_START_RE.match(w)) and not w.isdigit()]
         counts.update(toks)
         df.update(set(toks))
     if not counts:

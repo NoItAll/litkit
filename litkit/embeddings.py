@@ -141,7 +141,7 @@ def send(s: SimpleNamespace, path: str, payload: dict | None, read=bytes, timeou
     handlers = [_NoRedirect()] + ([urllib.request.ProxyHandler({})] if _is_local_host(s.url) else [])
     data = json.dumps(payload).encode() if payload is not None else None
     try:
-        req = urllib.request.Request(s.url + path, data=data, headers=head, method=method)
+        req = urllib.request.Request(s.url.rstrip("/") + path, data=data, headers=head, method=method)
         with _open(req, handlers, timeout) as r:
             return read(r.read())
     except urllib.error.HTTPError as e:

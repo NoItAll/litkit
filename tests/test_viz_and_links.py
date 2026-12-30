@@ -178,6 +178,37 @@ class VizSaveTests(WorkspaceCase):
         # Valid non-ASCII and non-BMP Unicode still allowed
         self.assertEqual(viz_spec.safe_str("αβγ 日本語 🎉", "title"), "αβγ 日本語 🎉")
 
+    def test_viz_spec_rejects_all_forged_user_keys_case_insensitively(self) -> None:
+        from litkit.models.common import FORGED_USER_KEYS, forbid_user_keys
+
+        self.assertTrue(FORGED_USER_KEYS <= viz_spec.FORGED_KEYS)
+        for key in (
+            "Owner",
+            "CHECK_STATE",
+            "Origin_Actor",
+            "Retracted",
+            "Card_Owner",
+            "Verdict_Human",
+            "Approved_At",
+            "MARK",
+            "Status",
+            " owner ",
+            " checked ",
+            "\tOwner\n",
+        ):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, "forged check/status field"):
+                    viz_spec.normalize_spec({**self.SPEC, key: "human"})
+                with self.assertRaisesRegex(ValueError, "forged check/status field"):
+                    viz_spec.normalize_spec({"kind": "graph", "nodes": [{"id": "a", "attrs": {key: "1"}}], "edges": []})
+                with self.assertRaisesRegex(ValueError, "forged check/status field"):
+                    viz_spec.patch_spec(self.SPEC, {key: "human"})
+                if key.strip().lower() in FORGED_USER_KEYS:
+                    with self.assertRaisesRegex(ValueError, "forbidden authority key"):
+                        forbid_user_keys({key: "human"})
+                    with self.assertRaisesRegex(ValueError, "forbidden authority key"):
+                        forbid_user_keys({"nested": [{key: True}]})
+
     def test_auth1_and_syn1_viz_approved_at_immutable_and_copy_slug_max_80(self) -> None:
         old_ts = "2020-01-01T00:00:00Z"
         saved = synthesis.save_viz(self.ws, "auth-viz", title="Auth Viz", spec=self.SPEC, actor="human")
@@ -412,6 +443,11 @@ class SynthesisRegressionTests(WorkspaceCase):
         self.assertEqual(cluster_tree.words("机器学习"), ["机器", "器学", "学习"])
         self.assertEqual(cluster_tree.words("猫"), ["猫"])
         self.assertEqual(cluster_tree.words("BERT模型研究"), ["bert", "模型", "型研", "研究"])
+        lbl = cluster_tree.cluster_label_from_texts(["机器学习模型", "机器学习方法"], fallback="Theme")
+        self.assertNotEqual(lbl, "Theme")
+        self.assertIn("学习", lbl)
+        self.assertEqual(cluster_tree.cluster_label_from_texts(["猫"], fallback="Theme"), "猫")
+        self.assertEqual(cluster_tree.cluster_label_from_texts(["to in 42"], fallback="Theme"), "Theme")
 
 
 class FigureReferenceTests(WorkspaceCase):

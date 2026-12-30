@@ -37,6 +37,7 @@ from litkit.models import (
     AgentBlindWriteInput,
     AgentEvalFindingInput,
     AgentItemCreateInput,
+    AgentItemUpdateInput,
     AgentProposalInput,
     AgentQuoteInput,
     AgentVizSaveInput,
@@ -243,6 +244,26 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         # Valid agent DTO passes cleanly
         ok = AgentItemCreateInput(kind="finding", statement="Valid finding", source_id="src-1")
         self.assertEqual(ok.statement, "Valid finding")
+
+        # Optional ID fields reject empty/whitespace strings while allowing None and non-blank IDs
+        for blank in ("", "   "):
+            for fld in ("about_work_id", "about_source_id", "study_id", "from_note_id"):
+                with self.subTest(cls="AgentItemCreateInput", field=fld, value=blank):
+                    with self.assertRaises(ValidationError):
+                        AgentItemCreateInput(kind="finding", statement="Valid", **{fld: blank})
+            for fld in ("about_work_id", "about_source_id"):
+                with self.subTest(cls="AgentItemUpdateInput", field=fld, value=blank):
+                    with self.assertRaises(ValidationError):
+                        AgentItemUpdateInput(**{fld: blank})
+            for fld in ("source_id", "collection_id"):
+                with self.subTest(cls="AgentVizSaveInput", field=fld, value=blank):
+                    with self.assertRaises(ValidationError):
+                        AgentVizSaveInput(slug="v1", title="V", spec={"kind": "graph", "nodes": [], "edges": []}, **{fld: blank})
+        self.assertEqual(AgentItemUpdateInput(about_work_id=None, about_source_id="src-1").about_source_id, "src-1")
+        self.assertEqual(
+            AgentVizSaveInput(slug="v1", title="V", spec={"kind": "graph", "nodes": [], "edges": []}, source_id="src-1", collection_id=None).source_id,
+            "src-1",
+        )
 
     def test_provenance_and_grade_helpers(self) -> None:
         p = new_provenance("agent", "openai/gpt-5")
@@ -1692,6 +1713,34 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         self.assertIsNone(model_spec._pos_int("²"))
         self.assertIsNone(model_spec._pos_int("³"))
         self.assertEqual(model_spec._pos_int("4096"), 4096)
+
+    def test_embeddings_send_strips_trailing_slash_from_url(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from litkit import embeddings as emb_client
+
+        seen_urls: list[str] = []
+
+        class _Resp:
+            def __enter__(self) -> _Resp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"embeddings": [[1.0, 0.0]]}'
+
+        def _fake_open(req, handlers, timeout):
+            seen_urls.append(req.full_url)
+            return _Resp()
+
+        s = SimpleNamespace(url="http://localhost:11434/", model="nomic-embed-text")
+        with mock.patch.object(emb_client, "_open", side_effect=_fake_open):
+            out = emb_client.post(s, ["hello"])
+        self.assertEqual(seen_urls, ["http://localhost:11434/api/embed"])
+        self.assertEqual(out, [[1.0, 0.0]])
 
     def test_concurrent_rollback_does_not_abort_select_cursors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

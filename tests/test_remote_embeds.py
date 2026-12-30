@@ -192,6 +192,71 @@ class TestRemoteEmbeds(unittest.TestCase):
         self.assertEqual(grounding.remote_embeds(adversarial), [])
         self.assertLess(time.monotonic() - t0, 1.0)
 
+    def test_quote_swallowing_bypasses_and_benign_html_followed_by_code_or_prose(self) -> None:
+        bypasses = [
+            '<a title="x href=" href="javascript:alert(1)">click</a>',
+            f'<div title="x style=" style="background:url({U})">hi</div>',
+            "<a title='x href=' href='javascript:alert(1)'>click</a>",
+            f"<div title='x style=' style='background:url({U})'>hi</div>",
+            '<span title="href="></span><a href="javascript:alert(1)">click</a>',
+            f'<span title="style="></span><div style="background:url({U})">hi</div>',
+            '<span title="x></span><a href="javascript:alert(1)">click</a>',
+            "<div oncustom=alert(1)>x</div>",
+        ]
+        for sample in bypasses:
+            with self.subTest(bypass=sample):
+                self.assertTrue(grounding.remote_embeds(sample), sample)
+                with self.assertRaises(ValueError, msg=sample):
+                    refuse_remote({"statement": sample})
+                cleaned = grounding.sanitize_gfm(sample)
+                self.assertEqual(grounding.remote_embeds(cleaned), [], f"sanitize_gfm failed on {sample!r} -> {cleaned!r}")
+                self.assertEqual(grounding.sanitize_gfm(cleaned), cleaned)
+                self.assertNotIn("\u2060", cleaned)
+
+        benign = [
+            "H<sub>2</sub>O was measured with background = 0.3.",
+            '<https://doi.org/10.1000/x>\n\n```python\nsrc = "data.csv"\n```',
+            "<b>Results</b>: poster = 1, ping = 2, onclick = 3.",
+            '<a title="x href=" href="https://example.com">safe</a>',
+            '<div title="onfoo=">safe</div>',
+            '<a title="x= " href="https://example.com">safe</a>',
+            '<a title="x onclick=alert(1)">safe</a>',
+            "<a title=x=y=onclick=alert(1)>safe</a>",
+        ]
+        for sample in benign:
+            with self.subTest(benign=sample):
+                self.assertEqual(grounding.remote_embeds(sample), [], sample)
+                refuse_remote({"statement": sample})
+                self.assertEqual(grounding.sanitize_gfm(sample), sample)
+
+    def test_html5_start_tag_automaton_bypasses(self) -> None:
+        repros = [
+            '<a title=x= " onclick=alert(1)>x</a>',
+            "<a title=x= ' onclick=alert(1)>x</a>",
+            '<a = " onclick=alert(1)>x</a>',
+            '<a= " onclick=alert(1)>x</a>',
+            '<a foo== " onclick=alert(1)>x</a>',
+            '<a title=x= " href="javascript:alert(1)">click</a>',
+            f"<div title=x= ' style=\"background:url({U})\">hi</div>",
+            '<a title="x"href="javascript:alert(1)">click</a>',
+            '<a title=foo"bar onclick=alert(1)>x</a>',
+            "<a/onclick=alert(1)>x</a>",
+            "<a title=x=y onclick=alert(1)>x</a>",
+            f"<div style=/*\u00a0*/background:url({U})>hi</div>",
+            f"<div style=a:\u00a0;background:url({U})>hi</div>",
+            f"<div style=a:\x0b;background:url({U})>hi</div>",
+            "<a href=\x0bjavascript:alert(1)>click</a>",
+        ]
+        for sample in repros:
+            with self.subTest(repro=sample):
+                self.assertTrue(grounding.remote_embeds(sample), sample)
+                with self.assertRaises(ValueError, msg=sample):
+                    refuse_remote({"statement": sample})
+                cleaned = grounding.sanitize_gfm(sample)
+                self.assertEqual(grounding.remote_embeds(cleaned), [], f"sanitize_gfm failed on {sample!r} -> {cleaned!r}")
+                self.assertEqual(grounding.sanitize_gfm(cleaned), cleaned)
+                self.assertNotIn("\u2060", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

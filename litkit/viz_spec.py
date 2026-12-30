@@ -6,6 +6,8 @@ and applies incremental patches. Reads/writes no files.
 """
 import math, re
 
+from .models.common import FORGED_USER_KEYS
+
 KINDS = ("graph", "chart", "matrix", "hierarchy", "flow", "dashboard")
 LAYOUTS = ("spring", "forceatlas2", "arf", "layered", "radial", "circular", "shell", "bipartite",
            "spectral", "spiral", "planar", "kamada_kawai")
@@ -16,16 +18,15 @@ SIZE_BY = ("default", "degree", "pagerank", "betweenness")
 CHART_TYPES = ("bar", "grouped_bar", "stacked_bar", "line", "area", "scatter", "bubble", "timeline", "forest", "radar")
 SCALES, MATRIX_SORTS, HIER_MODES = ("sequential", "diverging", "categorical"), ("none", "sum", "spectral", "cluster"), ("horizontal", "vertical", "radial")
 PALETTE = ("#3346D3", "#0D9488", "#D97706", "#DC2626", "#7C3AED", "#2563EB", "#059669", "#DB2777", "#EA580C", "#4F46E5")
-FORGED_FM = ("checked", "check_note", "mark", "verdict", "verdict_note", "status", "status_note", "owner")
 FORGED_GLYPHS = re.compile(r"[✓✗⚠↻]")
 FORGED_ATTR = re.compile(r"\b(?:checked|mark|verdict|owner)\s*=", re.I)
-FORGED_KEYS = frozenset(FORGED_FM)
+FORGED_KEYS = FORGED_USER_KEYS | frozenset({"mark", "verdict", "verdict_note", "status", "status_note"})
 COLOR_RE, CTRL_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"), re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
 MAX_NODES, MAX_EDGES, MAX_SERIES, MAX_POINTS, MAX_MATRIX, MAX_PANELS, MAX_CONTAINERS = 400, 2000, 24, 1000, 120, 6, 40
 
 
 def _no_forged(d, where):
-    if bad := [k for k in FORGED_KEYS if k in d]: raise ValueError(f"forged check/status field '{bad[0]}' in {where}: visualizations carry no check mark")
+    if bad := [k for k in d if str(k).strip().lower() in FORGED_KEYS]: raise ValueError(f"forged check/status field '{bad[0]}' in {where}: visualizations carry no check mark")
 
 def _obj(x, where):
     if not isinstance(x, dict): raise ValueError(f"{where} must be an object")

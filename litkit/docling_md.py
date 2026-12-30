@@ -16,6 +16,7 @@ Reads the PDF, writes nothing.
 import hashlib, os, re, shutil, sys, warnings
 from pathlib import Path
 
+from .anchor import PDFIUM_LOCK
 from .grounding import norm
 
 MODES = ("auto", "pypdfium2", "docling")
@@ -196,8 +197,9 @@ def _line(item):
 
 
 def _cap_id(m):
-    is_tab = m.group(1).lower().startswith("tab")
-    ed = "ed" if m.group(1).lower().startswith("ext") else ""
+    g1 = m.group(1).lower()
+    is_tab = "tab" in g1
+    ed = "ed" if g1.startswith("ext") else ""
     return f"{'tab' if is_tab else 'fig'}-{ed}{m.group(2).lower()}"
 
 
@@ -253,8 +255,9 @@ def pages(pdf, n):
     if not p.is_file():
         raise Refused(f"no local PDF file: {pdf}")
     try:
-        conv, meta = _load()
-        res = conv.convert(str(p))
+        with PDFIUM_LOCK:
+            conv, meta = _load()
+            res = conv.convert(str(p))
         status = str(getattr(getattr(res, "status", None), "value", getattr(res, "status", ""))).lower()
         if status != "success" or (callable(ht := getattr(res, "has_timeout_errors", None)) and ht()):
             raise RuntimeError(f"Docling did not finish cleanly (status={status or 'unknown'})")
