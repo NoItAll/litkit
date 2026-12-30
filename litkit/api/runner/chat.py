@@ -7,6 +7,7 @@ import queue
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from ...agent import (
@@ -77,6 +78,98 @@ def _parse_context_state(raw: Any, *, expected_sid: str | None = None) -> dict[s
     if expected_sid is not None and parsed.get("sid") != expected_sid:
         return {}
     return parsed
+
+
+def _build_usage_record(
+    raw_usage: dict[str, Any] | None,
+    *,
+    est_tokens: int,
+    est_input: int,
+    est_output: int = 0,
+    model_limit: int | None,
+    model: str,
+    rotated: bool,
+    has_brief: bool,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble a normalized context-usage record (real provider usage or char-based estimate)."""
+    if raw_usage is not None:
+        rec: dict[str, Any] = {**raw_usage}
+    else:
+        rec = {
+            "tokens": est_tokens,
+            "input": est_input,
+            "output": est_output,
+            "cache_read": 0,
+            "cache_write": 0,
+            "estimated": True,
+        }
+    rec["limit"] = model_limit
+    rec["model"] = model
+    rec["rotated"] = rotated
+    rec["has_brief"] = has_brief
+    if extra:
+        rec.update(extra)
+    return rec
+
+
+@dataclass
+class _TurnContext:
+    """Resolved model, scope, policy, and context-state snapshot for a single chat turn."""
+
+    kind: str
+    settings: dict[str, Any]
+    row_model: str
+    row_thinking: str
+    effective_model: str | None
+    effective_thinking: str
+    chat_small_model: str | None
+    scope: dict[str, Any]
+    eff_propose: bool
+    policy: Any
+    dossier_ids: set[str]
+    attachment_ids: list[str]
+    selected_manuscripts: list[dict[str, Any]]
+    model_cache: dict[str, Any]
+    eff_search_lib: bool
+    allowed_paper_ids: list[str] | None
+    extra_lib_ids: list[str] | None
+    allowed_col_ids: set[str] | None
+    row_policy_sig: str
+    raw_ctx_state: str
+    carried_briefs_source: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _TurnPromptInput:
+    """Per-turn user content, reader viewport, and attached-context parameters for prompt construction."""
+
+    content: str
+    stance: str
+    prior_msgs: list[dict[str, Any]]
+    note_slug: str | None
+    note_slugs: list[str] | None
+    linked_refs: list[str] | None
+    reader_context: dict[str, Any] | None
+    rc_include_current_page: bool
+    rc_pages: list[int]
+    rc_include_annotations: bool
+    rc_annotation_ids: list[str] | None
+    full_source: bool
+    pre_tools: list[dict[str, Any]]
+    brief_state: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _TurnPromptPackage:
+    """Framed prompt text plus updated context-delta state produced for a turn attempt."""
+
+    framed: str
+    next_ctx_state: dict[str, Any]
+    next_briefs: list[dict[str, Any]]
+    prev_est_chars: int
+    rotation_info: dict[str, Any] | None
+    resolved_notes: list[dict[str, Any]]
 
 
 class ChatMixin:
@@ -400,28 +493,17 @@ class ChatMixin:
                 int(prev_usage["limit"]) if isinstance(prev_usage.get("limit"), int) and prev_usage["limit"] > 0 else None
             )
             ts = now_iso()
-            if compaction_usage is not None:
-                usage_rec: dict[str, Any] = {**compaction_usage}
-            else:
-                after_est_toks = (
-                    max(1, round(est_chars / 4))
-                    if est_chars > 0
-                    else summarizer_output_tokens
-                )
-                usage_rec = {
-                    "tokens": after_est_toks,
-                    "input": after_est_toks,
-                    "output": 0,
-                    "cache_read": 0,
-                    "cache_write": 0,
-                    "estimated": True,
-                }
-            usage_rec["limit"] = model_limit
-            usage_rec["model"] = eff_model or str(prev_usage.get("model") or "")
-            usage_rec["rotated"] = False
-            usage_rec["has_brief"] = bool(prev_ctx.get("briefs"))
-            usage_rec["compacted"] = True
-            usage_rec["compacted_at"] = ts
+            after_est_toks = max(1, round(est_chars / 4)) if est_chars > 0 else summarizer_output_tokens
+            usage_rec = _build_usage_record(
+                compaction_usage,
+                est_tokens=after_est_toks,
+                est_input=after_est_toks,
+                model_limit=model_limit,
+                model=eff_model or str(prev_usage.get("model") or ""),
+                rotated=False,
+                has_brief=bool(prev_ctx.get("briefs")),
+                extra={"compacted": True, "compacted_at": ts},
+            )
 
             next_ctx_state: dict[str, Any] = {
                 "sid": sid,
@@ -528,7 +610,7 @@ class ChatMixin:
         search_library: bool | None,
         library_collections: list[str] | None,
         library_sources: list[str] | None,
-    ) -> dict[str, Any]:
+    ) -> _TurnContext:
         """Resolve effective model, thinking variant, persisted scope updates, and library/dossier policy."""
         kind = row["kind"]
         if kind == "reader" and row["source_id"]:
@@ -612,50 +694,50 @@ class ChatMixin:
         raw_ctx_state = (row["context_state_json"] or "{}") if "context_state_json" in row.keys() else "{}"
         saved_ctx_root = _parse_context_state(raw_ctx_state)
         carried_briefs_source = [b for b in (saved_ctx_root.get("briefs") or []) if isinstance(b, dict)]
-        return {
-            "kind": kind,
-            "settings": settings,
-            "row_model": row_model,
-            "row_thinking": row_thinking,
-            "effective_model": effective_model,
-            "effective_thinking": effective_thinking,
-            "chat_small_model": chat_small_model,
-            "scope": scope,
-            "eff_propose": eff_propose,
-            "policy": policy,
-            "dossier_ids": dossier_ids,
-            "attachment_ids": attachment_ids,
-            "selected_manuscripts": selected_manuscripts,
-            "model_cache": model_cache,
-            "eff_search_lib": eff_search_lib,
-            "allowed_paper_ids": allowed_paper_ids,
-            "extra_lib_ids": extra_lib_ids,
-            "allowed_col_ids": allowed_col_ids,
-            "row_policy_sig": (row["session_policy_sig"] or "").strip() if "session_policy_sig" in row.keys() else "",
-            "raw_ctx_state": raw_ctx_state,
-            "carried_briefs_source": carried_briefs_source,
-        }
+        return _TurnContext(
+            kind=kind,
+            settings=settings,
+            row_model=row_model,
+            row_thinking=row_thinking,
+            effective_model=effective_model,
+            effective_thinking=effective_thinking,
+            chat_small_model=chat_small_model,
+            scope=scope,
+            eff_propose=eff_propose,
+            policy=policy,
+            dossier_ids=dossier_ids,
+            attachment_ids=attachment_ids,
+            selected_manuscripts=selected_manuscripts,
+            model_cache=model_cache,
+            eff_search_lib=eff_search_lib,
+            allowed_paper_ids=allowed_paper_ids,
+            extra_lib_ids=extra_lib_ids,
+            allowed_col_ids=allowed_col_ids,
+            row_policy_sig=(row["session_policy_sig"] or "").strip() if "session_policy_sig" in row.keys() else "",
+            raw_ctx_state=raw_ctx_state,
+            carried_briefs_source=carried_briefs_source,
+        )
 
     def _ensure_chat_session(
         self,
         chat_id: str,
         row: Any,
-        prep: dict[str, Any],
+        ctx: _TurnContext,
         *,
         sid: str | None,
         old_sid: str | None,
     ) -> tuple[str, bool, str | None]:
         """Validate, model-switch, or recreate the OpenCode session for this chat turn."""
-        policy = prep["policy"]
+        policy = ctx.policy
         agent_name = policy.agent
         policy_sig = policy.policy_sig
-        effective_model = prep["effective_model"]
-        effective_thinking = prep["effective_thinking"]
-        row_model = prep["row_model"]
-        row_thinking = prep["row_thinking"]
-        row_policy_sig = prep["row_policy_sig"]
-        kind = prep["kind"]
-        carried_briefs_source = prep["carried_briefs_source"]
+        effective_model = ctx.effective_model
+        effective_thinking = ctx.effective_thinking
+        row_model = ctx.row_model
+        row_thinking = ctx.row_thinking
+        row_policy_sig = ctx.row_policy_sig
+        kind = ctx.kind
+        carried_briefs_source = ctx.carried_briefs_source
 
         if sid:
             with self._state_lock:
@@ -711,7 +793,7 @@ class ChatMixin:
                 last_session_model = self._chat_model.get(chat_id, row_model or None)
                 last_session_thinking = self._chat_thinking.get(chat_id, row_thinking)
             if effective_model is None and last_session_model is not None:
-                resolved_target = self._resolve_default_model_id(cache=prep.get("model_cache"))
+                resolved_target = self._resolve_default_model_id(cache=ctx.model_cache)
             model_changed = (
                 (resolved_target != last_session_model)
                 if not (effective_model is None and last_session_model is None)
@@ -771,9 +853,9 @@ class ChatMixin:
                     kind=kind,
                     propose=policy.session_propose,
                     source_id=row["source_id"],
-                    attachment_ids=prep["attachment_ids"],
-                    search_library=prep["eff_search_lib"],
-                    allowed_paper_ids=prep["allowed_paper_ids"],
+                    attachment_ids=ctx.attachment_ids,
+                    search_library=ctx.eff_search_lib,
+                    allowed_paper_ids=ctx.allowed_paper_ids,
                 )
                 create_kw = {"permissions": perms, "agent": agent_name, "model": effective_model}
             if effective_thinking:
@@ -812,35 +894,36 @@ class ChatMixin:
         self,
         chat_id: str,
         row: Any,
-        prep: dict[str, Any],
+        ctx: _TurnContext,
+        req: _TurnPromptInput,
         *,
         sid: str,
         created_new_session: bool,
         raw_ctx_state: str,
-        content: str,
-        stance: str,
-        prior_msgs: list[dict[str, Any]],
-        note_slug: str | None,
-        note_slugs: list[str] | None,
-        linked_refs: list[str] | None,
-        reader_context: dict[str, Any] | None,
-        rc_include_current_page: bool,
-        rc_pages: list[int],
-        rc_include_annotations: bool,
-        rc_annotation_ids: list[str] | None,
-        full_source: bool,
-        pre_tools: list[dict[str, Any]],
-        brief_state: dict[str, Any],
-    ) -> dict[str, Any]:
+    ) -> _TurnPromptPackage:
         """Construct hash-deduplicated delta context blocks and the framed prompt for a chat turn."""
-        kind = prep["kind"]
-        scope = prep["scope"]
-        eff_search_lib = prep["eff_search_lib"]
-        allowed_paper_ids = prep["allowed_paper_ids"]
-        extra_lib_ids = prep["extra_lib_ids"]
-        allowed_col_ids = prep["allowed_col_ids"]
-        eff_propose = prep["eff_propose"]
-        carried_briefs_source = prep["carried_briefs_source"]
+        kind = ctx.kind
+        scope = ctx.scope
+        eff_search_lib = ctx.eff_search_lib
+        allowed_paper_ids = ctx.allowed_paper_ids
+        extra_lib_ids = ctx.extra_lib_ids
+        allowed_col_ids = ctx.allowed_col_ids
+        eff_propose = ctx.eff_propose
+        carried_briefs_source = ctx.carried_briefs_source
+        content = req.content
+        stance = req.stance
+        prior_msgs = req.prior_msgs
+        note_slug = req.note_slug
+        note_slugs = req.note_slugs
+        linked_refs = req.linked_refs
+        reader_context = req.reader_context
+        rc_include_current_page = req.rc_include_current_page
+        rc_pages = req.rc_pages
+        rc_include_annotations = req.rc_include_annotations
+        rc_annotation_ids = req.rc_annotation_ids
+        full_source = req.full_source
+        pre_tools = req.pre_tools
+        brief_state = req.brief_state
 
         prev_ctx = _parse_context_state(raw_ctx_state, expected_sid=sid)
         prev_hashes: dict[str, str] = dict(prev_ctx.get("hashes") or {})
@@ -956,9 +1039,9 @@ class ChatMixin:
                     brief_src=brief_src,
                     question=content,
                     prior_msgs=prior_msgs,
-                    settings=prep["settings"],
-                    effective_model=prep["effective_model"],
-                    small_model_override=prep["chat_small_model"],
+                    settings=ctx.settings,
+                    effective_model=ctx.effective_model,
+                    small_model_override=ctx.chat_small_model,
                     pre_tools=pre_tools,
                     blocks=blocks,
                     fresh_brief_source_ids=fresh_brief_source_ids,
@@ -1007,7 +1090,7 @@ class ChatMixin:
                 blocks.append(f"<ask-scope>\n{scope_block}\n</ask-scope>")
                 next_hashes["ask_scope"] = scope_hash
         elif kind == "grading":
-            selected_manuscripts = prep.get("selected_manuscripts") or []
+            selected_manuscripts = ctx.selected_manuscripts
             cmp_lines = ["mode=read-only cross-manuscript & research comparison chat"]
             if selected_manuscripts:
                 cmp_lines.append("manuscripts:")
@@ -1153,7 +1236,7 @@ class ChatMixin:
             if lr:
                 raw_linked.append(str(lr))
         allowed_paper_set = set(allowed_paper_ids) if allowed_paper_ids is not None else None
-        dossier_id_set = prep["dossier_ids"] if kind in ("manuscript", "grading") else None
+        dossier_id_set = ctx.dossier_ids if kind in ("manuscript", "grading") else None
         if raw_linked:
             ctx_text = self._format_linked_context(
                 raw_linked,
@@ -1255,20 +1338,20 @@ class ChatMixin:
             "briefs": next_briefs,
         }
         blocks.append(prompt_content)
-        return {
-            "framed": "\n\n".join(blocks),
-            "next_ctx_state": next_ctx_state,
-            "next_briefs": next_briefs,
-            "prev_est_chars": prev_est_chars,
-            "rotation_info": rotation_info,
-            "resolved_notes": resolved_notes,
-        }
+        return _TurnPromptPackage(
+            framed="\n\n".join(blocks),
+            next_ctx_state=next_ctx_state,
+            next_briefs=next_briefs,
+            prev_est_chars=prev_est_chars,
+            rotation_info=rotation_info,
+            resolved_notes=resolved_notes,
+        )
 
     def _stream_and_persist_turn(
         self,
         chat_id: str,
-        prep: dict[str, Any],
-        prompt_pkg: dict[str, Any],
+        ctx: _TurnContext,
+        prompt_pkg: _TurnPromptPackage,
         *,
         sid: str,
         created_new_session: bool,
@@ -1279,17 +1362,17 @@ class ChatMixin:
         user_ts_out: list[str],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Send the framed prompt, stream live events, and persist the assistant message and usage state."""
-        kind = prep["kind"]
-        effective_model = prep["effective_model"]
-        effective_thinking = prep["effective_thinking"]
-        eff_propose = prep["eff_propose"]
-        policy_sig = prep["policy"].policy_sig
-        framed = prompt_pkg["framed"]
-        next_ctx_state = prompt_pkg["next_ctx_state"]
-        next_briefs = prompt_pkg["next_briefs"]
-        prev_est_chars = prompt_pkg["prev_est_chars"]
-        rotation_info = prompt_pkg["rotation_info"]
-        resolved_notes = prompt_pkg["resolved_notes"]
+        kind = ctx.kind
+        effective_model = ctx.effective_model
+        effective_thinking = ctx.effective_thinking
+        eff_propose = ctx.eff_propose
+        policy_sig = ctx.policy.policy_sig
+        framed = prompt_pkg.framed
+        next_ctx_state = prompt_pkg.next_ctx_state
+        next_briefs = prompt_pkg.next_briefs
+        prev_est_chars = prompt_pkg.prev_est_chars
+        rotation_info = prompt_pkg.rotation_info
+        resolved_notes = prompt_pkg.resolved_notes
 
         was_deleted, cancelled = self._claim_active_chat_sid(chat_id, sid)
         if was_deleted:
@@ -1443,26 +1526,25 @@ class ChatMixin:
         if not was_cancelled and not had_error and not error_msg:
             est_chars = prev_est_chars + len(framed) + len(reply)
             model_limit = self._resolve_model_context_limit(
-                resolved_target or effective_model, cache=prep.get("model_cache")
+                resolved_target or effective_model, cache=ctx.model_cache
             )
-            if turn_usage is not None:
-                usage_rec: dict[str, Any] = {**turn_usage}
-            else:
-                usage_rec = {
-                    "tokens": max(1, round(est_chars / 4)),
-                    "input": max(1, round((prev_est_chars + len(framed)) / 4)),
-                    "output": max(0, round(len(reply) / 4)),
-                    "cache_read": 0,
-                    "cache_write": 0,
-                    "estimated": True,
-                }
-            usage_rec["limit"] = model_limit
-            usage_rec["model"] = resolved_target or effective_model or ""
-            usage_rec["rotated"] = bool(rotation_info)
-            usage_rec["has_brief"] = bool(next_briefs)
+            usage_extra: dict[str, Any] | None = None
             if rotation_info is not None:
-                usage_rec["carried_messages"] = rotation_info["carried"]
-                usage_rec["total_messages"] = rotation_info["total"]
+                usage_extra = {
+                    "carried_messages": rotation_info["carried"],
+                    "total_messages": rotation_info["total"],
+                }
+            usage_rec = _build_usage_record(
+                turn_usage,
+                est_tokens=max(1, round(est_chars / 4)),
+                est_input=max(1, round((prev_est_chars + len(framed)) / 4)),
+                est_output=max(0, round(len(reply) / 4)),
+                model_limit=model_limit,
+                model=resolved_target or effective_model or "",
+                rotated=bool(rotation_info),
+                has_brief=bool(next_briefs),
+                extra=usage_extra,
+            )
             next_ctx_state["est_chars"] = est_chars
             next_ctx_state["usage"] = usage_rec
             with self.ws.db.transaction(actor="human", record_revision=False) as tx:
@@ -1543,7 +1625,7 @@ class ChatMixin:
             if row is None:
                 raise LookupError(f"chat not found: {chat_id}")
 
-            prep = self._prepare_turn_scope_and_model(
+            ctx = self._prepare_turn_scope_and_model(
                 chat_id,
                 row,
                 propose=propose,
@@ -1561,15 +1643,31 @@ class ChatMixin:
                 chat_id,
                 role="user",
                 content=content,
-                extra={"stance": stance, "thinking": prep["effective_thinking"], "ts": user_ts},
+                extra={"stance": stance, "thinking": ctx.effective_thinking, "ts": user_ts},
             )
             user_ts_out.append(user_ts)
 
             old_sid = row["session_id"]
             sid = old_sid
-            raw_ctx_state = prep["raw_ctx_state"]
+            raw_ctx_state = ctx.raw_ctx_state
             pre_tools: list[dict[str, Any]] = []
             brief_state: dict[str, Any] = {"done": False, "block": "", "rec": None}
+            prompt_req = _TurnPromptInput(
+                content=content,
+                stance=stance,
+                prior_msgs=prior_msgs,
+                note_slug=note_slug,
+                note_slugs=note_slugs,
+                linked_refs=linked_refs,
+                reader_context=reader_context,
+                rc_include_current_page=rc_include_current_page,
+                rc_pages=rc_pages,
+                rc_include_annotations=rc_include_annotations,
+                rc_annotation_ids=rc_annotation_ids,
+                full_source=full_source,
+                pre_tools=pre_tools,
+                brief_state=brief_state,
+            )
 
             for attempt in range(2):
                 if attempt == 1:
@@ -1577,7 +1675,7 @@ class ChatMixin:
                     old_sid = None
                     raw_ctx_state = "{}"
                 sid, created_new_session, resolved_target = self._ensure_chat_session(
-                    chat_id, row, prep, sid=sid, old_sid=old_sid
+                    chat_id, row, ctx, sid=sid, old_sid=old_sid
                 )
                 if not sid:
                     with self._state_lock:
@@ -1589,28 +1687,15 @@ class ChatMixin:
                 prompt_pkg = self._build_turn_prompt(
                     chat_id,
                     row,
-                    prep,
+                    ctx,
+                    prompt_req,
                     sid=sid,
                     created_new_session=created_new_session,
                     raw_ctx_state=raw_ctx_state,
-                    content=content,
-                    stance=stance,
-                    prior_msgs=prior_msgs,
-                    note_slug=note_slug,
-                    note_slugs=note_slugs,
-                    linked_refs=linked_refs,
-                    reader_context=reader_context,
-                    rc_include_current_page=rc_include_current_page,
-                    rc_pages=rc_pages,
-                    rc_include_annotations=rc_include_annotations,
-                    rc_annotation_ids=rc_annotation_ids,
-                    full_source=full_source,
-                    pre_tools=pre_tools,
-                    brief_state=brief_state,
                 )
                 retry, result = self._stream_and_persist_turn(
                     chat_id,
-                    prep,
+                    ctx,
                     prompt_pkg,
                     sid=sid,
                     created_new_session=created_new_session,

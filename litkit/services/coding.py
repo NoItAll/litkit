@@ -17,6 +17,7 @@ from ..db import (
 )
 from ..models import Actor, canonical_digest, new_provenance, now_iso, short_id
 from ._common import tree_path
+from ._passage import require_usable_quote
 from .knowledge import add_quote
 from .sources import get_source
 from .workspace import Workspace, dump_json, slugify, unique_slug, valid_slug
@@ -716,16 +717,22 @@ def assign_code(
             raise ValueError("cannot assign quotes to a rejected code or under a rejected ancestor")
         _guard_no_coded_ancestors(tx.conn, node["parent_id"])
 
-        qrow = tx.conn.execute("SELECT * FROM quotes WHERE id = ?", (quote_id,)).fetchone()
-        if qrow is None:
-            raise LookupError(f"quote not found: {quote_id}")
-        require_non_manuscript(tx.conn, qrow["source_id"], what="coding")
-        if (qrow["label"] or "").strip().lower() == "critique":
-            raise ValueError("critique passages cannot be assigned to codes")
-        if qrow["check_state"] == "rejected":
-            if actor == "agent":
-                raise AuthorityError(f"quote {quote_id} was rejected by you and cannot be coded")
-            raise ValueError(f"quote {quote_id} is rejected and cannot be coded")
+        require_usable_quote(
+            ws,
+            tx.conn,
+            quote_id,
+            actor=actor,
+            what="coding",
+            forbid_abstract_for_agent=False,
+            not_found_exc=LookupError,
+            not_found_msg=f"quote not found: {quote_id}",
+            critique_msg="critique passages cannot be assigned to codes",
+            rejected_msg=(
+                f"quote {quote_id} was rejected by you and cannot be coded"
+                if actor == "agent"
+                else f"quote {quote_id} is rejected and cannot be coded"
+            ),
+        )
 
         existing = tx.fetch_one("code_assignments", {"code_id": code_id, "quote_id": quote_id})
         if existing is not None:

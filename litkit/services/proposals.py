@@ -264,35 +264,54 @@ def _resolve_about_source_id(conn: Any, raw: Any) -> str | None:
     return str(srow["id"])
 
 
+def _canon_inclusion(ws: Workspace, target_id: str) -> str:
+    conn = ws.db.conn
+    head, sep, ref = target_id.partition(":")
+    head_c, ref_c = head.strip(), ref.strip()
+    rrow = conn.execute("SELECT id FROM reviews WHERE id = ? OR slug = ?", (head_c, head_c)).fetchone()
+    rev_id = str(rrow["id"]) if rrow is not None else head_c
+    if not sep:
+        return rev_id
+    srow = conn.execute("SELECT id FROM sources WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
+    src_id = str(srow["id"]) if srow is not None else ref_c
+    return f"{rev_id}:{src_id}"
+
+
+def _canon_viz(ws: Workspace, target_id: str) -> str:
+    ref_c = target_id.strip()
+    vrow = ws.db.conn.execute("SELECT id FROM visualizations WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
+    return str(vrow["id"]) if vrow is not None else ref_c
+
+
+def _canon_cluster(ws: Workspace, target_id: str) -> str:
+    head, sep, rest = target_id.partition(":")
+    head_c = head.strip()
+    crow = ws.db.conn.execute("SELECT id FROM clusters WHERE id = ? OR slug = ?", (head_c, head_c)).fetchone()
+    cl_id = str(crow["id"]) if crow is not None else head_c
+    return f"{cl_id}:{rest.strip()}" if sep else cl_id
+
+
+def _canon_source_head(ws: Workspace, target_id: str) -> str:
+    ref, sep, rest = target_id.partition(":")
+    ref_c = ref.strip()
+    srow = ws.db.conn.execute("SELECT id FROM sources WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
+    src_id = str(srow["id"]) if srow is not None else ref_c
+    return f"{src_id}:{rest.strip()}" if sep else src_id
+
+
 def _canonical_target_id(ws: Workspace, kind: str, target_type: str, target_id: str) -> str:
     """Canonicalize slug-based heads (sources, reviews, visualizations, clusters) to immutable IDs."""
-    conn = ws.db.conn
+    handler = _PROPOSAL_HANDLERS.get((kind, target_type))
+    if handler is not None:
+        return handler.canonicalize(ws, target_id) if handler.canonicalize is not None else target_id
     if kind == "inclusion" or target_type in ("inclusion", "review_inclusion"):
-        head, sep, ref = target_id.partition(":")
-        head_c, ref_c = head.strip(), ref.strip()
-        rrow = conn.execute("SELECT id FROM reviews WHERE id = ? OR slug = ?", (head_c, head_c)).fetchone()
-        rev_id = str(rrow["id"]) if rrow is not None else head_c
-        if not sep:
-            return rev_id
-        srow = conn.execute("SELECT id FROM sources WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
-        src_id = str(srow["id"]) if srow is not None else ref_c
-        return f"{rev_id}:{src_id}"
+        return _canon_inclusion(ws, target_id)
     if target_type == "viz":
-        ref_c = target_id.strip()
-        vrow = conn.execute("SELECT id FROM visualizations WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
-        return str(vrow["id"]) if vrow is not None else ref_c
+        return _canon_viz(ws, target_id)
     if target_type == "cluster" or kind == "cluster_label":
-        head, sep, rest = target_id.partition(":")
-        head_c = head.strip()
-        crow = conn.execute("SELECT id FROM clusters WHERE id = ? OR slug = ?", (head_c, head_c)).fetchone()
-        cl_id = str(crow["id"]) if crow is not None else head_c
-        return f"{cl_id}:{rest.strip()}" if sep else cl_id
+        return _canon_cluster(ws, target_id)
     if target_type in _SOURCE_TARGET_TYPES or kind == "refinement":
-        ref, sep, rest = target_id.partition(":")
-        ref_c = ref.strip()
-        srow = conn.execute("SELECT id FROM sources WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
-        src_id = str(srow["id"]) if srow is not None else ref_c
-        return f"{src_id}:{rest.strip()}" if sep else src_id
+        return _canon_source_head(ws, target_id)
     return target_id
 
 
@@ -320,22 +339,36 @@ def _is_manuscript_source_ref(conn: Any, ref: str) -> str | None:
     return str(row["slug"]) if row is not None else None
 
 
+def _check_ms_source(conn: Any, kind: str, target_type: str, target_id: str) -> str | None:
+    for cand in _source_target_candidates(kind, target_type, target_id):
+        slug = _is_manuscript_source_ref(conn, cand)
+        if slug is not None:
+            return f"{slug} is a manuscript and cannot be used in proposal"
+    return None
+
+
+def _check_ms_inclusion(conn: Any, kind: str, target_type: str, target_id: str) -> str | None:
+    if err := _check_ms_source(conn, kind, target_type, target_id):
+        return err
+    for cand in _source_target_candidates(kind, target_type, target_id):
+        erow = conn.execute(
+            "SELECT slug FROM reviews WHERE (id = ? OR slug = ?) AND kind != 'review'",
+            (cand, cand),
+        ).fetchone()
+        if erow is not None:
+            return f"{erow['slug']} is a manuscript evaluation and cannot be used in proposal"
+    return None
+
+
 def _find_manuscript_target_error(conn: Any, kind: str, target_type: str, target_id: str) -> str | None:
     """Return a ManuscriptError message if a proposal target references a manuscript source or evaluation."""
-    if target_type in _SOURCE_TARGET_TYPES or kind in ("inclusion", "refinement"):
-        candidates = _source_target_candidates(kind, target_type, target_id)
-        for cand in candidates:
-            slug = _is_manuscript_source_ref(conn, cand)
-            if slug is not None:
-                return f"{slug} is a manuscript and cannot be used in proposal"
-        if kind == "inclusion" or target_type in ("inclusion", "review_inclusion"):
-            for cand in candidates:
-                erow = conn.execute(
-                    "SELECT slug FROM reviews WHERE (id = ? OR slug = ?) AND kind != 'review'",
-                    (cand, cand),
-                ).fetchone()
-                if erow is not None:
-                    return f"{erow['slug']} is a manuscript evaluation and cannot be used in proposal"
+    handler = _PROPOSAL_HANDLERS.get((kind, target_type))
+    if handler is not None:
+        return handler.check_manuscript(conn, kind, target_type, target_id) if handler.check_manuscript is not None else None
+    if kind == "inclusion" or target_type in ("inclusion", "review_inclusion"):
+        return _check_ms_inclusion(conn, kind, target_type, target_id)
+    if target_type in _SOURCE_TARGET_TYPES or kind == "refinement":
+        return _check_ms_source(conn, kind, target_type, target_id)
     return None
 
 
@@ -399,6 +432,8 @@ class ProposalHandler:
     exists: Callable[[Workspace, dict[str, Any], str, dict[str, Any] | None], bool]
     enrich: Callable[[Workspace, dict[str, Any], str, Any, dict[str, Any], bool], dict[str, Any]]
     accept: Callable[[Workspace, Any, dict[str, Any], str, dict[str, Any], dict[str, Any] | None], None]
+    canonicalize: Callable[[Workspace, str], str] | None = None
+    check_manuscript: Callable[[Any, str, str, str], str | None] | None = None
 
 
 def _default_enriched(row: dict[str, Any], before: Any, after: dict[str, Any], target_label: str, display: dict[str, Any]) -> dict[str, Any]:
@@ -1366,6 +1401,8 @@ _INCLUSION_HANDLER = ProposalHandler(
     exists=_exists_inclusion,
     enrich=_enrich_inclusion,
     accept=_accept_inclusion,
+    canonicalize=_canon_inclusion,
+    check_manuscript=_check_ms_inclusion,
 )
 _REFINEMENT_BLOCK_HANDLER = ProposalHandler(
     allowed_keys=_REFINEMENT_BLOCK_KEYS,
@@ -1373,6 +1410,8 @@ _REFINEMENT_BLOCK_HANDLER = ProposalHandler(
     exists=_exists_refinement,
     enrich=_enrich_refinement,
     accept=_accept_refinement,
+    canonicalize=_canon_source_head,
+    check_manuscript=_check_ms_source,
 )
 _REFINEMENT_SOURCE_HANDLER = ProposalHandler(
     allowed_keys=_REFINEMENT_META_KEYS | _REFINEMENT_BLOCK_KEYS,
@@ -1380,17 +1419,19 @@ _REFINEMENT_SOURCE_HANDLER = ProposalHandler(
     exists=_exists_refinement,
     enrich=_enrich_refinement,
     accept=_accept_refinement,
+    canonicalize=_canon_source_head,
+    check_manuscript=_check_ms_source,
 )
 
 _PROPOSAL_HANDLERS: dict[tuple[str, str], ProposalHandler] = {
     ("edit", "item"): ProposalHandler(_ITEM_EDIT_KEYS, _val_edit_item, _exists_item, _enrich_edit_item, _accept_edit_item),
-    ("edit", "profile"): ProposalHandler(frozenset({"value", "quote_id"}), _val_edit_profile, _exists_source_head, _enrich_edit_profile, _accept_edit_profile),
-    ("edit", "card"): ProposalHandler(_CARD_KEYS, _val_edit_card, _exists_source_head, _enrich_edit_card, _accept_edit_card),
-    ("edit", "collections"): ProposalHandler(frozenset({"add", "remove", "reasons"}), _val_edit_collections, _exists_source_head, _enrich_edit_collections, _accept_edit_collections),
+    ("edit", "profile"): ProposalHandler(frozenset({"value", "quote_id"}), _val_edit_profile, _exists_source_head, _enrich_edit_profile, _accept_edit_profile, _canon_source_head, _check_ms_source),
+    ("edit", "card"): ProposalHandler(_CARD_KEYS, _val_edit_card, _exists_source_head, _enrich_edit_card, _accept_edit_card, _canon_source_head, _check_ms_source),
+    ("edit", "collections"): ProposalHandler(frozenset({"add", "remove", "reasons"}), _val_edit_collections, _exists_source_head, _enrich_edit_collections, _accept_edit_collections, _canon_source_head, _check_ms_source),
     ("edit", "code_node"): ProposalHandler(frozenset({"name", "label", "definition", "color", "parent_id"}), _val_edit_code_node, _exists_code_node, _enrich_code_node, _accept_edit_code_node),
     ("edit", "code_assignment"): ProposalHandler(frozenset({"code_id", "note"}), _val_edit_code_assignment, _exists_code_assignment, _enrich_code_assignment, _accept_edit_code_assignment),
     ("edit", "compare_cell"): ProposalHandler(frozenset({"value", "note", "evidence"}), _val_edit_compare_cell, _exists_compare_cell, _enrich_compare_cell, _accept_compare_cell),
-    ("edit", "viz"): ProposalHandler(frozenset({"title", "spec", "patch", "prompt", "summary", "manuscript_ids"}), _val_edit_viz, _exists_viz, _enrich_edit_viz, _accept_edit_viz),
+    ("edit", "viz"): ProposalHandler(frozenset({"title", "spec", "patch", "prompt", "summary", "manuscript_ids"}), _val_edit_viz, _exists_viz, _enrich_edit_viz, _accept_edit_viz, _canon_viz),
     ("drop", "item"): ProposalHandler(frozenset({"action"}), _val_drop, _exists_item, _enrich_drop_item, _accept_drop_item),
     ("drop", "code_node"): ProposalHandler(frozenset({"action"}), _val_drop, _exists_code_node, _enrich_code_node, _accept_drop_code_node),
     ("drop", "code_assignment"): ProposalHandler(frozenset({"action"}), _val_drop_code_assignment, _exists_code_assignment, _enrich_code_assignment, _accept_drop_code_assignment),
@@ -1399,7 +1440,7 @@ _PROPOSAL_HANDLERS: dict[tuple[str, str], ProposalHandler] = {
     ("inclusion", "inclusion"): _INCLUSION_HANDLER,
     ("refinement", "source_block"): _REFINEMENT_BLOCK_HANDLER,
     ("refinement", "source"): _REFINEMENT_SOURCE_HANDLER,
-    ("cluster_label", "cluster"): ProposalHandler(frozenset({"label", "name", "group_id", "group_index"}), _val_cluster_label, _exists_cluster_label, _enrich_cluster_label, _accept_cluster_label),
+    ("cluster_label", "cluster"): ProposalHandler(frozenset({"label", "name", "group_id", "group_index"}), _val_cluster_label, _exists_cluster_label, _enrich_cluster_label, _accept_cluster_label, _canon_cluster),
 }
 
 # Backwards-compatible map of allowed `after` keys per (kind, target_type).

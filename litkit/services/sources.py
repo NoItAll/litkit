@@ -104,15 +104,30 @@ def _row(ws: Workspace, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any
 def _require_source_quote(tx: Any, source_id: str, quote_id: str | None, *, actor: Actor = "human") -> None:
     if quote_id is None:
         return
-    qrow = tx.fetch_one("quotes", {"id": quote_id})
-    if qrow is None or qrow["source_id"] != source_id:
-        raise ValueError("quote does not belong to this source")
-    if (qrow["label"] or "").strip().lower() == "critique":
-        raise ValueError("critique passage cannot be used as supporting evidence")
-    if qrow["check_state"] == "rejected":
-        if actor == "agent":
-            raise AuthorityError(f"quote {quote_id} was rejected by you and cannot be used as evidence")
-        raise ValueError(f"quote {quote_id} is rejected and cannot be used as evidence")
+    _passage.require_usable_quote(
+        None,
+        tx.conn,
+        quote_id,
+        actor=actor,
+        what="evidence",
+        expected_source_id=source_id,
+        forbid_abstract_for_agent=False,
+        not_found_msg="quote does not belong to this source",
+        critique_msg="critique passage cannot be used as supporting evidence",
+    )
+
+
+def sync_source_title(tx: Any, source_id: str, kind: str, title: str, ts: str) -> None:
+    """Propagate a source title change to its linked manuscript evaluation or FTS index."""
+    if kind == "manuscript":
+        ev_row = tx.conn.execute(
+            "SELECT id FROM reviews WHERE kind = 'evaluation' AND manuscript_source_id = ? ORDER BY created_at DESC LIMIT 1",
+            (source_id,),
+        ).fetchone()
+        if ev_row is not None:
+            tx.update_row("reviews", {"id": ev_row["id"]}, {"title": title, "updated_at": ts})
+    else:
+        reindex_source_title(tx, source_id, title)
 
 
 def normalize_pdf_page_labels(raw_labels: list[Any] | None, pages: int) -> list[str]:
@@ -541,15 +556,7 @@ def apply_source_meta_updates(
         updates["page_offset"] = off
     updated = tx.update_row("sources", {"id": sid}, updates)
     if "title" in updates and updates["title"] != cur["title"]:
-        if cur["kind"] == "manuscript":
-            ev_row = tx.conn.execute(
-                "SELECT id FROM reviews WHERE kind = 'evaluation' AND manuscript_source_id = ? ORDER BY created_at DESC LIMIT 1",
-                (sid,),
-            ).fetchone()
-            if ev_row is not None:
-                tx.update_row("reviews", {"id": ev_row["id"]}, {"title": updates["title"], "updated_at": stamp})
-        else:
-            reindex_source_title(tx, sid, updates["title"])
+        sync_source_title(tx, sid, cur["kind"], updates["title"], stamp)
     index_source(tx, updated)
     if promote_human:
         updated = promote_record_to_human(tx, "sources", {"id": sid}, ts=stamp)
@@ -667,15 +674,7 @@ def rename_from_meta(
             updates["approved_at"] = None
         updated = tx.update_row("sources", {"id": src["id"]}, updates)
         if new_title != src["title"]:
-            if src["kind"] == "manuscript":
-                ev_row = tx.conn.execute(
-                    "SELECT id FROM reviews WHERE kind = 'evaluation' AND manuscript_source_id = ? ORDER BY created_at DESC LIMIT 1",
-                    (src["id"],),
-                ).fetchone()
-                if ev_row is not None:
-                    tx.update_row("reviews", {"id": ev_row["id"]}, {"title": new_title, "updated_at": ts})
-            else:
-                reindex_source_title(tx, src["id"], new_title)
+            sync_source_title(tx, src["id"], src["kind"], new_title, ts)
         index_source(tx, updated)
         _propagate_source_rename(tx, src, final_slug)
         if promote_human:

@@ -90,7 +90,7 @@ from .pdf_viewer import (
     render_region_png,
     search_source,
 )
-from .sources import add_to_collection, delete_source, get_source, make_default_slug, normalize_pdf_page_labels, set_study_profile
+from .sources import add_to_collection, delete_source, get_source, make_default_slug, normalize_pdf_page_labels, set_study_profile, sync_source_title
 from .workspace import Workspace, dump_json, safe_child, slugify, unique_slug
 
 MAX_CSV_COLS = 500
@@ -1168,12 +1168,7 @@ def attach_manuscript_body(
                             src_updates["slug"] = _safe_manuscript_slug(ws, base_slug, conn=tx.conn, exclude_id=sid)
                 tx.update_row("sources", {"id": sid}, src_updates)
                 if eff_title != cur_title:
-                    ev_row = tx.conn.execute(
-                        "SELECT id FROM reviews WHERE kind = 'evaluation' AND manuscript_source_id = ? ORDER BY created_at DESC LIMIT 1",
-                        (sid,),
-                    ).fetchone()
-                    if ev_row is not None:
-                        tx.update_row("reviews", {"id": ev_row["id"]}, {"title": eff_title, "updated_at": ts})
+                    sync_source_title(tx, sid, "manuscript", eff_title, ts)
                 _insert_source_blocks(tx, sid, blocks, title=eff_title, kind="manuscript", index=False)
                 _insert_source_figures(tx, sid, figures, table_paths, title=eff_title, kind="manuscript", image_paths=image_paths)
                 if had_prev_body and hashes.get("raw.md") != prev_hashes.get("raw.md"):

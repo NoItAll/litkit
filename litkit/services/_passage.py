@@ -177,7 +177,7 @@ def resolve_pdf_page_and_rects(
 
 
 def require_usable_quote(
-    ws: Workspace,
+    ws: Workspace | None,
     conn: Any,
     quote_id: str,
     *,
@@ -186,27 +186,39 @@ def require_usable_quote(
     expected_source_id: str | None = None,
     allow_critique: bool = False,
     forbid_abstract_for_agent: bool = True,
+    rejected_agent_authority: bool = True,
+    not_found_exc: type[Exception] = ValueError,
     not_found_msg: str | None = None,
+    critique_msg: str | None = None,
     rejected_msg: str | None = None,
     abstract_msg: str | None = None,
+    src_cache: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate that `quote_id` exists, matches optional source, is non-manuscript, non-rejected, and non-abstract for agents."""
     row = conn.execute("SELECT * FROM quotes WHERE id = ?", (quote_id,)).fetchone()
     if row is None or (expected_source_id is not None and row["source_id"] != expected_source_id):
-        raise ValueError(not_found_msg or f"no such passage in this source: {quote_id}")
+        raise not_found_exc(not_found_msg or f"no such passage in this source: {quote_id}")
     q = dict(row)
     require_non_manuscript(conn, q["source_id"], what=what)
     if not allow_critique and (q.get("label") or "").strip().lower() == "critique":
-        raise ValueError(rejected_msg or f"a critique passage cannot be used as {what}")
+        raise ValueError(critique_msg or rejected_msg or f"a critique passage cannot be used as {what}")
     if q.get("check_state") == "rejected":
-        if actor == "agent":
+        if actor == "agent" and rejected_agent_authority:
             raise AuthorityError(rejected_msg or f"quote {quote_id} was rejected by you and cannot be used as {what}")
         raise ValueError(rejected_msg or f"quote {quote_id} is rejected and cannot be used as {what}")
     if forbid_abstract_for_agent and actor == "agent":
+        if ws is None:
+            raise ValueError("Workspace is required for abstract-only quote verification")
         from .knowledge import _is_abstract_only_quote
         from .sources import get_source
 
-        src = get_source(ws, q["source_id"])
+        sid = q["source_id"]
+        if src_cache is not None:
+            if sid not in src_cache:
+                src_cache[sid] = get_source(ws, sid)
+            src = src_cache[sid]
+        else:
+            src = get_source(ws, sid)
         if _is_abstract_only_quote(ws, src, q["text"], in_table=(q.get("locator_type") == "table")):
             raise ValueError(
                 abstract_msg

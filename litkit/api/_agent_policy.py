@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..db import AuthorityError, ManuscriptError
@@ -94,7 +95,58 @@ def check_manuscript_dossier_access(
     return target_source_id
 
 
-def _base_chat_policy(
+@dataclass(frozen=True)
+class ChatPolicy:
+    """Typed chat/subagent scope and authority policy (dict-subscriptable for compatibility)."""
+
+    kind: str
+    own_source_id: str | None = None
+    search_library: bool = False
+    allowed_paper_ids: list[str] | set[str] | None = None
+    allowed_collection_ids: set[str] | None = None
+    dossier_ids: set[str] = field(default_factory=set)
+    propose_enabled: bool = False
+    allowed_note_ids: set[str] = field(default_factory=set)
+    chat_id: str | None = None
+    project_id: str | None = None
+    scoped_review_ids: set[str] = field(default_factory=set)
+    root_manuscript_ids: list[str] = field(default_factory=list)
+    synth_allowed_paper_ids: list[str] | None = None
+
+    def __getitem__(self, key: str) -> Any:
+        try:
+            return getattr(self, key)
+        except AttributeError as exc:
+            raise KeyError(key) from exc
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+    def check_tool_allowed(self, tool_name: str, *, mutating: bool, workspace_wide: bool) -> None:
+        if self.kind == "grading":
+            if mutating:
+                raise AuthorityError("Grading Notes comparison chat is read-only")
+            if not self.search_library and tool_name in ("search", "grep", "glob", "k_read", "review_grid", "workspace_list"):
+                raise AuthorityError("research library scope is not selected for this Grading Notes chat")
+        if mutating and not self.propose_enabled:
+            if self.kind == "manuscript":
+                raise AuthorityError(
+                    "AI annotations and review notes are disabled for this chat — ask the user to enable Allow annotations & review notes in chat options"
+                )
+            raise AuthorityError("Proposals are disabled for this chat — ask the user to enable Allow proposals in chat options")
+        if self.kind == "manuscript" and not self.search_library:
+            if tool_name in ("search", "grep", "glob", "k_read") or (workspace_wide and tool_name != "viz_read"):
+                raise AuthorityError("library search is disabled for this manuscript chat")
+        if self.kind == "reader" and not self.search_library and workspace_wide:
+            raise AuthorityError("library search is disabled for this Reader chat")
+        if self.allowed_paper_ids is not None and workspace_wide and not (
+            (self.kind in ("manuscript", "grading") and tool_name == "viz_read")
+            or (self.kind == "grading" and tool_name == "review_grid" and bool(self.scoped_review_ids))
+        ):
+            raise AuthorityError(f"tool {tool_name!r} is disabled when library scope is restricted")
+
+
+def _base_chat_policy_fields(
     ws: Workspace,
     kind: str,
     own_sid: str | None,
@@ -119,7 +171,7 @@ def _base_chat_policy(
     }
 
 
-def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
+def chat_scope_policy(ws: Workspace, info: Any) -> ChatPolicy | None:
     expected_kinds = _CHAT_AGENT_KIND.get(info.agent)
     if expected_kinds is None:
         return None
@@ -158,34 +210,32 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
             nrow = ws.db.conn.execute("SELECT id FROM notes WHERE scope = 'research' AND (id = ? OR slug = ?)", (nref, nref)).fetchone()
             if nrow is not None:
                 allowed_note_ids.add(str(nrow["id"]))
-        return {
-            **_base_chat_policy(ws, "reader", own_sid, scope),
-            "propose_enabled": propose_enabled,
-            "allowed_note_ids": allowed_note_ids,
-        }
+        return ChatPolicy(
+            **_base_chat_policy_fields(ws, "reader", own_sid, scope),
+            propose_enabled=propose_enabled,
+            allowed_note_ids=allowed_note_ids,
+        )
     if kind == "manuscript":
-        return {
-            **_base_chat_policy(ws, "manuscript", own_sid, scope),
-            "propose_enabled": propose_enabled,
-            "allowed_note_ids": set(),
-        }
+        return ChatPolicy(
+            **_base_chat_policy_fields(ws, "manuscript", own_sid, scope),
+            propose_enabled=propose_enabled,
+        )
     if kind == "grading":
         selected_ms, dossier_ids = resolve_grading_manuscripts(ws, scope)
         lib = resolve_grading_research_scope(ws, scope)
         scoped_review_ids = {str(r["id"]) for r in resolve_scoped_review_rows(ws, scope)}
-        return {
-            "kind": "grading",
-            "chat_id": str(row["id"]),
-            "own_source_id": None,
-            "search_library": lib.search_library,
-            "allowed_paper_ids": lib.allowed_paper_ids,
-            "allowed_collection_ids": lib.allowed_collection_ids,
-            "scoped_review_ids": scoped_review_ids,
-            "dossier_ids": dossier_ids,
-            "root_manuscript_ids": sorted(str(m["id"]) for m in selected_ms),
-            "propose_enabled": False,
-            "allowed_note_ids": set(),
-        }
+        return ChatPolicy(
+            kind="grading",
+            chat_id=str(row["id"]),
+            own_source_id=None,
+            search_library=lib.search_library,
+            allowed_paper_ids=lib.allowed_paper_ids,
+            allowed_collection_ids=lib.allowed_collection_ids,
+            scoped_review_ids=scoped_review_ids,
+            dossier_ids=dossier_ids,
+            root_manuscript_ids=sorted(str(m["id"]) for m in selected_ms),
+            propose_enabled=False,
+        )
     if kind == "synth":
         eff_scope = resolve_synth_project_scope(ws, scope, row["project_id"])
         synth_sids = search.resolve_scope(ws, eff_scope)
@@ -222,21 +272,19 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
                         linked_sids.add(str(data["source_id"]))
             if linked_sids:
                 synth_sids = sorted(set(synth_sids) | linked_sids)
-        return {
-            "kind": "synth",
-            "own_source_id": own_sid,
-            "project_id": str(row["project_id"]) if row["project_id"] else None,
-            "search_library": True,
-            "propose_enabled": propose_enabled,
-            "allowed_paper_ids": None,
-            "synth_allowed_paper_ids": synth_sids,
-            "allowed_note_ids": set(),
-            "dossier_ids": set(),
-        }
+        return ChatPolicy(
+            kind="synth",
+            own_source_id=own_sid,
+            project_id=str(row["project_id"]) if row["project_id"] else None,
+            search_library=True,
+            propose_enabled=propose_enabled,
+            allowed_paper_ids=None,
+            synth_allowed_paper_ids=synth_sids,
+        )
     raise AuthorityError("chat session is no longer registered")
 
 
-def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
+def visualizer_parent_policy(ws: Workspace, info: Any) -> ChatPolicy | None:
     """Resolve parent chat scope when `visualizer` is invoked as a chat subagent (fail-closed)."""
     if info.agent != "visualizer":
         return None
@@ -265,30 +313,30 @@ def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
     if row["kind"] == "grading":
         selected_ms, dossier_ids = resolve_grading_manuscripts(ws, scope)
         lib = resolve_grading_research_scope(ws, scope)
-        return {
-            "kind": "grading",
-            "chat_id": str(row["id"]),
-            "own_source_id": None,
-            "project_id": None,
-            "search_library": lib.search_library,
-            "allowed_paper_ids": set(lib.allowed_paper_ids) if lib.allowed_paper_ids is not None else None,
-            "allowed_collection_ids": lib.allowed_collection_ids,
-            "dossier_ids": dossier_ids,
-            "root_manuscript_ids": sorted(str(m["id"]) for m in selected_ms),
-        }
+        return ChatPolicy(
+            kind="grading",
+            chat_id=str(row["id"]),
+            own_source_id=None,
+            project_id=None,
+            search_library=lib.search_library,
+            allowed_paper_ids=set(lib.allowed_paper_ids) if lib.allowed_paper_ids is not None else None,
+            allowed_collection_ids=lib.allowed_collection_ids,
+            dossier_ids=dossier_ids,
+            root_manuscript_ids=sorted(str(m["id"]) for m in selected_ms),
+        )
     if row["kind"] in ("manuscript", "reader"):
-        return {
-            **_base_chat_policy(ws, str(row["kind"]), own_sid, scope, paper_ids_as_set=True),
-            "project_id": None if row["kind"] == "manuscript" else (str(row["project_id"]) if row["project_id"] else None),
-        }
-    return {
-        "kind": str(row["kind"]),
-        "own_source_id": own_sid,
-        "project_id": str(row["project_id"]) if row["project_id"] else None,
-        "search_library": True,
-        "allowed_paper_ids": None,
-        "allowed_collection_ids": None,
-    }
+        return ChatPolicy(
+            **_base_chat_policy_fields(ws, str(row["kind"]), own_sid, scope, paper_ids_as_set=True),
+            project_id=None if row["kind"] == "manuscript" else (str(row["project_id"]) if row["project_id"] else None),
+        )
+    return ChatPolicy(
+        kind=str(row["kind"]),
+        own_source_id=own_sid,
+        project_id=str(row["project_id"]) if row["project_id"] else None,
+        search_library=True,
+        allowed_paper_ids=None,
+        allowed_collection_ids=None,
+    )
 
 
 def active_grading_viz_context(

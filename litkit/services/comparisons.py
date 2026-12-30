@@ -20,8 +20,9 @@ from ..db import (
 )
 from ..models import Actor, canonical_digest, compute_check_state, new_provenance, now_iso, short_id
 from ._cascades import delete_compare_rows_and_cols
+from ._passage import require_usable_quote
 from .collections import source_collection_map
-from .knowledge import CRITIQUE, DERIVED, _is_abstract_only_quote, get_item
+from .knowledge import CRITIQUE, DERIVED, get_item
 from .methods import _resolve, get_method
 from .sources import get_source
 from .workspace import CUSTOM_CLAIM_TYPE_SLUG_RE, Workspace, dump_json
@@ -303,24 +304,25 @@ def _check_evidence(
         ref = str(e.get("id") or "").strip()
         quote, item = tx.fetch_one("quotes", {"id": ref}), tx.fetch_one("items", {"id": ref})
         if quote is not None:
-            if (quote["label"] or "").strip().lower() == CRITIQUE:
-                raise ValueError(f"{ref} is a critique, which is never evidence")
+            require_usable_quote(
+                ws,
+                tx.conn,
+                ref,
+                actor=actor,
+                what="evidence",
+                rejected_agent_authority=False,
+                critique_msg=f"{ref} is a critique, which is never evidence",
+                rejected_msg=f"{ref} is retracted or rejected",
+                src_cache=src_cache,
+            )
         elif item is None:
             raise ValueError(f"no such passage or claim: {ref}")
         elif item["kind"] not in ("finding", "cited", "synthesized"):
             raise ValueError(f"{ref} is no evidence: use a passage, finding, cited claim or synthesis")
-        found = quote or item
-        if not _usable(found):
-            raise ValueError(f"{ref} is retracted or rejected")
-        require_non_manuscript(tx.conn, found["source_id"])
-        if quote is not None and actor == "agent":
-            sid = quote["source_id"]
-            if sid not in src_cache:
-                src_cache[sid] = get_source(ws, sid)
-            if _is_abstract_only_quote(ws, src_cache[sid], quote["text"], in_table=(quote["locator_type"] == "table")):
-                raise ValueError(
-                    "quotes from the Abstract cannot be used as evidence; cite the paper's body (Results, Discussion, Methods, or tables)"
-                )
+        else:
+            if not _usable(item):
+                raise ValueError(f"{ref} is retracted or rejected")
+            require_non_manuscript(tx.conn, item["source_id"])
         details = {k: " ".join(str(e.get(k) or "").split()) for k in _RESULT}
         if any(details.values()) and kind != "method":
             raise ValueError("reported values belong to methods only")

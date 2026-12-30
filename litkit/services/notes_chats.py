@@ -17,6 +17,7 @@ from . import knowledge as knowledge_svc
 from . import reviews as reviews_svc
 from . import synthesis as synthesis_svc
 from ._common import tree_descendants, tree_path, truncate_label
+from ._passage import require_usable_quote
 from .chats import (
     SPARRING_STANCES,
     _SPAR_ALL,
@@ -134,20 +135,19 @@ def _extract_mark_quote(q: Any, *, strict: bool = False) -> tuple[str, str, str]
 
 
 def _verify_mark_quote_id(ws: Workspace, qid: str) -> str:
-    qrow = ws.db.conn.execute("SELECT source_id, check_state, label, text, locator_type FROM quotes WHERE id = ?", (qid,)).fetchone()
-    if qrow is None:
-        raise ValueError(f"mark quote not found: {qid}")
-    require_non_manuscript(ws.db.conn, qrow["source_id"], what="note marks")
-    if qrow["check_state"] == "rejected":
-        raise ValueError(f"mark quote is rejected: {qid}")
-    if (qrow["label"] or "").strip().lower() == "critique":
-        raise ValueError(f"mark quote is a critique and cannot be cited as evidence: {qid}")
-    src = get_source(ws, qrow["source_id"])
-    if knowledge_svc._is_abstract_only_quote(ws, src, qrow["text"], in_table=(qrow["locator_type"] == "table")):
-        raise ValueError(
-            "quotes from the Abstract cannot be used as evidence; cite the paper's body (Results, Discussion, Methods, or tables)"
-        )
-    return str(qrow["source_id"])
+    q = require_usable_quote(
+        ws,
+        ws.db.conn,
+        qid,
+        actor="agent",
+        what="note marks",
+        forbid_abstract_for_agent=True,
+        rejected_agent_authority=False,
+        not_found_msg=f"mark quote not found: {qid}",
+        critique_msg=f"mark quote is a critique and cannot be cited as evidence: {qid}",
+        rejected_msg=f"mark quote is rejected: {qid}",
+    )
+    return str(q["source_id"])
 
 
 def live_marks(ws: Workspace, note: Any) -> list[dict[str, Any]]:

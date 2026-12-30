@@ -92,6 +92,7 @@ from ..services import (
 )
 from ..services.workspace import safe_child
 from ._agent_policy import (
+    ChatPolicy,
     active_grading_viz_context,
     chat_scope_policy,
     check_manuscript_dossier_access,
@@ -172,19 +173,169 @@ AGENT_TOOL_ALLOWLIST: dict[str, frozenset[str]] = {
     "build": BUILD_TOOLS,
     "general": BUILD_TOOLS,
 }
-_WORKSPACE_WIDE_TOOLS = frozenset({"review_grid", "workspace_list", "viz_read"})
 _BLIND_QUOTE_FIELDS = frozenset({
     "id", "source_id", "text", "locator_type", "locator", "page", "lines_json", "speaker", "rects_json", "block_id",
 })
-MUTATING_TOOLS = frozenset({
-    "inbox_file", "annotate", "quote", "k_add", "k_set", "k_link", "k_drop", "objection", "work_add", "method_add",
-    "paper_profile", "paper_card", "paper_rq_add", "paper_rq_coverage",
-    "paper_summary_set", "describe", "propose", "review_include",
-    "review_compare", "blind_write", "eval_record", "viz_save", "viz_export", "note_marks", "note_write",
-    "code_node_add", "code_assign", "compare_set",
-})
 _SESSION_CACHE_MAX = 1024
 _SESSION_CACHE_TTL = 15.0
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """Single source of truth for an agent MCP tool's metadata, schema DTO, and dispatch flags."""
+
+    name: str
+    description: str
+    dto: type[StrictModel] | None = None
+    mutating: bool = False
+    workspace_wide: bool = False
+    validate_in_dispatch: bool = True
+
+    def schema(self) -> dict[str, Any]:
+        return _obj_schema({}) if self.dto is None else self.dto.model_json_schema()
+
+
+_TOOL_SPECS: tuple[ToolSpec, ...] = (
+    # Inbox
+    ToolSpec("inbox_list", "List waiting PDFs in inbox/ with capped page-1 text"),
+    ToolSpec("inbox_file", "File one inbox PDF with page-1 verified bibliographic metadata", AgentInboxFileInput, mutating=True),
+    # Search & Source Reading
+    ToolSpec(
+        "search",
+        "Hybrid BM25 + embedding search over non-manuscript units (optional source_id, unit_types, lexical, limit; includes prev_text/next_text context paragraphs by default; pass context=false to omit)",
+        AgentSearchInput,
+    ),
+    ToolSpec(
+        "blind_search",
+        "Blind search over paper chunks/captions only (no items or AI descriptions; optional source_id; includes prev_text/next_text context paragraphs by default)",
+        AgentBlindSearchInput,
+    ),
+    ToolSpec(
+        "grep",
+        "Regex search over workspace units (subprocess-isolated; optional source_id, unit_types, limit)",
+        AgentGrepInput,
+    ),
+    ToolSpec(
+        "blind_grep",
+        "Blind regex search over paper chunks/captions only (optional source_id, limit)",
+        AgentBlindGrepInput,
+    ),
+    ToolSpec("glob", "List non-hidden files under sources/papers/", AgentGlobInput),
+    ToolSpec(
+        "source_get",
+        "List non-manuscript sources (omit ref; supports optional offset/limit) or show one source's metadata, card, passages & methods by id or slug (pass ref)",
+        AgentSourceGetInput,
+    ),
+    ToolSpec(
+        "source_read",
+        "Read a bounded line range of an extracted source's raw.md or tables/<name>.md (enforced against active chat scope)",
+        AgentSourceReadInput,
+    ),
+    # Knowledge & Quotes
+    ToolSpec(
+        "k_read",
+        "Read knowledge items: omit item_id to list (optional kind, claim_type, source_id, review_id, active_only, compact, offset, limit); pass item_id to show one item, or item_id with impact=true for downstream items resting on it",
+        AgentKReadInput,
+    ),
+    ToolSpec(
+        "quote",
+        "Record a verbatim quote verified against raw.md/tables (from the paper body — Results, Discussion, Methods, or tables — never the Abstract). "
+        "The optional label marks a passage that stands for itself: limitation, assumption, future-work, definition, or critique (your criticism in `note`; never evidence).",
+        AgentQuoteInput,
+        mutating=True,
+    ),
+    ToolSpec(
+        "k_add",
+        "Create a grounded knowledge item: finding (this paper's own result; optional claim_type for a workspace custom claim type), cited (claim attributed to another work "
+        "via about_work_id), synthesized (cross-paper synthesis over >=2 items), model (with model_type: explanation = how "
+        "things relate and why, or process = what to do in which order — NEVER an AI/ML model or architecture like "
+        "GPT-4, BERT, or a Transformer), or question (workspace-level open RQ — never a paper's own RQ; use paper_rq_add for that). "
+        "Ground paper claims and syntheses in the paper body (Results, Discussion, Methods, tables) or pre-extracted claims of an appropriate category — never the Abstract.",
+        AgentItemCreateInput,
+        mutating=True,
+    ),
+    ToolSpec("k_set", "Update an agent-owned knowledge item (refuses human-owned items)", AgentKSetInput, mutating=True),
+    ToolSpec(
+        "k_link",
+        "Create a relation between knowledge items; `supports`/`contests` run from a claim (src) to the evidence it rests on or conflicts with (dst), `answers` from a claim to a question",
+        AgentRelationInput,
+        mutating=True,
+    ),
+    ToolSpec("k_drop", "Drop an agent-owned item (or propose drop if human-owned/linked)", AgentItemDropInput, mutating=True),
+    ToolSpec("objection", "Record a verifier/blind-auditor objection on an item", AgentObjectionInput, mutating=True),
+    # Source Metadata, Works, Methods, Comparisons & Workspace
+    ToolSpec("paper_profile", "Set an agent-owned study profile field (PICOTS: population, intervention, comparison, outcome, time, setting, design) or paper type label (field='type')", AgentProfileFieldInput, mutating=True),
+    ToolSpec("paper_card", "Set a source card", AgentSourceCardInput, mutating=True),
+    ToolSpec("paper_rq_add", "Record what this paper itself sets out to do (pq-, distinct from workspace rq-): a question it states or, failing that, its quoted aim sentence", AgentPaperRQInput, mutating=True),
+    ToolSpec("paper_rq_coverage", "Record whether a source addresses a workspace question (rq-), for transcripts with the passages that do", AgentRQCoverageInput, mutating=True),
+    ToolSpec("paper_summary_set", "Save a targeted focus summary (lead only)", AgentSummaryInput, mutating=True),
+    ToolSpec("work_add", "Record a work cited by a source", AgentWorkInput, mutating=True),
+    ToolSpec("method_add", "Record a method this source uses, compares or introduces: a technique, algorithm or AI model (not a claim). One record is shared by all sources; a similar existing name is reported back", AgentMethodInput, mutating=True),
+    ToolSpec("compare_show", "Show what the explanations, processes and methods for a question can do, and which cells are filled", AgentCompareShowInput),
+    ToolSpec("compare_set", "Add a candidate to a question's comparison and fill one cell, with evidence. A cell the user owns is not overwritten: your value becomes a proposal", AgentCompareInput, mutating=True),
+    ToolSpec(
+        "workspace_list",
+        "Read workspace-wide summaries/lists: kind='claim_types' | 'clusters' | 'collections' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' | 'reviews' (optional offset/limit for list kinds)",
+        AgentWorkspaceListInput,
+        workspace_wide=True,
+    ),
+    ToolSpec("describe", "Record an AI figure/table description (lead only)", AgentFigureDescriptionInput, mutating=True),
+    ToolSpec("propose", "Submit a proposal to the unified human review queue", AgentProposalInput, mutating=True),
+    # Reviews & Blind Audit
+    ToolSpec(
+        "review_grid",
+        "Read a literature review grid (view='summary'|'rows'|'full', optional offset/limit pagination on rows, resolved question_labels, optional paper-level critiques)",
+        AgentReviewGridInput,
+        workspace_wide=True,
+    ),
+    ToolSpec("review_include", "Propose source inclusion/exclusion for a review", AgentReviewIncludeInput, mutating=True),
+    ToolSpec("blind_review_check", "Read blind review setup (questions, columns, included source IDs only — no first-reader cells)", AgentBlindReviewCheckInput),
+    ToolSpec(
+        "blind_claims",
+        "List bare claim statements for blind audit (stripped of quotes/attribution; optional source_ref/source_id, item_id, offset/limit)",
+        AgentBlindClaimsInput,
+    ),
+    ToolSpec("blind_write", "Record blind second-reader extraction cells", AgentBlindWriteInput, mutating=True),
+    ToolSpec("review_compare", "Compare blind extractions against first-reader findings", AgentReviewRefInput, mutating=True),
+    # Manuscript Evaluations & Grading
+    ToolSpec(
+        "eval_read",
+        "Read manuscript evaluation data: view='rubrics' (or omit eval_ref) lists rubrics; view='evaluation' (default with eval_ref) returns evaluation, attachments, rubric & findings; view='citations' returns deterministic citation inventory (optional citation_ids)",
+        AgentEvalReadInput,
+    ),
+    ToolSpec("manuscript_grep", "Subprocess-isolated regex search strictly over one manuscript dossier and its attached materials", AgentManuscriptGrepInput, validate_in_dispatch=False),
+    ToolSpec("eval_record", "Record a manuscript evaluation finding", AgentEvalFindingInput, mutating=True, validate_in_dispatch=False),
+    # Qualitative Coding
+    ToolSpec(
+        "code_read",
+        "Read qualitative codebooks: omit codebook_ref to list codebooks; pass codebook_ref with view='tree' (default, optional source_id) for full tree & assignments, or view='style' (optional max_examples) for definitions, human examples & rejected notes",
+        AgentCodeReadInput,
+    ),
+    ToolSpec("code_node_add", "Propose a new code node (depth 1..3, owner=agent, unchecked ○; never under a coded leaf)", AgentCodeNodeInput, mutating=True),
+    ToolSpec("code_assign", "Assign a verbatim-verified quote to a leaf code (owner=agent, unchecked ○; never overwrites human assignments)", AgentCodeAssignInput, mutating=True),
+    # Visualizations
+    ToolSpec("viz_read", "List visualizations (omit slug; supports optional offset/limit) or show the spec and layout of one saved visualization (pass slug)", AgentVizReadInput, workspace_wide=True),
+    ToolSpec("viz_save", "Save a full visualization spec (pass spec + title) or incrementally patch an existing spec (pass patch); automatically proposes an edit if targeting a human-owned slug", AgentVizSaveInput, mutating=True),
+    ToolSpec("viz_export", "Export a visualization into exports/", AgentVizExportInput, mutating=True),
+    # Notes & Annotations
+    ToolSpec("note_read", "List research notes (omit note_ref; supports optional offset/limit) or read one research note by id or slug (pass note_ref)", AgentNoteReadInput),
+    ToolSpec(
+        "note_write",
+        "Create a new AI-owned research note (mode='create') or append/replace an existing AI-owned note (never overwrites human-owned notes). Use for working Markdown notes/drafts, not for single-passage PDF highlights or canonical evidence.",
+        AgentNoteWriteInput,
+        mutating=True,
+    ),
+    ToolSpec(
+        "annotate",
+        "Insert an AI-owned highlight + annotation note anchored to a verbatim passage on a paper, transcript, manuscript, or attached material (colors: yellow=important, green=useful/support, red=doubt/issue, blue=question/unclear).",
+        AgentAnnotationInput,
+        mutating=True,
+    ),
+    ToolSpec("note_marks", "Attach point-check marks to a user note", AgentNoteMarksInput, mutating=True),
+)
+_TOOL_SPEC_BY_NAME: dict[str, ToolSpec] = {s.name: s for s in _TOOL_SPECS}
+_WORKSPACE_WIDE_TOOLS: frozenset[str] = frozenset(s.name for s in _TOOL_SPECS if s.workspace_wide)
+MUTATING_TOOLS: frozenset[str] = frozenset(s.name for s in _TOOL_SPECS if s.mutating)
 
 
 class _SessionCache:
@@ -248,8 +399,8 @@ SessionLookupFn = Callable[[str], SessionInfo | None]
 @dataclass(frozen=True)
 class _DispatchCtx:
     info: SessionInfo
-    policy: dict[str, Any] | None
-    viz_parent: dict[str, Any] | None
+    policy: ChatPolicy | None
+    viz_parent: ChatPolicy | None
     allowed_papers: list[str] | None
     allowed_set: set[str] | None
     synth_papers: list[str] | None
@@ -387,118 +538,19 @@ def _attach_paged_rows(base: dict[str, Any], rows: list[dict[str, Any]], dto: Ag
 
 
 def _tool_catalog() -> list[dict[str, Any]]:
-    """Build MCP JSON Schema catalog from authority-free Agent*Input models."""
-    schemas: dict[str, tuple[str, dict[str, Any]]] = {
-        "inbox_list": ("List waiting PDFs in inbox/ with capped page-1 text", _obj_schema({})),
-        "inbox_file": ("File one inbox PDF with page-1 verified bibliographic metadata", AgentInboxFileInput.model_json_schema()),
-        "search": (
-            "Hybrid BM25 + embedding search over non-manuscript units (optional source_id, unit_types, lexical, limit; includes prev_text/next_text context paragraphs by default; pass context=false to omit)",
-            AgentSearchInput.model_json_schema(),
-        ),
-        "blind_search": (
-            "Blind search over paper chunks/captions only (no items or AI descriptions; optional source_id; includes prev_text/next_text context paragraphs by default)",
-            AgentBlindSearchInput.model_json_schema(),
-        ),
-        "grep": (
-            "Regex search over workspace units (subprocess-isolated; optional source_id, unit_types, limit)",
-            AgentGrepInput.model_json_schema(),
-        ),
-        "blind_grep": (
-            "Blind regex search over paper chunks/captions only (optional source_id, limit)",
-            AgentBlindGrepInput.model_json_schema(),
-        ),
-        "glob": ("List non-hidden files under sources/papers/", AgentGlobInput.model_json_schema()),
-        "source_get": (
-            "List non-manuscript sources (omit ref; supports optional offset/limit) or show one source's metadata, card, passages & methods by id or slug (pass ref)",
-            AgentSourceGetInput.model_json_schema(),
-        ),
-        "source_read": (
-            "Read a bounded line range of an extracted source's raw.md or tables/<name>.md (enforced against active chat scope)",
-            AgentSourceReadInput.model_json_schema(),
-        ),
-        "k_read": (
-            "Read knowledge items: omit item_id to list (optional kind, claim_type, source_id, review_id, active_only, compact, offset, limit); pass item_id to show one item, or item_id with impact=true for downstream items resting on it",
-            AgentKReadInput.model_json_schema(),
-        ),
-        "quote": (
-            "Record a verbatim quote verified against raw.md/tables (from the paper body — Results, Discussion, Methods, or tables — never the Abstract). "
-            "The optional label marks a passage that stands for itself: limitation, assumption, future-work, definition, or critique (your criticism in `note`; never evidence).",
-            AgentQuoteInput.model_json_schema(),
-        ),
-        "k_add": (
-            "Create a grounded knowledge item: finding (this paper's own result; optional claim_type for a workspace custom claim type), cited (claim attributed to another work "
-            "via about_work_id), synthesized (cross-paper synthesis over >=2 items), model (with model_type: explanation = how "
-            "things relate and why, or process = what to do in which order — NEVER an AI/ML model or architecture like "
-            "GPT-4, BERT, or a Transformer), or question (workspace-level open RQ — never a paper's own RQ; use paper_rq_add for that). "
-            "Ground paper claims and syntheses in the paper body (Results, Discussion, Methods, tables) or pre-extracted claims of an appropriate category — never the Abstract.",
-            AgentItemCreateInput.model_json_schema(),
-        ),
-        "k_set": ("Update an agent-owned knowledge item (refuses human-owned items)", AgentKSetInput.model_json_schema()),
-        "k_link": ("Create a relation between knowledge items; `supports`/`contests` run from a claim (src) to the evidence it rests on or conflicts with (dst), `answers` from a claim to a question", AgentRelationInput.model_json_schema()),
-        "k_drop": ("Drop an agent-owned item (or propose drop if human-owned/linked)", AgentItemDropInput.model_json_schema()),
-        "objection": ("Record a verifier/blind-auditor objection on an item", AgentObjectionInput.model_json_schema()),
-        "paper_profile": ("Set an agent-owned study profile field (PICOTS: population, intervention, comparison, outcome, time, setting, design) or paper type label (field='type')", AgentProfileFieldInput.model_json_schema()),
-        "paper_card": ("Set a source card", AgentSourceCardInput.model_json_schema()),
-        "paper_rq_add": ("Record what this paper itself sets out to do (pq-, distinct from workspace rq-): a question it states or, failing that, its quoted aim sentence", AgentPaperRQInput.model_json_schema()),
-        "paper_rq_coverage": ("Record whether a source addresses a workspace question (rq-), for transcripts with the passages that do", AgentRQCoverageInput.model_json_schema()),
-        "paper_summary_set": ("Save a targeted focus summary (lead only)", AgentSummaryInput.model_json_schema()),
-        "work_add": ("Record a work cited by a source", AgentWorkInput.model_json_schema()),
-        "method_add": ("Record a method this source uses, compares or introduces: a technique, algorithm or AI model (not a claim). One record is shared by all sources; a similar existing name is reported back", AgentMethodInput.model_json_schema()),
-        "compare_show": ("Show what the explanations, processes and methods for a question can do, and which cells are filled", AgentCompareShowInput.model_json_schema()),
-        "compare_set": ("Add a candidate to a question's comparison and fill one cell, with evidence. A cell the user owns is not overwritten: your value becomes a proposal", AgentCompareInput.model_json_schema()),
-        "workspace_list": (
-            "Read workspace-wide summaries/lists: kind='claim_types' | 'clusters' | 'collections' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' | 'reviews' (optional offset/limit for list kinds)",
-            AgentWorkspaceListInput.model_json_schema(),
-        ),
-        "describe": ("Record an AI figure/table description (lead only)", AgentFigureDescriptionInput.model_json_schema()),
-        "propose": ("Submit a proposal to the unified human review queue", AgentProposalInput.model_json_schema()),
-        "review_grid": (
-            "Read a literature review grid (view='summary'|'rows'|'full', optional offset/limit pagination on rows, resolved question_labels, optional paper-level critiques)",
-            AgentReviewGridInput.model_json_schema(),
-        ),
-        "review_include": ("Propose source inclusion/exclusion for a review", AgentReviewIncludeInput.model_json_schema()),
-        "blind_review_check": ("Read blind review setup (questions, columns, included source IDs only — no first-reader cells)", AgentBlindReviewCheckInput.model_json_schema()),
-        "blind_claims": (
-            "List bare claim statements for blind audit (stripped of quotes/attribution; optional source_ref/source_id, item_id, offset/limit)",
-            AgentBlindClaimsInput.model_json_schema(),
-        ),
-        "blind_write": ("Record blind second-reader extraction cells", AgentBlindWriteInput.model_json_schema()),
-        "review_compare": ("Compare blind extractions against first-reader findings", AgentReviewRefInput.model_json_schema()),
-        "eval_read": (
-            "Read manuscript evaluation data: view='rubrics' (or omit eval_ref) lists rubrics; view='evaluation' (default with eval_ref) returns evaluation, attachments, rubric & findings; view='citations' returns deterministic citation inventory (optional citation_ids)",
-            AgentEvalReadInput.model_json_schema(),
-        ),
-        "manuscript_grep": ("Subprocess-isolated regex search strictly over one manuscript dossier and its attached materials", AgentManuscriptGrepInput.model_json_schema()),
-        "eval_record": ("Record a manuscript evaluation finding", AgentEvalFindingInput.model_json_schema()),
-        "code_read": (
-            "Read qualitative codebooks: omit codebook_ref to list codebooks; pass codebook_ref with view='tree' (default, optional source_id) for full tree & assignments, or view='style' (optional max_examples) for definitions, human examples & rejected notes",
-            AgentCodeReadInput.model_json_schema(),
-        ),
-        "code_node_add": ("Propose a new code node (depth 1..3, owner=agent, unchecked ○; never under a coded leaf)", AgentCodeNodeInput.model_json_schema()),
-        "code_assign": ("Assign a verbatim-verified quote to a leaf code (owner=agent, unchecked ○; never overwrites human assignments)", AgentCodeAssignInput.model_json_schema()),
-        "viz_read": ("List visualizations (omit slug; supports optional offset/limit) or show the spec and layout of one saved visualization (pass slug)", AgentVizReadInput.model_json_schema()),
-        "viz_save": ("Save a full visualization spec (pass spec + title) or incrementally patch an existing spec (pass patch); automatically proposes an edit if targeting a human-owned slug", AgentVizSaveInput.model_json_schema()),
-        "viz_export": ("Export a visualization into exports/", AgentVizExportInput.model_json_schema()),
-        "note_read": ("List research notes (omit note_ref; supports optional offset/limit) or read one research note by id or slug (pass note_ref)", AgentNoteReadInput.model_json_schema()),
-        "note_write": (
-            "Create a new AI-owned research note (mode='create') or append/replace an existing AI-owned note (never overwrites human-owned notes). Use for working Markdown notes/drafts, not for single-passage PDF highlights or canonical evidence.",
-            AgentNoteWriteInput.model_json_schema(),
-        ),
-        "annotate": (
-            "Insert an AI-owned highlight + annotation note anchored to a verbatim passage on a paper, transcript, manuscript, or attached material (colors: yellow=important, green=useful/support, red=doubt/issue, blue=question/unclear).",
-            AgentAnnotationInput.model_json_schema(),
-        ),
-        "note_marks": ("Attach point-check marks to a user note", AgentNoteMarksInput.model_json_schema()),
-    }
-    return [{"name": k, "description": desc, "inputSchema": _compact_schema(schema)} for k, (desc, schema) in sorted(schemas.items())]
+    """Build MCP JSON Schema catalog from the single declarative `_TOOL_SPECS` registry."""
+    return [
+        {"name": spec.name, "description": spec.description, "inputSchema": _compact_schema(spec.schema())}
+        for spec in sorted(_TOOL_SPECS, key=lambda s: s.name)
+    ]
 
 
 def _build_tool_handlers(
     ws: Workspace,
     *,
     on_inbox_change: Callable[[], None] | None = None,
-) -> dict[str, tuple[type[StrictModel] | None, Callable[[Any, _DispatchCtx], Any]]]:
-    """Build the domain-organized MCP tool handler dispatch table."""
+) -> dict[str, Callable[[Any, _DispatchCtx], Any]]:
+    """Build the domain-organized MCP tool handler dispatch table (keyed to `_TOOL_SPECS`)."""
 
     def _own_source_call(ctx: _DispatchCtx, source_id: str, what: str, fn: Callable[[], Any]) -> Any:
         require_reader_own(ws, ctx.policy, source_id, what)
@@ -1402,64 +1454,69 @@ def _build_tool_handlers(
             session_id=ctx.sid,
         )
 
-    return {
+    handlers: dict[str, Callable[[Any, _DispatchCtx], Any]] = {
         # Inbox
-        "inbox_list": (None, _h_inbox_list),
-        "inbox_file": (AgentInboxFileInput, _h_inbox_file),
+        "inbox_list": _h_inbox_list,
+        "inbox_file": _h_inbox_file,
         # Search & Source Reading
-        "search": (AgentSearchInput, _h_search),
-        "blind_search": (AgentBlindSearchInput, _h_blind_search),
-        "grep": (AgentGrepInput, _h_grep),
-        "blind_grep": (AgentBlindGrepInput, _h_blind_grep),
-        "glob": (AgentGlobInput, _h_glob),
-        "source_get": (AgentSourceGetInput, _h_source_get),
-        "source_read": (AgentSourceReadInput, _h_source_read),
+        "search": _h_search,
+        "blind_search": _h_blind_search,
+        "grep": _h_grep,
+        "blind_grep": _h_blind_grep,
+        "glob": _h_glob,
+        "source_get": _h_source_get,
+        "source_read": _h_source_read,
         # Knowledge & Quotes
-        "k_read": (AgentKReadInput, _h_k_read),
-        "quote": (AgentQuoteInput, _h_quote),
-        "k_add": (AgentItemCreateInput, _h_k_add),
-        "k_set": (AgentKSetInput, _h_k_set),
-        "k_link": (AgentRelationInput, _h_k_link),
-        "k_drop": (AgentItemDropInput, lambda d, c: knowledge.drop_item(ws, d.item_id, reason=d.reason, actor="agent", model=c.model, session_id=c.sid)),
-        "objection": (AgentObjectionInput, lambda d, c: knowledge.add_objection(ws, d.item_id, _OBJECTION_WHO_BY_AGENT.get(c.info.agent, c.info.agent), d.why, ref=d.ref, actor="agent", session_id=c.sid)),
+        "k_read": _h_k_read,
+        "quote": _h_quote,
+        "k_add": _h_k_add,
+        "k_set": _h_k_set,
+        "k_link": _h_k_link,
+        "k_drop": lambda d, c: knowledge.drop_item(ws, d.item_id, reason=d.reason, actor="agent", model=c.model, session_id=c.sid),
+        "objection": lambda d, c: knowledge.add_objection(ws, d.item_id, _OBJECTION_WHO_BY_AGENT.get(c.info.agent, c.info.agent), d.why, ref=d.ref, actor="agent", session_id=c.sid),
         # Source Metadata, Works, Methods, Comparisons & Workspace
-        "paper_profile": (AgentProfileFieldInput, _h_paper_profile),
-        "paper_card": (AgentSourceCardInput, lambda d, c: _own_source_call(c, d.source_id, "source cards", lambda: sources.set_card(ws, d.source_id, d.model_dump(exclude={"source_id"}), actor="agent", model=c.model, session_id=c.sid))),
-        "paper_rq_add": (AgentPaperRQInput, _h_paper_rq_add),
-        "paper_rq_coverage": (AgentRQCoverageInput, _h_paper_rq_coverage),
-        "paper_summary_set": (AgentSummaryInput, lambda d, c: _own_source_call(c, d.source_id, "summaries", lambda: sources.set_summary(ws, d.source_id, d.focus, d.summary, actor="agent", model=c.model, session_id=c.sid))),
-        "describe": (AgentFigureDescriptionInput, lambda d, c: _own_source_call(c, d.source_id, "figure descriptions", lambda: sources.set_figure_description(ws, d.source_id, d.fig_id, d.description, model=c.model, actor="agent", session_id=c.sid))),
-        "work_add": (AgentWorkInput, _h_work_add),
-        "method_add": (AgentMethodInput, _h_method_add),
-        "compare_show": (AgentCompareShowInput, lambda d, _c: comparisons.agent_view(ws, d.rq_id)),
-        "compare_set": (AgentCompareInput, lambda d, c: comparisons.agent_set(ws, d.rq_id, d.candidate, model=c.model, session_id=c.sid, **d.model_dump(exclude={"rq_id", "candidate"}))),
-        "workspace_list": (AgentWorkspaceListInput, _h_workspace_list),
-        "propose": (AgentProposalInput, _h_propose),
+        "paper_profile": _h_paper_profile,
+        "paper_card": lambda d, c: _own_source_call(c, d.source_id, "source cards", lambda: sources.set_card(ws, d.source_id, d.model_dump(exclude={"source_id"}), actor="agent", model=c.model, session_id=c.sid)),
+        "paper_rq_add": _h_paper_rq_add,
+        "paper_rq_coverage": _h_paper_rq_coverage,
+        "paper_summary_set": lambda d, c: _own_source_call(c, d.source_id, "summaries", lambda: sources.set_summary(ws, d.source_id, d.focus, d.summary, actor="agent", model=c.model, session_id=c.sid)),
+        "describe": lambda d, c: _own_source_call(c, d.source_id, "figure descriptions", lambda: sources.set_figure_description(ws, d.source_id, d.fig_id, d.description, model=c.model, actor="agent", session_id=c.sid)),
+        "work_add": _h_work_add,
+        "method_add": _h_method_add,
+        "compare_show": lambda d, _c: comparisons.agent_view(ws, d.rq_id),
+        "compare_set": lambda d, c: comparisons.agent_set(ws, d.rq_id, d.candidate, model=c.model, session_id=c.sid, **d.model_dump(exclude={"rq_id", "candidate"})),
+        "workspace_list": _h_workspace_list,
+        "propose": _h_propose,
         # Reviews & Blind Audit
-        "review_grid": (AgentReviewGridInput, _h_review_grid),
-        "review_include": (AgentReviewIncludeInput, lambda d, c: reviews.set_inclusion(ws, d.review_ref, d.source_ref, d.decision, reason=d.reason, actor="agent", model=c.model, session_id=c.sid)),
-        "blind_review_check": (AgentBlindReviewCheckInput, lambda d, _c: reviews.blind_review_metadata(ws, d.review_ref)),
-        "blind_claims": (AgentBlindClaimsInput, lambda d, _c: _paginate_list(knowledge.list_blind_claims(ws, source_ref=d.source_ref, source_id=d.source_id, item_id=d.item_id), offset=d.offset, limit=d.limit)),
-        "blind_write": (AgentBlindWriteInput, lambda d, c: reviews.blind_write(ws, d.review_id, d.source_id, stance=d.stance, cells=d.cells, session_id=c.sid)),
-        "review_compare": (AgentReviewRefInput, lambda d, c: reviews.compare_blind(ws, d.review_ref, session_id=c.sid)),
+        "review_grid": _h_review_grid,
+        "review_include": lambda d, c: reviews.set_inclusion(ws, d.review_ref, d.source_ref, d.decision, reason=d.reason, actor="agent", model=c.model, session_id=c.sid),
+        "blind_review_check": lambda d, _c: reviews.blind_review_metadata(ws, d.review_ref),
+        "blind_claims": lambda d, _c: _paginate_list(knowledge.list_blind_claims(ws, source_ref=d.source_ref, source_id=d.source_id, item_id=d.item_id), offset=d.offset, limit=d.limit),
+        "blind_write": lambda d, c: reviews.blind_write(ws, d.review_id, d.source_id, stance=d.stance, cells=d.cells, session_id=c.sid),
+        "review_compare": lambda d, c: reviews.compare_blind(ws, d.review_ref, session_id=c.sid),
         # Manuscript Evaluations & Grading
-        "eval_read": (AgentEvalReadInput, _h_eval_read),
-        "manuscript_grep": (None, _h_manuscript_grep),
-        "eval_record": (None, _h_eval_record),
+        "eval_read": _h_eval_read,
+        "manuscript_grep": _h_manuscript_grep,
+        "eval_record": _h_eval_record,
         # Qualitative Coding
-        "code_read": (AgentCodeReadInput, _h_code_read),
-        "code_node_add": (AgentCodeNodeInput, lambda d, c: coding.add_code_node(ws, d.codebook_ref, d.name, parent_id=d.parent_id, definition=d.definition, actor="agent", model=c.model, session_id=c.sid)),
-        "code_assign": (AgentCodeAssignInput, _h_code_assign),
+        "code_read": _h_code_read,
+        "code_node_add": lambda d, c: coding.add_code_node(ws, d.codebook_ref, d.name, parent_id=d.parent_id, definition=d.definition, actor="agent", model=c.model, session_id=c.sid),
+        "code_assign": _h_code_assign,
         # Visualizations
-        "viz_read": (AgentVizReadInput, _h_viz_read),
-        "viz_save": (AgentVizSaveInput, _h_viz_save),
-        "viz_export": (AgentVizExportInput, _h_viz_export),
+        "viz_read": _h_viz_read,
+        "viz_save": _h_viz_save,
+        "viz_export": _h_viz_export,
         # Notes & Annotations
-        "note_read": (AgentNoteReadInput, _h_note_read),
-        "note_write": (AgentNoteWriteInput, _h_note_write),
-        "annotate": (AgentAnnotationInput, _h_annotate),
-        "note_marks": (AgentNoteMarksInput, lambda d, c: notes_chats.set_note_marks(ws, d.note_id, d.marks, session_id=c.sid)),
+        "note_read": _h_note_read,
+        "note_write": _h_note_write,
+        "annotate": _h_annotate,
+        "note_marks": lambda d, c: notes_chats.set_note_marks(ws, d.note_id, d.marks, session_id=c.sid),
     }
+    if set(handlers) != set(_TOOL_SPEC_BY_NAME):
+        missing = sorted(set(_TOOL_SPEC_BY_NAME) - set(handlers))
+        extra = sorted(set(handlers) - set(_TOOL_SPEC_BY_NAME))
+        raise RuntimeError(f"agent tool handler registry mismatch: missing={missing} extra={extra}")
+    return handlers
 
 
 def create_agent_app(
@@ -1499,43 +1556,25 @@ def create_agent_app(
             raise AuthorityError(f"session {info.session_id!r} permissions do not allow tool {tool_name!r}")
 
     def _dispatch(name: str, args: dict[str, Any], info: SessionInfo) -> Any:
+        spec = _TOOL_SPEC_BY_NAME.get(name)
+        handler = handlers.get(name)
+        if spec is None or handler is None:
+            raise ValueError(f"unknown tool: {name!r}")
         policy = chat_scope_policy(ws, info)
         viz_parent = visualizer_parent_policy(ws, info)
-        if policy is not None and policy["kind"] == "grading":
-            if name in MUTATING_TOOLS:
-                raise AuthorityError("Grading Notes comparison chat is read-only")
-            if not policy["search_library"] and name in ("search", "grep", "glob", "k_read", "review_grid", "workspace_list"):
-                raise AuthorityError("research library scope is not selected for this Grading Notes chat")
-        if policy is not None and name in MUTATING_TOOLS and not policy["propose_enabled"]:
-            if policy["kind"] == "manuscript":
-                raise AuthorityError("AI annotations and review notes are disabled for this chat — ask the user to enable Allow annotations & review notes in chat options")
-            raise AuthorityError("Proposals are disabled for this chat — ask the user to enable Allow proposals in chat options")
-        if policy is not None and policy["kind"] == "manuscript" and not policy["search_library"]:
-            if name in ("search", "grep", "glob", "k_read") or (name in _WORKSPACE_WIDE_TOOLS and name != "viz_read"):
-                raise AuthorityError("library search is disabled for this manuscript chat")
-        if policy is not None and policy["kind"] == "reader" and not policy["search_library"]:
-            if name in _WORKSPACE_WIDE_TOOLS:
-                raise AuthorityError("library search is disabled for this Reader chat")
-        allowed_papers: list[str] | None = policy["allowed_paper_ids"] if policy is not None else None
+        if policy is not None:
+            policy.check_tool_allowed(name, mutating=spec.mutating, workspace_wide=spec.workspace_wide)
+        allowed_papers: list[str] | None = (
+            list(policy.allowed_paper_ids) if (policy is not None and policy.allowed_paper_ids is not None) else None
+        )
         allowed_set: set[str] | None = set(allowed_papers) if allowed_papers is not None else None
         synth_papers: list[str] | None = (
-            policy.get("synth_allowed_paper_ids")
-            if (policy is not None and policy["kind"] == "synth")
-            else None
+            policy.synth_allowed_paper_ids if (policy is not None and policy.kind == "synth") else None
         )
         synth_set: set[str] | None = set(synth_papers) if synth_papers is not None else None
-        if policy is not None and allowed_set is not None and name in _WORKSPACE_WIDE_TOOLS and not (
-            (policy["kind"] in ("manuscript", "grading") and name == "viz_read")
-            or (policy["kind"] == "grading" and name == "review_grid" and bool(policy.get("scoped_review_ids")))
-        ):
-            raise AuthorityError(f"tool {name!r} is disabled when library scope is restricted")
         can_read_notes = "note_read" in AGENT_TOOL_ALLOWLIST.get(info.agent, frozenset())
 
-        entry = handlers.get(name)
-        if entry is None:
-            raise ValueError(f"unknown tool: {name!r}")
-        dto_cls, handler = entry
-        payload = dto_cls.model_validate(args) if dto_cls is not None else args
+        payload = spec.dto.model_validate(args) if (spec.dto is not None and spec.validate_in_dispatch) else args
         ctx = _DispatchCtx(
             info=info,
             policy=policy,

@@ -837,13 +837,28 @@ class _ClusterEditCtx:
         self.nodes.append(node)
         self.nodes_by_id[str(node["id"])] = node
 
+    def find_root_node(self, ref: Any) -> dict[str, Any]:
+        return _find_root_node(self.nodes, ref)
+
+    def next_node_id(self, prefix: str = "n") -> str:
+        return _next_node_id(self.nodes, prefix)
+
+    def would_create_cycle(self, node_id: str, new_parent_id: str | None) -> bool:
+        return _would_create_cycle(self.nodes_by_id, node_id, new_parent_id)
+
+    def has_ancestor_descendant_pair(self, node_ids: list[str]) -> bool:
+        return _has_ancestor_descendant_pair(self.nodes_by_id, node_ids)
+
+    def sync_groups(self) -> tuple[list[dict[str, Any]], list[str]]:
+        return _sync_groups_from_tree(self.tree)
+
 
 def _op_rename_group(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
     gref = payload.get("group_id") if "group_id" in payload else payload.get("id")
     name = str(payload.get("name") or payload.get("label") or "").strip()
     if not name:
         raise ValueError("rename_group requires non-empty name")
-    target = _find_root_node(ctx.nodes, gref)
+    target = ctx.find_root_node(gref)
     target["label"] = name
     target["owner"] = "human"
 
@@ -852,7 +867,7 @@ def _op_add_group(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
     name = str(payload.get("name") or payload.get("label") or "").strip()
     if not name:
         raise ValueError("add_group requires non-empty name")
-    nid = _next_node_id(ctx.nodes, "g")
+    nid = ctx.next_node_id("g")
     ctx.add_node({
         "id": nid,
         "label": name,
@@ -869,13 +884,13 @@ def _op_add_group(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
 def _op_merge_groups(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
     raw_ids = payload.get("group_ids")
     if isinstance(raw_ids, list) and len(raw_ids) >= 2:
-        target = _find_root_node(ctx.nodes, raw_ids[0])
-        sources_nodes = [_find_root_node(ctx.nodes, gid) for gid in raw_ids[1:]]
+        target = ctx.find_root_node(raw_ids[0])
+        sources_nodes = [ctx.find_root_node(gid) for gid in raw_ids[1:]]
     else:
         tref = payload.get("target_group_id") if "target_group_id" in payload else payload.get("to_group_id")
         sref = payload.get("source_group_id") if "source_group_id" in payload else payload.get("from_group_id")
-        target = _find_root_node(ctx.nodes, tref)
-        sources_nodes = [_find_root_node(ctx.nodes, sref)]
+        target = ctx.find_root_node(tref)
+        sources_nodes = [ctx.find_root_node(sref)]
     source_ids = {str(sn["id"]) for sn in sources_nodes if str(sn["id"]) != str(target["id"])}
     if not source_ids:
         raise ValueError("merge_groups requires at least two distinct groups")
@@ -895,7 +910,7 @@ def _op_merge_groups(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
 
 def _op_drop_group(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
     gref = payload.get("group_id") if "group_id" in payload else payload.get("id")
-    root = _find_root_node(ctx.nodes, gref)
+    root = ctx.find_root_node(gref)
     children_map: dict[str, list[str]] = {}
     for n in ctx.nodes:
         if n.get("parent_id"):
@@ -921,7 +936,7 @@ def _op_create_node(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
     raw_children = list(dict.fromkeys(str(x).strip() for x in (payload.get("child_node_ids") or []) if str(x or "").strip()))
     for cid in raw_children:
         ctx.require_node(cid, "child node")
-    if raw_children and _has_ancestor_descendant_pair(ctx.nodes_by_id, raw_children):
+    if raw_children and ctx.has_ancestor_descendant_pair(raw_children):
         raise ValueError("child_node_ids cannot include both an ancestor and its descendant")
     if parent_id:
         child_set = set(raw_children)
@@ -937,7 +952,7 @@ def _op_create_node(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
             cur = str(pnode["parent_id"]) if (pnode and pnode.get("parent_id")) else None
     for iid in raw_items:
         ctx.remove_item_everywhere(iid)
-    nid = _next_node_id(ctx.nodes, "n")
+    nid = ctx.next_node_id("n")
     ctx.add_node({
         "id": nid,
         "label": label,
@@ -992,7 +1007,7 @@ def _op_merge_nodes(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
         raise ValueError("merge_nodes requires at least 2 distinct node_ids")
     for cid in raw_nids:
         ctx.require_node(cid)
-    if _has_ancestor_descendant_pair(ctx.nodes_by_id, raw_nids):
+    if ctx.has_ancestor_descendant_pair(raw_nids):
         raise ValueError("cannot merge a node with its own ancestor or descendant")
     label = str(payload.get("label") or payload.get("name") or "").strip()
     if not label:
@@ -1002,7 +1017,7 @@ def _op_merge_nodes(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
     common_parent = next(iter(parents)) if len(parents) == 1 else None
     if common_parent in set(raw_nids):
         common_parent = None
-    nid = _next_node_id(ctx.nodes, "n")
+    nid = ctx.next_node_id("n")
     ctx.add_node({
         "id": nid,
         "label": label,
@@ -1037,7 +1052,7 @@ def _op_move_item(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
             if "target_group_id" in payload
             else (payload.get("to_group_id") if "to_group_id" in payload else payload.get("to_group"))
         )
-        dst = _find_root_node(ctx.nodes, tref)
+        dst = ctx.find_root_node(tref)
         ctx.remove_item_everywhere(item_id)
         dst["item_ids"].append(item_id)
         dst["owner"] = "human"
@@ -1051,7 +1066,7 @@ def _op_reparent_node(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None:
         node["parent_id"] = None
     else:
         pid = str(ctx.require_node(raw_pid, "parent node")["id"])
-        if _would_create_cycle(ctx.nodes_by_id, nid, pid):
+        if ctx.would_create_cycle(nid, pid):
             raise ValueError("cannot reparent node into its own subtree")
         node["parent_id"] = pid
     node["owner"] = "human"
@@ -1108,14 +1123,14 @@ def _op_apply_suggestions(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None
             ctx.require_node(cid, "child node")
             if cid in claimed_children:
                 raise ValueError(f"duplicate child node across suggestions: {cid}")
-        if cids and _has_ancestor_descendant_pair(ctx.nodes_by_id, cids):
+        if cids and ctx.has_ancestor_descendant_pair(cids):
             raise ValueError("suggested child_node_ids cannot contain ancestor and descendant")
         if not iids and not cids:
             raise ValueError(f"suggested group {lbl!r} has no items or child nodes")
         claimed_items.update(iids)
         claimed_children.update(cids)
         validated_specs.append((lbl, desc, iids, cids))
-    if len(claimed_children) >= 2 and _has_ancestor_descendant_pair(ctx.nodes_by_id, list(claimed_children)):
+    if len(claimed_children) >= 2 and ctx.has_ancestor_descendant_pair(list(claimed_children)):
         raise ValueError("suggested child_node_ids cannot contain ancestor and descendant across groups")
     parent_specs: list[str | None] = []
     for _lbl, _desc, _iids, cids in validated_specs:
@@ -1130,7 +1145,7 @@ def _op_apply_suggestions(ctx: _ClusterEditCtx, payload: dict[str, Any]) -> None
     for (lbl, desc, iids, cids), common_parent in zip(validated_specs, parent_specs):
         for iid in iids:
             ctx.remove_item_everywhere(iid)
-        nid = _next_node_id(ctx.nodes, "n")
+        nid = ctx.next_node_id("n")
         ctx.add_node({
             "id": nid,
             "label": lbl,
@@ -1231,7 +1246,7 @@ def edit_cluster(
             dropped_ids=tree["dropped_ids"],
         )
         handler(ctx, payload)
-        groups, dropped = _sync_groups_from_tree(tree)
+        groups, dropped = ctx.sync_groups()
         tx.update_row(
             "clusters",
             {"id": row["id"]},
