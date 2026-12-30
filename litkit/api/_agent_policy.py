@@ -465,7 +465,7 @@ def filter_codebook_scope(cb: dict[str, Any], allowed_set: set[str]) -> dict[str
     stats = {
         **(cb.get("stats") or {}),
         "assignment_count": len(active_assigns),
-        "pending_ai_count": sum(1 for a in active_assigns if a.get("owner") == "agent" and a.get("check_state") == "unchecked"),
+        "pending_ai_count": sum(1 for a in active_assigns if coding.is_pending_assignment(a)),
         "rejected_count": sum(1 for a in filtered_assigns if a.get("check_state") == "rejected"),
         "source_count": len(mat_sources),
     }
@@ -496,30 +496,8 @@ def filter_codebook_list_scope(ws: Workspace, cbs: list[dict[str, Any]], allowed
             (cb["id"],),
         ).fetchall()
         rej_ids = coding._rejected_subtree_ids(nodes)
-        params: list[Any] = [cb["id"], json.dumps(sorted(allowed_set))]
-        rej_clause = ""
-        if rej_ids:
-            rej_clause = " AND ca.code_id NOT IN (SELECT value FROM json_each(?))"
-            params.append(json.dumps(sorted(rej_ids)))
-        arow = ws.db.conn.execute(
-            f"""SELECT
-                 COUNT(*) AS total,
-                 SUM(CASE WHEN ca.owner = 'agent' AND ca.check_state = 'unchecked' THEN 1 ELSE 0 END) AS pending_ai,
-                 COUNT(DISTINCT q.source_id) AS source_count,
-                 COUNT(DISTINCT CASE WHEN ca.owner = 'agent' AND ca.check_state = 'unchecked' THEN q.source_id END) AS pending_source_count
-               FROM code_assignments ca
-               JOIN code_nodes cn ON cn.id = ca.code_id
-               JOIN quotes q ON q.id = ca.quote_id
-               WHERE cn.codebook_id = ? AND q.source_id IN (SELECT value FROM json_each(?)) AND ca.check_state != 'rejected' AND q.check_state != 'rejected'{rej_clause}""",
-            params,
-        ).fetchone()
-        out.append({
-            **cb,
-            "assignment_count": int(arow["total"] or 0) if arow else 0,
-            "pending_ai_count": int(arow["pending_ai"] or 0) if arow else 0,
-            "source_count": int(arow["source_count"] or 0) if arow else 0,
-            "pending_source_count": int(arow["pending_source_count"] or 0) if arow else 0,
-        })
+        counts = coding._codebook_assignment_stats(ws.db.conn, cb["id"], rej_ids=rej_ids, allowed_source_ids=allowed_set)
+        out.append({**cb, **counts})
     return out
 
 

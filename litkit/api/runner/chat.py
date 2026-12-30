@@ -738,6 +738,8 @@ class ChatMixin:
                             raise
                     else:
                         invalidate_session_cache(sid)
+                        if self._is_chat_stopped(chat_id):
+                            return "", False, resolved_target
                         with self._state_lock:
                             self._chat_model[chat_id] = resolved_target
                             self._chat_thinking[chat_id] = effective_thinking
@@ -777,6 +779,12 @@ class ChatMixin:
             if effective_thinking:
                 create_kw["variant"] = effective_thinking
             sid = self.oc.create_session(row["title"] or f"{kind} chat", **create_kw)
+            if self._is_chat_stopped(chat_id):
+                invalidate_session_cache(sid)
+                with contextlib.suppress(Exception):
+                    self.hub.stop(sid)
+                self.hub.forget(sid)
+                return "", created_new_session, resolved_target
             with self._state_lock:
                 self._chat_policy[chat_id] = policy_sig
                 self._chat_model[chat_id] = effective_model
@@ -1571,6 +1579,13 @@ class ChatMixin:
                 sid, created_new_session, resolved_target = self._ensure_chat_session(
                     chat_id, row, prep, sid=sid, old_sid=old_sid
                 )
+                if not sid:
+                    with self._state_lock:
+                        was_deleted = chat_id in self._deleted_chats
+                    self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "done"}})
+                    if was_deleted or self.ws.db.conn.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone() is None:
+                        return {"id": chat_id, "deleted": True, "messages": [], "note": "chat was deleted"}
+                    return notes_chats.get_chat(self.ws, chat_id)
                 prompt_pkg = self._build_turn_prompt(
                     chat_id,
                     row,

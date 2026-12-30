@@ -110,6 +110,7 @@ export class GradingNotesStore {
   private notePaneSaving = false;
   private pendingNotesReload = false;
   private lastSelfSaveAt = 0;
+  private readonly selfDeletedNoteSlugs = new Set<string>();
   private readonly chatPatchChains = new Map<string, Promise<void>>();
   private readonly chatPatchSeq = new Map<string, number>();
   private activeDraftCancel: { cancelled: boolean } | null = null;
@@ -128,6 +129,8 @@ export class GradingNotesStore {
     selectNote: (slug) => this.selectNote(slug),
     getNotePane: () => this.notePaneRef(),
     onNoteCreated: (created, finalSlug, fallbackTitle) => {
+      ++this.loadSeq;
+      this.selfDeletedNoteSlugs.delete(finalSlug);
       this.lastSelfSaveAt = Date.now();
       this.upsertLocalNote(created);
       this.missingNoteSlug.set('');
@@ -274,6 +277,8 @@ export class GradingNotesStore {
       if (!saved || !saved['slug']) return;
       if (saved['scope'] && String(saved['scope']) !== 'grading') return;
       untracked(() => {
+        ++this.loadSeq;
+        this.selfDeletedNoteSlugs.delete(String(saved['slug']));
         this.lastSelfSaveAt = Date.now();
         this.upsertLocalNote(saved);
       });
@@ -374,7 +379,7 @@ export class GradingNotesStore {
         if (nextNotes.some((n) => String(n['slug']) === wanted)) {
           this.missingNoteSlug.set('');
           this.activeNoteSlug.set(wanted);
-        } else if (wasLoaded && curActive === wanted) {
+        } else if (wasLoaded && curActive === wanted && !this.selfDeletedNoteSlugs.has(wanted)) {
           // Preserve activeNoteSlug so NotePaneComponent shows the "deleted elsewhere" recovery banner
           this.missingNoteSlug.set('');
         } else {
@@ -386,7 +391,7 @@ export class GradingNotesStore {
         if (curActive && nextNotes.some((n) => String(n['slug']) === curActive)) {
           return;
         }
-        if (wasLoaded && curActive) {
+        if (wasLoaded && curActive && !this.selfDeletedNoteSlugs.has(curActive)) {
           // Preserve activeNoteSlug so NotePaneComponent shows the "deleted elsewhere" recovery banner
           return;
         }
@@ -557,8 +562,10 @@ export class GradingNotesStore {
   }
 
   onNotePaneSaved(savedNote?: Record<string, unknown>): void {
+    ++this.loadSeq;
     this.lastSelfSaveAt = Date.now();
     if (savedNote && savedNote['slug']) {
+      this.selfDeletedNoteSlugs.delete(String(savedNote['slug']));
       this.upsertLocalNote(savedNote);
     } else {
       void this.reloadNotes();
@@ -566,13 +573,17 @@ export class GradingNotesStore {
   }
 
   async onNotePaneCreated(ev: { slug: string; title: string }): Promise<void> {
+    ++this.loadSeq;
+    this.selfDeletedNoteSlugs.delete(ev.slug);
     this.lastSelfSaveAt = Date.now();
     await this.reloadNotes();
     await this.selectNote(ev.slug);
   }
 
   onNotePaneCopyCreated(copy: Record<string, unknown>): void {
+    ++this.loadSeq;
     this.lastSelfSaveAt = Date.now();
+    if (copy['slug']) this.selfDeletedNoteSlugs.delete(String(copy['slug']));
     this.upsertLocalNote(copy);
   }
 
@@ -584,6 +595,8 @@ export class GradingNotesStore {
   }
 
   async onNotePaneDeleted(deletedSlug: string): Promise<void> {
+    ++this.loadSeq;
+    this.selfDeletedNoteSlugs.add(deletedSlug);
     this.lastSelfSaveAt = Date.now();
     const remaining = this.notes().filter((n) => String(n['slug']) !== deletedSlug);
     this.notes.set(remaining);
@@ -1206,10 +1219,13 @@ export class GradingNotesStore {
         let errorKey = chatId;
         if (createdOnServer && draftSnap) {
           void this.api.client.DELETE('/api/chats/{chat_id}', { params: { path: { chat_id: chatId } } });
+          this.ws?.migrateChatState?.(chatId, DRAFT_CHAT_ID);
           this.chats.update((list) => list.filter((c) => String(c['id']) !== chatId));
           if (this.activeChatId() === chatId) {
             this.draftChat.set(draftSnap);
             this.activeChatId.set(DRAFT_CHAT_ID);
+            errorKey = DRAFT_CHAT_ID;
+          } else {
             errorKey = DRAFT_CHAT_ID;
           }
         } else if (prevChat) {
@@ -1339,9 +1355,9 @@ export class GradingNotesStore {
     const title = this.newNoteFromReplyTitle.trim();
     const body = this.newNoteFromReplyBody.trim();
     if (!title || !body || this.savingNewNote()) return;
-    await this.notePaneRef()?.flushAutoSave();
     this.savingNewNote.set(true);
     try {
+      await this.notePaneRef()?.flushAutoSave();
       const slug = slugify(title, 48) || `grading-note-${Date.now()}`;
       const res = await this.api.client.PUT('/api/notes/{slug}', {
         params: { path: { slug } },

@@ -760,13 +760,19 @@ export class GradingStore {
     void this.loadLists();
   }
 
+  private listsLoadSeq = 0;
+  private foregroundDossierLoads = 0;
+  private citMutationSeq = 0;
+
   async loadLists(): Promise<void> {
+    const seq = ++this.listsLoadSeq;
     if (!this.listLoadedOnce()) this.listLoading.set(true);
     try {
       const [dRes, rRes] = await Promise.all([
         this.api.client.GET('/api/dossiers').catch((err: unknown) => ({ data: undefined, error: err })),
         this.api.client.GET('/api/rubrics').catch((err: unknown) => ({ data: undefined, error: err })),
       ]);
+      if (seq !== this.listsLoadSeq) return;
       if (dRes.error) {
         this.listError.set(extractError(dRes.error, 'Could not load grading dossiers'));
       } else if (dRes.data) {
@@ -796,13 +802,16 @@ export class GradingStore {
         this.listLoadedOnce.set(true);
       }
     } finally {
-      this.listLoading.set(false);
+      if (seq === this.listsLoadSeq) this.listLoading.set(false);
     }
   }
 
   async loadDossier(ref: string, background = false): Promise<void> {
     const seq = ++this.dossierLoadSeq;
-    if (!background) this.loading.set(true);
+    if (!background) {
+      this.foregroundDossierLoads += 1;
+      this.loading.set(true);
+    }
     try {
       const res = await this.api.client.GET('/api/dossiers/{ref}', { params: { path: { ref } } });
       if (seq !== this.dossierLoadSeq || this.activeSlug() !== ref) return;
@@ -861,8 +870,15 @@ export class GradingStore {
         }
         if (this.tab() === 'chat') void this.docChat.ensureChat();
       }
+    } catch (err) {
+      if (!background && seq === this.dossierLoadSeq && this.activeSlug() === ref) {
+        this.toast.show(extractError(err, 'Could not load dossier'), 'error');
+      }
     } finally {
-      if (!background && seq === this.dossierLoadSeq) this.loading.set(false);
+      if (!background) {
+        this.foregroundDossierLoads = Math.max(0, this.foregroundDossierLoads - 1);
+        if (this.foregroundDossierLoads === 0) this.loading.set(false);
+      }
     }
   }
 
@@ -874,12 +890,16 @@ export class GradingStore {
   async loadCitations(slug: string, apiRef = ''): Promise<void> {
     const seq = ++this.citationsLoadSeq;
     const ref = apiRef || this.activeDossierRef() || slug;
-    const res = await this.api.client.GET('/api/dossiers/{ref}/citations', { params: { path: { ref } } });
-    if (seq !== this.citationsLoadSeq || this.activeSlug() !== slug) return;
-    if (res.data) {
-      const d = res.data as Record<string, unknown>;
-      this.citationsData.set(d);
-      this.pruneSelectedCitations(d);
+    try {
+      const res = await this.api.client.GET('/api/dossiers/{ref}/citations', { params: { path: { ref } } });
+      if (seq !== this.citationsLoadSeq || this.activeSlug() !== slug) return;
+      if (res.data) {
+        const d = res.data as Record<string, unknown>;
+        this.citationsData.set(d);
+        this.pruneSelectedCitations(d);
+      }
+    } catch {
+      // Non-fatal; retried on next refresh
     }
   }
 
@@ -1670,8 +1690,8 @@ export class GradingStore {
     if (!ref) return;
     this.scanVerifyBusy.set(true);
     try {
-      await this.scanCitations();
-      if (this.activeSlug() !== slug) return;
+      const scanned = await this.scanCitations();
+      if (!scanned || this.activeSlug() !== slug) return;
       const selRes = await this.api.client.POST('/api/dossiers/{ref}/citations/select', {
         params: { path: { ref } },
         body: { preset: 'all_in_library', count: 50, section: null, only_in_library: true, unverified_only: true },
@@ -1688,32 +1708,40 @@ export class GradingStore {
         return;
       }
       await this.verifySelectedCitations();
+    } catch (err) {
+      this.toast.show(extractError(err, 'Could not scan and verify citations'), 'error');
     } finally {
       this.scanVerifyBusy.set(false);
     }
   }
 
-  async scanCitations(): Promise<void> {
+  async scanCitations(): Promise<boolean> {
     const slug = this.activeSlug();
     const ref = this.activeDossierRef();
-    if (!ref) return;
+    if (!ref) return false;
     const seq = ++this.citationsLoadSeq;
+    const mutSeq = ++this.citMutationSeq;
     this.citBusy.set(true);
     try {
       const res = await this.api.client.POST('/api/dossiers/{ref}/citations/scan', { params: { path: { ref } } });
-      if (seq !== this.citationsLoadSeq || this.activeSlug() !== slug) return;
       if (res.error) {
-        this.toast.show(extractError(res.error, 'Citation scan failed'), 'error');
-        return;
+        if (this.activeSlug() === slug) this.toast.show(extractError(res.error, 'Citation scan failed'), 'error');
+        return false;
       }
-      if (res.data) {
+      if (res.data && this.activeSlug() === slug && seq >= this.citationsLoadSeq) {
         const d = res.data as Record<string, unknown>;
         this.citationsData.set(d);
         this.pruneSelectedCitations(d);
         this.toast.show('Citation inventory rescanned', 'success');
+      } else if (this.activeSlug() === slug) {
+        this.toast.show('Citation inventory rescanned', 'success');
       }
+      return true;
+    } catch (err) {
+      if (this.activeSlug() === slug) this.toast.show(extractError(err, 'Citation scan failed'), 'error');
+      return false;
     } finally {
-      if (seq === this.citationsLoadSeq) this.citBusy.set(false);
+      if (mutSeq === this.citMutationSeq) this.citBusy.set(false);
     }
   }
 
@@ -1722,22 +1750,26 @@ export class GradingStore {
     const ref = this.activeDossierRef();
     if (!ref) return;
     const seq = ++this.citationsLoadSeq;
+    const mutSeq = ++this.citMutationSeq;
     this.citBusy.set(true);
     try {
       const res = await this.api.client.POST('/api/dossiers/{ref}/citations/rematch', { params: { path: { ref } } });
-      if (seq !== this.citationsLoadSeq || this.activeSlug() !== slug) return;
       if (res.error) {
-        this.toast.show(extractError(res.error, 'Citation rematch failed'), 'error');
+        if (this.activeSlug() === slug) this.toast.show(extractError(res.error, 'Citation rematch failed'), 'error');
         return;
       }
-      if (res.data) {
+      if (res.data && this.activeSlug() === slug && seq >= this.citationsLoadSeq) {
         const d = res.data as Record<string, unknown>;
         this.citationsData.set(d);
         this.pruneSelectedCitations(d);
         this.toast.show('Citations rematched against Research library', 'success');
+      } else if (this.activeSlug() === slug) {
+        this.toast.show('Citations rematched against Research library', 'success');
       }
+    } catch (err) {
+      if (this.activeSlug() === slug) this.toast.show(extractError(err, 'Citation rematch failed'), 'error');
     } finally {
-      if (seq === this.citationsLoadSeq) this.citBusy.set(false);
+      if (mutSeq === this.citMutationSeq) this.citBusy.set(false);
     }
   }
 
@@ -1827,6 +1859,7 @@ export class GradingStore {
     const citId = String(o['id'] ?? '');
     const ev = this.asRecord(this.dossierData()?.['evaluation']);
     const evalId = String(ev['id'] ?? '');
+    const startSlug = this.activeSlug();
     if (!citId || !evalId || this.dismissingMismatchId()) return;
     this.dismissingMismatchId.set(citId);
     try {
@@ -1852,16 +1885,17 @@ export class GradingStore {
         okMsg: 'Quote mismatch warning dismissed',
         errMsg: 'Could not dismiss quote mismatch',
         onSuccess: async () => {
+          if (this.activeSlug() !== startSlug) return;
           this.dismissedMismatchIds.update((prev) => {
             const next = new Set(prev);
             next.add(citId);
             return next;
           });
-          if (this.activeSlug()) await this.loadDossier(this.activeSlug(), true);
+          if (startSlug) await this.loadDossier(startSlug, true);
         },
       });
     } finally {
-      this.dismissingMismatchId.set('');
+      if (this.dismissingMismatchId() === citId) this.dismissingMismatchId.set('');
     }
   }
 
@@ -2426,6 +2460,7 @@ export class GradingStore {
 
   async applyOrSeedPresetOnDossier(templateKey: string): Promise<void> {
     if (this.saving()) return;
+    const startSlug = this.activeSlug();
     const existing = this.rubrics().find((r) => String(r['slug'] ?? '') === templateKey);
     if (existing) {
       await this.selectRubric(String(existing['id'] ?? ''));
@@ -2441,9 +2476,12 @@ export class GradingStore {
         return;
       }
       await this.loadLists();
+      if (this.activeSlug() !== startSlug) return;
       const created = this.asRecord(res.data);
       const rid = String(created['id'] ?? this.rubrics().find((r) => String(r['slug'] ?? '') === templateKey)?.['id'] ?? '');
       if (rid) await this.selectRubric(rid);
+    } catch (err) {
+      this.toast.show(extractError(err, 'Could not load preset'), 'error');
     } finally {
       this.saving.set(false);
     }
@@ -2474,6 +2512,7 @@ export class GradingStore {
 
   async createAndBindInlineRubric(): Promise<void> {
     if (this.saving()) return;
+    const startSlug = this.activeSlug();
     const title = this.inlineRbTitle.trim();
     const scale = [...new Set(this.inlineRbScale.split(',').map((s) => s.trim()).filter(Boolean))];
     const criteria = buildRubricCriteriaFromRows(this.inlineRbRows);
@@ -2496,6 +2535,7 @@ export class GradingStore {
         this.inlineRbRows = [{ key: '', label: '', description: '' }];
         this.inlineRubricOpen.set(false);
         await this.loadLists();
+        if (this.activeSlug() !== startSlug) return;
         const created = this.asRecord(res.data);
         const rid = String(created['id'] ?? this.rubrics().find((r) => String(r['slug'] ?? '') === slug)?.['id'] ?? '');
         if (rid) await this.selectRubric(rid);

@@ -819,6 +819,8 @@ export class CheckComponent {
     });
   }
 
+  private jumpSeq = 0;
+
   async show(q: Rec, seq = this.seq): Promise<void> {
     const myShowSeq = ++this.showSeq;
     const sid = String(q['source_id']);
@@ -826,7 +828,12 @@ export class CheckComponent {
       try {
         const res = await this.api.client.GET('/api/sources/{ref}', { params: { path: { ref: sid } } });
         if (seq !== this.seq || myShowSeq !== this.showSeq) return;
-        this.source.set((res.data as Rec | undefined) ?? null);
+        if (res.error || !res.data) {
+          this.source.set(null);
+          this.toast.show(extractError(res.error, 'Could not load source'), 'error');
+          return;
+        }
+        this.source.set(res.data as Rec);
       } catch {
         if (seq !== this.seq || myShowSeq !== this.showSeq) return;
         this.source.set(null);
@@ -842,7 +849,7 @@ export class CheckComponent {
     } catch {
       line = 0;
     }
-    this.jump.set({ line: line || null, page: Number(q['page'] ?? 0) || null, quote: String(q['text'] ?? ''), seq: Date.now() });
+    this.jump.set({ line: line || null, page: Number(q['page'] ?? 0) || null, quote: String(q['text'] ?? ''), seq: ++this.jumpSeq });
   }
 
   start(mode: 'edit' | 'reject'): void {

@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .. import anchor, grounding
+from ..db import AuthorityError, require_non_manuscript
+from ..models import Actor
 from .workspace import Workspace, safe_child
 
 _HYPHEN_SPACE_RE = re.compile(rf"(?<=[^\W\d_])[{grounding.HYPHEN}][ \t]+(?=[^\W\d_])", re.UNICODE)
@@ -172,3 +174,42 @@ def resolve_pdf_page_and_rects(
                     resolved_page, rects = alt_pg, alt_rects
                     break
     return resolved_page, rects, matched_pages
+
+
+def require_usable_quote(
+    ws: Workspace,
+    conn: Any,
+    quote_id: str,
+    *,
+    actor: Actor = "human",
+    what: str = "evidence",
+    expected_source_id: str | None = None,
+    allow_critique: bool = False,
+    forbid_abstract_for_agent: bool = True,
+    not_found_msg: str | None = None,
+    rejected_msg: str | None = None,
+    abstract_msg: str | None = None,
+) -> dict[str, Any]:
+    """Validate that `quote_id` exists, matches optional source, is non-manuscript, non-rejected, and non-abstract for agents."""
+    row = conn.execute("SELECT * FROM quotes WHERE id = ?", (quote_id,)).fetchone()
+    if row is None or (expected_source_id is not None and row["source_id"] != expected_source_id):
+        raise ValueError(not_found_msg or f"no such passage in this source: {quote_id}")
+    q = dict(row)
+    require_non_manuscript(conn, q["source_id"], what=what)
+    if not allow_critique and (q.get("label") or "").strip().lower() == "critique":
+        raise ValueError(rejected_msg or f"a critique passage cannot be used as {what}")
+    if q.get("check_state") == "rejected":
+        if actor == "agent":
+            raise AuthorityError(rejected_msg or f"quote {quote_id} was rejected by you and cannot be used as {what}")
+        raise ValueError(rejected_msg or f"quote {quote_id} is rejected and cannot be used as {what}")
+    if forbid_abstract_for_agent and actor == "agent":
+        from .knowledge import _is_abstract_only_quote
+        from .sources import get_source
+
+        src = get_source(ws, q["source_id"])
+        if _is_abstract_only_quote(ws, src, q["text"], in_table=(q.get("locator_type") == "table")):
+            raise ValueError(
+                abstract_msg
+                or "quotes from the Abstract cannot be used as evidence; cite the paper's body (Results, Discussion, Methods, or tables)"
+            )
+    return q

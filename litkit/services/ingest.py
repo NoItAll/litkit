@@ -766,9 +766,8 @@ def ingest_pdf(
                     src_row = tx.fetch_one("sources", {"id": sid})
                     if src_row is not None:
                         index_source(tx, src_row)
-    if kind != "manuscript":
-        for col in collections or []:
-            add_to_collection(ws, sid, col, actor=actor, model=model, session_id=session_id)
+                    for col in collections or []:
+                        add_to_collection(ws, sid, col, actor=actor, model=model, session_id=session_id)
     if kind == "paper":
         citations_svc.link_works(ws, source_id=sid, actor=actor, session_id=session_id)
     if kind == "manuscript":
@@ -874,8 +873,8 @@ def ingest_transcript(
                 tr_row = tx.fetch_one("sources", {"id": sid})
                 if tr_row is not None:
                     index_source(tx, tr_row)
-    for col in collections or []:
-        add_to_collection(ws, sid, col, actor=actor, model=model, session_id=session_id)
+                for col in collections or []:
+                    add_to_collection(ws, sid, col, actor=actor, model=model, session_id=session_id)
     if ws.on_source_added:
         ws.on_source_added(sid)
     return get_source(ws, sid)

@@ -13,6 +13,7 @@ from typing import Any
 from ..db import AuthorityError, promote_record_to_human, require_non_manuscript
 from ..models import Actor, new_provenance, now_iso, short_id
 from ._cascades import _delete_orphaned_compare_cell_proposals, delete_compare_rows_and_cols
+from ._passage import require_usable_quote
 from .knowledge import CRITIQUE, _load_critiques_by_source, _match_critiques
 from .sources import get_source
 from .workspace import Workspace, dump_json
@@ -131,11 +132,17 @@ def add_method(
         raise ValueError("a method needs a name")
     prov = new_provenance(actor, model)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="method_add", summary=f"method {name or method_id} in {src['slug']}") as tx:
-        q = tx.fetch_one("quotes", {"id": quote_id})
-        if q is None or q["source_id"] != src["id"]:
-            raise ValueError(f"no such passage in this source: {quote_id}")
-        if (q["label"] or "").strip().lower() == CRITIQUE or q["check_state"] == "rejected":
-            raise ValueError("a critique or rejected passage cannot show that a method is used")
+        require_usable_quote(
+            ws,
+            tx.conn,
+            quote_id,
+            actor=actor,
+            what="methods",
+            expected_source_id=src["id"],
+            forbid_abstract_for_agent=True,
+            not_found_msg=f"no such passage in this source: {quote_id}",
+            rejected_msg="a critique or rejected passage cannot show that a method is used",
+        )
         rows = _live(tx.conn)
         names = [n for n in [name, *(aliases or [])] if n.strip()]
         keys = {_key(n) for n in names}

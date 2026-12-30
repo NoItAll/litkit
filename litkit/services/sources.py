@@ -441,12 +441,14 @@ def _propagate_source_rename(tx: Any, src: dict[str, Any], new: str) -> None:
         if upd:
             note = tx.update_row("notes", {"id": r["id"]}, upd)
             index_note(tx, note)
+    from ._common import note_body_hash
+
     for r in tx.conn.execute(
-        "SELECT nv.id, nv.body_md FROM note_versions nv JOIN notes n ON n.id = nv.note_id WHERE n.scope = 'research' AND nv.body_md LIKE ?",
+        "SELECT nv.id, nv.title, nv.body_md FROM note_versions nv JOIN notes n ON n.id = nv.note_id WHERE n.scope = 'research' AND nv.body_md LIKE ?",
         (like,),
     ).fetchall():
         if (body := link.sub(rf"\g<1>{new}", r["body_md"])) != r["body_md"]:
-            tx.update_row("note_versions", {"id": r["id"]}, {"body_md": body})
+            tx.update_row("note_versions", {"id": r["id"]}, {"body_md": body, "body_hash": note_body_hash(r["title"], body)})
     for r in tx.conn.execute("SELECT id, spec_json FROM visualizations WHERE spec_json LIKE ?", (like,)).fetchall():
         try:
             spec_obj = json.loads(r["spec_json"] or "{}")

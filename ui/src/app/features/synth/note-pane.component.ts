@@ -669,6 +669,7 @@ export class NotePaneComponent implements OnDestroy {
         this.saveConflict.set(false);
         this.noteDeletedElsewhere.set(false);
         this.closeOverflow();
+        this.versionsOpen.set(false);
         this.saveVersionOpen.set(false);
         this.newVersionName = '';
         this.newVersionDesc = '';

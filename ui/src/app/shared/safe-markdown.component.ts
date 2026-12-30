@@ -1,5 +1,5 @@
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, computed, inject, input, output, signal } from '@angular/core';
+import { Component, OnDestroy, computed, inject, input, output, signal } from '@angular/core';
 import { CiteModalService } from '../core/cite-modal.service';
 import { BlockNode, type InlineToken, figureTargets, parseMarkdown } from '../core/markdown-ast';
 import { formatDeadlineBadge } from '../core/todo-block';
@@ -369,7 +369,7 @@ import { TodoContainerComponent } from './todo-container.component';
     }
   `],
 })
-export class SafeMarkdownComponent {
+export class SafeMarkdownComponent implements OnDestroy {
   private readonly citeModal = inject(CiteModalService);
   private readonly toast = inject(ToastService);
 
@@ -404,10 +404,21 @@ export class SafeMarkdownComponent {
     this.citeModal.openTarget(target, { scope: this.noteScope() });
   }
 
+  private copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  ngOnDestroy(): void {
+    if (this.copyTimer) {
+      clearTimeout(this.copyTimer);
+      this.copyTimer = null;
+    }
+  }
+
   async copyCode(idx: number, text: string): Promise<void> {
     await this.copyText(text, 'Code copied');
     this.copiedIdx.set(idx);
-    setTimeout(() => {
+    if (this.copyTimer) clearTimeout(this.copyTimer);
+    this.copyTimer = setTimeout(() => {
+      this.copyTimer = null;
       if (this.copiedIdx() === idx) this.copiedIdx.set(null);
     }, 1400);
   }

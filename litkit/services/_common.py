@@ -1,6 +1,7 @@
 """Shared helper functions for domain services (trees, labels, Latin folding, DOI normalization, venues)."""
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -77,6 +78,11 @@ def norm_doi(s: str | None) -> str:
             break
         val = nxt
     return val.rstrip(".,;:)]}>").lower()
+
+
+def note_body_hash(title: str, body_md: str) -> str:
+    """Deterministic content hash for a note or note_version snapshot."""
+    return hashlib.sha256(f"{title}\0{body_md}".encode("utf-8")).hexdigest()
 
 
 def distinct_venues(ws_or_conn: Any, *, exclude_id: str | None = None) -> list[str]:

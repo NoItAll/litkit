@@ -70,7 +70,7 @@ def _origin_note(row: dict[str, Any]) -> str:
 
 
 def _md_table(headers: list[str], rows: list[list[Any]]) -> str:
-    esc = lambda v: str(v if v is not None else "").replace("|", "\\|").replace("\n", " ")
+    esc = lambda v: str(v if v is not None else "").replace("|", "\\|").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     out = [
         "| " + " | ".join(esc(h) for h in headers) + " |",
         "| " + " | ".join("---" for _ in headers) + " |",

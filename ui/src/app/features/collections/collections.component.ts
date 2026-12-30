@@ -1262,6 +1262,8 @@ export class CollectionsComponent {
       this.detail.set(null);
       await this.router.navigate(['/collections']);
       await this.loadAll();
+    } catch (err) {
+      this.toast.show(extractError(err, 'Delete failed'), 'error');
     } finally {
       this.deleting.set(false);
     }
@@ -1270,30 +1272,38 @@ export class CollectionsComponent {
   async addPaperToCurrent(src: Record<string, unknown>, col: Record<string, unknown>): Promise<void> {
     const cur = new Set<string>((src['collections'] as string[] | undefined) ?? []);
     cur.add(String(col['name']));
-    const res = await this.api.client.PUT('/api/sources/{ref}/collections', {
-      params: { path: { ref: String(src['id']) } },
-      body: { collections: Array.from(cur) },
-    });
-    if (res.error) {
-      this.toast.show('Assign failed', 'error');
-      return;
+    try {
+      const res = await this.api.client.PUT('/api/sources/{ref}/collections', {
+        params: { path: { ref: String(src['id']) } },
+        body: { collections: Array.from(cur) },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Assign failed'), 'error');
+        return;
+      }
+      this.toast.show(`Added to "${String(col['name'])}"`, 'success');
+      await this.loadAll();
+    } catch (err) {
+      this.toast.show(extractError(err, 'Assign failed'), 'error');
     }
-    this.toast.show(`Added to "${String(col['name'])}"`, 'success');
-    await this.loadAll();
   }
 
   async removePaperFromCurrent(src: Record<string, unknown>, col: Record<string, unknown>): Promise<void> {
     const cur = ((src['collections'] as string[] | undefined) ?? []).filter((c) => c !== String(col['name']));
-    const res = await this.api.client.PUT('/api/sources/{ref}/collections', {
-      params: { path: { ref: String(src['id']) } },
-      body: { collections: cur },
-    });
-    if (res.error) {
-      this.toast.show('Remove failed', 'error');
-      return;
+    try {
+      const res = await this.api.client.PUT('/api/sources/{ref}/collections', {
+        params: { path: { ref: String(src['id']) } },
+        body: { collections: cur },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Remove failed'), 'error');
+        return;
+      }
+      this.toast.show(`Removed from "${String(col['name'])}"`, 'info');
+      await this.loadAll();
+    } catch (err) {
+      this.toast.show(extractError(err, 'Remove failed'), 'error');
     }
-    this.toast.show(`Removed from "${String(col['name'])}"`, 'info');
-    await this.loadAll();
   }
 
   sourceCollectionReason(src: Record<string, unknown>): string {
@@ -1413,9 +1423,11 @@ export class CollectionsComponent {
           if (!firstErr) firstErr = extractError(err, 'Scan failed');
         }
       }
+      if (this.destroyed) return;
       if (totalMatched > 0) {
         await this.ws.refresh();
       }
+      if (this.destroyed) return;
       const stopped = this.cancelCollectionScan && attempted < candidates.length;
       const stoppedNote = stopped ? ` (stopped after ${attempted} of ${candidates.length})` : '';
       const failNote = failed > 0 ? ` (${failed} failed)` : '';

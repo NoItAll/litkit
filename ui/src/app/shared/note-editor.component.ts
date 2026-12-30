@@ -1139,16 +1139,28 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
     const dueRe = /@due\(\s*\d{4}-\d{2}-\d{2}\s*\)|(?:(?<=^)|(?<=\s))due:\d{4}-\d{2}-\d{2}(?=$|\s|[,.;:!?)\]])/i;
     const token = `@due(${clean})`;
     let nextLine: string;
+    let cursorPos: number;
+    const taskMatch = text.match(/^(\s*[-*+]\s+\[[ xX]\])(?:\s+(.*))?$/);
     if (dueRe.test(text)) {
       nextLine = text.replace(dueRe, token);
-    } else if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(text)) {
-      nextLine = `${text.trimEnd()} ${token}`;
+      cursorPos = line.from + nextLine.length;
+    } else if (taskMatch) {
+      const marker = taskMatch[1];
+      const rest = (taskMatch[2] ?? '').trim();
+      if (rest) {
+        nextLine = `${marker} ${rest} ${token}`;
+        cursorPos = line.from + nextLine.length;
+      } else {
+        nextLine = `${marker}  ${token}`;
+        cursorPos = line.from + marker.length + 1;
+      }
     } else if (!text.trim()) {
       nextLine = `- [ ]  ${token}`;
+      cursorPos = line.from + 6;
     } else {
       nextLine = `- [ ] ${text.trim()} ${token}`;
+      cursorPos = line.from + nextLine.length;
     }
-    const cursorPos = !text.trim() ? line.from + 6 : line.from + nextLine.length;
     v.dispatch({
       changes: { from: line.from, to: line.to, insert: nextLine },
       selection: EditorSelection.cursor(cursorPos),
@@ -1481,6 +1493,10 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
             this.acceptReference(res.items[0]);
           }
         }
+      } else {
+        this.refItems.set([]);
+        this.refLoadedQuery = query;
+        this.acceptOnLoad = false;
       }
     } catch {
       if (seq === this.refReqSeq) {

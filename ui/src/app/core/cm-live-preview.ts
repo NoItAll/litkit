@@ -291,11 +291,27 @@ class TodoBlockWidget extends WidgetType {
   }
 
   override eq(other: TodoBlockWidget): boolean {
-    return (
-      other.rawConfig === this.rawConfig &&
-      other.innerFrom === this.innerFrom &&
-      other.innerTo === this.innerTo
-    );
+    return other.rawConfig === this.rawConfig;
+  }
+
+  private resolveLiveRange(view: EditorView, card: HTMLElement): { blockFrom: number; innerFrom: number; innerTo: number } {
+    const doc = view.state.doc;
+    try {
+      const domPos = view.posAtDOM(card);
+      const openLine = doc.lineAt(Math.max(0, Math.min(domPos, doc.length)));
+      if (/^\s*```todo\s*$/i.test(openLine.text)) {
+        const innerFrom = Math.min(openLine.to + 1, doc.length);
+        for (let ln = openLine.number + 1; ln <= doc.lines; ln++) {
+          const cur = doc.line(ln);
+          if (/^\s*```\s*$/.test(cur.text)) {
+            return { blockFrom: openLine.from, innerFrom, innerTo: Math.max(innerFrom, cur.from) };
+          }
+        }
+      }
+    } catch {
+      // Fallback to construction-time offsets
+    }
+    return { blockFrom: this.blockFrom, innerFrom: this.innerFrom, innerTo: this.innerTo };
   }
 
   override destroy(): void {
@@ -312,8 +328,9 @@ class TodoBlockWidget extends WidgetType {
     const updateConfig = (next: TodoBlockConfig) => {
       const serialized = serializeTodoBlockConfig(next);
       const docLen = view.state.doc.length;
-      const from = Math.max(0, Math.min(this.innerFrom, docLen));
-      const to = Math.max(from, Math.min(this.innerTo, docLen));
+      const range = this.resolveLiveRange(view, card);
+      const from = Math.max(0, Math.min(range.innerFrom, docLen));
+      const to = Math.max(from, Math.min(range.innerTo, docLen));
       const insert = serialized ? `${serialized}\n` : '';
       view.dispatch({ changes: { from, to, insert } });
     };
@@ -352,7 +369,8 @@ class TodoBlockWidget extends WidgetType {
     editBtn.addEventListener('mousedown', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      const pos = Math.max(0, Math.min(this.blockFrom + 4, view.state.doc.length));
+      const range = this.resolveLiveRange(view, card);
+      const pos = Math.max(0, Math.min(range.blockFrom + 4, view.state.doc.length));
       view.dispatch({ selection: EditorSelection.cursor(pos) });
       view.focus();
     });

@@ -773,18 +773,39 @@ export class CiteModalComponent {
     if (this.activeKind() === 'quote') {
       const q = this.quote();
       const slug = String(q?.['source_slug'] || q?.['source_id'] || '');
-      const pg = q?.['page'] ? Number(q['page']) : undefined;
+      const pg = q?.['page'] ? Number(q['page']) : 0;
+      const quoteText = String(q?.['text'] ?? '').trim();
+      let line = 0;
+      const rawLines = q?.['lines'];
+      if (Array.isArray(rawLines) && rawLines.length > 0) {
+        line = Number(rawLines[0] ?? 0);
+      } else if (typeof q?.['lines_json'] === 'string' && q['lines_json']) {
+        try {
+          const parsed = JSON.parse(q['lines_json']) as unknown;
+          if (Array.isArray(parsed) && parsed.length > 0) line = Number(parsed[0] ?? 0);
+        } catch {
+          line = 0;
+        }
+      }
+      const queryParams: Record<string, string | number> = {};
+      if (pg >= 1) queryParams['page'] = pg;
+      if (line >= 1) queryParams['line'] = line;
+      if (quoteText) queryParams['quote'] = quoteText;
       this.close();
       void this.router.navigate(slug ? ['/sources', slug] : ['/sources'], {
-        queryParams: pg && pg >= 1 ? { page: pg } : undefined,
+        queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
       });
       return;
     }
     const slug = this.sourceSlug();
     const pg = this.page();
+    const quoteText = this.activeQuote().trim();
+    const queryParams: Record<string, string | number> = {};
+    if (pg > 1 || (pg >= 1 && quoteText)) queryParams['page'] = pg;
+    if (quoteText) queryParams['quote'] = quoteText;
     this.close();
     void this.router.navigate(slug ? ['/sources', slug] : ['/sources'], {
-      queryParams: pg > 1 ? { page: pg } : undefined,
+      queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
     });
   }
 

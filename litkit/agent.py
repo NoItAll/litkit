@@ -547,8 +547,12 @@ class OpenCode:
             s.close()
 
     def events(self):
-        with self._req("GET", "/api/event", timeout=None) as r:
+        with self._req("GET", "/api/event", timeout=15) as r:
             self._stream = r
+            sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+            if sock is not None:
+                with contextlib.suppress(Exception):
+                    sock.settimeout(None)
             data: list[str] = []
             try:
                 for raw in r:

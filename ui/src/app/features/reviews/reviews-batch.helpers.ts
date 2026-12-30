@@ -129,11 +129,12 @@ export async function runCompareBlind(
       ctx.toast.show(`Blind comparison: ${parsed.diffs.length} disagreement(s)`, 'info');
     }
   } catch (e) {
+    if (!stillActive()) return;
     const msg = extractError(e, 'Blind comparison failed');
     ctx.error.set(msg);
     ctx.toast.show(msg, 'error');
   } finally {
-    ctx.comparingBlind.set(false);
+    if (stillActive()) ctx.comparingBlind.set(false);
   }
 }
 

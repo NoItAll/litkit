@@ -268,6 +268,57 @@ def delete_codebook(ws: Workspace, ref: str, *, actor: Actor = "human") -> dict[
     return {"deleted": True, "id": cb["id"], "slug": cb["slug"]}
 
 
+_PENDING_ASSIGN_SQL = "((ca.owner = 'agent' AND ca.check_state = 'unchecked') OR ca.check_state = 'expired')"
+
+
+def is_pending_assignment(a: Any) -> bool:
+    """Return True when a code assignment needs human review (unchecked AI or expired)."""
+    st = a["check_state"] if isinstance(a, dict) else a["check_state"]
+    return (a["owner"] == "agent" and st == "unchecked") or st == "expired"
+
+
+def _codebook_assignment_stats(
+    conn: Any,
+    cb_id: str,
+    *,
+    rej_ids: set[str],
+    allowed_source_ids: set[str] | None = None,
+) -> dict[str, int]:
+    """Aggregate live non-manuscript assignment counts for one codebook, optionally restricted to allowed_source_ids."""
+    if allowed_source_ids is not None and not allowed_source_ids:
+        return {"assignment_count": 0, "pending_ai_count": 0, "source_count": 0, "pending_source_count": 0}
+    params: list[Any] = [cb_id]
+    clauses: list[str] = []
+    if allowed_source_ids is not None:
+        clauses.append(f" AND q.source_id IN ({JSON_EACH_SQL})")
+        params.append(json_id_array(sorted(allowed_source_ids)))
+    if rej_ids:
+        clauses.append(f" AND ca.code_id NOT IN ({JSON_EACH_SQL})")
+        params.append(json_id_array(sorted(rej_ids)))
+    row = conn.execute(
+        f"""SELECT
+             COUNT(*) AS total,
+             SUM(CASE WHEN {_PENDING_ASSIGN_SQL} THEN 1 ELSE 0 END) AS pending_ai,
+             COUNT(DISTINCT q.source_id) AS source_count,
+             COUNT(DISTINCT CASE WHEN {_PENDING_ASSIGN_SQL} THEN q.source_id END) AS pending_source_count
+           FROM code_assignments ca
+           JOIN code_nodes cn ON cn.id = ca.code_id
+           JOIN quotes q ON q.id = ca.quote_id
+           JOIN sources s ON s.id = q.source_id
+           WHERE cn.codebook_id = ? AND ca.check_state != 'rejected' AND q.check_state != 'rejected'
+             AND s.kind != 'manuscript'{''.join(clauses)}""",
+        params,
+    ).fetchone()
+    if row is None:
+        return {"assignment_count": 0, "pending_ai_count": 0, "source_count": 0, "pending_source_count": 0}
+    return {
+        "assignment_count": int(row["total"] or 0),
+        "pending_ai_count": int(row["pending_ai"] or 0),
+        "source_count": int(row["source_count"] or 0),
+        "pending_source_count": int(row["pending_source_count"] or 0),
+    }
+
+
 def list_codebooks(ws: Workspace) -> list[dict[str, Any]]:
     rows = ws.db.conn.execute("SELECT * FROM codebooks ORDER BY updated_at DESC, slug").fetchall()
     out: list[dict[str, Any]] = []
@@ -282,34 +333,14 @@ def list_codebooks(ws: Workspace) -> list[dict[str, Any]]:
         active_parents = {n["parent_id"] for n in active_nodes if n["parent_id"]}
         leaf_count = sum(1 for n in active_nodes if n["id"] not in active_parents)
         pending_ai_nodes = sum(1 for n in active_nodes if n["owner"] == "agent" and n["check_state"] == "unchecked")
-        params: list[Any] = [cb_id]
-        rej_clause = ""
-        if rej_ids:
-            rej_clause = f" AND ca.code_id NOT IN ({JSON_EACH_SQL})"
-            params.append(json_id_array(sorted(rej_ids)))
-        assign_row = ws.db.conn.execute(
-            f"""SELECT
-                 COUNT(*) AS total,
-                 SUM(CASE WHEN ca.owner = 'agent' AND ca.check_state = 'unchecked' THEN 1 ELSE 0 END) AS pending_ai,
-                 COUNT(DISTINCT q.source_id) AS source_count,
-                 COUNT(DISTINCT CASE WHEN ca.owner = 'agent' AND ca.check_state = 'unchecked' THEN q.source_id END) AS pending_source_count
-               FROM code_assignments ca
-               JOIN code_nodes cn ON cn.id = ca.code_id
-               JOIN quotes q ON q.id = ca.quote_id
-               JOIN sources s ON s.id = q.source_id
-               WHERE cn.codebook_id = ? AND ca.check_state != 'rejected' AND q.check_state != 'rejected' AND s.kind != 'manuscript'{rej_clause}""",
-            params,
-        ).fetchone()
+        counts = _codebook_assignment_stats(ws.db.conn, cb_id, rej_ids=rej_ids)
         out.append({
             **dict(r),
             "scope": json.loads(r["scope_json"] or "{}"),
             "node_count": len(active_nodes),
             "leaf_count": leaf_count,
-            "assignment_count": int(assign_row["total"] or 0) if assign_row else 0,
-            "pending_ai_count": int(assign_row["pending_ai"] or 0) if assign_row else 0,
             "pending_ai_nodes": pending_ai_nodes,
-            "source_count": int(assign_row["source_count"] or 0) if assign_row else 0,
-            "pending_source_count": int(assign_row["pending_source_count"] or 0) if assign_row else 0,
+            **counts,
         })
     return out
 
@@ -1003,7 +1034,7 @@ def _build_codebook_tree_and_matrix(
         per_src: dict[str, int] = defaultdict(int)
         for a in rolled:
             per_src[a["source_id"]] += 1
-        pending_total = sum(1 for a in rolled if a["owner"] == "agent" and a["check_state"] == "unchecked")
+        pending_total = sum(1 for a in rolled if is_pending_assignment(a))
         enriched_by_id[nid] = {
             **n,
             "depth": depth_map[nid],
@@ -1052,7 +1083,7 @@ def _build_codebook_tree_and_matrix(
         "leaf_count": sum(1 for n in active_nodes if n["is_leaf"]),
         "max_depth": max((n["depth"] for n in active_nodes), default=0),
         "assignment_count": len(active_assignments),
-        "pending_ai_count": sum(1 for a in active_assignments if a["owner"] == "agent" and a["check_state"] == "unchecked"),
+        "pending_ai_count": sum(1 for a in active_assignments if is_pending_assignment(a)),
         "rejected_count": sum(1 for a in assignments if a["check_state"] == "rejected"),
         "source_count": len(matrix_sources),
     }
@@ -1330,14 +1361,14 @@ def source_quote_codes(ws: Workspace, source_ref: str) -> dict[str, Any]:
 
 
 def _pending_agent_assignment_rows(ws: Workspace) -> list[Any]:
-    """Unchecked agent code assignments on live non-manuscript quotes, excluding rejected code subtrees."""
+    """Pending (unchecked AI or expired) code assignments on live non-manuscript quotes, excluding rejected subtrees."""
     rows = ws.db.conn.execute(
-        """SELECT ca.code_id, cn.codebook_id, q.source_id
+        f"""SELECT ca.code_id, cn.codebook_id, q.source_id
            FROM code_assignments ca
            JOIN code_nodes cn ON cn.id = ca.code_id
            JOIN quotes q ON q.id = ca.quote_id
            JOIN sources s ON s.id = q.source_id
-           WHERE ca.owner = 'agent' AND ca.check_state = 'unchecked'
+           WHERE {_PENDING_ASSIGN_SQL}
              AND q.check_state != 'rejected' AND s.kind != 'manuscript'"""
     ).fetchall()
     if not rows:
@@ -1353,13 +1384,72 @@ def _pending_agent_assignment_rows(ws: Workspace) -> list[Any]:
 
 
 def pending_source_ids_by_codebook(ws: Workspace) -> dict[str, set[str]]:
-    """Map codebook_id to non-manuscript source_ids with unchecked agent code assignments."""
+    """Map codebook_id to non-manuscript source_ids with pending (unchecked AI or expired) code assignments."""
     out: dict[str, set[str]] = defaultdict(set)
     for r in _pending_agent_assignment_rows(ws):
         out[r["codebook_id"]].add(r["source_id"])
     return dict(out)
 
 
+def pending_codebook_checks(
+    ws: Workspace,
+    *,
+    source_collections: dict[str, set[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Return codebooks with pending assignments (unchecked AI or expired) or unchecked AI code nodes in one pass."""
+    cbs = ws.db.conn.execute("SELECT id, slug, title FROM codebooks ORDER BY updated_at DESC, slug").fetchall()
+    if not cbs:
+        return []
+    nodes_by_cb: dict[str, list[Any]] = defaultdict(list)
+    for n in ws.db.conn.execute("SELECT id, codebook_id, parent_id, owner, check_state FROM code_nodes").fetchall():
+        nodes_by_cb[n["codebook_id"]].append(n)
+    rej_by_cb: dict[str, set[str]] = {}
+    pending_nodes_by_cb: dict[str, int] = {}
+    for cb in cbs:
+        cb_id = cb["id"]
+        nodes = nodes_by_cb.get(cb_id, ())
+        rej = _rejected_subtree_ids(nodes)
+        rej_by_cb[cb_id] = rej
+        pending_nodes_by_cb[cb_id] = sum(
+            1 for n in nodes if n["id"] not in rej and n["owner"] == "agent" and n["check_state"] == "unchecked"
+        )
+    pending_assign_counts: dict[str, int] = defaultdict(int)
+    pending_sources: dict[str, set[str]] = defaultdict(set)
+    for r in ws.db.conn.execute(
+        f"""SELECT ca.code_id, cn.codebook_id, q.source_id
+           FROM code_assignments ca
+           JOIN code_nodes cn ON cn.id = ca.code_id
+           JOIN quotes q ON q.id = ca.quote_id
+           JOIN sources s ON s.id = q.source_id
+           WHERE {_PENDING_ASSIGN_SQL}
+             AND q.check_state != 'rejected' AND s.kind != 'manuscript'"""
+    ).fetchall():
+        cb_id = r["codebook_id"]
+        if r["code_id"] in rej_by_cb.get(cb_id, ()):
+            continue
+        pending_assign_counts[cb_id] += 1
+        pending_sources[cb_id].add(r["source_id"])
+    src_cols = source_collections if source_collections is not None else {}
+    out: list[dict[str, Any]] = []
+    for cb in cbs:
+        cb_id = cb["id"]
+        p_assigns = pending_assign_counts.get(cb_id, 0)
+        p_nodes = pending_nodes_by_cb.get(cb_id, 0)
+        if p_assigns <= 0 and p_nodes <= 0:
+            continue
+        srcs = pending_sources.get(cb_id, set())
+        out.append({
+            "id": cb_id,
+            "slug": cb["slug"],
+            "title": cb["title"],
+            "pending_assignments": p_assigns,
+            "pending_codes": p_nodes,
+            "source_count": len(srcs),
+            "collection_ids": sorted({cid for sid in srcs for cid in src_cols.get(sid, ())}),
+        })
+    return out
+
+
 def count_pending_ai_codings(ws: Workspace) -> int:
-    """Count unchecked agent code assignments excluding rejected quotes and rejected code subtrees (up to 3 tiers)."""
+    """Count pending (unchecked AI or expired) code assignments excluding rejected quotes and rejected code subtrees."""
     return len(_pending_agent_assignment_rows(ws))

@@ -1845,11 +1845,13 @@ def upsert_collection_proposal(
     model: str | None = None,
     session_id: str | None = None,
     merge: bool = False,
+    skip_dismissed: bool = False,
 ) -> dict[str, Any]:
     """Create, replace, or merge an open collection-suggestion proposal for one paper (deduplicated per paper)."""
     srow = ws.db.conn.execute("SELECT id FROM sources WHERE id = ? OR slug = ?", (source_id, source_id)).fetchone()
-    if srow is not None:
-        source_id = str(srow["id"])
+    if srow is None:
+        raise LookupError(f"source not found: {source_id}")
+    source_id = str(srow["id"])
     require_non_manuscript(ws.db.conn, source_id, what="collection proposal")
     raw_add = [add] if isinstance(add, str) else list(add)
     clean_add = list(dict.fromkeys(str(c).strip() for c in raw_add if str(c).strip()))
@@ -1864,6 +1866,46 @@ def upsert_collection_proposal(
     eff_score = score
     ts = now_iso()
     with ws.db.transaction(actor=actor, session_id=session_id, tool="propose", summary=f"collection suggestions {source_id}") as tx:
+        if tx.conn.execute("SELECT 1 FROM sources WHERE id = ?", (source_id,)).fetchone() is None:
+            raise LookupError(f"source not found: {source_id}")
+        if skip_dismissed:
+            dismissed_cols: set[str] = set()
+            last_dismissed: dict[str, Any] | None = None
+            for drow in tx.conn.execute(
+                "SELECT * FROM proposals WHERE status = 'dismissed' AND kind = 'edit' AND target_type = 'collections' AND target_id = ? ORDER BY created_at DESC",
+                (source_id,),
+            ).fetchall():
+                try:
+                    da = json.loads(drow["after_json"] or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(da, dict):
+                    continue
+                raw_da = da.get("add")
+                da_list = [raw_da] if isinstance(raw_da, str) else (list(raw_da) if isinstance(raw_da, list) else [])
+                d_names = {str(c).strip() for c in da_list if str(c).strip()}
+                if d_names:
+                    dismissed_cols.update(d_names)
+                    if last_dismissed is None and (d_names & set(clean_add)):
+                        last_dismissed = dict(drow)
+            if dismissed_cols:
+                remaining_add = [c for c in clean_add if c not in dismissed_cols]
+                if not remaining_add and last_dismissed is not None:
+                    return {
+                        **_enrich_proposal(ws, last_dismissed),
+                        "skipped": True,
+                        "already_dismissed": True,
+                        "note": "An identical collection suggestion for this paper was already dismissed by the user.",
+                    }
+                clean_add = remaining_add
+                clean_reasons = {k: v for k, v in clean_reasons.items() if k in clean_add}
+                after_payload = {"add": clean_add}
+                if clean_reasons:
+                    after_payload["reasons"] = clean_reasons
+                if clean_reasons:
+                    eff_reason = "; ".join(
+                        f"{c}: {clean_reasons[c]}" if c in clean_reasons else c for c in clean_add
+                    )[:1000]
         existing = tx.conn.execute(
             "SELECT id, after_json, score FROM proposals WHERE status = 'open' AND kind = 'edit' AND target_type = 'collections' AND target_id = ? LIMIT 1",
             (source_id,),

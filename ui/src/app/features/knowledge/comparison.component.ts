@@ -498,13 +498,17 @@ export class ComparisonComponent {
     }
   }
 
+  private quotesSeq = 0;
+
   private async loadQuotes(): Promise<void> {
+    const seq = ++this.quotesSeq;
     try {
       const res = await this.api.client.GET('/api/quotes');
+      if (seq !== this.quotesSeq) return;
       if (res.data) this.quotes.set(res.data as Row[]);
       else this.toast.show(extractError(res.error, 'Could not load passages'), 'error');
     } catch {
-      this.toast.show('Could not load passages', 'error');
+      if (seq === this.quotesSeq) this.toast.show('Could not load passages', 'error');
     }
   }
 
@@ -535,7 +539,12 @@ export class ComparisonComponent {
   }
 
   async toggleEssential(c: Capability): Promise<void> {
-    await this.run(this.api.client.PATCH('/api/comparisons/capabilities/{column_id}', { params: { path: { column_id: c.id } }, body: { essential: !c.essential } }));
+    await this.run(() =>
+      this.api.client.PATCH('/api/comparisons/capabilities/{column_id}', {
+        params: { path: { column_id: c.id } },
+        body: { essential: !c.essential },
+      }),
+    );
   }
 
   copyLink(): Promise<void> {
@@ -653,40 +662,107 @@ export class ComparisonComponent {
   }
 
   addCandidate(ref: string): Promise<boolean> {
-    return this.run(this.api.client.POST('/api/comparisons/{rq_id}/candidates', { params: { path: { rq_id: this.rqId() } }, body: { ref } }));
+    return this.run(() =>
+      this.api.client.POST('/api/comparisons/{rq_id}/candidates', {
+        params: { path: { rq_id: this.rqId() } },
+        body: { ref },
+      }),
+    );
   }
 
   async addCapability(t: CompareTable, suggested?: { name: string; description: string }): Promise<void> {
     const body = { type: t.type, name: suggested?.name ?? (this.newCapability[t.type] || '').trim(), description: suggested?.description ?? '' };
-    const ok = await this.run(this.api.client.POST('/api/comparisons/{rq_id}/capabilities', { params: { path: { rq_id: this.rqId() } }, body }));
+    const ok = await this.run(() =>
+      this.api.client.POST('/api/comparisons/{rq_id}/capabilities', {
+        params: { path: { rq_id: this.rqId() } },
+        body,
+      }),
+    );
     if (ok && !suggested) this.newCapability[t.type] = '';
   }
 
   async saveCapability(id: string): Promise<void> {
     const body = { name: this.capName.trim(), description: this.capDescription.trim() };
-    if (await this.run(this.api.client.PATCH('/api/comparisons/capabilities/{column_id}', { params: { path: { column_id: id } }, body }))) this.capability.set(null);
+    if (
+      await this.run(() =>
+        this.api.client.PATCH('/api/comparisons/capabilities/{column_id}', {
+          params: { path: { column_id: id } },
+          body,
+        }),
+      )
+    ) {
+      this.capability.set(null);
+    }
   }
 
   async remove(id: string): Promise<void> {
-    if (!(await this.run(this.api.client.DELETE('/api/comparisons/entries/{entry_id}', { params: { path: { entry_id: id } } })))) return;
+    if (
+      !(await this.run(() =>
+        this.api.client.DELETE('/api/comparisons/entries/{entry_id}', {
+          params: { path: { entry_id: id } },
+        }),
+      ))
+    ) {
+      return;
+    }
+    this.pendingAction.set(null);
+    this.picked.update((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
     if (this.open()?.row.id === id || this.open()?.col.id === id) this.open.set(null);
     this.capability.set(null);
     this.toast.show('Removed. Add it again to get its cells back.', 'success');
   }
 
   async saveCell(): Promise<void> {
-    if (!this.value || this.saveDisabledReason()) return;
+    const val = this.value;
+    if (!this.open() || !val || this.saveDisabledReason()) return;
+    const path = this.cellPath();
+    const note = this.note.trim();
     const evidence = this.evidence().map(({ id, result, metric, dataset, setting }) => ({ id, result, metric, dataset, setting }));
-    if (await this.run(this.api.client.PUT('/api/comparisons/cells/{row_id}/{column_id}', { params: { path: this.cellPath() }, body: { value: this.value, note: this.note.trim(), evidence } }))) this.closeCellNow();
+    if (
+      await this.run(() =>
+        this.api.client.PUT('/api/comparisons/cells/{row_id}/{column_id}', {
+          params: { path },
+          body: { value: val, note, evidence },
+        }),
+      )
+    ) {
+      this.closeCellNow();
+    }
   }
 
   async check(verdict: 'accept' | 'reject'): Promise<void> {
+    if (!this.open()) return;
+    const path = this.cellPath();
     const body = { verdict, note: verdict === 'reject' ? this.reason.trim() : '' };
-    if (await this.run(this.api.client.POST('/api/comparisons/cells/{row_id}/{column_id}/check', { params: { path: this.cellPath() }, body }))) this.closeCellNow();
+    if (
+      await this.run(() =>
+        this.api.client.POST('/api/comparisons/cells/{row_id}/{column_id}/check', {
+          params: { path },
+          body,
+        }),
+      )
+    ) {
+      this.closeCellNow();
+    }
   }
 
   async clear(): Promise<void> {
-    if (await this.run(this.api.client.DELETE('/api/comparisons/cells/{row_id}/{column_id}', { params: { path: this.cellPath() } }))) this.closeCellNow();
+    if (!this.open()) return;
+    const path = this.cellPath();
+    if (
+      await this.run(() =>
+        this.api.client.DELETE('/api/comparisons/cells/{row_id}/{column_id}', {
+          params: { path },
+        }),
+      )
+    ) {
+      this.closeCellNow();
+    }
   }
 
   private cellPath(): { row_id: string; column_id: string } {
@@ -695,12 +771,13 @@ export class ComparisonComponent {
   }
 
   /** Every change answers with the whole comparison. */
-  private async run(request: Promise<{ data?: unknown; error?: unknown }>): Promise<boolean> {
+  private async run(request: () => Promise<{ data?: unknown; error?: unknown }>): Promise<boolean> {
+    if (this.busy()) return false;
     const startRq = this.rqId();
     const seq = ++this.runSeq;
     this.busy.set(true);
     try {
-      const res = await request;
+      const res = await request();
       if (res.error) { this.toast.show(extractError(res.error, 'Could not save the change'), 'error'); return false; }
       if (this.rqId() !== startRq) return false;
       this.seq++;

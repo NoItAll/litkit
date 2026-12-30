@@ -1,4 +1,4 @@
-import { Component, ElementRef, HostListener, afterRenderEffect, computed, effect, inject, input, output, signal, untracked, viewChild } from '@angular/core';
+import { Component, DestroyRef, ElementRef, HostListener, afterRenderEffect, computed, effect, inject, input, output, signal, untracked, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from '../../core/api.service';
 import { ToastService } from '../../core/toast.service';
@@ -613,6 +613,22 @@ export class ClusterDendrogramComponent {
     if (this.mergePopOpen()) this.mergePopOpen.set(false);
   }
 
+  private readonly _scrollCleanup = (() => {
+    const destroyRef = inject(DestroyRef);
+    const onScroll = (ev: Event) => {
+      if (!this.initialGroupsPopOpen() && !this.mergePopOpen()) return;
+      const target = ev.target;
+      if (target instanceof HTMLElement && target.closest('.fixed-popover')) return;
+      this.initialGroupsPopOpen.set(false);
+      this.mergePopOpen.set(false);
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+      destroyRef.onDestroy(() => document.removeEventListener('scroll', onScroll, { capture: true }));
+    }
+    return true;
+  })();
+
   toggleInitialGroupsPopover(ev?: Event): void {
     ev?.stopPropagation();
     this.mergePopOpen.set(false);
@@ -1156,6 +1172,8 @@ export class ClusterDendrogramComponent {
       this.activeCluster.update((cur) => (cur ? { ...cur, title: nextTitle } : cur));
       this.toast.show('Dendrogram renamed', 'success');
       this.changed.emit();
+    } catch (err) {
+      this.toast.show(extractError(err, 'Rename failed'), 'error');
     } finally {
       this.mutating.set(false);
     }
@@ -1179,6 +1197,8 @@ export class ClusterDendrogramComponent {
       this.dismissSuggestions();
       this.toast.show('Dendrogram deleted', 'success');
       this.changed.emit();
+    } catch (err) {
+      this.toast.show(extractError(err, 'Delete failed'), 'error');
     } finally {
       this.mutating.set(false);
     }

@@ -255,9 +255,9 @@ export class NoteTreeController {
   async createSidebarNote(): Promise<void> {
     const title = this.newNoteTitle.trim();
     if (!title || this.creatingNoteBusy()) return;
-    await this.cfg.getNotePane?.()?.flushAutoSave();
     this.creatingNoteBusy.set(true);
     try {
+      await this.cfg.getNotePane?.()?.flushAutoSave();
       const slug = slugify(title, 48) || `note-${Date.now()}`;
       const pid = this.scope === 'grading' ? null : (this.cfg.getActiveProjectId?.() || null);
       const fid = this.newNoteFolderId.trim() || null;

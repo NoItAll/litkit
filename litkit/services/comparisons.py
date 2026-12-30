@@ -5,14 +5,23 @@ stated by the authors or tested follows from its evidence; nobody sets it.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections import defaultdict
+from collections.abc import Callable, Iterable
 import secrets
 from typing import Any
 
-from ..db import AuthorityError, promote_record_to_human, require_non_manuscript, require_write_permission
+from ..db import (
+    AuthorityError,
+    JSON_EACH_SQL,
+    json_id_array,
+    promote_record_to_human,
+    require_non_manuscript,
+    require_write_permission,
+)
 from ..models import Actor, canonical_digest, compute_check_state, new_provenance, now_iso, short_id
 from ._cascades import delete_compare_rows_and_cols
-from .knowledge import CRITIQUE, _is_abstract_only_quote, get_item
+from .collections import source_collection_map
+from .knowledge import CRITIQUE, DERIVED, _is_abstract_only_quote, get_item
 from .methods import _resolve, get_method
 from .sources import get_source
 from .workspace import CUSTOM_CLAIM_TYPE_SLUG_RE, Workspace, dump_json
@@ -531,10 +540,236 @@ def comparison_counts(ws: Workspace, rq_id: str) -> dict[str, int]:
     return {"candidates": candidates, "capabilities": capabilities, "cells": cells}
 
 
+class _PendingComparisonLoader:
+    """Batch-load comparison candidates and evidence in O(1) SQL queries for pending_comparison_checks."""
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+
+    def _resolve_methods_batch(self, method_ids: set[str]) -> dict[str, dict[str, Any]]:
+        if not method_ids:
+            return {}
+        loaded: dict[str, dict[str, Any]] = {}
+        frontier = set(method_ids)
+        while frontier:
+            rows = self.conn.execute(
+                f"SELECT id, source_id, merged_into FROM methods WHERE id IN ({JSON_EACH_SQL})",
+                (json_id_array(sorted(frontier)),),
+            ).fetchall()
+            next_frontier: set[str] = set()
+            for r in rows:
+                d = dict(r)
+                loaded[d["id"]] = d
+                nxt = d.get("merged_into")
+                if nxt and nxt not in loaded:
+                    next_frontier.add(nxt)
+            frontier = next_frontier
+        resolved: dict[str, dict[str, Any]] = {}
+        for mid in method_ids:
+            cur = loaded.get(mid)
+            seen: set[str] = set()
+            while cur is not None and cur.get("merged_into"):
+                if cur["id"] in seen:
+                    break
+                seen.add(cur["id"])
+                cur = loaded.get(cur["merged_into"])
+            if cur is not None:
+                resolved[mid] = cur
+        return resolved
+
+    def _item_backing_sources(self, item_ids: set[str], items_by_id: dict[str, dict[str, Any]]) -> dict[str, set[str]]:
+        if not item_ids:
+            return {}
+        direct_quotes: dict[str, set[str]] = defaultdict(set)
+        all_known = dict(items_by_id)
+        derived_frontier = {iid for iid in item_ids if iid in all_known and all_known[iid]["kind"] in DERIVED}
+        rel_below: dict[str, list[str]] = defaultdict(list)
+        visited_derived: set[str] = set()
+        while derived_frontier:
+            batch = sorted(derived_frontier - visited_derived)
+            if not batch:
+                break
+            visited_derived.update(batch)
+            next_ids: set[str] = set()
+            for rel in self.conn.execute(
+                f"""SELECT src_item_id, dst_item_id FROM item_relations
+                   WHERE src_item_id IN ({JSON_EACH_SQL}) AND rel IN ('supports', 'contests')""",
+                (json_id_array(batch),),
+            ).fetchall():
+                rel_below[rel["src_item_id"]].append(rel["dst_item_id"])
+                if rel["dst_item_id"] not in all_known:
+                    next_ids.add(rel["dst_item_id"])
+            if next_ids:
+                for ir in self.conn.execute(
+                    f"""SELECT id, kind, model_type, claim_type, source_id FROM items
+                       WHERE id IN ({JSON_EACH_SQL}) AND retracted = 0 AND check_state != 'rejected'""",
+                    (json_id_array(sorted(next_ids)),),
+                ).fetchall():
+                    all_known[ir["id"]] = dict(ir)
+            derived_frontier = {
+                dst
+                for src in batch
+                for dst in rel_below.get(src, ())
+                if dst in all_known and all_known[dst]["kind"] in DERIVED and dst not in visited_derived
+            }
+        if all_known:
+            for qr in self.conn.execute(
+                f"""SELECT iq.item_id, q.source_id
+                   FROM item_quotes iq JOIN quotes q ON q.id = iq.quote_id
+                   WHERE iq.item_id IN ({JSON_EACH_SQL}) AND q.check_state != 'rejected'""",
+                (json_id_array(sorted(all_known)),),
+            ).fetchall():
+                if qr["source_id"]:
+                    direct_quotes[qr["item_id"]].add(qr["source_id"])
+
+        out: dict[str, set[str]] = {}
+        for root in item_ids:
+            srcs: set[str] = set()
+            seen: set[str] = set()
+            stack = [root]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                it = all_known.get(cur)
+                if it is None:
+                    continue
+                if it.get("source_id"):
+                    srcs.add(it["source_id"])
+                srcs.update(direct_quotes.get(cur, ()))
+                if it["kind"] in DERIVED:
+                    stack.extend(rel_below.get(cur, ()))
+            out[root] = srcs
+        return out
+
+    def load_row_meta(self, rows: list[Any]) -> dict[str, tuple[str | None, set[str], str | None]]:
+        method_ids = {r["method_id"] for r in rows if r["method_id"]}
+        item_ids = {r["item_id"] for r in rows if not r["method_id"] and r["item_id"]}
+        resolved_methods = self._resolve_methods_batch(method_ids)
+        method_quote_srcs: dict[str, set[str]] = defaultdict(set)
+        if resolved_methods:
+            target_mids = sorted({m["id"] for m in resolved_methods.values()})
+            for qr in self.conn.execute(
+                f"""SELECT mq.method_id, q.source_id
+                   FROM method_quotes mq JOIN quotes q ON q.id = mq.quote_id
+                   WHERE mq.method_id IN ({JSON_EACH_SQL})
+                     AND mq.removed = 0 AND q.check_state != 'rejected'""",
+                (json_id_array(target_mids),),
+            ).fetchall():
+                if qr["source_id"]:
+                    method_quote_srcs[qr["method_id"]].add(qr["source_id"])
+        items_by_id: dict[str, dict[str, Any]] = {}
+        if item_ids:
+            for ir in self.conn.execute(
+                f"SELECT id, kind, model_type, claim_type, source_id FROM items WHERE id IN ({JSON_EACH_SQL})",
+                (json_id_array(sorted(item_ids)),),
+            ).fetchall():
+                items_by_id[ir["id"]] = dict(ir)
+        item_srcs = self._item_backing_sources(set(items_by_id), items_by_id)
+        out: dict[str, tuple[str | None, set[str], str | None]] = {}
+        for r in rows:
+            rid = r["row_id"]
+            if rid in out:
+                continue
+            if r["method_id"]:
+                resolved = resolved_methods.get(r["method_id"])
+                if resolved is None:
+                    out[rid] = (None, set(), None)
+                else:
+                    msrcs = set(method_quote_srcs.get(resolved["id"], ()))
+                    if resolved.get("source_id"):
+                        msrcs.add(resolved["source_id"])
+                    out[rid] = ("method", msrcs, None)
+            else:
+                it = items_by_id.get(r["item_id"])
+                if it is None:
+                    out[rid] = (None, set(), None)
+                else:
+                    ctype = f"custom:{it['claim_type']}" if (it["kind"] == "finding" and it["claim_type"]) else str(it["model_type"])
+                    out[rid] = (ctype, item_srcs.get(it["id"], set()), it["id"])
+        return out
+
+    def load_evidence_by_cell(self, rows: list[Any]) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        row_ids = sorted({r["row_id"] for r in rows})
+        if not row_ids:
+            return {}
+        raw_ev = self.conn.execute(
+            f"""SELECT * FROM compare_evidence
+               WHERE row_id IN ({JSON_EACH_SQL})
+               ORDER BY row_id, column_id, position, id""",
+            (json_id_array(row_ids),),
+        ).fetchall()
+        if not raw_ev:
+            return {}
+        qids = sorted({e["quote_id"] for e in raw_ev if e["quote_id"]})
+        iids = sorted({e["item_id"] for e in raw_ev if not e["quote_id"] and e["item_id"]})
+        quotes_by_id: dict[str, Any] = {}
+        if qids:
+            for qr in self.conn.execute(
+                f"SELECT q.*, s.slug FROM quotes q JOIN sources s ON s.id = q.source_id WHERE q.id IN ({JSON_EACH_SQL})",
+                (json_id_array(qids),),
+            ).fetchall():
+                quotes_by_id[qr["id"]] = qr
+        items_by_id: dict[str, Any] = {}
+        synth_ids: list[str] = []
+        if iids:
+            for ir in self.conn.execute(
+                f"SELECT i.*, s.slug FROM items i LEFT JOIN sources s ON s.id = i.source_id WHERE i.id IN ({JSON_EACH_SQL})",
+                (json_id_array(iids),),
+            ).fetchall():
+                items_by_id[ir["id"]] = ir
+                if ir["kind"] == "synthesized":
+                    synth_ids.append(ir["id"])
+        synth_rests: dict[str, list[str]] = defaultdict(list)
+        if synth_ids:
+            for sr in self.conn.execute(
+                f"""SELECT DISTINCT r.src_item_id, f.source_id
+                   FROM item_relations r JOIN items f ON f.id = r.dst_item_id
+                   WHERE r.src_item_id IN ({JSON_EACH_SQL})
+                     AND r.rel = 'supports' AND f.kind = 'finding'
+                     AND f.retracted = 0 AND f.check_state != 'rejected'
+                     AND f.source_id IS NOT NULL""",
+                (json_id_array(sorted(synth_ids)),),
+            ).fetchall():
+                synth_rests[sr["src_item_id"]].append(sr["source_id"])
+        by_cell: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for e in raw_ev:
+            if e["quote_id"]:
+                q = quotes_by_id[e["quote_id"]]
+                ev = {
+                    "id": q["id"],
+                    "kind": "quote",
+                    "claim_type": "",
+                    "text": q["text"],
+                    "page": q["page"],
+                    "tested": False,
+                    "source_ids": [q["source_id"]],
+                }
+            else:
+                q = items_by_id[e["item_id"]]
+                rests = synth_rests.get(q["id"], []) if q["kind"] == "synthesized" else []
+                tested = q["kind"] == "finding" or bool(rests)
+                ev = {
+                    "id": q["id"],
+                    "kind": q["kind"],
+                    "claim_type": str(q["claim_type"] or ""),
+                    "text": q["statement"],
+                    "page": None,
+                    "tested": tested,
+                    "source_ids": rests or [s for s in [q["source_id"]] if s],
+                }
+            by_cell[(e["row_id"], e["column_id"])].append(
+                {**ev, "source_slug": q["slug"], "withdrawn": not _usable(q), **{k: e[k] for k in _RESULT}}
+            )
+        return by_cell
+
+
 def pending_comparison_checks(
     ws: Workspace,
     *,
     source_collections: dict[str, set[str]] | None = None,
+    item_col_ids: Callable[[str], frozenset[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Count unchecked and expired comparison cells per active question, sorted by latest cell update DESC."""
     conn = ws.db.conn
@@ -550,54 +785,17 @@ def pending_comparison_checks(
            WHERE rq.kind = 'question' AND rq.retracted = 0 AND rq.check_state != 'rejected'
              AND cr.removed = 0 AND col.removed = 0 AND col.rq_id = cr.rq_id"""
     ).fetchall()
-    row_meta: dict[str, tuple[str | None, set[str]]] = {}
+    if not rows:
+        return []
+    loader = _PendingComparisonLoader(conn)
+    row_meta = loader.load_row_meta(rows)
+    ev_by_cell = loader.load_evidence_by_cell(rows)
     by_rq: dict[str, dict[str, Any]] = {}
     for r in rows:
-        rid = r["row_id"]
-        if rid not in row_meta:
-            if r["method_id"]:
-                try:
-                    resolved = _resolve(conn, r["method_id"])
-                except LookupError:
-                    row_meta[rid] = (None, set())
-                else:
-                    msrcs: set[str] = set()
-                    if resolved.get("source_id"):
-                        msrcs.add(resolved["source_id"])
-                    for qr in conn.execute(
-                        "SELECT DISTINCT q.source_id FROM method_quotes mq JOIN quotes q ON q.id = mq.quote_id WHERE mq.method_id = ?",
-                        (resolved["id"],),
-                    ).fetchall():
-                        if qr["source_id"]:
-                            msrcs.add(qr["source_id"])
-                    row_meta[rid] = ("method", msrcs)
-            else:
-                it = conn.execute(
-                    "SELECT kind, model_type, claim_type, source_id FROM items WHERE id = ?",
-                    (r["item_id"],),
-                ).fetchone()
-                if it is None:
-                    row_meta[rid] = (None, set())
-                else:
-                    ctype = f"custom:{it['claim_type']}" if (it["kind"] == "finding" and it["claim_type"]) else str(it["model_type"])
-                    isrcs: set[str] = set()
-                    if it["source_id"]:
-                        isrcs.add(it["source_id"])
-                    for qr in conn.execute(
-                        "SELECT DISTINCT q.source_id FROM item_quotes iq JOIN quotes q ON q.id = iq.quote_id WHERE iq.item_id = ?",
-                        (r["item_id"],),
-                    ).fetchall():
-                        if qr["source_id"]:
-                            isrcs.add(qr["source_id"])
-                    row_meta[rid] = (ctype, isrcs)
-        ctype, cand_srcs = row_meta[rid]
+        ctype, cand_srcs, cand_item_id = row_meta[r["row_id"]]
         if ctype != r["col_type"]:
             continue
-        ev_rows = conn.execute(
-            "SELECT * FROM compare_evidence WHERE row_id = ? AND column_id = ? ORDER BY position, id",
-            (r["row_id"], r["column_id"]),
-        ).fetchall()
-        evidence = _evidence(conn, ev_rows)
+        evidence = ev_by_cell.get((r["row_id"], r["column_id"]), [])
         state = compute_check_state(
             stored_state=r["check_state"],
             stored_sig=r["check_sig"],
@@ -608,25 +806,27 @@ def pending_comparison_checks(
         rq_id = r["rq_id"]
         entry = by_rq.setdefault(
             rq_id,
-            {"rq_id": rq_id, "question": r["question"], "unchecked": 0, "expired": 0, "_latest": "", "_sources": set()},
+            {
+                "rq_id": rq_id,
+                "question": r["question"],
+                "unchecked": 0,
+                "expired": 0,
+                "_latest": "",
+                "_sources": set(),
+                "_extra_cols": set(),
+            },
         )
         entry[state] += 1
         entry["_sources"].update(cand_srcs)
+        if cand_item_id and item_col_ids is not None:
+            entry["_extra_cols"].update(item_col_ids(cand_item_id))
         for e in evidence:
             entry["_sources"].update(e["source_ids"])
         updated_at = str(r["updated_at"] or "")
         if updated_at > entry["_latest"]:
             entry["_latest"] = updated_at
     if source_collections is None:
-        source_collections = {}
-        if by_rq:
-            for sc in conn.execute(
-                """SELECT sc.collection_id, sc.source_id
-                   FROM source_collections sc
-                   JOIN sources s ON s.id = sc.source_id
-                   WHERE s.kind != 'manuscript'"""
-            ).fetchall():
-                source_collections.setdefault(sc["source_id"], set()).add(sc["collection_id"])
+        source_collections = source_collection_map(ws) if by_rq else {}
     ordered = sorted(by_rq.values(), key=lambda e: e["rq_id"])
     ordered.sort(key=lambda e: e["_latest"], reverse=True)
     return [
@@ -636,7 +836,9 @@ def pending_comparison_checks(
             "unchecked": e["unchecked"],
             "expired": e["expired"],
             "total": e["unchecked"] + e["expired"],
-            "collection_ids": sorted({cid for sid in e["_sources"] for cid in source_collections.get(sid, ())}),
+            "collection_ids": sorted(
+                e["_extra_cols"] | {cid for sid in e["_sources"] for cid in source_collections.get(sid, ())}
+            ),
         }
         for e in ordered
     ]

@@ -1004,79 +1004,81 @@ def compare_blind(ws: Workspace, review_ref: str, *, session_id: str | None = No
     rev = get_review(ws, review_ref)
     if rev["kind"] != "review":
         raise ValueError(f"{rev['slug']} is a manuscript evaluation, not a literature review")
-    blinds = ws.db.conn.execute(
-        "SELECT b.* FROM blind_extractions b "
-        "JOIN review_inclusions ri ON ri.review_id = b.review_id AND ri.source_id = b.source_id "
-        "WHERE b.review_id = ? AND ri.decision = 'include' AND ri.owner = 'human'",
-        (rev["id"],),
-    ).fetchall()
     diffs: list[dict[str, Any]] = []
     seen_item_ids: set[str] = set()
 
-    def _record_diff(fr: Any, source_id: str, col: str, bstance: str, bval: Any = None) -> None:
-        if fr["id"] in seen_item_ids:
-            return
-        seen_item_ids.add(fr["id"])
-        why = f"blind stance '{bstance}' differs from '{fr['stance']}'"
-        existing_obj = ws.db.conn.execute(
-            "SELECT 1 FROM item_objections WHERE item_id = ? AND who = 'blind_reader' AND ref = ? AND (settled = 0 OR why = ?) LIMIT 1",
-            (fr["id"], rev["slug"], why),
-        ).fetchone()
-        if existing_obj is None:
-            add_objection(ws, fr["id"], "blind_reader", why, ref=rev["slug"], actor="agent", session_id=session_id)
-        blind_value = ""
-        blind_quote = ""
-        if isinstance(bval, dict):
-            raw_val = bval.get("value") or bval.get("statement") or bval.get("text") or ""
-            blind_value = str(raw_val) if raw_val is not None else ""
-            raw_q = bval.get("quote") or ""
-            blind_quote = str(raw_q) if raw_q is not None else ""
-        elif bval is not None:
-            blind_value = str(bval)
-        diffs.append({
-            "item_id": fr["id"],
-            "source_id": source_id,
-            "column": col,
-            "first": fr["stance"],
-            "blind": bstance,
-            "first_value": fr["statement"] or "",
-            "blind_value": blind_value,
-            "blind_quote": blind_quote,
-        })
+    with ws.db.transaction(actor="agent", session_id=session_id, tool="compare_blind", summary=f"compare blind {rev['slug']}") as tx:
+        blinds = tx.conn.execute(
+            "SELECT b.* FROM blind_extractions b "
+            "JOIN review_inclusions ri ON ri.review_id = b.review_id AND ri.source_id = b.source_id "
+            "WHERE b.review_id = ? AND ri.decision = 'include' AND ri.owner = 'human'",
+            (rev["id"],),
+        ).fetchall()
 
-    for b in blinds:
-        cells = json.loads(b["cells_json"] or "{}")
-        top_stance = b["stance"]
-        explicit_cell_cols: set[str] = set()
-        if isinstance(cells, dict):
-            for col, bval in cells.items():
-                cell_stance = bval.get("stance") if isinstance(bval, dict) else None
-                if cell_stance:
-                    explicit_cell_cols.add(col)
-                bstance = cell_stance or top_stance
-                if not bstance:
-                    continue
-                frows = ws.db.conn.execute(
+        def _record_diff(fr: Any, source_id: str, col: str, bstance: str, bval: Any = None) -> None:
+            if fr["id"] in seen_item_ids:
+                return
+            seen_item_ids.add(fr["id"])
+            why = f"blind stance '{bstance}' differs from '{fr['stance']}'"
+            existing_obj = tx.conn.execute(
+                "SELECT 1 FROM item_objections WHERE item_id = ? AND who = 'blind_reader' AND ref = ? AND (settled = 0 OR why = ?) LIMIT 1",
+                (fr["id"], rev["slug"], why),
+            ).fetchone()
+            if existing_obj is None:
+                add_objection(ws, fr["id"], "blind_reader", why, ref=rev["slug"], actor="agent", session_id=session_id)
+            blind_value = ""
+            blind_quote = ""
+            if isinstance(bval, dict):
+                raw_val = bval.get("value") or bval.get("statement") or bval.get("text") or ""
+                blind_value = str(raw_val) if raw_val is not None else ""
+                raw_q = bval.get("quote") or ""
+                blind_quote = str(raw_q) if raw_q is not None else ""
+            elif bval is not None:
+                blind_value = str(bval)
+            diffs.append({
+                "item_id": fr["id"],
+                "source_id": source_id,
+                "column": col,
+                "first": fr["stance"],
+                "blind": bstance,
+                "first_value": fr["statement"] or "",
+                "blind_value": blind_value,
+                "blind_quote": blind_quote,
+            })
+
+        for b in blinds:
+            cells = json.loads(b["cells_json"] or "{}")
+            top_stance = b["stance"]
+            explicit_cell_cols: set[str] = set()
+            if isinstance(cells, dict):
+                for col, bval in cells.items():
+                    cell_stance = bval.get("stance") if isinstance(bval, dict) else None
+                    if cell_stance:
+                        explicit_cell_cols.add(col)
+                    bstance = cell_stance or top_stance
+                    if not bstance:
+                        continue
+                    frows = tx.conn.execute(
+                        "SELECT id, statement, stance, review_col FROM items "
+                        "WHERE review_id = ? AND source_id = ? AND review_col = ? AND retracted = 0 AND check_state != 'rejected'",
+                        (rev["id"], b["source_id"], col),
+                    ).fetchall()
+                    for fr in frows:
+                        if fr["stance"] and bstance != fr["stance"]:
+                            _record_diff(fr, b["source_id"], col, bstance, bval)
+            if top_stance:
+                frows = tx.conn.execute(
                     "SELECT id, statement, stance, review_col FROM items "
-                    "WHERE review_id = ? AND source_id = ? AND review_col = ? AND retracted = 0 AND check_state != 'rejected'",
-                    (rev["id"], b["source_id"], col),
+                    "WHERE review_id = ? AND source_id = ? AND retracted = 0 AND check_state != 'rejected'",
+                    (rev["id"], b["source_id"]),
                 ).fetchall()
                 for fr in frows:
-                    if fr["stance"] and bstance != fr["stance"]:
-                        _record_diff(fr, b["source_id"], col, bstance, bval)
-        if top_stance:
-            frows = ws.db.conn.execute(
-                "SELECT id, statement, stance, review_col FROM items "
-                "WHERE review_id = ? AND source_id = ? AND retracted = 0 AND check_state != 'rejected'",
-                (rev["id"], b["source_id"]),
-            ).fetchall()
-            for fr in frows:
-                col = fr["review_col"] or ""
-                if col in explicit_cell_cols:
-                    continue
-                if fr["stance"] and top_stance != fr["stance"]:
-                    bval = cells.get(col) if isinstance(cells, dict) else None
-                    _record_diff(fr, b["source_id"], col, top_stance, bval)
+                    col = fr["review_col"] or ""
+                    if col in explicit_cell_cols:
+                        continue
+                    if fr["stance"] and top_stance != fr["stance"]:
+                        bval = cells.get(col) if isinstance(cells, dict) else None
+                        _record_diff(fr, b["source_id"], col, top_stance, bval)
     return diffs
 
 

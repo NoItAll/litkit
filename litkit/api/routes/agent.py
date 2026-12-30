@@ -6,7 +6,7 @@ import re
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from ...agent import validate_dismiss_message
 from ...db.revisions import session_tree
@@ -58,6 +58,12 @@ class JobStartBody(StrictModel):
         if _JOB_TEXT_BAD_RE.search(v):
             raise ValueError("job text contains disallowed characters")
         return v
+
+    @model_validator(mode="after")
+    def _valid_cmd_text_limit(self) -> JobStartBody:
+        if self.cmd != "read" and len(self.text) > 500:
+            raise ValueError("job text cannot exceed 500 characters for non-read commands")
+        return self
 
 
 class PermissionReplyBody(StrictModel):

@@ -245,12 +245,19 @@ def _read_http(client, max_body=MAX_BODY):
             ctype = vs.decode("ascii")
         elif kl == b"authorization" and BASIC_AUTH.match(vs):
             auth = vs.decode("ascii")
-        elif kl == b"x-agent-token" and len(vs) <= 256:
+        elif kl == b"x-agent-token":
+            if len(vs) > 256:
+                return None, (400, "Bad Request", "oversized X-Agent-Token header")
             try:
-                agent_tok = vs.decode("ascii")
+                _tok_val = vs.decode("ascii")
             except UnicodeDecodeError:
                 return None, (400, "Bad Request", "non-ASCII X-Agent-Token header")
-        elif kl in (b"x-litkit-session", b"x-opencode-session") and len(vs) <= 128:
+            if agent_tok is not None and agent_tok != _tok_val:
+                return None, (400, "Bad Request", "conflicting X-Agent-Token headers")
+            agent_tok = _tok_val
+        elif kl in (b"x-litkit-session", b"x-opencode-session"):
+            if len(vs) > 128:
+                return None, (400, "Bad Request", "oversized session header")
             try:
                 _sid_val = vs.decode("ascii")
             except UnicodeDecodeError:

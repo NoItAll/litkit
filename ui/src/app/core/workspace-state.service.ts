@@ -81,6 +81,7 @@ export class WorkspaceStateService {
   readonly jobs = this.agentJobs.jobs;
   readonly activeChatStreams = this.chatStreams.activeChatStreams;
   readonly lastCompletedChat = this.chatStreams.lastCompletedChat;
+  readonly completedChats$ = this.chatStreams.completedChats$;
   readonly chatQueues = this.chatStreams.chatQueues;
   readonly chatQueuePaused = this.chatStreams.chatQueuePaused;
   readonly chatErrors = this.chatStreams.chatErrors;
@@ -271,6 +272,10 @@ export class WorkspaceStateService {
 
   clearChatStream(chatId: string): void {
     this.chatStreams.clearChatStream(chatId);
+  }
+
+  migrateChatState(fromId: string, toId: string): void {
+    this.chatStreams.migrateChatState(fromId, toId);
   }
 
   private scheduleRefresh(delayMs = 500): void {

@@ -354,16 +354,24 @@ class ScreeningHelperMixin:
                     refuse_remote({"reason": summary_reason}, where="suggest_collections_batch")
                 except ValueError:
                     summary_reason = "Suggested collections"
-            prop = proposals.upsert_collection_proposal(
-                self.ws,
-                src["id"],
-                add=picks,
-                reasons=reasons_map,
-                reason=summary_reason,
-                score=score,
-                actor="agent",
-                model=eff_model if paper_method == "opencode" else "heuristic",
-            )
+            try:
+                prop = proposals.upsert_collection_proposal(
+                    self.ws,
+                    src["id"],
+                    add=picks,
+                    reasons=reasons_map,
+                    reason=summary_reason,
+                    score=score,
+                    actor="agent",
+                    model=eff_model if paper_method == "opencode" else "heuristic",
+                    skip_dismissed=True,
+                )
+            except LookupError:
+                skipped.append(src["id"])
+                continue
+            if prop.get("already_dismissed"):
+                skipped.append(src["id"])
+                continue
             created.append(prop)
 
         return {"created": created, "skipped": skipped, "method": used_method}
@@ -523,17 +531,25 @@ class ScreeningHelperMixin:
                 refuse_remote({"reason": summary_reason}, where="scan_collection_sources")
             except ValueError:
                 summary_reason = "Suggested collection"
-            prop = proposals.upsert_collection_proposal(
-                self.ws,
-                src["id"],
-                add=[col["name"]],
-                reasons=reasons_map,
-                reason=summary_reason,
-                score=score,
-                actor="agent",
-                model=eff_model if paper_method == "opencode" else "heuristic",
-                merge=True,
-            )
+            try:
+                prop = proposals.upsert_collection_proposal(
+                    self.ws,
+                    src["id"],
+                    add=[col["name"]],
+                    reasons=reasons_map,
+                    reason=summary_reason,
+                    score=score,
+                    actor="agent",
+                    model=eff_model if paper_method == "opencode" else "heuristic",
+                    merge=True,
+                    skip_dismissed=True,
+                )
+            except LookupError:
+                skipped.append(src["id"])
+                continue
+            if prop.get("already_dismissed"):
+                skipped.append(src["id"])
+                continue
             created.append(prop)
 
         return {

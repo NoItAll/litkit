@@ -1,4 +1,5 @@
 import { DestroyRef, Injectable, inject, signal } from '@angular/core';
+import { Subject } from 'rxjs';
 import { EventsService } from './events.service';
 
 export interface ChatLiveTool {
@@ -300,6 +301,7 @@ export class ChatStreamStoreService {
 
   readonly activeChatStreams = signal<Record<string, ChatLiveStream>>({});
   readonly lastCompletedChat = signal<{ chatId: string; seq: number } | null>(null);
+  readonly completedChats$ = new Subject<{ chatId: string; seq: number }>();
   readonly chatQueues = signal<Record<string, QueuedChatMessage[]>>({});
   readonly chatQueuePaused = signal<Record<string, boolean>>({});
   readonly chatErrors = signal<Record<string, string>>({});
@@ -474,11 +476,46 @@ export class ChatStreamStoreService {
     });
   }
 
+  migrateChatState(fromId: string, toId: string): void {
+    if (!fromId || !toId || fromId === toId) return;
+    const draft = this.chatDrafts.get(fromId);
+    if (draft !== undefined) {
+      if (!this.chatDrafts.has(toId)) this.chatDrafts.set(toId, draft);
+      this.chatDrafts.delete(fromId);
+    }
+    const fromQueue = this.chatQueues()[fromId];
+    if (fromQueue && fromQueue.length > 0) {
+      this.chatQueues.update((map) => {
+        const existing = map[toId] ?? [];
+        const next = { ...map, [toId]: [...fromQueue, ...existing] };
+        delete next[fromId];
+        return next;
+      });
+    }
+    if (this.chatQueuePaused()[fromId]) {
+      this.chatQueuePaused.update((map) => {
+        const next = { ...map, [toId]: true };
+        delete next[fromId];
+        return next;
+      });
+    }
+    const err = this.chatErrors()[fromId];
+    if (err) {
+      this.chatErrors.update((map) => {
+        const next = { ...map, [toId]: map[toId] || err };
+        delete next[fromId];
+        return next;
+      });
+    }
+  }
+
   private handleChatStreamEvent(chatId: string, ev: Record<string, unknown>): void {
     const t = String(ev['t'] ?? '');
     if (t === 'done' || t === 'stopped') {
       this.clearChatStream(chatId);
-      this.lastCompletedChat.set({ chatId, seq: ++this.chatCompleteSeq });
+      const payload = { chatId, seq: ++this.chatCompleteSeq };
+      this.lastCompletedChat.set(payload);
+      this.completedChats$.next(payload);
       return;
     }
     this.activeChatStreams.update((map) => {

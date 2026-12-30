@@ -1498,6 +1498,9 @@ export class KnowledgeComponent {
     if (this.linkFormOpen() && Boolean(this.newLinkTargetId)) {
       return true;
     }
+    if (this.quoteFormOpen() && Boolean(this.newQuoteId || this.newQuoteText.trim())) {
+      return true;
+    }
     if (claim['kind'] === 'synthesized' || claim['kind'] === 'model') {
       if (this.gradeLevelDraft !== this.savedGradeLevel || this.gradeBasisDraft.trim() !== this.savedGradeBasis) {
         return true;
@@ -1779,9 +1782,21 @@ export class KnowledgeComponent {
   }
 
   async setModelType(itemId: string, model_type: 'explanation' | 'process'): Promise<void> {
-    const res = await this.api.client.PUT('/api/knowledge/items/{item_id}/type', { params: { path: { item_id: itemId } }, body: { model_type } });
-    if (res.error) this.toast.show(extractError(res.error, 'Could not set the type'), 'error');
-    else await this.load();
+    if (this.mutating()) return;
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      errMsg: 'Could not set the type',
+      task: () =>
+        this.api.client.PUT('/api/knowledge/items/{item_id}/type', {
+          params: { path: { item_id: itemId } },
+          body: { model_type },
+        }),
+      onSuccess: async () => {
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   async approveClaim(itemId: string): Promise<void> {
@@ -2115,15 +2130,26 @@ export class KnowledgeComponent {
     return true;
   }
 
+  private readonly sourceByRef = computed(() => {
+    const map = new Map<string, Record<string, unknown>>();
+    for (const s of this.sources()) {
+      const id = String(s['id'] ?? '');
+      const slug = String(s['slug'] ?? '');
+      if (id) map.set(id, s);
+      if (slug) map.set(slug, s);
+    }
+    return map;
+  });
+
   sourceSlug(sourceId: string): string {
     if (!sourceId) return '';
-    const s = this.sources().find((x) => String(x['id']) === sourceId || String(x['slug']) === sourceId);
+    const s = this.sourceByRef().get(sourceId);
     return s ? String(s['slug']) : sourceId;
   }
 
   sourceTitleYear(sourceId: string): string {
     if (!sourceId) return '';
-    const s = this.sources().find((x) => String(x['id']) === sourceId || String(x['slug']) === sourceId);
+    const s = this.sourceByRef().get(sourceId);
     if (!s) return sourceId;
     const title = String(s['title'] || s['slug'] || sourceId);
     const year = s['year'];

@@ -1,4 +1,4 @@
-import { Component, ElementRef, HostListener, OnDestroy, computed, effect, inject, input, output, signal, untracked, viewChild } from '@angular/core';
+import { Component, DestroyRef, ElementRef, HostListener, OnDestroy, computed, effect, inject, input, output, signal, untracked, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from '../core/api.service';
 import {
@@ -574,9 +574,9 @@ interface PendingSend {
               [disabled]="!chat()"
               (click)="toggleSlashMenu($event)"
               [title]="mode() === 'grading'
-                ? 'Discussion modes & commands — or type / in chat'
+                ? 'Discussion modes, subagents (/viz) & commands (/compact) — or type / in chat'
                 : mode() === 'manuscript'
-                  ? 'Discussion modes & chat commands — or type / in chat'
+                  ? 'Discussion modes, subagents (/viz) & chat commands — or type / in chat'
                   : 'Discussion modes, subagents (/viz) & commands (/compact) — or type / in chat'"
             >
               <span class="mono">/</span> {{ activeModeLabel() }} <span class="caret">▾</span>
@@ -1649,7 +1649,7 @@ export class ChatPanelComponent implements OnDestroy {
       return 'Discuss across your manuscripts, research sources, and notes… (type / for modes, /viz subagent & commands, Enter to send)';
     }
     if (this.mode() === 'manuscript') {
-      return 'Ask about this manuscript, attached interviews, or citations… (type / for modes & commands, Enter to send)';
+      return 'Ask about this manuscript, attached interviews, or citations… (type / for modes, /viz subagent & commands, Enter to send)';
     }
     return this.mode() === 'reader'
       ? 'Discuss this source… (type / for modes, /viz subagent & commands, Enter to send)'
@@ -1866,17 +1866,31 @@ export class ChatPanelComponent implements OnDestroy {
       });
     });
 
-    effect(() => {
-      const done = this.ws.lastCompletedChat();
-      const cid = this.chatId();
-      if (!done || !cid || done.chatId !== cid) return;
-      untracked(() => {
+    const destroyRef = inject(DestroyRef);
+    const completed$ = (this.ws as { completedChats$?: { subscribe: (fn: (ev: { chatId: string; seq: number }) => void) => { unsubscribe(): void } } }).completedChats$;
+    if (completed$ && typeof completed$.subscribe === 'function') {
+      const sub = completed$.subscribe((done) => {
+        const cid = untracked(() => this.chatId());
+        if (!done || !cid || done.chatId !== cid) return;
         this.stopReconcilePoll();
-        if (!this.sending()) {
+        if (!untracked(() => this.sending())) {
           void this.reconcileChatFromServer(cid);
         }
       });
-    });
+      destroyRef.onDestroy(() => sub.unsubscribe());
+    } else {
+      effect(() => {
+        const done = this.ws.lastCompletedChat();
+        const cid = this.chatId();
+        if (!done || !cid || done.chatId !== cid) return;
+        untracked(() => {
+          this.stopReconcilePoll();
+          if (!this.sending()) {
+            void this.reconcileChatFromServer(cid);
+          }
+        });
+      });
+    }
 
     effect(() => {
       const ch = this.effectiveChat();
@@ -1935,32 +1949,50 @@ export class ChatPanelComponent implements OnDestroy {
     this.stopReconcilePoll();
   }
 
+  private reconcileBackoffMs = 3000;
+
   private stopReconcilePoll(): void {
+    this.reconcileBackoffMs = 3000;
     if (this.reconcilePollTimer) {
       clearTimeout(this.reconcilePollTimer);
       this.reconcilePollTimer = null;
     }
   }
 
-  private scheduleReconcilePoll(chatId: string): void {
-    this.stopReconcilePoll();
+  private scheduleReconcilePoll(chatId: string, delayMs = 3000): void {
+    if (this.reconcilePollTimer) {
+      clearTimeout(this.reconcilePollTimer);
+      this.reconcilePollTimer = null;
+    }
     this.reconcilePollTimer = setTimeout(() => {
       this.reconcilePollTimer = null;
       if (this.chatId() !== chatId || this.sending()) return;
       void this.reconcileChatFromServer(chatId);
-    }, 3000);
+    }, delayMs);
   }
 
   private async reconcileChatFromServer(chatId: string): Promise<void> {
     if (!chatId || isDraftChatId(chatId)) return;
     const seq = ++this.reconcileSeq;
+    const rescheduleOnError = () => {
+      if (seq === this.reconcileSeq && this.chatId() === chatId && !this.sending()) {
+        const delay = this.reconcileBackoffMs;
+        this.reconcileBackoffMs = Math.min(15_000, this.reconcileBackoffMs * 2);
+        this.scheduleReconcilePoll(chatId, delay);
+      }
+    };
     try {
       const ch = this.chat();
       const query: { kind?: string; source_id?: string } = {};
       if (ch?.['kind']) query.kind = String(ch['kind']);
       if (ch?.['source_id']) query.source_id = String(ch['source_id']);
       const res = await this.api.client.GET('/api/chats', { params: { query } });
-      if (seq !== this.reconcileSeq || this.chatId() !== chatId || res.error || !res.data) return;
+      if (seq !== this.reconcileSeq || this.chatId() !== chatId) return;
+      if (res.error || !res.data) {
+        rescheduleOnError();
+        return;
+      }
+      this.reconcileBackoffMs = 3000;
       if (this.sending()) {
         this.stopReconcilePoll();
         return;
@@ -1982,7 +2014,7 @@ export class ChatPanelComponent implements OnDestroy {
         this.stopReconcilePoll();
       }
     } catch {
-      // Ignore transient network errors
+      rescheduleOnError();
     }
   }
 

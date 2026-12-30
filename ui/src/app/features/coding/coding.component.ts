@@ -711,8 +711,9 @@ export class CodingComponent {
       const own = String(a['owner'] ?? 'agent');
       const nodeRejected = rejIds.has(String(a['code_id'] ?? ''));
       const isRejected = st === 'rejected' || nodeRejected;
+      const isPending = (own === 'agent' && st === 'unchecked') || st === 'expired';
       if (filt === 'active' && isRejected) return false;
-      if (filt === 'pending_ai' && (isRejected || !(own === 'agent' && st === 'unchecked'))) return false;
+      if (filt === 'pending_ai' && (isRejected || !isPending)) return false;
       if (filt === 'human' && (isRejected || own !== 'human')) return false;
       if (filt === 'rejected' && !isRejected) return false;
       return matchesPassageFilters(a, {
@@ -731,8 +732,8 @@ export class CodingComponent {
     return this.visibleAssignments().filter(
       (a) =>
         !rejIds.has(String(a['code_id'] ?? '')) &&
-        String(a['owner']) === 'agent' &&
-        String(a['check_state']) === 'unchecked',
+        ((String(a['owner']) === 'agent' && String(a['check_state']) === 'unchecked') ||
+          String(a['check_state']) === 'expired'),
     );
   });
 
@@ -756,7 +757,14 @@ export class CodingComponent {
       } else {
         const list = this.codebooks();
         if (list.length > 0 && !untracked(() => this.activeCodebook())) {
-          untracked(() => void this.loadCodebookDetail(String(list[0]['slug'])));
+          const firstSlug = String(list[0]['slug']);
+          untracked(() => {
+            void this.router.navigate(['/coding', firstSlug], {
+              replaceUrl: true,
+              queryParamsHandling: 'preserve',
+            });
+            void this.loadCodebookDetail(firstSlug);
+          });
         }
       }
     });
@@ -783,17 +791,25 @@ export class CodingComponent {
     });
   }
 
+  private listLoadSeq = 0;
+
   private async loadAll(): Promise<void> {
-    const [cbs, srcs, sts, cols] = await Promise.all([
-      this.api.client.GET('/api/codebooks'),
-      this.api.client.GET('/api/sources', { params: { query: { include_manuscripts: false } } }),
-      this.api.client.GET('/api/studies'),
-      this.api.client.GET('/api/collections'),
-    ]);
-    if (cbs.data) this.codebooks.set(cbs.data as Record<string, unknown>[]);
-    if (srcs.data) this.sources.set(srcs.data as Record<string, unknown>[]);
-    if (sts.data) this.studies.set(sts.data as Record<string, unknown>[]);
-    if (cols.data) this.collections.set(cols.data as Record<string, unknown>[]);
+    const seq = ++this.listLoadSeq;
+    try {
+      const [cbs, srcs, sts, cols] = await Promise.all([
+        this.api.client.GET('/api/codebooks'),
+        this.api.client.GET('/api/sources', { params: { query: { include_manuscripts: false } } }),
+        this.api.client.GET('/api/studies'),
+        this.api.client.GET('/api/collections'),
+      ]);
+      if (seq !== this.listLoadSeq) return;
+      if (cbs.data) this.codebooks.set(cbs.data as Record<string, unknown>[]);
+      if (srcs.data) this.sources.set(srcs.data as Record<string, unknown>[]);
+      if (sts.data) this.studies.set(sts.data as Record<string, unknown>[]);
+      if (cols.data) this.collections.set(cols.data as Record<string, unknown>[]);
+    } catch {
+      // Non-fatal; retried on next SSE refresh
+    }
   }
 
   private isCodebookStillActive(cbId: string, startSlug = ''): boolean {
@@ -820,9 +836,16 @@ export class CodingComponent {
       this.selectedNodeId.set('');
       this.confirmDeleteCb.set(false);
     }
-    const res = await this.api.client.GET('/api/codebooks/{ref}', {
-      params: { path: { ref } },
-    });
+    let res: { data?: unknown; error?: unknown };
+    try {
+      res = await this.api.client.GET('/api/codebooks/{ref}', {
+        params: { path: { ref } },
+      });
+    } catch (err) {
+      if (seq !== this.detailLoadSeq) return;
+      this.toast.show(extractError(err, 'Could not load codebook'), 'error');
+      return;
+    }
     if (seq !== this.detailLoadSeq) return;
     if (res.error || !res.data) {
       const routeSlug = this.routeSlug();

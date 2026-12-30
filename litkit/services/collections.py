@@ -35,6 +35,19 @@ def _row(ws: Workspace, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any
     return dict(r) if r is not None else None
 
 
+def source_collection_map(ws: Workspace) -> dict[str, set[str]]:
+    """Map each non-manuscript source_id to its direct collection_ids."""
+    out: dict[str, set[str]] = {}
+    for sr in ws.db.conn.execute(
+        """SELECT sc.collection_id, sc.source_id
+           FROM source_collections sc
+           JOIN sources s ON s.id = sc.source_id
+           WHERE s.kind != 'manuscript'"""
+    ).fetchall():
+        out.setdefault(sr["source_id"], set()).add(sr["collection_id"])
+    return out
+
+
 def _collection_tree_meta(ws: Workspace) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], dict[str, set[str]]]:
     """Load all collections, parent->children adjacency, and direct non-manuscript source sets."""
     rows = [dict(r) for r in ws.db.conn.execute("SELECT * FROM collections ORDER BY name").fetchall()]

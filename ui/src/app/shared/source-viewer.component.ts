@@ -1252,6 +1252,17 @@ export class SourceViewerComponent implements OnDestroy {
       if (sid) void this.refreshAnnotationsOnly(sid);
     });
 
+    let lastEmittedPageKey = '';
+    effect(() => {
+      const sel = this.source();
+      const pg = this.page();
+      if (!sel) return;
+      const key = `${String(sel['id'] ?? '')}:${pg}`;
+      if (key === lastEmittedPageKey) return;
+      lastEmittedPageKey = key;
+      this.pageChange.emit(pg);
+    });
+
     effect(() => {
       const sel = this.source();
       const vm = this.viewMode();
@@ -1259,7 +1270,6 @@ export class SourceViewerComponent implements OnDestroy {
       const loaded = this.loadedPages();
       const pg = this.page();
       const ver = this.sourceContentVersion();
-      this.pageChange.emit(pg);
       if (!sel || vm !== 'pdf' || !this.hasPdfPages(sel)) return;
       const sid = String(sel['id']);
       const maxPg = Number(sel['pages'] ?? 0);
@@ -3005,7 +3015,9 @@ export class SourceViewerComponent implements OnDestroy {
   }
 
   onAnnotationPrimaryAction(ann: Record<string, unknown>): void {
+    this.flushPendingAnnNote();
     this.activeNoteAnnId.set('');
+    this.annPopoverNote = '';
     this.annotationAction.emit(ann);
   }
 

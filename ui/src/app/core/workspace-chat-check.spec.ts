@@ -3991,4 +3991,60 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
     cite.openVizRecord('interview-1', false);
     expect(cite.state()).toEqual({ kind: 'resolve', target: 'interview-1' });
   });
+
+  it('Desk queue fixes: filtered group summary/why, overflow kind mapping, filtered badge, and Coding expired filter', async () => {
+    const { DeskComponent } = await import('../features/desk/desk.component');
+    const { formatFilteredBadge } = await import('../features/desk/desk-queue.helpers');
+
+    expect(formatFilteredBadge(2, 5, true)).toBe('2/5');
+    expect(formatFilteredBadge(5, 5, true)).toBe(5);
+    expect(formatFilteredBadge(2, 5, false)).toBe(2);
+
+    const fetchMock = vi.fn(async () => jsonResponse({})) as unknown as typeof fetch;
+    const { injector } = makeSharedInjector(fetchMock);
+    const desk = runInInjectionContext(injector, () => new DeskComponent());
+
+    const grp = {
+      kind: 'review',
+      ref: 'rev-1',
+      title: 'Sleep Review',
+      item_ids: ['f1', 'f2', 'c1'],
+      objections: 0,
+      expired: 0,
+      source_count: 2,
+      kind_counts: { finding: 2, cited: 1 },
+      item_ids_by_kind: { finding: ['f1', 'f2'], cited: ['c1'] },
+      collection_ids: ['col-1'],
+    };
+    desk.checkGroups.set([grp]);
+    desk.queueCollections.set([{ id: 'col-1', name: 'Only Col', path: 'Only Col' }]);
+    // Single collection + 0 unassigned produces 2 pills (< 3 threshold, so bar stays hidden)
+    expect(desk.collectionFilterOptions().length).toBe(2);
+
+    // Filtered groupKindSummary & groupWhy stay aligned with Check N
+    desk.claimsKindFilter.set('finding');
+    expect(desk.groupKindSummary(grp)).toBe('2 findings');
+    expect(desk.groupWhy(grp)).toBe('of 3 in group');
+    expect(desk.claimsCardBadge()).toBe('2/3');
+
+    // Synthesis overflow query maps model:explanation -> explanation for Knowledge <select>
+    desk.recentSyntheses.set([
+      { id: 's1', kind: 'synthesized', effective_check_state: 'unchecked', collection_ids: [] },
+      { id: 'm1', kind: 'model', model_type: 'explanation', effective_check_state: 'unchecked', collection_ids: [] },
+    ]);
+    desk.recentSynthesesTotal.set(25);
+    desk.synthesisKindFilter.set('model:explanation');
+    expect(desk.recentSynthesesOverflowQuery()['kind']).toBe('explanation');
+    expect(desk.synthesesCardBadge()).toBe('1/2');
+
+    // ChatStreamStoreService.migrateChatState preserves queued messages on draft rollback
+    const { ChatStreamStoreService } = await import('./chat-stream-store.service');
+    const streamStore = runInInjectionContext(injector, () => new ChatStreamStoreService());
+    streamStore.enqueueChatMessage('chat-99', { rawDraft: 'follow up', content: 'follow up', stance: 'discuss' });
+    streamStore.setChatDraft('chat-99', 'partial draft');
+    streamStore.migrateChatState('chat-99', '__draft__');
+    expect(streamStore.queuedChatMessages('chat-99')).toEqual([]);
+    expect(streamStore.queuedChatMessages('__draft__').map((m) => m.content)).toEqual(['follow up']);
+    expect(streamStore.getChatDraft('__draft__')).toBe('partial draft');
+  });
 });

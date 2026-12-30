@@ -1,13 +1,12 @@
-import { Component, computed, effect, inject, signal } from '@angular/core';
+import { Component, computed, effect, inject, type Signal, signal, type WritableSignal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { ApiService } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService, watchEventsJobEvents, watchEventsTables } from '../../core/events.service';
-import { WordSegment } from '../../core/text-diff';
 import { type NoteTodoItem, formatDeadlineBadge, localTodayIso, toggleNoteTodo } from '../../core/todo-block';
 import { ToastService } from '../../core/toast.service';
-import { capitalize, type CustomClaimType, extractError, kindLabel, shortModelName, truncateText } from '../../core/ui-utils';
+import { capitalize, extractError, kindLabel, shortModelName, truncateText } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { AgentPromptsCardComponent } from '../../shared/agent-prompts-card.component';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
@@ -16,181 +15,41 @@ import { FilterPillsComponent, type FilterPillOption } from '../../shared/filter
 import { JobsListComponent, formatJobLiveEvent } from '../../shared/jobs-list.component';
 import {
   DeskProposalsCardComponent,
-  type DiffEntry,
   PROPOSAL_CATEGORIES,
   PROPOSAL_CATEGORY_LABELS,
   type ProposalCategoryKey,
-  blockWordDiff,
-  dropButtonLabel,
-  dropImpactSummary,
-  fieldLabel,
-  inclusionVerb,
-  proposalBadge,
   proposalCategory,
   proposalColRemovals,
   proposalColSuggestions,
-  proposalCurrentCols,
-  proposalDiffs,
-  proposalDisplay,
-  proposalLabel,
-  proposalSourceMeta,
 } from './desk-proposals-card.component';
+import {
+  type DeskSectionKey,
+  type QueueCollection,
+  RECENT_EXTRA_KINDS,
+  claimKindKeyLabel,
+  codingCheckSummary,
+  comparisonCheckSummary,
+  extractCollectionIds,
+  extractItemIdsByKind,
+  extractKindCounts,
+  formatClaimKindCount,
+  formatFilteredBadge,
+  hasRecentClaims,
+  readDeskCollapsed,
+  readingCounts,
+  recentItemIds,
+  recentKindKeyLabel,
+  recentRowKindCounts,
+  sortClaimKindKeys,
+  sumCodingPending,
+  sumComparisonPending,
+  synthesisKindKey,
+  synthesisSupportText,
+  writeDeskCollapsed,
+} from './desk-queue.helpers';
 
-export type { ProposalCategoryKey };
-
-export interface QueueCollection {
-  id: string;
-  name: string;
-  path: string;
-}
-
-const CLAIM_KIND_ORDER = [
-  'finding',
-  'cited',
-  'synthesized',
-  'model:explanation',
-  'model:process',
-  'model',
-] as const;
-
-const RECENT_EXTRA_KINDS = [
-  'aims',
-  'passages',
-  'profiles',
-  'rq_coverage',
-] as const;
-
-export function claimKindKeyLabel(
-  key: string,
-  customTypes: ReadonlyArray<CustomClaimType> = [],
-): string {
-  if (key === 'finding') return 'Finding';
-  if (key === 'cited') return 'Cited claim';
-  if (key === 'synthesized') return 'Synthesis';
-  if (key === 'model:explanation') return 'Explanation';
-  if (key === 'model:process') return 'Process';
-  if (key === 'model') return 'Explanation or process';
-  if (key.startsWith('custom:')) {
-    const slug = key.slice(7);
-    const raw = kindLabel({ claim_type: slug }, customTypes);
-    return capitalize(raw || slug);
-  }
-  return capitalize(kindLabel({ kind: key }, customTypes) || key);
-}
-
-function formatClaimKindCount(
-  key: string,
-  count: number,
-  customTypes: ReadonlyArray<CustomClaimType> = [],
-): string {
-  const plural = count !== 1;
-  switch (key) {
-    case 'finding': return `${count} ${plural ? 'findings' : 'finding'}`;
-    case 'cited': return `${count} ${plural ? 'cited claims' : 'cited claim'}`;
-    case 'synthesized': return `${count} ${plural ? 'syntheses' : 'synthesis'}`;
-    case 'model:explanation': return `${count} ${plural ? 'explanations' : 'explanation'}`;
-    case 'model:process': return `${count} ${plural ? 'processes' : 'process'}`;
-    case 'model': return `${count} ${plural ? 'explanations or processes' : 'explanation or process'}`;
-    default: {
-      if (key.startsWith('custom:')) {
-        const slug = key.slice(7);
-        const lbl = kindLabel({ claim_type: slug }, customTypes) || slug;
-        return `${count} ${lbl}`;
-      }
-      const lbl = kindLabel({ kind: key }, customTypes) || key;
-      return `${count} ${lbl}`;
-    }
-  }
-}
-
-function sortClaimKindKeys(keys: Iterable<string>): string[] {
-  const order = new Map<string, number>(CLAIM_KIND_ORDER.map((k, idx) => [k, idx]));
-  return Array.from(new Set(keys)).sort((a, b) => {
-    const ia = order.get(a);
-    const ib = order.get(b);
-    if (ia !== undefined && ib !== undefined) return ia - ib;
-    if (ia !== undefined) return -1;
-    if (ib !== undefined) return 1;
-    return a.localeCompare(b);
-  });
-}
-
-function extractKindCounts(row: Record<string, unknown>): Record<string, number> {
-  const raw = row['kind_counts'];
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: Record<string, number> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    const n = Number(v ?? 0);
-    if (k && Number.isFinite(n) && n > 0) out[k] = n;
-  }
-  return out;
-}
-
-function extractItemIdsByKind(row: Record<string, unknown>): Record<string, string[]> {
-  const raw = row['item_ids_by_kind'];
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: Record<string, string[]> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!k || !Array.isArray(v)) continue;
-    const ids = v.map((x) => String(x ?? '').trim()).filter(Boolean);
-    if (ids.length > 0) out[k] = ids;
-  }
-  return out;
-}
-
-function extractCollectionIds(row: Record<string, unknown>): string[] {
-  const raw = row['collection_ids'];
-  if (!Array.isArray(raw)) return [];
-  return raw.map((x) => String(x ?? '').trim()).filter(Boolean);
-}
-
-export type DeskSectionKey =
-  | 'todos'
-  | 'claims'
-  | 'proposals'
-  | 'coding'
-  | 'comparisons'
-  | 'syntheses'
-  | 'recent'
-  | 'jobs';
-
-const DESK_COLLAPSED_STORAGE_KEY = 'litkit-desk-collapsed';
-const VALID_DESK_SECTION_KEYS = new Set<string>([
-  'todos',
-  'claims',
-  'proposals',
-  'coding',
-  'comparisons',
-  'syntheses',
-  'recent',
-  'jobs',
-]);
-
-function readDeskCollapsed(): Set<DeskSectionKey> {
-  try {
-    const raw = localStorage.getItem(DESK_COLLAPSED_STORAGE_KEY);
-    if (!raw) return new Set();
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
-    const out = new Set<DeskSectionKey>();
-    for (const entry of parsed) {
-      if (typeof entry === 'string' && VALID_DESK_SECTION_KEYS.has(entry)) {
-        out.add(entry as DeskSectionKey);
-      }
-    }
-    return out;
-  } catch {
-    return new Set();
-  }
-}
-
-function writeDeskCollapsed(keys: Set<DeskSectionKey>): void {
-  try {
-    localStorage.setItem(DESK_COLLAPSED_STORAGE_KEY, JSON.stringify(Array.from(keys)));
-  } catch {
-    // Ignore storage errors
-  }
-}
+export { claimKindKeyLabel };
+export type { DeskSectionKey, ProposalCategoryKey, QueueCollection };
 
 const DESK_SSE_TABLES = new Set([
   'proposals',
@@ -210,6 +69,8 @@ const DESK_SSE_TABLES = new Set([
   'items',
   'item_quotes',
   'quotes',
+  'methods',
+  'method_quotes',
   'collections',
   'source_collections',
   'codebooks',
@@ -311,7 +172,7 @@ const DESK_SSE_TABLES = new Set([
         </div>
       }
 
-      @if (queueCollections().length > 0) {
+      @if (collectionFilterOptions().length >= 3) {
         <div class="desk-col-bar">
           <lk-filter-pills
             label="Collections:"
@@ -363,7 +224,7 @@ const DESK_SSE_TABLES = new Set([
       <lk-collapsible-card
         heading="Claims to check"
         ariaLabel="Your work rests on this"
-        [badge]="filteredClaimsToCheckCount()"
+        [badge]="claimsCardBadge()"
         [collapsed]="isSectionCollapsed('claims')"
         (collapsedChange)="setSectionCollapsed('claims', $event)"
       >
@@ -503,7 +364,7 @@ const DESK_SSE_TABLES = new Set([
       <lk-collapsible-card
         heading="New from synthesis"
         ariaLabel="New from synthesis"
-        [badge]="collectionFilter() === 'all' && synthesisKindFilter() === 'all' ? recentSynthesesTotal() : filteredRecentSyntheses().length"
+        [badge]="synthesesCardBadge()"
         [collapsed]="isSectionCollapsed('syntheses')"
         (collapsedChange)="setSectionCollapsed('syntheses', $event)"
       >
@@ -585,7 +446,7 @@ const DESK_SSE_TABLES = new Set([
       <lk-collapsible-card
         heading="Recently extracted by AI"
         ariaLabel="Recently extracted by AI"
-        [badge]="collectionFilter() === 'all' && recentKindFilter() === 'all' ? effectiveRecentTotal() : filteredRecent().length"
+        [badge]="recentCardBadge()"
         [collapsed]="isSectionCollapsed('recent')"
         (collapsedChange)="setSectionCollapsed('recent', $event)"
       >
@@ -626,6 +487,9 @@ const DESK_SSE_TABLES = new Set([
                   [routerLink]="['/sources', String(r['slug'])]"
                 >{{ r['title'] }}</a>
               }
+              @if (readingCounts(r); as counts) {
+                <div class="muted check-why">{{ counts }}</div>
+              }
               @if (collectionLabels(r).length > 0) {
                 <div class="row check-cols">
                   @for (col of collectionLabels(r); track col) {
@@ -635,7 +499,6 @@ const DESK_SSE_TABLES = new Set([
               }
             </div>
             <div class="row nowrap">
-              <span class="muted nowrap">{{ readingCounts(r) }}</span>
               @if (itemIds.length > 0) {
                 <button
                   type="button"
@@ -900,6 +763,16 @@ export class DeskComponent {
     if (ids.size > 0) return ids.size;
     return fromQueue ?? 0;
   });
+  readonly collectionClaimsToCheckCount = computed(() => {
+    if (this.collectionFilter() === 'all') return this.claimsToCheckCount();
+    const ids = new Set<string>();
+    for (const g of this.collectionFilteredCheckGroups()) {
+      for (const id of this.groupIds(g)) {
+        if (id) ids.add(id);
+      }
+    }
+    return ids.size;
+  });
   readonly filteredClaimsToCheckCount = computed(() => {
     if (this.collectionFilter() === 'all' && this.claimsKindFilter() === 'all') {
       return this.claimsToCheckCount();
@@ -912,38 +785,23 @@ export class DeskComponent {
     }
     return ids.size;
   });
-  readonly codingPendingTotal = computed(() =>
-    this.codingChecks().reduce(
-      (sum, cb) => sum + Number(cb['pending_codes'] ?? 0) + Number(cb['pending_assignments'] ?? 0),
-      0,
+  readonly claimsCardBadge = computed<string | number>(() =>
+    formatFilteredBadge(
+      this.filteredClaimsToCheckCount(),
+      this.collectionClaimsToCheckCount(),
+      this.claimsKindFilter() !== 'all',
     ),
   );
+  readonly codingPendingTotal = computed(() => sumCodingPending(this.codingChecks()));
   readonly filteredCodingChecks = computed(() =>
     this.codingChecks().filter((cb) => this.matchesCollectionFilter(cb['collection_ids'])),
   );
-  readonly filteredCodingPendingTotal = computed(() =>
-    this.filteredCodingChecks().reduce(
-      (sum, cb) => sum + Number(cb['pending_codes'] ?? 0) + Number(cb['pending_assignments'] ?? 0),
-      0,
-    ),
-  );
-  readonly comparisonPendingTotal = computed(() =>
-    this.comparisonChecks().reduce((sum, c) => {
-      const total = Number(c['total']);
-      if (Number.isFinite(total) && total > 0) return sum + total;
-      return sum + Number(c['unchecked'] ?? 0) + Number(c['expired'] ?? 0);
-    }, 0),
-  );
+  readonly filteredCodingPendingTotal = computed(() => sumCodingPending(this.filteredCodingChecks()));
+  readonly comparisonPendingTotal = computed(() => sumComparisonPending(this.comparisonChecks()));
   readonly filteredComparisonChecks = computed(() =>
     this.comparisonChecks().filter((c) => this.matchesCollectionFilter(c['collection_ids'])),
   );
-  readonly filteredComparisonPendingTotal = computed(() =>
-    this.filteredComparisonChecks().reduce((sum, c) => {
-      const total = Number(c['total']);
-      if (Number.isFinite(total) && total > 0) return sum + total;
-      return sum + Number(c['unchecked'] ?? 0) + Number(c['expired'] ?? 0);
-    }, 0),
-  );
+  readonly filteredComparisonPendingTotal = computed(() => sumComparisonPending(this.filteredComparisonChecks()));
   readonly collectionFilteredSyntheses = computed(() =>
     this.recentSyntheses().filter((s) => this.matchesCollectionFilter(s['collection_ids'])),
   );
@@ -972,6 +830,15 @@ export class DeskComponent {
     if (kind === 'all') return byCol;
     return byCol.filter((s) => this.synthesisKindKey(s) === kind);
   });
+  readonly synthesesCardBadge = computed<string | number>(() => {
+    const isKind = this.synthesisKindFilter() !== 'all';
+    if (this.collectionFilter() === 'all' && !isKind) return this.recentSynthesesTotal();
+    return formatFilteredBadge(
+      this.filteredRecentSyntheses().length,
+      this.collectionFilteredSyntheses().length,
+      isKind,
+    );
+  });
   readonly filteredRecentSynthesisIds = computed(() =>
     this.filteredRecentSyntheses()
       .map((s) => String(s['id'] ?? '').trim())
@@ -985,7 +852,7 @@ export class DeskComponent {
     if (list.length === 0) return [];
     const sourceCounts = new Map<string, number>();
     for (const r of list) {
-      for (const k of Object.keys(this.recentRowKindCounts(r))) {
+      for (const k of Object.keys(recentRowKindCounts(r))) {
         sourceCounts.set(k, (sourceCounts.get(k) ?? 0) + 1);
       }
     }
@@ -1000,11 +867,12 @@ export class DeskComponent {
       ...(sourceCounts.has('other_claim') ? ['other_claim'] : []),
       ...RECENT_EXTRA_KINDS.filter((k) => sourceCounts.has(k)),
     ];
+    const customTypes = this.ws.customClaimTypes();
     return [
       { key: 'all', label: 'All', count: list.length },
       ...orderedKeys.map((k) => ({
         key: k,
-        label: this.recentKindKeyLabel(k),
+        label: recentKindKeyLabel(k, customTypes),
         count: sourceCounts.get(k) ?? 0,
       })),
     ];
@@ -1013,7 +881,16 @@ export class DeskComponent {
     const byCol = this.collectionFilteredRecent();
     const kind = this.recentKindFilter();
     if (kind === 'all') return byCol;
-    return byCol.filter((r) => (this.recentRowKindCounts(r)[kind] ?? 0) > 0);
+    return byCol.filter((r) => (recentRowKindCounts(r)[kind] ?? 0) > 0);
+  });
+  readonly recentCardBadge = computed<string | number>(() => {
+    const isKind = this.recentKindFilter() !== 'all';
+    if (this.collectionFilter() === 'all' && !isKind) return this.effectiveRecentTotal();
+    return formatFilteredBadge(
+      this.filteredRecent().length,
+      this.collectionFilteredRecent().length,
+      isKind,
+    );
   });
   readonly visibleCollapsibleKeys = computed<DeskSectionKey[]>(() => {
     const keys: DeskSectionKey[] = [];
@@ -1038,7 +915,8 @@ export class DeskComponent {
       .filter(Boolean),
   );
   private readonly recentSynthesesOverflow = computed(() => {
-    const items = this.recentSyntheses();
+    const activeKind = this.synthesisKindFilter();
+    const items = activeKind === 'all' ? this.recentSyntheses() : this.filteredRecentSyntheses();
     const kinds = new Set(items.map((s) => String(s['kind'] ?? '')));
     const sharedKind =
       kinds.size === 1 && (kinds.has('synthesized') || kinds.has('model'))
@@ -1050,7 +928,13 @@ export class DeskComponent {
     const query: Record<string, string> = allUnchecked
       ? { check: 'unchecked' }
       : { owner: 'agent', sort: 'check', dir: 'asc' };
-    if (sharedKind) query['kind'] = sharedKind;
+    if (activeKind !== 'all') {
+      if (activeKind === 'model:explanation') query['kind'] = 'explanation';
+      else if (activeKind === 'model:process') query['kind'] = 'process';
+      else query['kind'] = activeKind;
+    } else if (sharedKind) {
+      query['kind'] = sharedKind;
+    }
     const label =
       sharedKind === 'synthesized'
         ? allUnchecked ? 'unchecked syntheses' : 'syntheses to check'
@@ -1070,8 +954,6 @@ export class DeskComponent {
   readonly loaded = signal(false);
   readonly loadError = signal('');
   readonly proposalsError = signal('');
-
-  rejectReason = '';
 
   readonly colProposalUnchecked = signal<Record<string, string[]>>({});
   readonly jobLiveMap = signal<Record<string, string>>({});
@@ -1169,8 +1051,15 @@ export class DeskComponent {
     });
     watchEventsJobEvents(this.events, (evWrap) => {
       const { msg, clear } = formatJobLiveEvent(evWrap.event);
-      if (msg || clear) {
+      if (msg) {
         this.jobLiveMap.update((m) => ({ ...m, [evWrap.job_id]: msg }));
+      } else if (clear) {
+        this.jobLiveMap.update((m) => {
+          if (!(evWrap.job_id in m)) return m;
+          const next = { ...m };
+          delete next[evWrap.job_id];
+          return next;
+        });
       }
     });
     effect(() => {
@@ -1189,35 +1078,23 @@ export class DeskComponent {
         this.proposalFilter.set('all');
       }
     });
+    this.autoResetFilter(this.collectionFilter, this.collectionFilterOptions);
+    this.autoResetFilter(this.claimsKindFilter, this.claimsKindOptions);
+    this.autoResetFilter(this.synthesisKindFilter, this.synthesisKindOptions);
+    this.autoResetFilter(this.recentKindFilter, this.recentKindOptions);
+  }
+
+  private autoResetFilter(
+    filterSig: WritableSignal<string>,
+    optionsSig: Signal<readonly FilterPillOption[]>,
+    minLen = 3,
+  ): void {
     effect(() => {
-      const active = this.collectionFilter();
+      const active = filterSig();
       if (active === 'all') return;
-      if (!this.collectionFilterOptions().some((o) => o.key === active)) {
-        this.collectionFilter.set('all');
-      }
-    });
-    effect(() => {
-      const active = this.claimsKindFilter();
-      if (active === 'all') return;
-      const opts = this.claimsKindOptions();
-      if (opts.length < 3 || !opts.some((o) => o.key === active)) {
-        this.claimsKindFilter.set('all');
-      }
-    });
-    effect(() => {
-      const active = this.synthesisKindFilter();
-      if (active === 'all') return;
-      const opts = this.synthesisKindOptions();
-      if (opts.length < 3 || !opts.some((o) => o.key === active)) {
-        this.synthesisKindFilter.set('all');
-      }
-    });
-    effect(() => {
-      const active = this.recentKindFilter();
-      if (active === 'all') return;
-      const opts = this.recentKindOptions();
-      if (opts.length < 3 || !opts.some((o) => o.key === active)) {
-        this.recentKindFilter.set('all');
+      const opts = optionsSig();
+      if (opts.length < minLen || !opts.some((o) => o.key === active)) {
+        filterSig.set('all');
       }
     });
   }
@@ -1354,9 +1231,14 @@ export class DeskComponent {
 
   groupKindSummary(g: Record<string, unknown>): string {
     const kc = extractKindCounts(g);
+    const active = this.claimsKindFilter();
+    const customTypes = this.ws.customClaimTypes();
+    if (active !== 'all') {
+      const count = kc[active] ?? this.filteredGroupIds(g).length;
+      return count > 0 ? formatClaimKindCount(active, count, customTypes) : '';
+    }
     const keys = sortClaimKindKeys(Object.keys(kc));
     if (keys.length === 0) return '';
-    const customTypes = this.ws.customClaimTypes();
     return keys.map((k) => formatClaimKindCount(k, kc[k], customTypes)).join(' · ');
   }
 
@@ -1368,34 +1250,22 @@ export class DeskComponent {
     if (kind === 'review') return title ? `Review: ${title}` : 'Review claims';
     if (kind === 'note') return title ? `Note: ${title}` : 'Note claims';
     if (kind === 'model') {
-      const raw = kindLabel(g, this.ws.customClaimTypes());
-      const lbl = raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Explanation';
+      const lbl = capitalize(kindLabel(g, this.ws.customClaimTypes()) || 'explanation');
       return title ? `${lbl}: ${title}` : `${lbl} claims`;
     }
     return title ? `Synthesis: ${title}` : 'Synthesis claims';
   }
 
-  codingCheckSummary(cb: Record<string, unknown>): string {
-    const codes = Number(cb['pending_codes'] ?? 0);
-    const assignments = Number(cb['pending_assignments'] ?? 0);
-    const sources = Number(cb['source_count'] ?? 0);
-    return [
-      codes > 0 && `${codes} proposed ${codes === 1 ? 'code' : 'codes'}`,
-      assignments > 0 && `${assignments} coded ${assignments === 1 ? 'passage' : 'passages'}`,
-      sources > 0 && `${sources} ${sources === 1 ? 'source' : 'sources'}`,
-    ].filter(Boolean).join(' · ');
-  }
+  codingCheckSummary(cb: Record<string, unknown>): string { return codingCheckSummary(cb); }
 
-  comparisonCheckSummary(c: Record<string, unknown>): string {
-    const unchecked = Number(c['unchecked'] ?? 0);
-    const expired = Number(c['expired'] ?? 0);
-    return [
-      unchecked > 0 && `${unchecked} unchecked`,
-      expired > 0 && `${expired} changed since the check`,
-    ].filter(Boolean).join(' · ');
-  }
+  comparisonCheckSummary(c: Record<string, unknown>): string { return comparisonCheckSummary(c); }
 
   groupWhy(g: Record<string, unknown>): string {
+    if (this.claimsKindFilter() !== 'all') {
+      const total = this.groupIds(g).length;
+      const filtered = this.filteredGroupIds(g).length;
+      return total > filtered ? `of ${total} in group` : '';
+    }
     const [objections, expired] = [Number(g['objections'] ?? 0), Number(g['expired'] ?? 0)];
     const unchecked = Math.max(0, this.groupIds(g).length - objections - expired);
     const sourceCount = Number(g['source_count'] ?? 0);
@@ -1407,151 +1277,71 @@ export class DeskComponent {
     ].filter(Boolean).join(' · ');
   }
 
-  synthesisKindKey(s: Record<string, unknown>): string {
-    const ct = String(s['claim_type'] ?? '').trim().toLowerCase();
-    if (ct) return `custom:${ct}`;
-    const kind = String(s['kind'] ?? '').trim();
-    if (kind === 'synthesized') return 'synthesized';
-    if (kind === 'model') {
-      const mt = String(s['model_type'] ?? '').trim().toLowerCase();
-      if (mt === 'explanation' || mt === 'process') return `model:${mt}`;
-      return 'model';
-    }
-    return kind;
-  }
+  synthesisKindKey(s: Record<string, unknown>): string { return synthesisKindKey(s); }
 
   synthesisKindLabel(s: Record<string, unknown>): string {
-    const raw = kindLabel(s, this.ws.customClaimTypes());
-    return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Synthesis';
+    return capitalize(kindLabel(s, this.ws.customClaimTypes()) || 'synthesis');
   }
 
-  synthesisSupportText(s: Record<string, unknown>): string {
-    const count = Number(s['support_count'] ?? 0);
-    if (count <= 0) return '';
-    return `based on ${count} ${count === 1 ? 'claim' : 'claims'}`;
-  }
+  synthesisSupportText(s: Record<string, unknown>): string { return synthesisSupportText(s); }
 
-  recentItemIds(r: Record<string, unknown>): string[] {
-    const raw = r['item_ids'];
-    return Array.isArray(raw) ? raw.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
-  }
+  recentItemIds(r: Record<string, unknown>): string[] { return recentItemIds(r); }
 
   filteredRecentItemIds(r: Record<string, unknown>): string[] {
     const active = this.recentKindFilter();
     if (active === 'all' || (RECENT_EXTRA_KINDS as readonly string[]).includes(active)) {
-      return this.recentItemIds(r);
+      return recentItemIds(r);
     }
     const byKind = extractItemIdsByKind(r);
     if (Object.keys(byKind).length > 0) return byKind[active] ?? [];
-    return this.recentItemIds(r);
+    return recentItemIds(r);
   }
 
-  private recentRowKindCounts(r: Record<string, unknown>): Record<string, number> {
-    const out: Record<string, number> = {};
-    const kc = extractKindCounts(r);
-    if (Object.keys(kc).length > 0) {
-      Object.assign(out, kc);
-    } else {
-      const f = Number(r['findings'] ?? 0);
-      const c = Number(r['claims'] ?? 0);
-      if (f > 0) out['finding'] = f;
-      if (c > 0) out['other_claim'] = c;
-    }
-    for (const k of RECENT_EXTRA_KINDS) {
-      const n = Number(r[k] ?? 0);
-      if (n > 0) out[k] = n;
-    }
-    return out;
-  }
-
-  private recentKindKeyLabel(key: string): string {
-    switch (key) {
-      case 'aims': return 'Aim';
-      case 'passages': return 'Passage';
-      case 'profiles': return 'Profile field';
-      case 'rq_coverage': return 'RQ assessment';
-      case 'other_claim': return 'Other claim';
-      default: return claimKindKeyLabel(key, this.ws.customClaimTypes());
-    }
-  }
-
-  hasRecentClaims(r: Record<string, unknown>): boolean {
-    return (
-      Number(r['findings'] ?? 0) + Number(r['claims'] ?? 0) > 0 ||
-      Object.keys(extractKindCounts(r)).length > 0 ||
-      this.recentItemIds(r).length > 0
-    );
-  }
+  hasRecentClaims(r: Record<string, unknown>): boolean { return hasRecentClaims(r); }
 
   readingCounts(r: Record<string, unknown>): string {
-    const parts: string[] = [];
-    const aims = Number(r['aims'] ?? 0);
-    if (aims > 0) parts.push(`${aims} ${aims === 1 ? 'aim' : 'aims'}`);
-
-    const kc = extractKindCounts(r);
-    const kcKeys = sortClaimKindKeys(Object.keys(kc));
-    if (kcKeys.length > 0) {
-      const customTypes = this.ws.customClaimTypes();
-      for (const k of kcKeys) {
-        parts.push(formatClaimKindCount(k, kc[k], customTypes));
-      }
-    } else {
-      const findings = Number(r['findings'] ?? 0);
-      const claims = Number(r['claims'] ?? 0);
-      if (findings > 0) parts.push(`${findings} ${findings === 1 ? 'finding' : 'findings'}`);
-      if (claims > 0) parts.push(`${claims} ${claims === 1 ? 'other claim' : 'other claims'}`);
-    }
-
-    for (const [key, word] of [
-      ['passages', 'passage'],
-      ['profiles', 'profile field'],
-      ['rq_coverage', 'RQ assessment'],
-    ] as const) {
-      const n = Number(r[key] ?? 0);
-      if (n > 0) parts.push(`${n} ${word}${n === 1 ? '' : 's'}`);
-    }
-    return parts.join(', ');
+    return readingCounts(r, this.ws.customClaimTypes());
   }
 
   async checkSample(): Promise<void> {
-    const res = await this.api.client.GET('/api/check/sample');
-    if (res.data?.length) void this.check.open(res.data, 'Random spot-check');
-    else this.toast.show('No unchecked claims', 'info');
+    try {
+      const res = await this.api.client.GET('/api/check/sample');
+      const err = (res as { error?: unknown }).error;
+      if (err) {
+        this.toast.show(extractError(err, 'Could not load random sample'), 'error');
+        return;
+      }
+      if (res.data?.length) void this.check.open(res.data, 'Random spot-check');
+      else this.toast.show('No unchecked claims', 'info');
+    } catch (err) {
+      this.toast.show(extractError(err, 'Could not reach the server'), 'error');
+    }
   }
 
   async loadJobs(): Promise<void> {
     const seq = ++this.jobsSeq;
-    const j = await this.api.client.GET('/api/jobs', {
-      params: { query: { limit: 15, scope: 'research' } },
-    });
-    if (seq !== this.jobsSeq) return;
-    if (j.data) this.jobs.set(j.data as Record<string, unknown>[]);
+    try {
+      const j = await this.api.client.GET('/api/jobs', {
+        params: { query: { limit: 15, scope: 'research' } },
+      });
+      if (seq !== this.jobsSeq) return;
+      if (j.data) this.jobs.set(j.data as Record<string, unknown>[]);
+    } catch {
+      // Non-fatal; Desk retries on next refresh
+    }
   }
 
   onJobsChanged(): void {
     void Promise.all([this.loadJobs(), this.loadWorkspaceData(), this.ws.refresh()]);
   }
 
-  // --- Proposals (delegated pure helpers + actions) ---
+  // --- Proposals ---
   proposalCategory(p: Record<string, unknown>): ProposalCategoryKey { return proposalCategory(p); }
-  proposalDisplay(p: Record<string, unknown>): Record<string, unknown> { return proposalDisplay(p); }
-  proposalLabel(p: Record<string, unknown>): string { return proposalLabel(p); }
-  proposalBadge(p: Record<string, unknown>): string { return proposalBadge(p); }
-  dropButtonLabel(p: Record<string, unknown>): string { return dropButtonLabel(p); }
-  dropImpactSummary(p: Record<string, unknown>): string { return dropImpactSummary(p); }
-  inclusionVerb(decision: string): string { return inclusionVerb(decision); }
-  fieldLabel(key: string): string { return fieldLabel(key); }
-  blockWordDiff(disp: Record<string, unknown>): { left: WordSegment[]; right: WordSegment[] } { return blockWordDiff(disp); }
-  proposalDiffs(p: Record<string, unknown>): DiffEntry[] { return proposalDiffs(p); }
-  proposalColSuggestions(p: Record<string, unknown>): Array<{ name: string; path: string; reason: string }> { return proposalColSuggestions(p); }
-  proposalColRemovals(p: Record<string, unknown>): Array<{ name: string; path: string }> { return proposalColRemovals(p); }
-  proposalSourceMeta(p: Record<string, unknown>): string { return proposalSourceMeta(p); }
-  proposalCurrentCols(p: Record<string, unknown>): string[] { return proposalCurrentCols(p); }
 
   canApproveProposal(p: Record<string, unknown>): boolean {
     if (p['malformed']) return false;
     if (p['target_type'] === 'collections') {
-      return this.selectedColSuggestions(p).length > 0 || this.proposalColRemovals(p).length > 0;
+      return this.selectedColSuggestions(p).length > 0 || proposalColRemovals(p).length > 0;
     }
     return true;
   }
@@ -1572,7 +1362,7 @@ export class DeskComponent {
   }
 
   selectedColSuggestions(p: Record<string, unknown>): string[] {
-    return this.proposalColSuggestions(p)
+    return proposalColSuggestions(p)
       .map((s) => s.name)
       .filter((name) => this.isColSuggestionChecked(p, name));
   }
@@ -1596,6 +1386,8 @@ export class DeskComponent {
       if (this.confirmDropId() === id) this.confirmDropId.set('');
       this.toast.show(isCol ? 'Collections updated' : isDrop ? 'Deleted' : 'Proposal approved', 'success');
       await Promise.all([this.loadWorkspaceData(), this.ws.refresh()]);
+    } catch (err) {
+      this.toast.show(extractError(err, 'Approve failed'), 'error');
     } finally {
       this.busyId.set('');
     }
@@ -1615,6 +1407,8 @@ export class DeskComponent {
       if (this.confirmDropId() === id) this.confirmDropId.set('');
       this.toast.show('Proposal dismissed', 'info');
       await Promise.all([this.loadWorkspaceData(), this.ws.refresh()]);
+    } catch (err) {
+      this.toast.show(extractError(err, 'Dismiss failed'), 'error');
     } finally {
       this.busyId.set('');
     }

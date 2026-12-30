@@ -32,30 +32,11 @@ def _item_kind_key(it: dict[str, Any]) -> str:
     return kind
 
 
-def _kind_counts(hits: list[dict[str, Any]]) -> dict[str, int]:
-    counts: dict[str, int] = defaultdict(int)
-    for h in hits:
-        counts[_item_kind_key(h)] += 1
-    return {k: counts[k] for k in sorted(counts)}
-
-
 def _item_ids_by_kind(hits: list[dict[str, Any]]) -> dict[str, list[str]]:
     by_kind: dict[str, list[str]] = defaultdict(list)
     for h in hits:
         by_kind[_item_kind_key(h)].append(h["id"])
     return {k: by_kind[k] for k in sorted(by_kind)}
-
-
-def _source_collections_map(ws: Workspace) -> dict[str, set[str]]:
-    out: dict[str, set[str]] = defaultdict(set)
-    for r in ws.db.conn.execute(
-        """SELECT sc.collection_id, sc.source_id
-           FROM source_collections sc
-           JOIN sources s ON s.id = sc.source_id
-           WHERE s.kind != 'manuscript'"""
-    ).fetchall():
-        out[r["source_id"]].add(r["collection_id"])
-    return out
 
 
 def _item_collection_ids(
@@ -64,8 +45,12 @@ def _item_collection_ids(
     below: dict[str, list[str]],
     source_cols: dict[str, set[str]],
     cache: dict[str, frozenset[str]] | None = None,
+    *,
+    allowed_item: Callable[[dict[str, Any]], bool] | None = None,
+    allowed_sources: set[str] | None = None,
 ) -> frozenset[str]:
-    if cache is not None and iid in cache:
+    use_cache = cache is not None and allowed_item is None and allowed_sources is None
+    if use_cache and iid in cache:
         return cache[iid]
     seen: set[str] = set()
     stack = [iid]
@@ -75,21 +60,25 @@ def _item_collection_ids(
         if cur in seen:
             continue
         seen.add(cur)
-        if cache is not None and cur in cache:
+        if use_cache and cur in cache:
             cols.update(cache[cur])
             continue
         it = items.get(cur)
         if it is None:
             continue
-        if it.get("source_id"):
-            cols.update(source_cols.get(it["source_id"], ()))
+        if allowed_item is not None and not allowed_item(it):
+            continue
+        sid = it.get("source_id")
+        if sid and (allowed_sources is None or sid in allowed_sources):
+            cols.update(source_cols.get(sid, ()))
         for q in it.get("quotes") or ():
-            if q.get("source_id"):
-                cols.update(source_cols.get(q["source_id"], ()))
+            qsid = q.get("source_id")
+            if qsid and q.get("check_state") != "rejected" and (allowed_sources is None or qsid in allowed_sources):
+                cols.update(source_cols.get(qsid, ()))
         if it["kind"] in DERIVED:
             stack.extend(below.get(cur, ()))
     res = frozenset(cols)
-    if cache is not None:
+    if use_cache:
         cache[iid] = res
     return res
 
@@ -125,6 +114,7 @@ def _make_group(
     claim_type: str = "",
     col_ids_of: Callable[[str], frozenset[str]] | None = None,
 ) -> dict[str, Any]:
+    by_kind = _item_ids_by_kind(hits)
     return {
         "kind": kind,
         "ref": ref,
@@ -135,8 +125,8 @@ def _make_group(
         "source_count": len({h["source_id"] for h in hits if h.get("source_id")}),
         "objections": sum(h["effective_check_state"] == "objection" for h in hits),
         "expired": sum(h["effective_check_state"] == "expired" for h in hits),
-        "kind_counts": _kind_counts(hits),
-        "item_ids_by_kind": _item_ids_by_kind(hits),
+        "kind_counts": {k: len(v) for k, v in by_kind.items()},
+        "item_ids_by_kind": by_kind,
         "collection_ids": sorted({cid for h in hits for cid in col_ids_of(h["id"])}) if col_ids_of else [],
     }
 
@@ -213,7 +203,7 @@ def _review_queue_groups(
     ws: Workspace,
     items: dict[str, dict[str, Any]],
     below: dict[str, list[str]],
-    col_ids_of: Callable[[str], frozenset[str]],
+    source_cols: dict[str, set[str]],
 ) -> list[dict[str, Any]]:
     included: dict[str, set[str]] = defaultdict(set)
     for r in ws.db.conn.execute(
@@ -244,7 +234,11 @@ def _review_queue_groups(
         hits = _collect_to_check(items, below, used, allowed=allowed_in_review, traverse_derived_only=True)
         if hits:
             hits.sort(key=_hit_sort_key)
-            groups.append(_make_group("review", rev["slug"], rev["title"], hits, col_ids_of=col_ids_of))
+
+            def _rev_cols(iid: str, _allow: Callable[[dict[str, Any]], bool] = allowed_in_review, _srcs: set[str] = inc_sources) -> frozenset[str]:
+                return _item_collection_ids(iid, items, below, source_cols, allowed_item=_allow, allowed_sources=_srcs)
+
+            groups.append(_make_group("review", rev["slug"], rev["title"], hits, col_ids_of=_rev_cols))
     return groups
 
 
@@ -291,7 +285,7 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
     below: dict[str, list[str]] = defaultdict(list)
     for it in items.values():
         below[it["id"]] = [r["dst_item_id"] for r in it["relations"] if r["rel"] in ("supports", "contests")]
-    source_cols = _source_collections_map(ws)
+    source_cols = collections.source_collection_map(ws)
     col_cache: dict[str, frozenset[str]] = {}
 
     def _cols(iid: str) -> frozenset[str]:
@@ -313,7 +307,7 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
                         col_ids_of=_cols,
                     )
                 )
-    groups.extend(_review_queue_groups(ws, items, below, _cols))
+    groups.extend(_review_queue_groups(ws, items, below, source_cols))
     for note in ws.db.conn.execute("SELECT slug, title, body_md FROM notes WHERE owner = 'human' AND scope = 'research' ORDER BY updated_at DESC").fetchall():
         roots = [ref for ref in note_links(note["body_md"]) if ref in items]
         if hits := _collect_to_check(items, below, roots):
@@ -335,6 +329,7 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
             for i in items.values()
             if i["kind"] in CLAIMS
             and i["effective_check_state"] == "objection"
+            and i.get("review_id") is None
             and i["id"] not in already_queued
         ),
         key=_hit_sort_key,
@@ -365,23 +360,8 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
         items=items,
         source_cols=source_cols,
     )
-    pending_cb_sources = coding.pending_source_ids_by_codebook(ws)
-    coding_checks = [
-        {
-            "id": cb["id"],
-            "slug": cb["slug"],
-            "title": cb["title"],
-            "pending_assignments": cb["pending_ai_count"],
-            "pending_codes": cb["pending_ai_nodes"],
-            "source_count": cb["pending_source_count"],
-            "collection_ids": sorted(
-                {cid for sid in pending_cb_sources.get(cb["id"], ()) for cid in source_cols.get(sid, ())}
-            ),
-        }
-        for cb in coding.list_codebooks(ws)
-        if cb["pending_ai_count"] > 0 or cb["pending_ai_nodes"] > 0
-    ]
-    comparison_checks = comparisons.pending_comparison_checks(ws, source_collections=source_cols)
+    coding_checks = coding.pending_codebook_checks(ws, source_collections=source_cols)
+    comparison_checks = comparisons.pending_comparison_checks(ws, source_collections=source_cols, item_col_ids=_cols)
     used_col_ids: set[str] = set()
     for section in (groups, recent_syntheses, recent, coding_checks, comparison_checks):
         for entry in section:
@@ -464,7 +444,7 @@ def _recent_readings(
     if items is None:
         items = {it["id"]: it for it in list_items(ws, active_only=True)}
     if source_cols is None:
-        source_cols = _source_collections_map(ws)
+        source_cols = collections.source_collection_map(ws)
     shown_rows = all_rows[:limit]
     shown_source_ids = {r["source_id"] for r in shown_rows}
     by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -484,8 +464,9 @@ def _recent_readings(
         src_items = sorted(by_source.get(sid, ()), key=_hit_sort_key)
         row_dict = {k: r[k] for k in r.keys() if k != "source_id"}
         row_dict["item_ids"] = [it["id"] for it in src_items]
-        row_dict["kind_counts"] = _kind_counts(src_items)
-        row_dict["item_ids_by_kind"] = _item_ids_by_kind(src_items)
+        by_kind = _item_ids_by_kind(src_items)
+        row_dict["kind_counts"] = {k: len(v) for k, v in by_kind.items()}
+        row_dict["item_ids_by_kind"] = by_kind
         row_dict["collection_ids"] = sorted(source_cols.get(sid, ()))
         out.append(row_dict)
     return out, total

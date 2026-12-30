@@ -644,7 +644,8 @@ export class PapersStore {
           !this.inboxLoadedOnce ||
           tables === null ||
           (tables.includes('sources') && untracked(() => this.inbox().length > 0));
-        void this.invokeLoadLibrary(shouldReloadInbox);
+        const readerAlreadyRefreshed = tables !== null && tables.some((t) => READER_PANEL_TABLES.has(t));
+        void this.invokeLoadLibrary(shouldReloadInbox, !readerAlreadyRefreshed);
       },
       { loadImmediately: true },
     );
@@ -755,8 +756,8 @@ export class PapersStore {
     });
   }
 
-  private invokeLoadLibrary(includeInbox = true): Promise<void> {
-    return this.hostHooks?.loadLibrary ? this.hostHooks.loadLibrary(includeInbox) : this.loadLibrary(includeInbox);
+  private invokeLoadLibrary(includeInbox = true, refreshReader = true): Promise<void> {
+    return this.hostHooks?.loadLibrary ? this.hostHooks.loadLibrary(includeInbox) : this.loadLibrary(includeInbox, refreshReader);
   }
 
   private invokeRefreshReaderPanels(sourceId: string): Promise<void> {
@@ -827,7 +828,20 @@ export class PapersStore {
   }
 
   // ==================== LIBRARY ====================
-  async loadLibrary(includeInbox = true): Promise<void> {
+  private pruneInboxDrafts(items: readonly Record<string, unknown>[]): void {
+    const valid = new Set(items.map((it) => String(it['inbox_id'] ?? '')).filter(Boolean));
+    this.inboxDrafts.update((prev) => {
+      const keys = Object.keys(prev);
+      if (!keys.some((k) => !valid.has(k))) return prev;
+      const next: typeof prev = {};
+      for (const k of keys) {
+        if (valid.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+  }
+
+  async loadLibrary(includeInbox = true, refreshReader = true): Promise<void> {
     const seq = ++this.librarySeq;
     try {
       const [srcs, cols, sts, cbs, inb] = await Promise.all([
@@ -883,6 +897,7 @@ export class PapersStore {
       if (inb && inb.data) {
         const items = inb.data as Record<string, unknown>[];
         this.inbox.set(items);
+        this.pruneInboxDrafts(items);
         this.inboxLoadedOnce = true;
         if (items.length === 0 && this.autoNamingActive()) {
           this.autoNamingActive.set(false);
@@ -890,8 +905,10 @@ export class PapersStore {
         }
       }
       this.loadingSources.set(false);
-      const cur = this.selected();
-      if (cur && this.loadedSourceId === String(cur['id'])) void this.invokeRefreshReaderPanels(String(cur['id']));
+      if (refreshReader) {
+        const cur = this.selected();
+        if (cur && this.loadedSourceId === String(cur['id'])) void this.invokeRefreshReaderPanels(String(cur['id']));
+      }
     } catch (err) {
       if (seq !== this.librarySeq) return;
       this.libraryError.set(extractError(err, 'Could not load sources'));
@@ -901,16 +918,21 @@ export class PapersStore {
 
   async loadInboxOnly(): Promise<void> {
     const seq = ++this.inboxSeq;
-    const inb = await this.api.client.GET('/api/inbox');
-    if (seq !== this.inboxSeq) return;
-    if (inb.data) {
-      const items = inb.data as Record<string, unknown>[];
-      this.inbox.set(items);
-      this.inboxLoadedOnce = true;
-      if (items.length === 0 && this.autoNamingActive()) {
-        this.autoNamingActive.set(false);
-        this.autoNamingJobId = '';
+    try {
+      const inb = await this.api.client.GET('/api/inbox');
+      if (seq !== this.inboxSeq) return;
+      if (inb.data) {
+        const items = inb.data as Record<string, unknown>[];
+        this.inbox.set(items);
+        this.pruneInboxDrafts(items);
+        this.inboxLoadedOnce = true;
+        if (items.length === 0 && this.autoNamingActive()) {
+          this.autoNamingActive.set(false);
+          this.autoNamingJobId = '';
+        }
       }
+    } catch {
+      // Non-fatal; retried on next inbox event
     }
   }
 
@@ -2027,19 +2049,30 @@ export class PapersStore {
     });
   }
 
+  private suggestColsSeq = 0;
+
   async suggestCollections(sel: Record<string, unknown>): Promise<void> {
+    const startId = String(sel['id'] ?? '');
+    const seq = ++this.suggestColsSeq;
     this.suggestingCols.set(true);
     try {
       const res = await this.api.client.GET('/api/sources/{ref}/suggest-collections', {
-        params: { path: { ref: String(sel['id']) } },
+        params: { path: { ref: startId } },
       });
+      if (seq !== this.suggestColsSeq || String(this.selected()?.['id'] ?? '') !== startId) return;
       if (res.data) {
         const list = res.data as Record<string, unknown>[];
         this.suggestedCols.set(list);
         if (list.length === 0) this.toast.show('No matching collections suggested', 'info');
+      } else if (res.error) {
+        this.toast.show(extractError(res.error, 'Could not suggest collections'), 'error');
+      }
+    } catch (err) {
+      if (seq === this.suggestColsSeq && String(this.selected()?.['id'] ?? '') === startId) {
+        this.toast.show(extractError(err, 'Could not suggest collections'), 'error');
       }
     } finally {
-      this.suggestingCols.set(false);
+      if (seq === this.suggestColsSeq) this.suggestingCols.set(false);
     }
   }
 
@@ -2636,9 +2669,14 @@ export class PapersStore {
         customTypes: this.ws.customClaimTypes(),
       });
       if (!res.ok) return;
+      const startSourceId = String(sel['id'] ?? '');
+      const curSourceId = String(this.selected()?.['id'] ?? this.loadedSourceId ?? '');
+      if (curSourceId && curSourceId !== startSourceId) return;
       this.cancelAddCustomType();
       this.claimDraft.set(null);
-      await this.invokeRefreshReaderPanels(String(sel['id']));
+      await this.invokeRefreshReaderPanels(startSourceId);
+      const afterSourceId = String(this.selected()?.['id'] ?? this.loadedSourceId ?? '');
+      if (afterSourceId && afterSourceId !== startSourceId) return;
       this.panelOpen.set(true);
       this.readerTab.set(res.targetTab);
     } catch (e) {
@@ -3326,11 +3364,14 @@ export class PapersStore {
       okMsg: 'Passage coded',
       errMsg: 'Could not assign code',
       onSuccess: async () => {
+        const startSourceId = String(sel['id'] ?? '');
+        const curSourceId = String(this.selected()?.['id'] ?? this.loadedSourceId ?? '');
+        if (curSourceId && curSourceId !== startSourceId) return;
         this.codeFilter.set('');
         this.codeDraft.set(null);
         this.panelOpen.set(true);
         this.readerTab.set('codes');
-        await this.invokeRefreshReaderPanels(String(sel['id']));
+        await this.invokeRefreshReaderPanels(startSourceId);
       },
     });
   }

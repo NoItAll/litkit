@@ -1419,6 +1419,164 @@ class TestDomainRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_audit_verified_backend_bug_fixes(self) -> None:
+        import asyncio
+        import importlib.util
+        from litkit.api.middleware import HumanSecurityMiddleware
+        from litkit.api.routes.agent import JobStartBody
+        from litkit.export._md import _md_table
+        from litkit.hub import Hub
+        from litkit.services import methods as methods_svc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                # 1. methods.add_method rejects agent abstract-only quote
+                pdf_abs = _make_pdf(
+                    Path(tmp) / "abs_method.pdf",
+                    "Abstract\nWe introduce FastNet to speed up inference by 40 percent.\n\n"
+                    "Introduction\nBackground on neural acceleration across benchmark tasks and hardware profiles.\n\n"
+                    "Results\nOur full evaluation shows 35 percent lower latency across three production clusters.",
+                )
+                p_abs = ingest.ingest_pdf(ws, pdf_abs, title="FastNet Paper", slug="fastnet-2025", actor="human")
+                q_abs = knowledge.add_quote(
+                    ws, p_abs["id"], "We introduce FastNet to speed up inference by 40 percent.", page=1, actor="human"
+                )
+                with self.assertRaisesRegex(ValueError, "Abstract"):
+                    methods_svc.add_method(ws, p_abs["id"], q_abs["id"], "FastNet", actor="agent", model="m/1")
+
+                # 2. chats.create_chat & update_chat reject note_id on kind="manuscript"
+                ms_pdf = _make_pdf(Path(tmp) / "ms.pdf", "Manuscript body text.")
+                ms = ingest.ingest_pdf(ws, ms_pdf, title="Draft MS", slug="draft-ms", kind="manuscript", actor="human")
+                res_note = notes_chats.upsert_note(ws, "res-note", title="Res Note", body_md="Body", scope="research")
+                with self.assertRaisesRegex(ValueError, "manuscript chat cannot be attached to a note"):
+                    notes_chats.create_chat(ws, kind="manuscript", source_id=ms["id"], note_id=res_note["id"])
+                ms_chat = notes_chats.create_chat(ws, kind="manuscript", source_id=ms["id"])
+                with self.assertRaisesRegex(ValueError, "manuscript chat cannot be attached to a note"):
+                    notes_chats.update_chat(ws, ms_chat["id"], note_id=res_note["id"])
+
+                # 3. proposals.upsert_collection_proposal raises LookupError on missing source & honors skip_dismissed
+                with self.assertRaises(LookupError):
+                    proposals.upsert_collection_proposal(ws, "src-nonexistent", add=["Core"], actor="agent", model="m/1")
+                p_col = proposals.upsert_collection_proposal(ws, p_abs["id"], add=["Core"], actor="agent", model="m/1")
+                proposals.dismiss_proposal(ws, p_col["id"], actor="human")
+                skipped_prop = proposals.upsert_collection_proposal(
+                    ws, p_abs["id"], add=["Core"], actor="agent", model="m/1", skip_dismissed=True
+                )
+                self.assertTrue(skipped_prop.get("already_dismissed"))
+
+                # 4. ingest_transcript rolls back atomically on invalid collection name
+                tx_file = Path(tmp) / "bad_col.txt"
+                tx_file.write_text("Interview transcript line one.\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    ingest.ingest_transcript(ws, tx_file, title="Bad Col Tx", collections=["GoodCol", "   "], actor="human")
+                self.assertIsNone(
+                    ws.db.conn.execute("SELECT 1 FROM sources WHERE title = 'Bad Col Tx'").fetchone()
+                )
+
+                # 5. _propagate_source_rename updates note_versions.body_hash
+                n_ren = notes_chats.upsert_note(ws, "ren-note", title="Ren Note", body_md="See [[fastnet-2025]].")
+                nv_before = notes_chats.create_note_version(ws, n_ren["id"], name="Snap", actor="human")
+                sources.rename_source(ws, p_abs["id"], "fastnet-renamed")
+                nv_after = ws.db.conn.execute("SELECT title, body_md, body_hash FROM note_versions WHERE id = ?", (nv_before["id"],)).fetchone()
+                self.assertIn("[[fastnet-renamed]]", nv_after["body_md"])
+                self.assertEqual(nv_after["body_hash"], notes_chats._note_body_hash(nv_after["title"], nv_after["body_md"]))
+
+                # 6. resolve_viz_citation_labels resolves chat-scoped grading viz (source_id IS NULL)
+                g_chat = notes_chats.create_chat(ws, kind="grading", title="Grading Compare")
+                v_chat = synthesis.save_viz(
+                    ws,
+                    slug="g-chat-fig",
+                    title="Chat Cohort Figure",
+                    spec={"kind": "graph", "nodes": [{"id": "n1", "label": "Node 1"}], "edges": []},
+                    viz_scope="grading",
+                    scope={"chat_id": g_chat["id"], "manuscript_ids": [ms["id"]]},
+                    actor="agent",
+                    model="m/1",
+                )
+                self.assertIsNone(v_chat["source_id"])
+                labels = synthesis.resolve_viz_citation_labels(
+                    ws,
+                    {"nodes": [{"id": "x", "citations": ["viz:g-chat-fig"]}], "edges": []},
+                    viz_scope="grading",
+                    dossier_ids={ms["id"]},
+                )
+                self.assertEqual(labels.get("viz:g-chat-fig"), "Figure: Chat Cohort Figure")
+
+                # 7. JobStartBody enforces <= 500 chars on non-read commands
+                with self.assertRaises(ValueError):
+                    JobStartBody(cmd="query", text="a" * 501)
+                self.assertEqual(len(JobStartBody(cmd="read", text="a" * 600).text), 600)
+
+                # 8. Hub._convert_form ignores empty/None fid & _fail_disconnected never calls oc.session()
+                fake_oc = mock.MagicMock()
+                fake_oc.session.side_effect = AssertionError("must not call HTTP session() when disconnected")
+                hub = Hub(fake_oc)
+                self.assertIsNone(hub._convert_form("form.created", {"sessionID": "s1", "metadata": {"kind": "question"}}, ""))
+                self.assertEqual(hub.asked, {})
+                hub.busy["s_child"] = "s_root"
+                hub.asked["per_1"] = "s_uncached"
+                hub.asked["frm_1"] = "s_uncached"
+                hub._fail_disconnected()
+                fake_oc.session.assert_not_called()
+
+                # 9. _md_table strips CR from CRLF
+                tbl = _md_table(["Col"], [["Line 1\r\nLine 2"]])
+                self.assertNotIn("\r", tbl)
+                self.assertIn("Line 1 Line 2", tbl)
+
+                # 10. HumanSecurityMiddleware early JSON error includes security headers
+                async def _noop_app(scope, receive, send):
+                    pass
+
+                mw = HumanSecurityMiddleware(_noop_app, token="secret-tok")
+                sent: list[dict] = []
+
+                async def _run_mw():
+                    await mw(
+                        {"type": "http", "method": "GET", "path": "/api/workspace/summary", "query_string": b"", "headers": [(b"host", b"127.0.0.1:8765")]},
+                        lambda: asyncio.sleep(0, result={"type": "http.request", "body": b"", "more_body": False}),
+                        lambda m: asyncio.sleep(0, result=sent.append(m)),
+                    )
+
+                asyncio.run(_run_mw())
+                start = next(m for m in sent if m["type"] == "http.response.start")
+                hdrs = {k.lower(): v for k, v in start["headers"]}
+                self.assertEqual(start["status"], 401)
+                self.assertEqual(hdrs.get(b"x-content-type-options"), b"nosniff")
+                self.assertEqual(hdrs.get(b"referrer-policy"), b"no-referrer")
+                self.assertEqual(hdrs.get(b"cache-control"), b"no-store")
+
+                # 11. docker/gate.py rejects oversized/conflicting X-Agent-Token and session headers
+                gate_spec = importlib.util.spec_from_file_location("litkit_gate_mod", Path(__file__).resolve().parent.parent / "docker" / "gate.py")
+                gate_mod = importlib.util.module_from_spec(gate_spec)
+                assert gate_spec and gate_spec.loader
+                gate_spec.loader.exec_module(gate_mod)
+
+                class _FakeSock:
+                    def __init__(self, raw: bytes) -> None:
+                        self.buf = raw
+                    def settimeout(self, _t: float) -> None:
+                        pass
+                    def recv(self, n: int) -> bytes:
+                        out, self.buf = self.buf[:n], self.buf[n:]
+                        return out
+
+                req, err = gate_mod._read_http(
+                    _FakeSock(b"GET /agent-mcp/tools HTTP/1.1\r\nX-Agent-Token: a\r\nX-Agent-Token: b\r\n\r\n"),
+                    1024,
+                )
+                self.assertIsNone(req)
+                self.assertEqual(err[0], 400)
+                req2, err2 = gate_mod._read_http(
+                    _FakeSock(b"GET /agent-mcp/tools HTTP/1.1\r\nX-Litkit-Session: ses_1\r\nX-OpenCode-Session: " + (b"x" * 130) + b"\r\n\r\n"),
+                    1024,
+                )
+                self.assertIsNone(req2)
+                self.assertEqual(err2[0], 400)
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

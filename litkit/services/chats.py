@@ -273,6 +273,8 @@ def create_chat(
                 eff_scope = json.loads(prow["scope_json"] or "{}")
     resolved_note_id: str | None = None
     if note_id is not None and str(note_id).strip():
+        if kind == "manuscript":
+            raise ValueError("manuscript chat cannot be attached to a note")
         note_scope = "grading" if kind == "grading" else "research"
         resolved_note_id = get_note(ws, str(note_id).strip(), scope=note_scope)["id"]
     clean_thinking = parse_thinking_variant(thinking)
@@ -379,6 +381,8 @@ def update_chat(
         if not note_id.strip():
             updates["note_id"] = None
         else:
+            if row["kind"] == "manuscript":
+                raise ValueError("manuscript chat cannot be attached to a note")
             note_scope = "grading" if row["kind"] == "grading" else "research"
             note = get_note(ws, note_id.strip(), scope=note_scope)
             updates["note_id"] = note["id"]

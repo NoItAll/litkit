@@ -69,7 +69,9 @@ class NoteConflictError(ValueError):
 
 
 def _note_body_hash(title: str, body_md: str) -> str:
-    return hashlib.sha256(f"{title}\0{body_md}".encode("utf-8")).hexdigest()
+    from ._common import note_body_hash
+
+    return note_body_hash(title, body_md)
 
 
 def _unique_note_slug(conn: Any, base: str) -> str:

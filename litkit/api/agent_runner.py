@@ -73,6 +73,7 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
         self._inbox_pending_model: str | None = None
         self._extract_queue: deque[str] = deque()
         self._deferred_extract_queue: deque[str] = deque()
+        self._read_verify_jobs: dict[str, set[str]] = {}
         self._extracting = False
         self.hub.on_connect = self._on_hub_connect
         self.hub.on_disconnect = self._on_hub_disconnect

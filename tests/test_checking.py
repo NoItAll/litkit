@@ -977,6 +977,129 @@ class TestCheckQueue(unittest.TestCase):
         self.assertEqual(len(q_lim["recent"]), 2)
         self.assertEqual(q_lim["recent_total"], 4)
 
+    def test_pending_comparison_checks_excludes_removed_method_quotes_and_tracks_derived_models(self) -> None:
+        from litkit.services import methods as methods_svc
+
+        tmp_dir = Path(self.ws.root)
+        p1 = make_pdf(tmp_dir / "cmp_m1.pdf", "Method Alpha applied in cohort one.")
+        p2 = make_pdf(tmp_dir / "cmp_m2.pdf", "Method Alpha applied in cohort two.")
+        s1 = ingest.ingest_pdf(self.ws, p1, title="Cohort One", slug="cohort-one", actor="human")["id"]
+        s2 = ingest.ingest_pdf(self.ws, p2, title="Cohort Two", slug="cohort-two", actor="human")["id"]
+        c1 = collections.upsert_collection(self.ws, "Col One", actor="human")
+        c2 = collections.upsert_collection(self.ws, "Col Two", actor="human")
+        collections.add_to_collection(self.ws, s1, c1["id"], actor="human")
+        collections.add_to_collection(self.ws, s2, c2["id"], actor="human")
+
+        q1 = knowledge.add_quote(self.ws, s1, "Method Alpha applied in cohort one.", page=1, actor="human")
+        q2 = knowledge.add_quote(self.ws, s2, "Method Alpha applied in cohort two.", page=1, actor="human")
+        m = methods_svc.add_method(self.ws, s1, q1["id"], "Method Alpha", actor="human")
+        methods_svc.add_method(self.ws, s2, q2["id"], method_id=m["id"], actor="human")
+        methods_svc.remove_passage(self.ws, m["id"], q1["id"])
+
+        rq = knowledge.create_item(self.ws, kind="question", statement="Which method scales?", actor="human")
+        comparisons.agent_set(
+            self.ws, rq["id"], m["id"], capability="Scale", value="not_addressed",
+            note="Not stated", evidence=[], model="m/1",
+        )
+        # Cross-paper model candidate (source_id=None, grounded via supports) with not_addressed cell
+        f1 = knowledge.create_item(
+            self.ws, kind="finding", statement="Cohort one finding.", source_id=s1, quote_ids=[q1["id"]], actor="human"
+        )["id"]
+        mo = knowledge.create_item(
+            self.ws, kind="model", model_type="explanation", statement="Cross-paper model.",
+            supports=[f1], actor="human",
+        )["id"]
+        rq_mod = knowledge.create_item(self.ws, kind="question", statement="Which model explains?", actor="human")
+        comparisons.agent_set(
+            self.ws, rq_mod["id"], mo, capability="Coherence", value="not_addressed",
+            note="Not stated", evidence=[], model="m/1",
+        )
+
+        pending = comparisons.pending_comparison_checks(self.ws)
+        by_rq = {e["rq_id"]: e for e in pending}
+        # Removed method passage from Col One must NOT leak into method candidate's collection_ids
+        self.assertEqual(by_rq[rq["id"]]["collection_ids"], [c2["id"]])
+        # Derived cross-paper model candidate must inherit Col One via supports relation
+        self.assertEqual(by_rq[rq_mod["id"]]["collection_ids"], [c1["id"]])
+
+    def test_review_group_collections_and_excluded_review_objections_isolation(self) -> None:
+        tmp_dir = Path(self.ws.root)
+        p_in = make_pdf(tmp_dir / "rev_in.pdf", "Included paper finding.")
+        p_ex = make_pdf(tmp_dir / "rev_ex.pdf", "Excluded paper finding.")
+        s_in = ingest.ingest_pdf(self.ws, p_in, title="Included Paper", slug="rev-in", actor="human")["id"]
+        s_ex = ingest.ingest_pdf(self.ws, p_ex, title="Excluded Paper", slug="rev-ex", actor="human")["id"]
+        c_in = collections.upsert_collection(self.ws, "Included Col", actor="human")
+        c_ex = collections.upsert_collection(self.ws, "Excluded Col", actor="human")
+        collections.add_to_collection(self.ws, s_in, c_in["id"], actor="human")
+        collections.add_to_collection(self.ws, s_ex, c_ex["id"], actor="human")
+
+        rev = reviews.create_review(self.ws, "iso-rev", title="Isolation Review", columns=[{"key": "effect", "label": "Effect"}])
+        reviews.set_inclusion(self.ws, rev["id"], s_in, "include", actor="human")
+        reviews.set_inclusion(self.ws, rev["id"], s_ex, "include", actor="human")
+
+        q_in = knowledge.add_quote(self.ws, s_in, "Included paper finding.", page=1, **AGENT)
+        q_ex = knowledge.add_quote(self.ws, s_ex, "Excluded paper finding.", page=1, **AGENT)
+        f_in = knowledge.create_item(
+            self.ws, kind="finding", statement="In finding.", source_id=s_in, quote_ids=[q_in["id"]],
+            review_id=rev["id"], review_col="effect", **AGENT,
+        )["id"]
+        f_ex = knowledge.create_item(
+            self.ws, kind="finding", statement="Ex finding.", source_id=s_ex, quote_ids=[q_ex["id"]],
+            review_id=rev["id"], review_col="effect", **AGENT,
+        )["id"]
+        knowledge.add_objection(self.ws, f_ex, "verifier", "Disputed excluded review finding", actor="agent")
+        # Review-owned synthesis resting on both included and excluded findings
+        knowledge.create_item(
+            self.ws, kind="synthesized", statement="Review synthesis.", review_id=rev["id"],
+            supports=[f_in, f_ex], **AGENT,
+        )
+        # Now exclude s_ex from the review
+        reviews.set_inclusion(self.ws, rev["id"], s_ex, "exclude", actor="human")
+
+        q = checking.check_queue(self.ws)
+        rev_grp = next(g for g in q["groups"] if g["kind"] == "review" and g["ref"] == "iso-rev")
+        self.assertEqual(rev_grp["collection_ids"], [c_in["id"]])
+        obj_grps = [g for g in q["groups"] if g["kind"] == "objections"]
+        self.assertEqual(obj_grps, [])
+
+    def test_expired_code_assignments_folded_into_coding_checks_and_codebooks(self) -> None:
+        from litkit.services import proposals as proposals_svc
+
+        cb = coding.create_codebook(self.ws, "Expired CB", slug="expired-cb", actor="human")
+        node = coding.add_code_node(self.ws, cb["id"], "Theme", actor="human")
+        q_code = knowledge.add_quote(self.ws, self.sid, LINES[0], page=1, actor="human")
+        ca = coding.assign_code(self.ws, cb["id"], q_code["id"], node["id"], actor="human")
+        self.assertEqual(ca["owner"], "human")
+        self.assertEqual(ca["check_state"], "checked")
+
+        # Initially 0 pending assignments
+        q0 = checking.check_queue(self.ws)
+        self.assertEqual(q0["coding_checks"], [])
+
+        # Accepting a block refinement expires the quote and its human code assignment
+        blk = self.ws.db.conn.execute(
+            "SELECT block_id FROM source_blocks WHERE source_id = ? LIMIT 1", (self.sid,)
+        ).fetchone()["block_id"]
+        prop = proposals_svc.create_proposal(
+            self.ws, kind="refinement", target_type="source_block", target_id=f"{self.sid}:{blk}",
+            after={"text": "Spaced retrieval improved delayed recall by 18 percent (refined)."},
+            reason="OCR fix", actor="agent", model="m/1",
+        )
+        proposals_svc.accept_proposal(self.ws, prop["id"], actor="human")
+
+        cbs = coding.list_codebooks(self.ws)
+        cb_row = next(c for c in cbs if c["id"] == cb["id"])
+        self.assertEqual(cb_row["pending_ai_count"], 1)
+        self.assertEqual(cb_row["pending_source_count"], 1)
+
+        detail = coding.get_codebook(self.ws, cb["id"])
+        self.assertEqual(detail["stats"]["pending_ai_count"], 1)
+
+        q1 = checking.check_queue(self.ws)
+        self.assertEqual(len(q1["coding_checks"]), 1)
+        self.assertEqual(q1["coding_checks"][0]["pending_assignments"], 1)
+        self.assertEqual(q1["coding_checks"][0]["source_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

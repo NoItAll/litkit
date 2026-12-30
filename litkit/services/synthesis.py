@@ -817,14 +817,15 @@ def resolve_viz_citation_labels(
         if viz_entries and dossier_ids:
             refs = list(dict.fromkeys(ref for _, ref in viz_entries))
             rj = json_id_array(refs)
-            dj = json_id_array(sorted(dossier_ids))
             vlookup: dict[str, str] = {}
             for vr in conn.execute(
-                f"SELECT id, slug, title FROM visualizations "
-                f"WHERE scope = 'grading' AND source_id IN ({JSON_EACH_SQL}) "
+                f"SELECT id, slug, title, scope, source_id, scope_json FROM visualizations "
+                f"WHERE scope = 'grading' "
                 f"AND (id IN ({JSON_EACH_SQL}) OR slug IN ({JSON_EACH_SQL}))",
-                (dj, rj, rj),
+                (rj, rj),
             ).fetchall():
+                if not (viz_allowed_dossier_ids(conn, dict(vr)) & dossier_ids):
+                    continue
                 vlabel = str(vr["title"] or "").strip() or str(vr["slug"] or "").strip()
                 vlookup[str(vr["id"])] = vlabel
                 vlookup[str(vr["slug"])] = vlabel
@@ -938,6 +939,20 @@ def evidence_map(ws: Workspace, root: str, *, expand: list[str] | None = None, l
                 edges.append({"source": claim, "target": other, "rel": rel})
     pos, _, _ = viz_engine.compute_layout(G, "layered")
 
+    from .knowledge import _hydrate_items
+
+    item_refs = [ref for ref in shown if ref not in papers]
+    hydrated_by_id: dict[str, dict[str, Any]] = {}
+    if item_refs:
+        raw_rows = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM items WHERE id IN ({JSON_EACH_SQL})",
+                (json_id_array(item_refs),),
+            ).fetchall()
+        ]
+        hydrated_by_id = {it["id"]: it for it in _hydrate_items(ws, raw_rows)}
+
     nodes = []
     for ref in shown:
         node: dict[str, Any] = {"id": ref, "x": pos[ref][0], "y": pos[ref][1], "more": sum(n not in visible for n in neighbours(ref))}
@@ -945,7 +960,7 @@ def evidence_map(ws: Workspace, root: str, *, expand: list[str] | None = None, l
             p = papers[ref]
             node |= {"kind": "paper", "slug": p["slug"], "text": p["title"], "year": p["year"]}
         else:
-            it = get_item(ws, ref)
+            it = hydrated_by_id[ref]
             node |= {
                 "kind": it["kind"], "model_type": it["model_type"], "claim_type": it.get("claim_type", ""), "text": it["statement"], "year": papers.get(it["source_id"], {}).get("year"), "owner": it["owner"],
                 "check_state": it["effective_check_state"], "retracted": it["retracted"], "quote_ids": it["quote_ids"],

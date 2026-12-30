@@ -544,6 +544,7 @@ def _build_inbox_item(ws: Workspace, p: Path) -> dict[str, Any]:
         "page1_text": escaped_p1,
         "page1_excerpt": escape_prompt_tags(page1[:INBOX_EXCERPT_CAP]),
         "suggested_meta": suggested_meta,
+        "_raw_meta": raw_meta,
     }
     with _INBOX_CACHE_LOCK:
         if len(_INBOX_ITEM_CACHE) >= _INBOX_CACHE_MAX:
@@ -626,11 +627,12 @@ def stage_upload(
             dest.unlink(missing_ok=True)
             rp.unlink(missing_ok=True)
             raise
-    return _build_inbox_item(ws, dest)
+    res = _build_inbox_item(ws, dest)
+    res.pop("_raw_meta", None)
+    return res
 
 
-def list_inbox(ws: Workspace, *, include_manuscripts: bool = True) -> list[dict[str, Any]]:
-    """List waiting inbox PDFs and transcripts with receipt metadata, excerpts, and heuristic suggestions."""
+def _list_inbox_items(ws: Workspace, *, include_manuscripts: bool = True) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for p in sorted(ws.inbox_dir.iterdir()):
         if p.name.startswith(".") or p.is_symlink() or not p.is_file() or p.suffix.lower() not in _INBOX_EXTS:
@@ -639,6 +641,14 @@ def list_inbox(ws: Workspace, *, include_manuscripts: bool = True) -> list[dict[
             continue
         items.append(_build_inbox_item(ws, p))
     return items
+
+
+def list_inbox(ws: Workspace, *, include_manuscripts: bool = True) -> list[dict[str, Any]]:
+    """List waiting inbox PDFs and transcripts with receipt metadata, excerpts, and heuristic suggestions."""
+    out = _list_inbox_items(ws, include_manuscripts=include_manuscripts)
+    for item in out:
+        item.pop("_raw_meta", None)
+    return out
 
 
 inbox_list = list_inbox
@@ -838,8 +848,8 @@ def run_inbox_offline(
 
     filed: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    for item in list_inbox(ws, include_manuscripts=include_manuscripts):
-        sugg = item.get("suggested_meta") or {}
+    for item in _list_inbox_items(ws, include_manuscripts=include_manuscripts):
+        sugg = item.get("_raw_meta") or item.get("suggested_meta") or {}
         try:
             src = file_inbox_item(
                 ws,

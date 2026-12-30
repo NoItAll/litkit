@@ -1,4 +1,4 @@
-import { EffectRef, Injectable, Injector, OnDestroy, effect, inject, signal, untracked } from '@angular/core';
+import { DestroyRef, EffectRef, Injectable, Injector, OnDestroy, effect, inject, signal, untracked } from '@angular/core';
 import { Subject } from 'rxjs';
 import { ApiService } from './api.service';
 
@@ -193,23 +193,17 @@ export class EventsService implements OnDestroy {
   }
 
   /**
-   * Signal-native helper that invokes `onEvent` for each new `job_event` stream payload.
+   * Stream-native helper that invokes `onEvent` for every `job_event` payload without signal coalescing.
    * Must be called in an injection context unless `opts.injector` is provided.
    */
   watchJobEvents(
     onEvent: (ev: JobStreamEvent) => void,
     opts?: { injector?: Injector },
   ): EffectRef {
-    let lastSeq = untracked(() => this.lastJobEvent()?.seq ?? 0);
-    return effect(
-      () => {
-        const ev = this.lastJobEvent();
-        if (!ev || ev.seq === lastSeq) return;
-        lastSeq = ev.seq;
-        untracked(() => onEvent(ev));
-      },
-      opts?.injector ? { injector: opts.injector } : undefined,
-    );
+    const destroyRef = opts?.injector ? opts.injector.get(DestroyRef) : inject(DestroyRef);
+    const sub = this.jobEvents$.subscribe((ev) => onEvent(ev));
+    destroyRef.onDestroy(() => sub.unsubscribe());
+    return { destroy: () => sub.unsubscribe() };
   }
 
   private bumpRevision(tables: string[] | null): void {

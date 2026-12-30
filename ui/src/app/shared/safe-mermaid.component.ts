@@ -551,7 +551,14 @@ export class SafeMermaidComponent implements OnDestroy {
     });
   }
 
+  private copyTimer: ReturnType<typeof setTimeout> | null = null;
+
   ngOnDestroy(): void {
+    ++this.renderToken;
+    if (this.copyTimer) {
+      clearTimeout(this.copyTimer);
+      this.copyTimer = null;
+    }
     this.restoreBodyOverflow();
     this.dragState = null;
     this.modalSvgEl = null;
@@ -823,7 +830,11 @@ export class SafeMermaidComponent implements OnDestroy {
       await navigator.clipboard.writeText(this.source());
       this.copied.set(true);
       this.toast.show('Mermaid code copied', 'success');
-      setTimeout(() => this.copied.set(false), 1400);
+      if (this.copyTimer) clearTimeout(this.copyTimer);
+      this.copyTimer = setTimeout(() => {
+        this.copyTimer = null;
+        this.copied.set(false);
+      }, 1400);
     } catch {
       this.toast.show('Copy failed', 'error');
     }

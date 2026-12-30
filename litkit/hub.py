@@ -369,6 +369,19 @@ class Hub:
                     self.emit(root, {"t": "error", "message": err_msg})
                 self.emit(root, {"t": "idle"})
 
+    def _cached_root(self, sid):
+        """Walk cached parent pointers under self.lock without issuing any HTTP calls."""
+        cur = sid
+        seen: set[str] = set()
+        with self.lock:
+            while cur and cur not in seen:
+                seen.add(cur)
+                nxt = self.parent.get(cur)
+                if not nxt:
+                    return cur
+                cur = nxt
+        return cur
+
     def _fail_disconnected(self):
         with self.lock:
             roots = list(
@@ -381,12 +394,12 @@ class Hub:
             self.busy = {s: r for s, r in self.busy.items() if r not in root_set}
             self.compacting.difference_update(root_set)
         for root in roots:
-            self._unask(lambda s, f, r=root: self.root(s) != r)
-            self._unask_questions(lambda s, r=root: self.root(s) == r)
+            self._unask(lambda s, f, r=root: self._cached_root(s) != r, cached_only=True)
+            self._unask_questions(lambda s, r=root: self._cached_root(s) == r, cached_only=True)
             self.emit(root, {"t": "error", "message": "Connection to the agent server was lost."})
             self.emit(root, {"t": "idle"})
 
-    def _unask(self, keep):
+    def _unask(self, keep, *, cached_only=False):
         """Close permission requests OpenCode no longer holds (where keep(sid, id) is false)."""
         with self.lock:
             items = list(self.asked.items())
@@ -397,17 +410,17 @@ class Hub:
                 self.asked_info.pop(f, None)
             self.settled.extend(f for f, _ in gone)
         for f, s in gone:
-            r = self.root(s)
+            r = self._cached_root(s) if cached_only else self.root(s)
             self.emit(r, {"t": "permission-done", "id": f})
             with contextlib.suppress(Exception):
                 self.on_settled("permission", f, r)
 
-    def _unask_questions(self, match_sid):
+    def _unask_questions(self, match_sid, *, cached_only=False):
         with self.lock:
             items = [(f, s) for f, s in self.asked.items() if str(f).startswith("frm_")]
         for fid, s in items:
             if match_sid(s):
-                self.settle(fid)
+                self.settle(fid, cached_only=cached_only)
 
     def waiting(self):
         """Return root sessions whose tree has a question or permission request waiting for the user."""
@@ -415,13 +428,15 @@ class Hub:
             sids = list(self.asked.values())
         return {self.root(s) for s in sids if s}
 
-    def settle(self, fid):
+    def settle(self, fid, *, cached_only=False):
         """Mark a question answered or dismissed so its box closes and re-sync never shows it again."""
+        if not isinstance(fid, str) or not fid:
+            return
         with self.lock:
             self.settled.append(fid)
             sid = self.asked.pop(fid, None)
         if sid:
-            r = self.root(sid)
+            r = self._cached_root(sid) if cached_only else self.root(sid)
             self.emit(r, {"t": "question-done", "id": fid})
             with contextlib.suppress(Exception):
                 self.on_settled("question", fid, r)
@@ -706,6 +721,8 @@ class Hub:
     def _convert_form(self, typ, p, pre):
         if typ == "form.created" and isinstance(md := p.get("metadata"), dict) and md.get("kind") == "question":
             fid = p.get("id")
+            if not isinstance(fid, str) or not fid:
+                return None
             with self.lock:
                 if fid in self.asked or fid in self.settled:
                     return None   # shown already, or settled (a late re-sync)
@@ -718,7 +735,10 @@ class Hub:
                 "fields": p["fields"] if isinstance(p.get("fields"), list) else [],
             }
         if typ in ("form.replied", "form.cancelled"):
-            return self.settle(p.get("id"))
+            fid = p.get("id")
+            if not isinstance(fid, str) or not fid:
+                return None
+            return self.settle(fid)
         return None
 
     def _convert(self, typ, p, sub, root=None):

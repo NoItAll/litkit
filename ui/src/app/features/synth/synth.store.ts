@@ -876,9 +876,15 @@ export class SynthStore implements OnDestroy {
     }
   }
 
+  private datasetsLoadSeq = 0;
+  private annotationsLoadSeq = 0;
+  private vizListLoadSeq = 0;
+
   async loadAll(): Promise<void> {
     const chatsSeq = ++this.chatsLoadSeq;
     const notesSeq = ++this.notesLoadSeq;
+    const dataSeq = ++this.datasetsLoadSeq;
+    const vizSeq = ++this.vizListLoadSeq;
     const settled = await Promise.allSettled([
       this.api.client.GET('/api/synth/projects'),
       this.api.client.GET('/api/chats', { params: { query: { kind: 'synth' } } }),
@@ -910,16 +916,20 @@ export class SynthStore implements OnDestroy {
     const vizRes = val(settled[11]);
     const foldersRes = val(settled[12]);
 
-    if (projRes?.data) this.projects.set(projRes.data as Record<string, unknown>[]);
-    if (foldersRes?.data) this.noteFolders.set(foldersRes.data as unknown as NoteFolderNode[]);
-    if (sourcesRes?.data) this.sources.set(sourcesRes.data as Record<string, unknown>[]);
-    if (colsRes?.data) this.collections.set(colsRes.data as Record<string, unknown>[]);
-    if (clustersRes?.data) this.clusters.set(clustersRes.data as Record<string, unknown>[]);
-    if (codebooksRes?.data) this.codebooks.set(codebooksRes.data as Record<string, unknown>[]);
-    if (studiesRes?.data) this.studies.set(studiesRes.data as Record<string, unknown>[]);
-    if (reviewsRes?.data) this.reviews.set(reviewsRes.data as Record<string, unknown>[]);
-    if (rqRes?.data) this.researchQuestions.set(rqRes.data as Record<string, unknown>[]);
-    if (vizRes?.data) this.applyVisualizationsList(vizRes.data as Record<string, unknown>[]);
+    if (dataSeq === this.datasetsLoadSeq) {
+      if (projRes?.data) this.projects.set(projRes.data as Record<string, unknown>[]);
+      if (foldersRes?.data) this.noteFolders.set(foldersRes.data as unknown as NoteFolderNode[]);
+      if (sourcesRes?.data) this.sources.set(sourcesRes.data as Record<string, unknown>[]);
+      if (colsRes?.data) this.collections.set(colsRes.data as Record<string, unknown>[]);
+      if (clustersRes?.data) this.clusters.set(clustersRes.data as Record<string, unknown>[]);
+      if (codebooksRes?.data) this.codebooks.set(codebooksRes.data as Record<string, unknown>[]);
+      if (studiesRes?.data) this.studies.set(studiesRes.data as Record<string, unknown>[]);
+      if (reviewsRes?.data) this.reviews.set(reviewsRes.data as Record<string, unknown>[]);
+      if (rqRes?.data) this.researchQuestions.set(rqRes.data as Record<string, unknown>[]);
+    }
+    if (vizSeq === this.vizListLoadSeq && vizRes?.data) {
+      this.applyVisualizationsList(vizRes.data as Record<string, unknown>[]);
+    }
 
     if (notesRes?.data) {
       if (notesSeq === this.notesLoadSeq && !this.noteSavingActive) {
@@ -947,8 +957,15 @@ export class SynthStore implements OnDestroy {
   }
 
   async loadAnnotations(): Promise<void> {
-    const res = await this.api.client.GET('/api/annotations');
-    if (res.data) this.annotations.set(res.data as Record<string, unknown>[]);
+    const seq = ++this.annotationsLoadSeq;
+    try {
+      const res = await this.api.client.GET('/api/annotations');
+      if (seq === this.annotationsLoadSeq && res.data) {
+        this.annotations.set(res.data as Record<string, unknown>[]);
+      }
+    } catch {
+      // Non-fatal; retried on next refresh
+    }
   }
 
   private async bootstrapFromQueryParams(params: {
@@ -1083,9 +1100,12 @@ export class SynthStore implements OnDestroy {
   }
 
   async reloadVisualizationsOnly(): Promise<void> {
+    const seq = ++this.vizListLoadSeq;
     try {
       const res = await this.api.client.GET('/api/synthesis/viz');
-      if (res.data) this.applyVisualizationsList(res.data as Record<string, unknown>[]);
+      if (seq === this.vizListLoadSeq && res.data) {
+        this.applyVisualizationsList(res.data as Record<string, unknown>[]);
+      }
     } catch {
       // Transient reload error
     }
@@ -1620,9 +1640,9 @@ export class SynthStore implements OnDestroy {
     const title = this.newNoteFromReplyTitle.trim();
     const body = this.newNoteFromReplyBody.trim();
     if (!title || !body || this.savingNewNote()) return;
-    await this.notePaneRef()?.flushAutoSave();
     this.savingNewNote.set(true);
     try {
+      await this.notePaneRef()?.flushAutoSave();
       const slug = slugify(title, 48) || `synth-note-${Date.now()}`;
       const pid = this.activeProjectId() || null;
       const res = await this.api.client.PUT('/api/notes/{slug}', {
@@ -2225,11 +2245,14 @@ export class SynthStore implements OnDestroy {
         let errorKey = chatId;
         if (createdOnServer && draftSnap) {
           void this.api.client.DELETE('/api/chats/{chat_id}', { params: { path: { chat_id: chatId } } });
+          this.ws.migrateChatState?.(chatId, DRAFT_CHAT_ID);
           this.chats.update((list) => list.filter((c) => String(c['id']) !== chatId));
           if (this.activeChatId() === chatId) {
             this.draftChat.set(draftSnap);
             this.activeChatId.set(DRAFT_CHAT_ID);
             this.syncStageUrl(this.stageView());
+            errorKey = DRAFT_CHAT_ID;
+          } else {
             errorKey = DRAFT_CHAT_ID;
           }
         } else if (prevChat) {

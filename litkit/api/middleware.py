@@ -173,6 +173,18 @@ class HumanSecurityMiddleware:
     def _token_matches(self, candidate: str) -> bool:
         return hmac.compare_digest(candidate.encode("utf-8"), self._token_bytes)
 
+    @staticmethod
+    def _json_error(msg: str, status_code: int) -> JSONResponse:
+        return JSONResponse(
+            {"error": msg},
+            status_code=status_code,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Cache-Control": "no-store",
+            },
+        )
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -181,7 +193,7 @@ class HumanSecurityMiddleware:
         request = Request(scope, receive)
         host = request.headers.get("host", "")
         if not _is_local_host(host):
-            resp = JSONResponse({"error": "non-local Host header refused"}, status_code=403)
+            resp = self._json_error("non-local Host header refused", 403)
             await resp(scope, receive, send)
             return
 
@@ -211,7 +223,7 @@ class HumanSecurityMiddleware:
                 resp.headers["Content-Security-Policy"] = page_csp(nonce)
                 await resp(scope, receive, send)
                 return
-            resp = JSONResponse({"error": "invalid session token"}, status_code=401)
+            resp = self._json_error("invalid session token", 401)
             await resp(scope, receive, send)
             return
 
@@ -220,7 +232,7 @@ class HumanSecurityMiddleware:
             cookie_val = request.cookies.get(self.cookie_name, "")
             header_val = request.headers.get("x-litdesk-token", "")
             if not (self._token_matches(cookie_val) or self._token_matches(header_val)):
-                resp = JSONResponse({"error": "authentication required"}, status_code=401)
+                resp = self._json_error("authentication required", 401)
                 await resp(scope, receive, send)
                 return
 
@@ -228,11 +240,11 @@ class HumanSecurityMiddleware:
         downstream_receive = receive
         if request.method in MUTATING:
             if request.headers.get("x-litdesk") != "1":
-                resp = JSONResponse({"error": "missing X-Litdesk: 1 header"}, status_code=403)
+                resp = self._json_error("missing X-Litdesk: 1 header", 403)
                 await resp(scope, receive, send)
                 return
             if not _same_origin_ok(request):
-                resp = JSONResponse({"error": "cross-origin request refused"}, status_code=403)
+                resp = self._json_error("cross-origin request refused", 403)
                 await resp(scope, receive, send)
                 return
             ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -240,23 +252,23 @@ class HumanSecurityMiddleware:
                 try:
                     raw = await read_limited_body(request, MAX_JSON_BYTES)
                 except PayloadTooLargeError:
-                    resp = JSONResponse({"error": "JSON payload too large"}, status_code=413)
+                    resp = self._json_error("JSON payload too large", 413)
                     await resp(scope, receive, send)
                     return
                 except ValueError as e:
-                    resp = JSONResponse({"error": str(e)}, status_code=400)
+                    resp = self._json_error(str(e), 400)
                     await resp(scope, receive, send)
                     return
                 if raw.strip():
                     if ctype != "application/json" and not ctype.endswith("+json"):
-                        resp = JSONResponse({"error": "JSON Content-Type required"}, status_code=415)
+                        resp = self._json_error("JSON Content-Type required", 415)
                         await resp(scope, receive, send)
                         return
                     try:
                         reject_nan_json(raw)
                     except (ValueError, RecursionError) as e:
                         msg = "invalid or deeply nested JSON" if isinstance(e, RecursionError) else str(e)
-                        resp = JSONResponse({"error": msg}, status_code=400)
+                        resp = self._json_error(msg, 400)
                         await resp(scope, receive, send)
                         return
                 body_sent = False

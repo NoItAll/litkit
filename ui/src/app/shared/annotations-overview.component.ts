@@ -340,7 +340,7 @@ export function filterAnnotationsOverview(
                   <button
                     type="button"
                     class="danger sm"
-                    [disabled]="deletingAnnId() === annId"
+                    [disabled]="deletingAnnId() === annId || savingNote()"
                     (click)="deleteAnnotation(annId)"
                   >
                     {{ deletingAnnId() === annId ? 'Deleting…' : 'Delete with note?' }}
@@ -348,7 +348,7 @@ export function filterAnnotationsOverview(
                   <button
                     type="button"
                     class="ghost sm"
-                    [disabled]="deletingAnnId() === annId"
+                    [disabled]="deletingAnnId() === annId || savingNote()"
                     (click)="confirmDeleteAnnId.set('')"
                   >
                     Cancel
@@ -357,7 +357,7 @@ export function filterAnnotationsOverview(
                   <button
                     type="button"
                     class="ghost sm danger-text"
-                    [disabled]="deletingAnnId() === annId"
+                    [disabled]="deletingAnnId() === annId || savingNote()"
                     (click)="requestDeleteAnnotation(a)"
                   >
                     {{ deletingAnnId() === annId ? 'Deleting…' : 'Delete' }}
@@ -513,6 +513,10 @@ export class AnnotationsOverviewComponent implements OnDestroy {
       if (sid !== this.lastSourceId) {
         this.lastSourceId = sid;
         untracked(() => {
+          const prevId = this.editingAnnId();
+          if (prevId && !this.savingNote() && this.editingAnnNote.trim() !== this.editingOrigNote.trim()) {
+            void this.flushPendingNote(prevId, this.editingAnnNote.trim());
+          }
           this.editingAnnId.set('');
           this.editingAnnNote = '';
           this.editingOrigNote = '';
@@ -682,7 +686,7 @@ export class AnnotationsOverviewComponent implements OnDestroy {
 
   requestDeleteAnnotation(a: Record<string, unknown>): void {
     const id = String(a['id']);
-    if (this.deletingAnnId()) return;
+    if (this.deletingAnnId() || this.savingNote()) return;
     const hasUnsavedDraft = this.editingAnnId() === id && this.editingAnnNote.trim().length > 0;
     if (hasAnnotationComment(a) || hasUnsavedDraft) {
       this.confirmDeleteAnnId.set(id);
@@ -692,7 +696,7 @@ export class AnnotationsOverviewComponent implements OnDestroy {
   }
 
   async deleteAnnotation(annId: string): Promise<void> {
-    if (!annId || this.deletingAnnId()) return;
+    if (!annId || this.deletingAnnId() || this.savingNote()) return;
     const srcId = String(this.source()?.['id'] ?? '');
     this.deletingAnnId.set(annId);
     try {
@@ -703,6 +707,7 @@ export class AnnotationsOverviewComponent implements OnDestroy {
         if (this.editingAnnId() === annId) {
           this.editingAnnId.set('');
           this.editingAnnNote = '';
+          this.editingOrigNote = '';
         }
       }
       this.changed.emit();

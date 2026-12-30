@@ -93,7 +93,7 @@ export class DocChatController {
   private turnSeq = 0;
   private smallModelTouchedChatId = '';
   private lastAppliedQueryChatKey = '';
-  private readonly ensureInFlight = new Map<string, Promise<void>>();
+  private readonly ensureInFlight = new Map<string, { seq: number; promise: Promise<void> }>();
   private readonly fieldPatchSeq = new Map<string, number>();
   private readonly scopePatcher: ChatScopePatcher;
 
@@ -113,6 +113,7 @@ export class DocChatController {
   reset(opts?: { keepQueryChatKey?: boolean; keepSelection?: boolean }): void {
     ++this.chatSeq;
     ++this.turnSeq;
+    this.ensureInFlight.clear();
     this.fieldPatchSeq.clear();
     if (!opts?.keepQueryChatKey) this.lastAppliedQueryChatKey = '';
     this.smallModelTouchedChatId = '';
@@ -272,7 +273,7 @@ export class DocChatController {
       return Promise.resolve();
     }
     const inFlight = this.ensureInFlight.get(sid);
-    if (inFlight && !wantId) return inFlight;
+    if (inFlight && !wantId && inFlight.seq === this.chatSeq) return inFlight.promise;
     const seq = ++this.chatSeq;
     const startCtx = this.cfg.getContextKey();
     const hasExplicitTarget = Boolean(overrideTarget);
@@ -301,10 +302,10 @@ export class DocChatController {
           this.cfg.toast.show(extractError(err, 'Could not load chat'), 'error');
         }
       } finally {
-        if (this.ensureInFlight.get(sid) === run) this.ensureInFlight.delete(sid);
+        if (this.ensureInFlight.get(sid)?.promise === run) this.ensureInFlight.delete(sid);
       }
     })();
-    this.ensureInFlight.set(sid, run);
+    this.ensureInFlight.set(sid, { seq, promise: run });
     return run;
   }
 
@@ -613,6 +614,7 @@ export class DocChatController {
       if (res.error) {
         if (createdOnServer) {
           void this.cfg.api.client.DELETE('/api/chats/{chat_id}', { params: { path: { chat_id: chatId } } });
+          this.cfg.ws.migrateChatState?.(chatId, initialDraftId);
           this.failTurn(seq, chatId, initialChat, extractError(res.error, this.cfg.turnErrorFallback), initialDraftId);
         } else {
           this.failTurn(seq, chatId, ch, extractError(res.error, this.cfg.turnErrorFallback));

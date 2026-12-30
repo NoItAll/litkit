@@ -589,6 +589,9 @@ class JobsMixin:
             if self._is_job_stopped(read_job_id):
                 return
             job = self.start_job(cmd="verify", text=batch_text, model=None)
+            if read_job_id:
+                with self._state_lock:
+                    self._read_verify_jobs.setdefault(read_job_id, set()).add(job["id"])
             if not job.get("already_running"):
                 record_session_parent(self.ws.db, job["session_id"], read_sid)  # Undo of the read includes the warnings
             if self._is_job_stopped(read_job_id):
@@ -664,8 +667,20 @@ class JobsMixin:
                     continue
                 cmd_text = f"{src['id']} --only {','.join(keys)}"
                 job = self.start_job(cmd="read", text=cmd_text)
-                while self.ws.db.conn.execute("SELECT 1 FROM jobs WHERE status = 'running' AND (id = ? OR cmd = 'verify')", (job["id"],)).fetchone():
-                    time.sleep(0.5)
+                try:
+                    while True:
+                        with self._state_lock:
+                            tracked_ids = [job["id"], *sorted(self._read_verify_jobs.get(job["id"], ()))]
+                        placeholders = ",".join("?" for _ in tracked_ids)
+                        if not self.ws.db.conn.execute(
+                            f"SELECT 1 FROM jobs WHERE status = 'running' AND id IN ({placeholders})",
+                            tracked_ids,
+                        ).fetchone():
+                            break
+                        time.sleep(0.5)
+                finally:
+                    with self._state_lock:
+                        self._read_verify_jobs.pop(job["id"], None)
             except LookupError:
                 continue
             except Exception as e:  # noqa: BLE001
