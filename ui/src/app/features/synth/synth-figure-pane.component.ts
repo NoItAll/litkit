@@ -55,7 +55,7 @@ import { SynthStore } from './synth.store';
         }
 
         <div class="figure-pane-body">
-          <lk-viz-view [panels]="vz.panels" [sourceRefs]="store.sourceRefSet()" (openRecord)="store.openVizRecord($event)" />
+          <lk-viz-view [panels]="vz.panels" [vizTitle]="vz.title" [sourceRefs]="store.sourceRefSet()" (openRecord)="store.openVizRecord($event)" />
         </div>
       } @else if (store.vizLoading()) {
         <div class="synth-empty"><p class="muted">Loading figure…</p></div>

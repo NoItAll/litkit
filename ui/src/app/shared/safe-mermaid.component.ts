@@ -15,6 +15,7 @@ import { FocusTrapDirective } from '../core/focus-trap';
 import { applySafeSvgCssom, downloadCleanSvg, getCspNonce, renderMermaidToSafeSvg } from '../core/mermaid-sanitizer';
 import { ThemeService, isThemeDark } from '../core/theme.service';
 import { ToastService } from '../core/toast.service';
+import { lockBodyScroll } from '../core/ui-utils';
 
 export const MODAL_MIN_SCALE = 0.25;
 export const MODAL_MAX_SCALE = 4;
@@ -462,7 +463,7 @@ export class SafeMermaidComponent implements OnDestroy {
   readonly lastSvg = signal<SVGSVGElement | null>(null);
   private readonly modalNaturalSize = signal<SvgNaturalSize | null>(null);
   private modalSvgEl: SVGSVGElement | null = null;
-  private prevBodyOverflow: string | null = null;
+  private unlockBodyScroll: (() => void) | null = null;
   private dragState: {
     pointerId: number;
     startX: number;
@@ -627,11 +628,10 @@ export class SafeMermaidComponent implements OnDestroy {
   }
 
   private restoreBodyOverflow(): void {
-    if (this.prevBodyOverflow !== null) {
-      if (typeof document !== 'undefined' && document.body?.style) {
-        document.body.style.overflow = this.prevBodyOverflow;
-      }
-      this.prevBodyOverflow = null;
+    if (this.unlockBodyScroll) {
+      const fn = this.unlockBodyScroll;
+      this.unlockBodyScroll = null;
+      fn();
     }
   }
 
@@ -670,10 +670,7 @@ export class SafeMermaidComponent implements OnDestroy {
     const svg = this.lastSvg();
     if (!svg) return;
     if (this.fullscreen()) return;
-    if (typeof document !== 'undefined' && document.body?.style) {
-      this.prevBodyOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-    }
+    this.unlockBodyScroll = lockBodyScroll();
     this.modalNaturalSize.set(this.resolveNaturalSize(svg, this.scale()));
     this.modalFit.set(true);
     this.modalScale.set(1);

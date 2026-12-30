@@ -67,7 +67,7 @@ export const IMPACT_COLORS = {
           </label>
         </div>
 
-        <lk-viz-view [panels]="panels()" [sourceRefs]="sourceRefs()" [actions]="actions" (openRecord)="openRecord.emit($event)" />
+        <lk-viz-view [panels]="panels()" vizTitle="Evidence Map" [sourceRefs]="sourceRefs()" [actions]="actions" (openRecord)="openRecord.emit($event)" />
 
         <p class="muted mb-0">
           Arrows run from evidence to what rests on it. Dashed red lines join claims that disagree.

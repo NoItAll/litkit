@@ -449,4 +449,41 @@ describe('citations', () => {
     expect(view.citationLabel('already-human')).toBe('already-human');
     expect(view.citationTitle('already-human')).toBe('');
   });
+
+  it('toggles full screen in VizViewComponent, locks/restores body scroll, and cleans up on destroy', () => {
+    const origDoc = (globalThis as Record<string, unknown>)['document'];
+    const mockBodyStyle = { overflow: 'auto' };
+    (globalThis as Record<string, unknown>)['document'] = { body: { style: mockBodyStyle } };
+    try {
+      const panelsSig = signal<VizPanel[]>(
+        toPanels({ kind: 'graph', title: 'Citation Network', nodes: [{ id: 'a' }], edges: [] }),
+      );
+      const injector = Injector.create({
+        providers: [
+          ...baseAngularProviders(),
+          { provide: CiteModalService, useValue: { openTarget: vi.fn() } },
+          { provide: ThemeService, useValue: { mode: signal('light') } },
+        ],
+      });
+      const view = runInInjectionContext(injector, () => new VizViewComponent());
+      Object.defineProperty(view, 'panels', { value: panelsSig });
+
+      expect(view.fullscreen()).toBe(false);
+      view.openFullscreen();
+      expect(view.fullscreen()).toBe(true);
+      expect(mockBodyStyle.overflow).toBe('hidden');
+
+      view.closeFullscreen();
+      expect(view.fullscreen()).toBe(false);
+      expect(mockBodyStyle.overflow).toBe('auto');
+
+      // ngOnDestroy restores scroll if destroyed while fullscreen is open
+      view.openFullscreen();
+      expect(mockBodyStyle.overflow).toBe('hidden');
+      view.ngOnDestroy();
+      expect(mockBodyStyle.overflow).toBe('auto');
+    } finally {
+      (globalThis as Record<string, unknown>)['document'] = origDoc;
+    }
+  });
 });

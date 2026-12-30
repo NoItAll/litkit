@@ -29,7 +29,7 @@ const WATCHED = {
       } @else if (kind() === 'map') {
         <lk-evidence-map [root]="ref()" (openRecord)="cite.openTarget($event)" (start)="open($event)" />
       } @else if (panels(); as p) {
-        <lk-viz-view [panels]="p" (openRecord)="cite.openTarget($event)" />
+        <lk-viz-view [panels]="p" [vizTitle]="caption()" (openRecord)="cite.openTarget($event)" />
       } @else if (tables(); as list) {
         @for (t of list; track t.type) {
           <div class="table-wrap">

@@ -1,7 +1,8 @@
-import { Component, ElementRef, HostListener, afterRenderEffect, computed, inject, input, linkedSignal, output, signal, viewChild } from '@angular/core';
+import { Component, ElementRef, HostListener, OnDestroy, afterRenderEffect, computed, inject, input, linkedSignal, output, signal, viewChild } from '@angular/core';
 import { CiteModalService } from '../core/cite-modal.service';
+import { FocusTrapDirective } from '../core/focus-trap';
 import { ThemeService, isThemeDark } from '../core/theme.service';
-import { scrollIntoViewRespectingMotion } from '../core/ui-utils';
+import { lockBodyScroll, scrollIntoViewRespectingMotion } from '../core/ui-utils';
 import {
   FLOW_H,
   FLOW_W,
@@ -58,150 +59,198 @@ const UNFILLED_MATRIX_LABELS = new Set(['not read for this', 'not addressed', 'â
 @Component({
   selector: 'lk-viz-view',
   standalone: true,
-  imports: [GraphCanvasComponent, ChartCanvasComponent],
+  imports: [FocusTrapDirective, GraphCanvasComponent, ChartCanvasComponent],
   template: `
-    <div class="panels" [class.multi]="panels().length > 1">
-      @for (p of panels(); track $index) {
-        <section class="panel" [class.wide]="p.wide">
-          @if (panels().length > 1 && p.title) {
-            <h3 class="mb-0">{{ p.title }}</h3>
-          }
-          @if (p.subtitle) {
-            <p class="muted mb-0">{{ p.subtitle }}</p>
-          }
-          @if (p.graph; as g) {
-            <lk-graph-canvas
-              [graph]="g"
-              [selectedId]="selected()?.id ?? null"
-              (nodeSelect)="selectDetail($event)"
-              (clearSelect)="selected.set(null)"
-            />
-          }
-          @if (p.chart; as c) {
-            <lk-chart-canvas [chart]="c" [selectedId]="selected()?.id ?? null" (pointSelect)="selectDetail($event)" />
-          }
-          @if (p.flow; as f) {
-            <svg class="flow" [attr.viewBox]="'-135 -8 ' + (FLOW_W + 270) + ' ' + (FLOW_H + 16)" role="group" aria-label="Flow diagram">
-              @for (b of f.bands; track $index) {
-                <path
-                  class="band"
-                  role="button"
-                  tabindex="0"
-                  [attr.aria-label]="b.label"
-                  [class.selected]="selected()?.id === b.detail.id"
-                  [attr.d]="b.path"
-                  [attr.fill]="themeColor(b.color)"
-                  (click)="selectDetail(b.detail)"
-                  (keydown.enter)="selectDetail(b.detail)"
-                ><title>{{ b.label }}</title></path>
-              }
-              @for (n of f.nodes; track n.id) {
-                <g class="stage" role="button" tabindex="0" [attr.aria-label]="n.label" [class.selected]="selected()?.id === n.id"
-                  (click)="selectDetail(n.detail)" (keydown.enter)="selectDetail(n.detail)">
-                  <title>{{ n.label }}: {{ n.detail.value }}</title>
-                  <rect [attr.x]="n.x - 7" [attr.y]="n.y0" width="14" [attr.height]="max(n.y1 - n.y0, 4)" rx="3" [attr.fill]="themeColor(n.color)" />
-                  <text [attr.x]="n.x > FLOW_W / 2 ? n.x + 11 : n.x - 11" [attr.y]="(n.y0 + n.y1) / 2 + 4"
-                    [attr.text-anchor]="n.x > FLOW_W / 2 ? 'start' : 'end'">{{ clip(n.label, 22) }}</text>
-                </g>
-              }
-            </svg>
-          }
-          @if (p.matrix; as m) {
-            <div class="table-wrap matrix">
-              <table>
-                <thead>
-                  <tr>
-                    <th>{{ m.valueLabel }}</th>
-                    @for (c of m.cols; track c.id) {
-                      <th [class.selected]="selected()?.id === c.id" [title]="c.summary || c.label">
-                        <button type="button" class="link-btn" (click)="selectDetail(c)">{{ c.label }}</button>
-                      </th>
-                    }
-                  </tr>
-                </thead>
-                <tbody>
-                  @for (r of m.rows; track r.id; let ri = $index) {
-                    <tr>
-                      <th [class.selected]="selected()?.id === r.id" [title]="r.summary || r.label">
-                        <button type="button" class="link-btn" (click)="selectDetail(r)">{{ r.label }}</button>
-                      </th>
-                      @for (cell of m.cells[ri]; track $index) {
-                        @if (cell) {
-                          <td class="cell" [class.unfilled]="isUnfilledCell(cell)" [class.selected]="isCellSelected(cell)">
-                            @if (!isUnfilledCell(cell)) {
-                              <span class="shade" [style.background]="themeColor(cell.color)" [style.opacity]="cell.opacity"></span>
-                            }
-                            <button type="button" class="cell-btn mono" [class.muted]="isUnfilledCell(cell)" [attr.aria-label]="cell.detail.label + ': ' + cell.text" (click)="selectDetail(cell.detail)">
-                              {{ cell.text }}
-                            </button>
-                          </td>
-                        } @else {
-                          <td class="cell muted" title="Not read for this">â€”</td>
-                        }
-                      }
-                    </tr>
-                  }
-                </tbody>
-              </table>
-            </div>
-          }
-          @if (p.description) {
-            <p class="prose-sm mb-0">{{ p.description }}</p>
-          }
-        </section>
-      }
-    </div>
-
-    @if (selected(); as d) {
-      <div #detailEl class="node-detail" aria-live="polite" tabindex="-1">
-        <div class="row between mb-xs">
-          <div class="row">
-            <strong>{{ d.label }}</strong>
-            @if (d.id !== d.label) {
-              <span class="mono muted">{{ d.id }}</span>
-            }
-            @if (d.group) {
-              <span class="chip">{{ d.group }}</span>
-            }
-            @if (d.value) {
-              <span class="mono">{{ d.value }}</span>
-            }
-          </div>
-          <div class="row">
-            @for (a of actions()(d.id); track a.label) {
-              <button type="button" class="sm" (click)="a.run()">{{ a.label }}</button>
-            }
-            @if (canOpen(d.id)) {
-              <button type="button" class="sm primary" (click)="openRecord.emit(d.id)">Open â†’</button>
-            }
-            <button type="button" class="ghost sm" (click)="selected.set(null)">Close</button>
-          </div>
-        </div>
-        @if (d.summary && d.summary !== d.label) {
-          <p class="prose-sm mb-xs">{{ d.summary }}</p>
-        }
-        @if (d.citations.length > 0) {
-          <div class="evidence-row">
-            <span class="evidence-label muted">Evidence:</span>
-            @for (c of d.citations; track $index) {
-              <button
-                type="button"
-                class="evidence-chip"
-                [attr.title]="citationTitle(c) || null"
-                (click)="cite.openTarget(citationTarget(c))"
-              >{{ citationLabel(c) }}</button>
-            }
-          </div>
-        }
+    @if (allowFullscreen() && panels().length > 0) {
+      <div class="viz-toolbar">
+        <button
+          type="button"
+          class="ghost sm"
+          (click)="openFullscreen()"
+          title="Open visualization in full screen"
+          aria-label="Open visualization in full screen"
+        >Full screen</button>
       </div>
     }
+
+    <div
+      class="viz-shell"
+      [class.viz-fs-backdrop]="fullscreen()"
+      (click)="fullscreen() && closeFullscreen()"
+    >
+      <section
+        class="viz-stage"
+        [class.viz-fs-modal]="fullscreen()"
+        [attr.role]="fullscreen() ? 'dialog' : null"
+        [attr.aria-modal]="fullscreen() ? 'true' : null"
+        [attr.aria-label]="fullscreen() ? fullscreenTitle() : null"
+        [lkFocusTrap]="fullscreen()"
+        [trapEscape]="fullscreen()"
+        (escapeClose)="closeFullscreen()"
+        (click)="fullscreen() && $event.stopPropagation()"
+      >
+        @if (fullscreen()) {
+          <header class="viz-fs-head">
+            <span class="viz-fs-title">{{ fullscreenTitle() }}</span>
+            <button
+              type="button"
+              class="ghost sm"
+              (click)="closeFullscreen()"
+              title="Exit full screen (Esc)"
+              aria-label="Exit full screen"
+            >âœ•</button>
+          </header>
+        }
+
+        <div class="viz-body" [class.viz-fs-body]="fullscreen()">
+          <div class="panels" [class.multi]="panels().length > 1" [class.is-fs]="fullscreen()">
+            @for (p of panels(); track $index) {
+              <section class="panel" [class.wide]="p.wide">
+                @if (panels().length > 1 && p.title) {
+                  <h3 class="mb-0">{{ p.title }}</h3>
+                }
+                @if (p.subtitle) {
+                  <p class="muted mb-0">{{ p.subtitle }}</p>
+                }
+                @if (p.graph; as g) {
+                  <lk-graph-canvas
+                    [graph]="g"
+                    [selectedId]="selected()?.id ?? null"
+                    [fullscreen]="fullscreen()"
+                    (nodeSelect)="selectDetail($event)"
+                    (clearSelect)="selected.set(null)"
+                  />
+                }
+                @if (p.chart; as c) {
+                  <lk-chart-canvas [chart]="c" [selectedId]="selected()?.id ?? null" [fullscreen]="fullscreen()" (pointSelect)="selectDetail($event)" />
+                }
+                @if (p.flow; as f) {
+                  <svg class="flow" [class.fs]="fullscreen()" [attr.viewBox]="'-135 -8 ' + (FLOW_W + 270) + ' ' + (FLOW_H + 16)" role="group" aria-label="Flow diagram">
+                    @for (b of f.bands; track $index) {
+                      <path
+                        class="band"
+                        role="button"
+                        tabindex="0"
+                        [attr.aria-label]="b.label"
+                        [class.selected]="selected()?.id === b.detail.id"
+                        [attr.d]="b.path"
+                        [attr.fill]="themeColor(b.color)"
+                        (click)="selectDetail(b.detail)"
+                        (keydown.enter)="selectDetail(b.detail)"
+                      ><title>{{ b.label }}</title></path>
+                    }
+                    @for (n of f.nodes; track n.id) {
+                      <g class="stage" role="button" tabindex="0" [attr.aria-label]="n.label" [class.selected]="selected()?.id === n.id"
+                        (click)="selectDetail(n.detail)" (keydown.enter)="selectDetail(n.detail)">
+                        <title>{{ n.label }}: {{ n.detail.value }}</title>
+                        <rect [attr.x]="n.x - 7" [attr.y]="n.y0" width="14" [attr.height]="max(n.y1 - n.y0, 4)" rx="3" [attr.fill]="themeColor(n.color)" />
+                        <text [attr.x]="n.x > FLOW_W / 2 ? n.x + 11 : n.x - 11" [attr.y]="(n.y0 + n.y1) / 2 + 4"
+                          [attr.text-anchor]="n.x > FLOW_W / 2 ? 'start' : 'end'">{{ clip(n.label, 22) }}</text>
+                      </g>
+                    }
+                  </svg>
+                }
+                @if (p.matrix; as m) {
+                  <div class="table-wrap matrix" [class.fs]="fullscreen()">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>{{ m.valueLabel }}</th>
+                          @for (c of m.cols; track c.id) {
+                            <th [class.selected]="selected()?.id === c.id" [title]="c.summary || c.label">
+                              <button type="button" class="link-btn" (click)="selectDetail(c)">{{ c.label }}</button>
+                            </th>
+                          }
+                        </tr>
+                      </thead>
+                      <tbody>
+                        @for (r of m.rows; track r.id; let ri = $index) {
+                          <tr>
+                            <th [class.selected]="selected()?.id === r.id" [title]="r.summary || r.label">
+                              <button type="button" class="link-btn" (click)="selectDetail(r)">{{ r.label }}</button>
+                            </th>
+                            @for (cell of m.cells[ri]; track $index) {
+                              @if (cell) {
+                                <td class="cell" [class.unfilled]="isUnfilledCell(cell)" [class.selected]="isCellSelected(cell)">
+                                  @if (!isUnfilledCell(cell)) {
+                                    <span class="shade" [style.background]="themeColor(cell.color)" [style.opacity]="cell.opacity"></span>
+                                  }
+                                  <button type="button" class="cell-btn mono" [class.muted]="isUnfilledCell(cell)" [attr.aria-label]="cell.detail.label + ': ' + cell.text" (click)="selectDetail(cell.detail)">
+                                    {{ cell.text }}
+                                  </button>
+                                </td>
+                              } @else {
+                                <td class="cell muted" title="Not read for this">â€”</td>
+                              }
+                            }
+                          </tr>
+                        }
+                      </tbody>
+                    </table>
+                  </div>
+                }
+                @if (p.description) {
+                  <p class="prose-sm mb-0">{{ p.description }}</p>
+                }
+              </section>
+            }
+          </div>
+
+          @if (selected(); as d) {
+            <div #detailEl class="node-detail" aria-live="polite" tabindex="-1">
+              <div class="row between mb-xs">
+                <div class="row">
+                  <strong>{{ d.label }}</strong>
+                  @if (d.id !== d.label) {
+                    <span class="mono muted">{{ d.id }}</span>
+                  }
+                  @if (d.group) {
+                    <span class="chip">{{ d.group }}</span>
+                  }
+                  @if (d.value) {
+                    <span class="mono">{{ d.value }}</span>
+                  }
+                </div>
+                <div class="row">
+                  @for (a of actions()(d.id); track a.label) {
+                    <button type="button" class="sm" (click)="a.run()">{{ a.label }}</button>
+                  }
+                  @if (canOpen(d.id)) {
+                    <button type="button" class="sm primary" (click)="openRecord.emit(d.id)">Open â†’</button>
+                  }
+                  <button type="button" class="ghost sm" (click)="selected.set(null)">Close</button>
+                </div>
+              </div>
+              @if (d.summary && d.summary !== d.label) {
+                <p class="prose-sm mb-xs">{{ d.summary }}</p>
+              }
+              @if (d.citations.length > 0) {
+                <div class="evidence-row">
+                  <span class="evidence-label muted">Evidence:</span>
+                  @for (c of d.citations; track $index) {
+                    <button
+                      type="button"
+                      class="evidence-chip"
+                      [attr.title]="citationTitle(c) || null"
+                      (click)="cite.openTarget(citationTarget(c))"
+                    >{{ citationLabel(c) }}</button>
+                  }
+                </div>
+              }
+            </div>
+          }
+        </div>
+      </section>
+    </div>
   `,
   styles: [`
+    .viz-toolbar { display: flex; justify-content: flex-end; margin-bottom: 0.35rem; }
     .panels { display: grid; gap: 0.9rem; }
     .panels.multi { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
     .panel { display: grid; gap: 0.45rem; align-content: start; min-width: 0; }
     .panel.wide { grid-column: 1 / -1; }
     .flow { width: 100%; max-height: 480px; display: block; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+    .flow.fs { max-height: calc(100vh - 200px); }
     .band { fill-opacity: 0.32; cursor: pointer; }
     .band:hover, .band:focus-visible, .band.selected { fill-opacity: 0.6; outline: none; }
     .stage { cursor: pointer; }
@@ -209,6 +258,7 @@ const UNFILLED_MATRIX_LABELS = new Set(['not read for this', 'not addressed', 'â
     .stage text { font-size: 12px; fill: var(--fg); }
     .stage.selected rect, .stage:hover rect, .stage:focus-visible rect { stroke: var(--human); stroke-width: 2.5; }
     .matrix { max-height: 520px; overflow: auto; }
+    .matrix.fs { max-height: calc(100vh - 200px); }
     .cell { position: relative; text-align: center; padding: 0; }
     .cell.unfilled { background: transparent; }
     .shade { position: absolute; inset: 1px; border-radius: 2px; pointer-events: none; }
@@ -243,18 +293,77 @@ const UNFILLED_MATRIX_LABELS = new Set(['not read for this', 'not addressed', 'â
       border-color: var(--accent);
       color: var(--accent);
     }
+    .viz-fs-backdrop {
+      position: fixed;
+      inset: 0;
+      padding: 0;
+      background: var(--surface);
+      display: flex;
+      z-index: 93;
+    }
+    .viz-fs-modal {
+      width: 100vw;
+      height: 100vh;
+      max-width: none;
+      max-height: none;
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border: 0;
+      border-radius: 0;
+      overflow: hidden;
+    }
+    .viz-fs-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding: 0.45rem 0.9rem;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-2);
+      flex: 0 0 auto;
+    }
+    .viz-fs-title {
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .viz-fs-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: auto;
+      padding: 0.95rem 1.15rem;
+    }
   `],
 })
-export class VizViewComponent {
+export class VizViewComponent implements OnDestroy {
   protected readonly cite = inject(CiteModalService);
   private readonly theme = inject(ThemeService);
 
   readonly panels = input.required<VizPanel[]>();
+  /** Optional title shown in the full-screen header (named vizTitle to avoid colliding with HTML title tooltip). */
+  readonly vizTitle = input<string>('');
+  /** Whether to show the full-screen expand control. */
+  readonly allowFullscreen = input<boolean>(true);
   /** Source slugs and ids that can be opened, next to knowledge items and quotes. */
   readonly sourceRefs = input<ReadonlySet<string>>(new Set());
   /** Extra buttons for the selected element. */
   readonly actions = input<(id: string) => { label: string; run: () => void }[]>(() => []);
   readonly openRecord = output<string>();
+
+  readonly fullscreen = signal(false);
+  private unlockBodyScroll: (() => void) | null = null;
+
+  protected readonly fullscreenTitle = computed<string>(() => {
+    const t = this.vizTitle().trim();
+    if (t) return t;
+    const ps = this.panels();
+    if (ps.length === 1 && ps[0].title) return ps[0].title;
+    return 'Visualization';
+  });
 
   private readonly detailEl = viewChild<ElementRef<HTMLElement>>('detailEl');
   private readonly scrollDetailTick = signal(0);
@@ -294,6 +403,29 @@ export class VizViewComponent {
       lastTick = tick;
       scrollIntoViewRespectingMotion(el, { block: 'nearest' });
     });
+  }
+
+  ngOnDestroy(): void {
+    this.releaseBodyScroll();
+  }
+
+  openFullscreen(): void {
+    if (!this.allowFullscreen() || this.panels().length === 0 || this.fullscreen()) return;
+    this.unlockBodyScroll = lockBodyScroll();
+    this.fullscreen.set(true);
+  }
+
+  closeFullscreen(): void {
+    this.fullscreen.set(false);
+    this.releaseBodyScroll();
+  }
+
+  private releaseBodyScroll(): void {
+    if (this.unlockBodyScroll) {
+      const fn = this.unlockBodyScroll;
+      this.unlockBodyScroll = null;
+      fn();
+    }
   }
 
   @HostListener('document:keydown.escape')

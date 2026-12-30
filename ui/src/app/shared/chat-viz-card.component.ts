@@ -135,7 +135,7 @@ export type { ChatVizEvent } from '../core/chat-panel-helpers';
           @if (error()) {
             <p class="muted mb-0">{{ error() }}</p>
           } @else if (panels(); as p) {
-            <lk-viz-view [panels]="p" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
+            <lk-viz-view [panels]="p" [vizTitle]="displayTitle()" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
           } @else {
             <p class="muted mb-0">Loading figure…</p>
           }

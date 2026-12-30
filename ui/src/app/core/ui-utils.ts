@@ -337,3 +337,33 @@ export async function runAsyncAction<T>(opts: AsyncActionOptions<T>): Promise<T 
 }
 
 export const runMutation = runAsyncAction;
+
+const bodyScrollLocks = new WeakMap<CSSStyleDeclaration, { count: number; prev: string }>();
+
+/**
+ * Ref-counted document.body scroll lock for fullscreen overlays.
+ * Returns an idempotent unlock callback that restores the prior `overflow` once all locks release.
+ */
+export function lockBodyScroll(): () => void {
+  const style = typeof document !== 'undefined' ? document.body?.style : undefined;
+  if (!style) return () => {};
+  const entry = bodyScrollLocks.get(style);
+  if (entry) {
+    entry.count += 1;
+  } else {
+    bodyScrollLocks.set(style, { count: 1, prev: style.overflow });
+    style.overflow = 'hidden';
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const cur = bodyScrollLocks.get(style);
+    if (!cur) return;
+    cur.count -= 1;
+    if (cur.count <= 0) {
+      style.overflow = cur.prev;
+      bodyScrollLocks.delete(style);
+    }
+  };
+}

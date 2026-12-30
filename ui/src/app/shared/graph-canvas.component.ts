@@ -42,7 +42,7 @@ export function sameGraphNodeIds(prev: readonly { id: string }[], next: readonly
           <button type="button" class="sm" (click)="zoom(0.8)" aria-label="Zoom in">+</button>
           <button type="button" class="sm" (click)="zoom(1.25)" aria-label="Zoom out">−</button>
           <button type="button" class="sm ghost" (click)="reset()">Reset</button>
-          @if (!asList()) {
+          @if (!asList() && !fullscreen()) {
             <button type="button" class="sm ghost" [attr.aria-pressed]="expanded()" (click)="expanded.set(!expanded())">
               {{ expanded() ? 'Compact' : 'Larger' }}
             </button>
@@ -55,7 +55,7 @@ export function sameGraphNodeIds(prev: readonly { id: string }[], next: readonly
       @if (graph().nodes.length === 0) {
         <div class="muted empty-graph">No nodes to display.</div>
       } @else if (asList()) {
-        <ul class="plain-list">
+        <ul class="plain-list" [class.fs]="fullscreen()">
           @for (n of placed(); track n.id) {
             <li>
               <button type="button" class="link-btn" (click)="pick(n)">{{ n.label || n.id }}</button>
@@ -69,7 +69,8 @@ export function sameGraphNodeIds(prev: readonly { id: string }[], next: readonly
         <svg
           #svg
           class="canvas"
-          [class.expanded]="expanded()"
+          [class.expanded]="expanded() && !fullscreen()"
+          [class.fs]="fullscreen()"
           [attr.viewBox]="viewBox()"
           role="group"
           aria-label="Graph"
@@ -139,6 +140,7 @@ export function sameGraphNodeIds(prev: readonly { id: string }[], next: readonly
       border-radius: var(--radius-sm); cursor: grab; touch-action: none; user-select: none;
     }
     .canvas.expanded { height: min(75vh, 720px); }
+    .canvas.fs { height: calc(100vh - 200px); min-height: 460px; }
     .canvas:active { cursor: grabbing; }
     .frame { fill-opacity: 0.06; stroke-opacity: 0.5; stroke-width: 1.4; }
     .frame-label { font-size: 11px; font-weight: 700; }
@@ -159,6 +161,7 @@ export function sameGraphNodeIds(prev: readonly { id: string }[], next: readonly
     .node-sub { font-size: 9.5px; fill: var(--muted); text-anchor: middle; }
     .dim { opacity: 0.28; }
     .plain-list { max-height: 460px; overflow: auto; margin: 0; padding-left: 1.1rem; }
+    .plain-list.fs { max-height: calc(100vh - 200px); }
     .plain-list li { margin-bottom: 0.3rem; }
     .sub { font-size: 0.82rem; }
   `],
@@ -168,6 +171,7 @@ export class GraphCanvasComponent {
 
   readonly graph = input.required<GraphModel>();
   readonly selectedId = input<string | null>(null);
+  readonly fullscreen = input<boolean>(false);
   readonly nodeSelect = output<VizDetail>();
   readonly clearSelect = output<void>();
 

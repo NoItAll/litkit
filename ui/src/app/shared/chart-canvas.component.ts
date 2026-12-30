@@ -25,8 +25,8 @@ export function isDarkTheme(mode: ThemeMode, systemDark: boolean): boolean {
   template: `
     @let s = scene();
     @let h = viewH();
-    <div class="chart-wrap">
-      <svg class="canvas" [class.tall]="h > H" [attr.viewBox]="'0 0 ' + W + ' ' + h" role="group" [attr.aria-label]="chart().type + ' chart'">
+    <div class="chart-wrap" [class.fs]="fullscreen()">
+      <svg class="canvas" [class.tall]="h > H" [class.fs]="fullscreen()" [attr.viewBox]="'0 0 ' + W + ' ' + h" role="group" [attr.aria-label]="chart().type + ' chart'">
         @for (t of s.yTicks; track $index) {
           @if (!s.xGrid) {
             <line class="grid" [attr.x1]="s.plot.x" [attr.x2]="s.plot.x + s.plot.w" [attr.y1]="t.at" [attr.y2]="t.at" />
@@ -99,7 +99,9 @@ export function isDarkTheme(mode: ThemeMode, systemDark: boolean): boolean {
   `,
   styles: [`
     .chart-wrap { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.65rem; background: var(--surface); overflow-y: auto; max-height: 640px; }
+    .chart-wrap.fs { max-height: none; }
     .canvas { width: 100%; max-height: 460px; display: block; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+    .canvas.fs { max-height: calc(100vh - 200px); }
     .canvas.tall { max-height: none; }
     .grid { stroke: var(--border); stroke-width: 1; }
     .axis { stroke: var(--border-strong); stroke-width: 1.5; }
@@ -120,6 +122,7 @@ export class ChartCanvasComponent {
 
   readonly chart = input.required<ChartModel>();
   readonly selectedId = input<string | null>(null);
+  readonly fullscreen = input<boolean>(false);
   readonly pointSelect = output<VizDetail>();
 
   private readonly dark = computed(() => isThemeDark(this.theme));

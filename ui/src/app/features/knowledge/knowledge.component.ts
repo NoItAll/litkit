@@ -568,7 +568,7 @@ interface ActiveVizState {
                     <span class="chip">{{ vz.kind }}</span>
                   </div>
                 </div>
-                <lk-viz-view [panels]="vz.panels" [sourceRefs]="sourceRefs()" (openRecord)="openVizRecord($event)" />
+                <lk-viz-view [panels]="vz.panels" [vizTitle]="vz.title" [sourceRefs]="sourceRefs()" (openRecord)="openVizRecord($event)" />
               </div>
             } @else {
               <div class="empty">
