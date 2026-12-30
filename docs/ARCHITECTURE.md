@@ -81,7 +81,8 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 ## Safety, Undo & testing
 - Isolation, MCP boundary, HTTP, DB & Docker guards: [SAFETY.md](SAFETY.md); atomic SQLite Undo: [UNDO.md](UNDO.md).
 - Tests: `tests/run [unittest args]` (mocks only; in-process HTTP via `tests/asgi_client.py`, no `httpx`; full-stack E2E in
-  `tests/test_e2e_fullstack.py`; opt-in `LITKIT_BROWSER_E2E=1` Playwright SPA E2E in `tests/test_browser_e2e.py`,
+  `tests/test_e2e_fullstack.py`; opt-in `LITKIT_BROWSER_E2E=1` Playwright SPA E2E in `tests/test_browser_e2e.py`, with
+  on-demand `LITKIT_E2E_SCREENSHOTS=1` capture via `tests/_visual_eval.py` for agent visual evaluation;
   `LITKIT_REAL_DOCKER=1`); Angular unit tests: `cd ui && npm test` (Vitest); OpenAPI schema
   refresh: `bin/litkit-docker litkit openapi > ui/openapi.json && cd ui && npm run codegen`.
 - Dependencies & images: regenerate `requirements.txt` with

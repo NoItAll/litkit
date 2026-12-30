@@ -19,7 +19,8 @@ For repo developers. Literature agents' instructions: `opencode/AGENTS.md`. Stru
   `Agent*Input` DTOs. Config/skills live in `opencode/`.
 - Dual-port FastAPI (`human_app.py` `:8765`, `agent_app.py` `:8766`) + Angular 21+ SPA (`ui/`, Node build-time only).
 - OpenCode is v2 only (`opencode --version` `2.*`, provided by the `sbx` kit). Verify behaviour offline against the real binary; record facts next to code/tests. Check current major versions before pinning.
-- Tests never call real models (mocks only). Run targeted tests during work; full suite at the end.
+- Tests never call real models (mocks only). Run targeted tests during work; full suite at the end. For on-demand
+  E2E visual evaluation, run `LITKIT_BROWSER_E2E=1 LITKIT_E2E_SCREENSHOTS=1` and follow `.agents/skills/e2e-visual-eval/SKILL.md`.
 - Runs only via Docker (`bin/litkit-docker`) and `sbx` (`bin/litkit-sbx`); no native/host mode.
 - Keep `docs/` updated when facts change (one place per fact, link elsewhere).
 - Match subagents/models/effort to complexity. Ask only when unsure, batched in one round.

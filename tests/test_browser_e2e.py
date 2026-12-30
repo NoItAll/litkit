@@ -2,6 +2,8 @@
 
 Runs automatically when Playwright and a built Angular dist (ui/dist/browser, litkit/ui/dist/browser,
 or $LITKIT_UI_DIST) are present, or strictly enforced when LITKIT_BROWSER_E2E=1 is set.
+Set LITKIT_E2E_SCREENSHOTS=1 (or a directory path) to capture on-demand PNGs + manifest.json at core moments
+for agent-augmented visual evaluation (no-op when unset).
 Exercises zero-CSP-violation strict-nonce rendering, cookie auth, PDF upload + duplicate 409,
 PDF reader SVG word-drag highlighting + quote promotion, live SSE updates, human check/ownership
 promotion, Desk proposal approval, live MockOpenCode chat streaming + model switching + XSS/remote-embed
@@ -29,6 +31,7 @@ import uvicorn
 from litkit.api import create_human_app
 from litkit.services import Workspace, comparisons, ingest, knowledge, methods, notes_chats, proposals, reviews, sources, synthesis
 from tests._pdf_helpers import make_pdf, read_pdf_annotations
+from tests._visual_eval import capture_moment
 from tests.opencode_mock import MockOpenCode
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -205,6 +208,27 @@ class TestBrowserE2E(unittest.TestCase):
         self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
         self.assertEqual(external_requests, [], f"Non-loopback requests made: {external_requests}")
 
+    def _capture_moment(
+        self,
+        page,
+        name: str,
+        moment: str,
+        expected_state: list[str],
+        *,
+        full_page: bool = False,
+        ignore_dynamic: list[str] | None = None,
+    ) -> None:
+        """Capture an on-demand screenshot when LITKIT_E2E_SCREENSHOTS is enabled (no-op otherwise)."""
+        capture_moment(
+            page,
+            name,
+            test_name=self._testMethodName,
+            moment=moment,
+            expected_state=expected_state,
+            full_page=full_page,
+            ignore_dynamic=ignore_dynamic,
+        )
+
     def test_full_user_journey_auth_csp_upload_highlight_approve_proposal_chat_and_export(self) -> None:
         from playwright.sync_api import expect
 
@@ -266,6 +290,16 @@ class TestBrowserE2E(unittest.TestCase):
         expect(paper_btn).to_have_text("Grounded Clinical Trial Outcomes", timeout=10000)
         expect(page.locator("tr").filter(has=paper_btn)).to_contain_text("Alice Mercer, Bob Chen", timeout=10000)
         expect(page.locator("tr").filter(has=paper_btn)).to_contain_text("2025", timeout=10000)
+        self._capture_moment(
+            page,
+            "sources_library",
+            "Sources library table after uploading a PDF paper",
+            [
+                "Sources heading and left navigation rail with Agent online indicator",
+                "Upload strip visible above the sources table",
+                "Paper row showing 'Grounded Clinical Trial Outcomes', 'Alice Mercer, Bob Chen', and year '2025'",
+            ],
+        )
 
         # Re-uploading the exact same PDF surfaces the HTTP 409 duplicate notice cleanly
         page.locator('input[type="file"]').set_input_files(str(pdf_path))
@@ -324,6 +358,16 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator('aside.reader-right button[role="tab"]', has_text="Annotations").click()
         expect(page.locator("article.ann-card")).to_have_count(1, timeout=10000)
         expect(page.locator("article.ann-card")).to_contain_text("Key retention outcome to double-check.")
+        self._capture_moment(
+            page,
+            "reader_pdf_annotations",
+            "PDF source reader with highlighted passage and Annotations companion tab",
+            [
+                "Rendered PDF page image on the left pane with green highlight overlay",
+                "Selection toolbar visible above PDF without clipping",
+                "Annotations tab active on the right showing annotation card with comment and '+ Create Claim' action",
+            ],
+        )
         page.locator("article.ann-card button", has_text="+ Create Claim").click()
         claim_pop = page.locator('section.claim-draft-popover[aria-label="Create claim from passage"]')
         expect(claim_pop).to_be_visible(timeout=10000)
@@ -395,6 +439,15 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator('nav.rail-nav a[href="/desk"]').click()
         expect(page).to_have_url(f"{self.base_url}/desk", timeout=10000)
         expect(page.locator("article.proposal-item")).to_have_count(1, timeout=10000)
+        self._capture_moment(
+            page,
+            "desk_proposal_queue",
+            "Desk home view with a queued agent edit proposal awaiting approval",
+            [
+                "Desk heading and navigation rail with badge count '1'",
+                "Proposal card showing proposed edit, reason 'Clarify randomized trial design', and Approve action",
+            ],
+        )
         page.locator("article.proposal-item button", has_text="✓ Approve").click()
         expect(page.locator("article.proposal-item")).to_have_count(0, timeout=10000)
 
@@ -447,6 +500,16 @@ class TestBrowserE2E(unittest.TestCase):
         expect(asst_msgs).to_have_count(2, timeout=15000)
         expect(asst_msgs.nth(1)).to_contain_text("Counter-argument under devil stance with Claude Sonnet.")
         expect(asst_msgs.nth(1).locator(".model-tag")).to_contain_text("claude-sonnet")
+        self._capture_moment(
+            page,
+            "reader_chat_reply",
+            "Source reader Chat tab after two turns with blocked remote image notice and switched model tag",
+            [
+                "PDF page on left and Chat panel on right with two assistant replies",
+                "First reply renders blocked-image notice (no broken <img>) and no raw script execution",
+                "Second reply displays 'claude-sonnet' model tag and composer at bottom",
+            ],
+        )
         self.assertTrue(
             any(ref.get("id") == "claude-sonnet" for _, ref in self.oc.model_switches),
             f"expected live model switch in MockOpenCode, got {self.oc.model_switches}",
@@ -549,6 +612,16 @@ class TestBrowserE2E(unittest.TestCase):
         # Trigger Compare blind -> surfaces disagreement alert
         page.locator("button", has_text="Compare blind").click()
         expect(page.locator(".alert.warn")).to_contain_text("blind second-reader disagreement", timeout=10000)
+        self._capture_moment(
+            page,
+            "review_extraction_grid_blind_diff",
+            "Literature Review Step 2 Extraction Grid showing blind second-reader disagreement alert",
+            [
+                "Review header 'Sleep & Memory Review' and stepper with Extraction Grid active",
+                "Warning banner reporting blind second-reader disagreement",
+                "Extraction table row for 'Sleep Restriction Study' with 'N = 64 healthy adults'",
+            ],
+        )
 
         # Export CSV via header export menu
         page.locator("header.detail-head button.export-trigger").click()
@@ -597,6 +670,16 @@ class TestBrowserE2E(unittest.TestCase):
         )
         page.locator('.panel-tabs button[role="tab"]', has_text="Review notes").click()
         expect(page.locator(".finding-card", has_text="Claim lacks empirical support")).to_be_visible(timeout=10000)
+        self._capture_moment(
+            page,
+            "grading_dossier_review_notes",
+            "Grading mode Dossier view with manuscript reader and AI evaluation finding on Review notes tab",
+            [
+                "Grading mode active in left rail and manuscript title 'Unpublished Draft v2' in toolbar",
+                "Manuscript PDF page on left and Review notes tab on right",
+                "Evaluation finding card showing 'Claim lacks empirical support' with Confirm button",
+            ],
+        )
         page.locator(".finding-card button", has_text="Confirm").first.click()
         expect(page.locator(".finding-card button", has_text="Confirm")).to_have_count(0, timeout=10000)
         ef_db = self.ws.db.conn.execute("SELECT owner, check_state FROM evaluation_findings WHERE id = ?", (ef["id"],)).fetchone()
@@ -650,6 +733,15 @@ class TestBrowserE2E(unittest.TestCase):
         expect(modal).to_be_visible(timeout=10000)
         expect(modal).to_contain_text("Treatment arm recovered 22% faster")
         expect(modal).to_contain_text("22% faster recovery in the treatment arm")
+        self._capture_moment(
+            page,
+            "note_split_cite_modal",
+            "Note Split preview with CiteModal dialog open showing claim and verbatim backing quote",
+            [
+                "Split editor/preview layout behind modal backdrop",
+                "CiteModal dialog centered and readable with claim statement, verbatim quote, and 'Open in Knowledge' action",
+            ],
+        )
 
         # Click "Open in Knowledge ->" and confirm Knowledge actually lands on the Claims tab (not an invalid tab!)
         modal.locator("button", has_text="Open in Knowledge").click()
@@ -683,6 +775,15 @@ class TestBrowserE2E(unittest.TestCase):
         page.goto(f"{self.base_url}/notes/{note_row['slug']}", wait_until="domcontentloaded")
         expect(page.locator("section.marks-panel")).to_be_visible(timeout=10000)
         expect(page.locator("article.mark-card")).to_have_count(2, timeout=10000)
+        self._capture_moment(
+            page,
+            "note_marks_panel",
+            "Note editor with point-check Marks panel displaying supported and not_found evidence cards",
+            [
+                "Note editor with 'Recovery Hypotheses' visible alongside Marks panel",
+                "Two mark cards visible with clear status styling and 'Extract claim' button on supported mark",
+            ],
+        )
 
         # Extract human-owned claim directly from the supported mark
         page.locator("article.mark-card").first.locator("button", has_text="Extract claim").click()
@@ -721,6 +822,15 @@ class TestBrowserE2E(unittest.TestCase):
         asst = page.locator("lk-chat-panel article.msg.assistant:not(.streaming)")
         expect(asst).to_have_count(1, timeout=15000)
         expect(asst.first).to_contain_text("Synthesized counter-perspective citing the clinical cohort.")
+        self._capture_moment(
+            page,
+            "synth_split_chat_note",
+            "Synth & Notes Split view with active Synth sparring chat and side-by-side Note editor",
+            [
+                "Split stage showing Synth chat column and Note editor simultaneously without overlap",
+                "Assistant reply visible with '→ Note' and '+ New Note' actions",
+            ],
+        )
 
         # Synth & Notes chat does not expose "Save finding" (findings belong to Sources/Manuscript chats)
         expect(asst.first.locator("button", has_text="Save finding")).to_have_count(0)
@@ -790,6 +900,15 @@ class TestBrowserE2E(unittest.TestCase):
         inspector.locator('input[name="retnote"]').fill("Superseded by newer meta-analysis")
         inspector.locator('button[type="submit"]', has_text="Confirm Retract").click()
         expect(inspector.locator(".alert.warn")).to_contain_text("Superseded by newer meta-analysis", timeout=10000)
+        self._capture_moment(
+            page,
+            "knowledge_claims_inspector",
+            "Knowledge Claims table with Claim Inspector slide-over drawer showing retracted claim notice",
+            [
+                "Knowledge subnav tabs and Claims table visible behind/beside Claim Inspector drawer",
+                "Claim Inspector drawer cleanly aligned on the right with retraction warning 'Superseded by newer meta-analysis'",
+            ],
+        )
         inspector.locator('button[aria-label="Close inspector"]').click()
 
         # 4. Clusters tab: create blank dendrogram, select ungrouped finding, create Level 1 group
@@ -805,6 +924,15 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator('lk-cluster-dendrogram input[name="dManualLabel"]').fill("Structural Methods")
         page.locator("lk-cluster-dendrogram button[type='submit']", has_text="Create group").click()
         expect(page.locator("lk-cluster-dendrogram article.node-card", has_text="Structural Methods")).to_be_visible(timeout=10000)
+        self._capture_moment(
+            page,
+            "knowledge_clusters_dendrogram",
+            "Knowledge Clusters dendrogram view with grouped 'Structural Methods' theme card",
+            [
+                "Clusters tab active under Knowledge",
+                "Dendrogram header 'Protein Themes' and group node card 'Structural Methods' rendered cleanly",
+            ],
+        )
 
         # 5. Evidence Map tab: Timeline overview, then an evidence map with zero errors
         page.locator("nav.subnav button.subnav-tab", has_text="Evidence Map").click()
@@ -815,6 +943,15 @@ class TestBrowserE2E(unittest.TestCase):
         expect(page.locator("lk-evidence-map g.node")).not_to_have_count(0, timeout=10000)
         page.locator("lk-evidence-map button", has_text="What would I lose?").click()
         expect(page.locator("lk-evidence-map .loss")).to_contain_text("No other claim rests on this.")
+        self._capture_moment(
+            page,
+            "knowledge_evidence_map",
+            "Knowledge Evidence Map tab showing rendered SVG graph and impact panel",
+            [
+                "Evidence Map tab active with non-empty SVG graph nodes",
+                "Impact readout showing 'No other claim rests on this.' without overlapping SVG",
+            ],
+        )
 
         self._assert_clean_browser(page, page_errors, console_errors, external_requests)
 
@@ -859,6 +996,15 @@ class TestBrowserE2E(unittest.TestCase):
         column = comparisons.get_comparison(self.ws, rq)["tables"][0]["capabilities"][0]["id"]
         comparisons.set_cell(self.ws, row, column, "yes", evidence=[{"id": finding}])
         expect(table.get_by_role("status")).to_contain_text("Meets all: Less interference explains the benefit.", timeout=10000)
+        self._capture_moment(
+            page,
+            "knowledge_comparison_matrix",
+            "Knowledge RQ candidate comparison matrix with two models, checked evidence cells, and summary status",
+            [
+                "Comparison table displaying candidate rows and capability columns cleanly aligned",
+                "Cells showing 'tested' and '✓ checked' badges plus 'Meets all' status bar",
+            ],
+        )
         table.get_by_label("Only differences").check()
         expect(table).to_contain_text("1 hidden: all agree")
         expect(table.locator("thead th")).to_have_count(2)
@@ -941,6 +1087,15 @@ class TestBrowserE2E(unittest.TestCase):
         expect(page.locator('section.input-card')).to_contain_text("Which <b>scope</b>?", timeout=10000)
         # Ensure raw HTML in question prompt was NOT interpreted as bold tag!
         self.assertEqual(page.locator("section.input-card b").count(), 0)
+        self._capture_moment(
+            page,
+            "desk_agent_waiting_question",
+            "Desk interactive agent question prompt with waiting strip and option pills",
+            [
+                "Top waiting strip announcing 'Agent waiting for input'",
+                "Input card displaying escaped literal text 'Which <b>scope</b>?', option pills, and 'Send answer' button",
+            ],
+        )
 
         page.locator("section.input-card button.pill", has_text="Narrow").click()
         page.locator("section.input-card button.primary", has_text="Send answer").click()
@@ -973,6 +1128,15 @@ class TestBrowserE2E(unittest.TestCase):
         expect(drawer).to_be_visible(timeout=10000)
         expect(drawer.locator("label.field-row", has_text="Primary LLM").first.locator("select")).to_have_value(
             "litellm/mock-strong", timeout=10000
+        )
+        self._capture_moment(
+            page,
+            "settings_drawer",
+            "Workspace Settings slide-over drawer open with Primary LLM selected",
+            [
+                "Settings drawer docked cleanly on the right with model selectors and close button",
+                "Form controls aligned with readable labels and no clipping",
+            ],
         )
         drawer.locator('button[aria-label="Close drawer"]').click()
 
@@ -1041,11 +1205,29 @@ class TestBrowserE2E(unittest.TestCase):
         expect(page.locator(".pass-card")).to_contain_text("cannot sleep past ten", timeout=10000)
         page.locator(".pass-card button.primary", has_text="Approve").click()
         expect(page.locator(".pass-card")).to_contain_text("Yours", timeout=10000)
+        self._capture_moment(
+            page,
+            "coding_codebook_tree",
+            "Coding workspace showing 3-tier codebook hierarchy and human-approved passage card",
+            [
+                "Codebook title 'Shift Interviews' with nested hierarchy Recovery > Sleep Disruption > Morning waking",
+                "Approved passage card on the right showing 'Yours' ownership badge and verbatim transcript quote",
+            ],
+        )
 
         # Toggle Matrix view
         page.locator(".seg button", has_text="Matrix").click()
         expect(page.locator("table.matrix-table")).to_contain_text("Morning waking", timeout=10000)
         expect(page.locator("table.matrix-table button.cell-btn").first).to_have_text("1", timeout=10000)
+        self._capture_moment(
+            page,
+            "coding_matrix",
+            "Coding Matrix view showing code rows by source columns with passage count cell",
+            [
+                "Matrix segmented control active",
+                "Matrix table showing 'Morning waking' row and clickable count cell '1' cleanly aligned",
+            ],
+        )
 
         # 2. Open Transcript in Sources Reader -> verify speaker badges & margin code pill + Codes tab
         page.locator('nav.rail-nav a[href="/sources"]').click()
@@ -1068,6 +1250,15 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator(".code-pill", has_text="Morning waking").first.click()
         expect(page.locator(".panel-tabs button.active")).to_contain_text("Codes", timeout=10000)
         expect(page.locator(".code-path-lbl")).to_contain_text("Recovery › Sleep Disruption › Morning waking", timeout=10000)
+        self._capture_moment(
+            page,
+            "transcript_reader_codes",
+            "Transcript source reader with speaker pills, margin code pills, and Codes companion tab",
+            [
+                "Transcript lines on left with 'P1' speaker pill and 'Morning waking' margin code pill",
+                "Codes tab active on right showing full hierarchical code path 'Recovery › Sleep Disruption › Morning waking'",
+            ],
+        )
 
         self._assert_clean_browser(page, page_errors, console_errors, external_requests)
 
@@ -1108,6 +1299,16 @@ class TestBrowserE2E(unittest.TestCase):
         col_chip = page.locator("lk-note-editor button.cm-lk-cite", has_text="Core Scaling").first
         expect(col_chip).to_be_visible(timeout=10000)
         self.assertEqual(col_chip.text_content().strip(), "Core Scaling")
+        self._capture_moment(
+            page,
+            "note_live_math_mermaid",
+            "Note Live Preview rendering MathML equations, Mermaid flowchart SVG, wikilink chips, and task checkbox",
+            [
+                "Live Preview note editor showing rendered MathML inline and display formulas (not raw broken LaTeX)",
+                "Mermaid flowchart SVG ('Hypothesis' -> 'Experiment') visible and non-clipped",
+                "Clickable 'Core Scaling' and 'Methods Sketch' wikilink pills rendered inline",
+            ],
+        )
 
         # Click collection chip -> Collection popup opens -> click paper -> Back returns to Collection
         col_chip.click()
@@ -1162,6 +1363,15 @@ class TestBrowserE2E(unittest.TestCase):
         expect(ver_modal).to_contain_text("Added conclusion paragraph.")
         ver_modal.locator('div[aria-label="Diff display mode"] button', has_text="Split").click()
         expect(ver_modal.locator(".split-table")).to_contain_text("Added conclusion paragraph.", timeout=10000)
+        self._capture_moment(
+            page,
+            "note_versions_split_diff",
+            "Note Versions modal in Split diff mode comparing 'Draft 1' against live draft",
+            [
+                "Versions modal centered with left version list ('Draft 1') and right Split diff table",
+                "Added line 'Added conclusion paragraph.' clearly highlighted without horizontal clipping",
+            ],
+        )
         ver_modal.locator('button[aria-label="Close versions"]').click()
 
         # 5. Type [[collection: -> verify prefix filter popup appears without removed hint and inserts clean label
@@ -1493,6 +1703,15 @@ class TestBrowserE2E(unittest.TestCase):
         # Selective sampling preset: All in library selects only matched Smith & Doe occurrence
         page.locator(".preset-row button", has_text="All in library").click()
         expect(page.locator("aside.reader-right")).to_contain_text("1 selected", timeout=10000)
+        self._capture_moment(
+            page,
+            "grading_dossier_citations",
+            "Grading Dossier with document strip, Main Document PDF, and Citations tab showing matched/unmatched refs",
+            [
+                "Document strip displaying 'Main Document' and 'Ward Interviews' pills",
+                "Citations tab showing two citation cards (Smith and Ghost) with '1 selected' sampling counter",
+            ],
+        )
 
         # 5. Grade tab: bind Exposée rubric, save 1 mark, save Overall Grade & comment
         page.locator('.panel-tabs button[role="tab"]', has_text="Grade").click()
@@ -1507,6 +1726,15 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator('textarea[name="oComment"]').fill("Strong empirical grounding; verify Ghost 2023 citation.")
         page.locator("button", has_text="Save Grade").click()
         expect(page.locator(".ok-chip", has_text="Grade: 1.7")).to_be_visible(timeout=10000)
+        self._capture_moment(
+            page,
+            "grading_dossier_rubric_grade",
+            "Grading Dossier Grade tab with rubric scoring rows and saved overall grade chip",
+            [
+                "Grade tab active with rubric criteria selector and comment field",
+                "Saved overall grade chip 'Grade: 1.7' clearly visible without overlap",
+            ],
+        )
 
         # 6. Grading Chat (manuscript-chat) + unified Chat options, active indicators & Model separation + turn
         page.locator('.panel-tabs button[role="tab"]', has_text="Chat").click()
@@ -1720,6 +1948,15 @@ class TestBrowserE2E(unittest.TestCase):
         sources.set_source_collections(self.ws, p1["id"], ["Retrieval"], actor="human")
         page.locator('div[role="tree"] button', has_text="Retrieval").first.click()
         expect(page).to_have_url(re.compile(rf"^{re.escape(self.base_url)}/collections/"), timeout=10000)
+        self._capture_moment(
+            page,
+            "collections_tree",
+            "Hierarchical Collections tree sidebar with selected 'Retrieval' collection detail",
+            [
+                "Left collection tree showing 'Retrieval' parent and nested 'Dense Search' child",
+                "Main pane displaying 'Retrieval' collection details and assigned 'Alpha Retrieval Paper'",
+            ],
+        )
 
         page.locator("aside.col-sidebar button", has_text="Unassigned").click()
         expect(page).to_have_url(re.compile(rf"^{re.escape(self.base_url)}/collections(?:\?view=unassigned)?$"), timeout=10000)
@@ -2215,6 +2452,15 @@ class TestBrowserE2E(unittest.TestCase):
             expect(dlg).to_contain_text("Hyperbolic Graph Alignment", timeout=5000)
             expect(dlg).to_contain_text("Hyperbolic Synthesis Note", timeout=5000)
             expect(dlg).not_to_contain_text("Secret Hyperbolic Manuscript")
+            self._capture_moment(
+                page,
+                "global_search_modal",
+                "Global Workspace Search modal displaying categorized search hits for 'hyperbolic'",
+                [
+                    "Centered Global Search dialog with query 'hyperbolic', category tabs, and toggles",
+                    "Search results listing 'Hyperbolic Graph Alignment' and 'Hyperbolic Synthesis Note' without leaking manuscript",
+                ],
+            )
 
             # Surrounding paragraphs toggle hides/shows Before/After context snippets
             ctx_box = dlg.get_by_label("Surrounding paragraphs")
@@ -2287,6 +2533,15 @@ class TestBrowserE2E(unittest.TestCase):
             expect(cards.nth(0)).to_contain_text("Cited by 2 papers")
             expect(cards.nth(1)).to_contain_text("Side Missing Study on Biology")
             expect(cards.nth(1)).to_contain_text("Cited by 1 paper")
+            self._capture_moment(
+                page,
+                "reading_list",
+                "What to read next reading list ranked by citation count across library papers",
+                [
+                    "Heading 'What to read next' and collection filter dropdown",
+                    "Two ranked work cards with 'Landmark Missing Study on Graphs' (Cited by 2 papers) first",
+                ],
+            )
 
             # Filter by parent collection -> includes child sub-collection paper, hides Unrelated
             col_select = page.locator("select")
@@ -2438,6 +2693,15 @@ class TestBrowserE2E(unittest.TestCase):
             expect(pdf_row).to_be_visible(timeout=5000)
             pdf_row.get_by_role("button", name="Page 1 preview").click()
             expect(pdf_row.locator(".inbox-preview")).to_contain_text("Unique page-1 preview snippet", timeout=5000)
+            self._capture_moment(
+                page,
+                "sources_inbox_staged",
+                "Sources page with Inbox staging card showing 2 waiting files and expanded Page 1 preview",
+                [
+                    "Inbox card heading 'Inbox (2 waiting)' with PDF and transcript rows",
+                    "Expanded Page 1 preview snippet legible inside 'inbox-alpha.pdf' row alongside title/slug inputs and File button",
+                ],
+            )
 
             # Edit draft Title and Slug and file this item individually
             pdf_row.locator("input.grow.inbox-in").fill("Edited Inbox Paper")
@@ -2779,6 +3043,15 @@ class TestBrowserE2E(unittest.TestCase):
         expect(drawer).to_contain_text("Sleep restriction sharply lowers sustained attention.")
         expect(drawer).to_contain_text("Ada Lovelace")
         expect(drawer.get_by_role("button", name="Preview source →")).to_be_visible()
+        self._capture_moment(
+            page,
+            "review_screening_source_card",
+            "Literature Review Step 1 Screening table filtered by collection with Source Card drawer open",
+            [
+                "Screening table showing Source/Reason/Status/Decision columns and visible abstract snippet",
+                "Source Card drawer open on right showing summary, author 'Ada Lovelace', and 'Preview source →' button",
+            ],
+        )
         drawer.locator('button[aria-label="Close source card"]').click()
         expect(drawer).to_have_count(0, timeout=5000)
 
@@ -2897,6 +3170,15 @@ class TestBrowserE2E(unittest.TestCase):
         synth_sec = page.locator("section[aria-label='New from synthesis']")
         expect(synth_sec).to_be_visible(timeout=10000)
         expect(synth_sec).to_contain_text("Combined therapies consistently boost recovery.")
+        self._capture_moment(
+            page,
+            "desk_checks_and_syntheses",
+            "Desk home showing grouped review checks ('Your work rests on this') and 'New from synthesis'",
+            [
+                "Section 'Your work rests on this' displaying 'Recovery Review' with '2 papers' and 'Check 2' button",
+                "Section 'New from synthesis' displaying synthesized claim card with Check action",
+            ],
+        )
         synth_sec.get_by_role("button", name=re.compile(r"^Check")).first.click()
         expect(page).to_have_url(re.compile(r"/check"), timeout=10000)
         expect(page.locator(".check-right")).to_contain_text("Combined therapies consistently boost recovery.", timeout=10000)
@@ -2918,6 +3200,15 @@ class TestBrowserE2E(unittest.TestCase):
         expect(head).to_contain_text("Claim 1 of 2")
         expect(head).to_contain_text("Paper 1 of 2")
         expect(right).to_contain_text(first_stmt, timeout=10000)
+        self._capture_moment(
+            page,
+            "check_triage_view",
+            "Multi-paper Check triage view showing highlighted paper page on left and claim decision controls on right",
+            [
+                "Header bar displaying 'Recovery Review', 'Claim 1 of 2', 'Paper 1 of 2', and Queue (2) control",
+                "Left pane showing rendered source page and right pane showing claim statement and Approve/Reject actions",
+            ],
+        )
 
         page.get_by_role("button", name=re.compile(r"Queue \(2\)")).click()
         expect(page.locator(".queue-popover")).to_contain_text("Alpha Trial", timeout=5000)
@@ -3256,6 +3547,15 @@ class TestBrowserE2E(unittest.TestCase):
             claims_panel.get_by_role("button", name="Describe images").click()
         expect(claims_panel).to_contain_text("AI image description (lead only)", timeout=10000)
         expect(claims_panel).to_contain_text("Line chart showing latency decreasing steeply", timeout=10000)
+        self._capture_moment(
+            page,
+            "reader_claims_figures_vlm",
+            "Source reader Claims > Figures & Tables subtab with cropped figure thumbnail and AI image description",
+            [
+                "Claims subtabs bar displaying All, Findings, Cited, Dataset, Aims, Methods, Limitations, Figures & Tables",
+                "Loaded figure thumbnail image (non-broken) and 'AI image description (lead only)' text block",
+            ],
+        )
 
         # 3. Text View: verify reflowed prose, Table/Figure start/end markers, and non-quotable inline AI description
         page.locator("lk-source-viewer").get_by_role("button", name="Text", exact=True).click()
@@ -3269,6 +3569,15 @@ class TestBrowserE2E(unittest.TestCase):
         vlm_box = text_doc.locator(".fig-vlm-block")
         expect(vlm_box).to_be_visible(timeout=5000)
         expect(vlm_box).to_contain_text("Line chart showing latency decreasing steeply")
+        self._capture_moment(
+            page,
+            "reader_text_view_markers",
+            "Source reader Text view showing reflowed prose, Table/Figure start-end markers, and inline AI figure description",
+            [
+                "Text view mode active with cleanly reflowed document prose",
+                "Visible Table 1 and Figure 1 start/end markers plus non-overlapping inline AI description card",
+            ],
+        )
         self.assertEqual(vlm_box.evaluate("el => getComputedStyle(el).userSelect"), "none")
 
         # 4. Annotations tab (Source Reader): verify comment is strictly ABOVE quote, quote on card bg, comment on normal bg
@@ -3419,6 +3728,15 @@ class TestBrowserE2E(unittest.TestCase):
         # Inline Mermaid diagram renders inside the chat reply
         mmd_card = chat_panel.locator("lk-safe-mermaid").first
         expect(mmd_card.locator(".mmd-canvas svg")).to_be_visible(timeout=15000)
+        self._capture_moment(
+            page,
+            "grading_notes_comparison_chat",
+            "Grading Notes Split view with manuscript + research scope bar and comparison chat Mermaid diagram",
+            [
+                "Scope bar displaying active note, 'Student Thesis Draft E2E', and 'Reference Method Paper' chips",
+                "Rendered inline Mermaid SVG diagram inside assistant reply alongside note editor",
+            ],
+        )
 
         # Extend Mermaid figure to full screen
         mmd_card.get_by_role("button", name="Open Mermaid diagram in full screen").click()
@@ -3427,6 +3745,15 @@ class TestBrowserE2E(unittest.TestCase):
         fs_modal = fs_backdrop.locator(".mmd-modal")
         fs_svg = fs_backdrop.locator(".mmd-modal-canvas svg")
         expect(fs_svg).to_be_visible(timeout=5000)
+        self._capture_moment(
+            page,
+            "mermaid_fullscreen_modal",
+            "Full-screen Mermaid diagram viewer modal with zoom controls and rendered SVG",
+            [
+                "Full-screen overlay covering viewport cleanly with readable zoom toolbar (Zoom in, 100%, Fit)",
+                "Mermaid SVG diagram centered and legible without clipping or distortion",
+            ],
+        )
 
         fs_geom = page.evaluate(
             """() => {

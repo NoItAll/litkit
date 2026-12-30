@@ -30,6 +30,7 @@ yarn-error.log*
 
 # Local litkit workspace / SQLite artifacts
 .litkit/
+.e2e-screenshots/
 vault/
 *.db
 *.db-wal
