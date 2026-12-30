@@ -85,9 +85,8 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
 
 - **Secondary LLM (`small_model`)**: configured in Settings alongside the primary chat model (and overridable per Reader
   or Grading chat for full-source briefs); routes lightweight jobs (`small-reader`, all `/read` jobs including
-  `critique`/`--for`, `/inbox`, `/lint`, auto-naming, closest-abstract, collection/review screening, Fill cells, Blind
-  second-reader, and Compare blind) to a fast model. Verification (`/verify`, post-read checks) and dendrogram LLM
-  suggestions default to the primary model (unless overridden).
+  `critique`/`--for`, `/verify --manuscript`, `/inbox`, `/lint`, auto-naming, closest-abstract, screening, Fill cells,
+  Blind second-reader, Compare blind) to a fast model. Claim/note `/verify` & dendrogram suggestions use the primary model.
 - **Verification models**: `verifier_model` (`verifier`, `point-checker`, and `/verify --manuscript`, which defaults to Secondary LLM when `verifier_model` is unset) and
   `second_reader_model` (`second-reader`, `blind-auditor`, falling back to `small_model`) override the default model for
   those checks (unless an explicit per-job model is chosen).

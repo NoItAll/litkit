@@ -1094,24 +1094,24 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       'followup',
     ]);
 
-    // All ticked by default -> full verify without --only
+    // All ticked + full mode by default (matching Research Extract…) -> full verify with --full
     comp.store.runSelectedChecks(ms);
     await new Promise((r) => setTimeout(r, 0));
     expect(jobPosts).toHaveLength(1);
-    expect(jobPosts[0]).toEqual({ cmd: 'verify', text: '--manuscript src-ms1' });
+    expect(jobPosts[0]).toEqual({ cmd: 'verify', text: '--manuscript src-ms1 --full' });
 
-    // Uncheck some types + switch to full mode + set model override -> comma-separated --only + --full + model
+    // Uncheck some types + switch to search mode + set model override -> comma-separated --only without --full + model
     comp.store.toggleCheckTarget('citations', false);
     comp.store.toggleCheckTarget('materials', false);
     comp.store.toggleCheckTarget('followup', false);
-    comp.store.checkMode.set('full');
+    comp.store.checkMode.set('search');
     comp.store.checkModel.set('openai/gpt-5');
     comp.store.runSelectedChecks(ms);
     await new Promise((r) => setTimeout(r, 0));
     expect(jobPosts).toHaveLength(2);
     expect(jobPosts[1]).toEqual({
       cmd: 'verify',
-      text: '--manuscript src-ms1 --only quality,results --full',
+      text: '--manuscript src-ms1 --only quality,results',
       model: 'openai/gpt-5',
     });
 

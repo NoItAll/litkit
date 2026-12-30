@@ -3352,4 +3352,46 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevLS });
     }
   });
+
+  it('Switching from a busy real chat to a new blank draft chat does not steal its pending send or queue', () => {
+    const { effectScheduler, flushEffects } = createTestEffectScheduler();
+    const { api, toast, ws, injector } = makeSharedInjector(vi.fn(async () => jsonResponse({})) as typeof fetch);
+    const panelInjector = Injector.create({
+      parent: injector,
+      providers: [
+        ...baseAngularProviders({ onDestroy: () => () => {} }, { effectScheduler }),
+        { provide: ApiService, useValue: api },
+        { provide: ToastService, useValue: toast },
+        { provide: WorkspaceStateService, useValue: ws },
+      ],
+    });
+    const panel = runInInjectionContext(panelInjector, () => new ChatPanelComponent());
+    const chatSig = signal<Record<string, unknown> | null>({ id: 'chat-A', kind: 'synth', messages: [] });
+    const sendingSig = signal(false);
+    Object.defineProperty(panel, 'mode', { value: signal<'reader' | 'synth' | 'manuscript'>('synth') });
+    Object.defineProperty(panel, 'chat', { value: chatSig });
+    Object.defineProperty(panel, 'sending', { value: sendingSig });
+    flushEffects();
+
+    // Send on real chat-A, mark sending=true, and queue a follow-up on chat-A
+    panel.draft.set('First prompt on A');
+    panel.submit();
+    sendingSig.set(true);
+    flushEffects();
+    panel.draft.set('Queued follow-up on A');
+    panel.submit();
+    expect(ws.queuedChatMessages('chat-A')).toHaveLength(1);
+
+    // User clicks + New chat while chat-A is still running -> switches to __draft__ (idle)
+    chatSig.set({ id: '__draft__', _draft: true, kind: 'synth', messages: [] });
+    sendingSig.set(false);
+    flushEffects();
+
+    // __draft__ must stay clean (no stolen draft, no false error, no stolen queue) and chat-A keeps its queue
+    expect(panel.draft()).toBe('');
+    expect(ws.chatErrors()['__draft__'] ?? '').toBe('');
+    expect(ws.queuedChatMessages('__draft__')).toHaveLength(0);
+    expect(ws.queuedChatMessages('chat-A')).toHaveLength(1);
+    panel.ngOnDestroy();
+  });
 });

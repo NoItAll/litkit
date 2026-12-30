@@ -276,7 +276,7 @@ export class GradingStore {
   readonly checkSelected = signal<Set<CheckTargetKey>>(
     new Set(['quality', 'results', 'citations', 'materials', 'followup']),
   );
-  readonly checkMode = signal<'search' | 'full'>('search');
+  readonly checkMode = signal<'search' | 'full'>('full');
   readonly checkModel = signal('');
   readonly docChat = new DocChatController({
     mode: 'manuscript',

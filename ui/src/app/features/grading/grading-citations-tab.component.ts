@@ -43,7 +43,7 @@ import { GradingStore } from './grading.store';
             <span class="muted tiny-note">{{ store.selectedVerifiableIds().length }} selected</span>
           </div>
           <div class="row preset-row">
-            <button type="button" class="pill" title="Select 10 stratified citations to verify with the Primary LLM (or verifier override)" (click)="store.applyCitationPreset('spot_check', 10)">Spot-check 10</button>
+            <button type="button" class="pill" title="Select 10 stratified citations to verify with the Secondary LLM (or verifier override)" (click)="store.applyCitationPreset('spot_check', 10)">Spot-check 10</button>
             <button type="button" class="pill" (click)="store.applyCitationPreset('high_risk', 15)">High-risk (numbers/quotes)</button>
             <button type="button" class="pill" (click)="store.applyCitationPreset('core_refs', 15)">Core refs</button>
             <button type="button" class="pill" (click)="store.applyCitationPreset('all_in_library', 50)">All in library</button>

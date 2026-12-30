@@ -80,6 +80,7 @@ export interface LibraryScopeSelection {
 
 interface PendingSend {
   chatId: string;
+  originDraftId?: string;
   rawDraft: string;
   content: string;
   stance: string;
@@ -1659,12 +1660,32 @@ export class ChatPanelComponent implements OnDestroy {
         this.stopReconcilePoll();
         untracked(() => {
           const prevPending = prevCid ? this.getPendingSend(prevCid) : null;
-          const promotingDraft = Boolean(prevCid && cid && isDraftChatId(prevCid) && !isDraftChatId(cid) && (this.sending() || prevPending));
-          const rollingBackDraft = Boolean(prevCid && cid && !isDraftChatId(prevCid) && isDraftChatId(cid) && prevPending);
+          const promotingDraft = Boolean(
+            prevCid &&
+            cid &&
+            isDraftChatId(prevCid) &&
+            !isDraftChatId(cid) &&
+            prevPending &&
+            this.sending() &&
+            this.messages().length <= 1,
+          );
+          const rollingBackDraft = Boolean(
+            prevCid &&
+            cid &&
+            !isDraftChatId(prevCid) &&
+            isDraftChatId(cid) &&
+            prevPending &&
+            prevPending.originDraftId === cid,
+          );
           if (promotingDraft || rollingBackDraft) {
             if (prevPending) {
               this.setPendingSend(prevCid, null);
-              this.setPendingSend(cid, { ...prevPending, chatId: cid, sawRunning: prevPending.sawRunning || this.sending() });
+              this.setPendingSend(cid, {
+                ...prevPending,
+                chatId: cid,
+                originDraftId: promotingDraft ? prevCid : undefined,
+                sawRunning: prevPending.sawRunning || this.sending(),
+              });
             }
             const wasPrevSending = this.prevSendingByChat.get(prevCid);
             if (wasPrevSending !== undefined) {
