@@ -303,6 +303,7 @@ export interface AsyncActionOptions<T = unknown> {
   busy?: AsyncActionBusy;
   task: () => Promise<T>;
   okMsg?: string | ((result: T) => string | null | undefined);
+  okKind?: 'info' | 'success';
   errMsg?: string;
   onSuccess?: (result: T) => void | Promise<void>;
 }
@@ -324,7 +325,7 @@ export async function runAsyncAction<T>(opts: AsyncActionOptions<T>): Promise<T 
     }
     if (opts.okMsg !== undefined) {
       const msg = typeof opts.okMsg === 'function' ? opts.okMsg(res) : opts.okMsg;
-      if (msg) opts.toast?.show(msg, 'success');
+      if (msg) opts.toast?.show(msg, opts.okKind ?? 'success');
     }
     return res;
   } catch (e) {

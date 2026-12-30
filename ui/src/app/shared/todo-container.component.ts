@@ -11,6 +11,7 @@ import {
   localTodayIso,
   parseTodoBlockConfig,
   serializeTodoBlockConfig,
+  toggleNoteTodo,
 } from '../core/todo-block';
 import { ToastService } from '../core/toast.service';
 import { extractError } from '../core/ui-utils';
@@ -158,7 +159,7 @@ const TODO_SSE_TABLES = new Set(['notes', 'note_folders']);
                 [checked]="item.done"
                 [disabled]="togglingKey() === item.note_slug + ':' + item.line_no"
                 [attr.aria-label]="'Toggle TODO: ' + item.text"
-                (change)="toggleItem(item, $any($event.target).checked)"
+                (change)="toggleItem(item, $any($event.target).checked, $any($event.target))"
               />
               <span class="todo-text">{{ item.text }}</span>
               @if (badge) {
@@ -497,26 +498,18 @@ export class TodoContainerComponent {
     return formatDeadlineBadge(item.deadline, item.due_in_days, item.done);
   }
 
-  async toggleItem(item: NoteTodoItem, done: boolean): Promise<void> {
-    const key = `${item.note_slug}:${item.line_no}`;
-    this.togglingKey.set(key);
-    try {
-      const pre = this.beforeToggle();
-      if (pre) await pre(item.note_slug);
-      const res = await this.api.client.POST('/api/notes/{ref}/todos/toggle', {
-        params: { path: { ref: item.note_slug } },
-        body: { line_no: item.line_no, done, expected_text: item.raw_text },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not update TODO item'), 'error');
-        return;
-      }
-      const post = this.afterToggle();
-      if (post) await post(item.note_slug);
-      await this.loadTodos(this.config());
-    } finally {
-      if (this.togglingKey() === key) this.togglingKey.set('');
-    }
+  async toggleItem(item: NoteTodoItem, done: boolean, checkbox?: HTMLInputElement): Promise<void> {
+    await toggleNoteTodo({
+      api: this.api,
+      toast: this.toast,
+      item,
+      done,
+      checkbox,
+      togglingKey: this.togglingKey,
+      beforeToggle: this.beforeToggle(),
+      afterToggle: this.afterToggle(),
+      onSuccess: () => this.loadTodos(this.config()),
+    });
   }
 
   openNote(slug: string): void {

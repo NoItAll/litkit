@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { ApiService } from './api.service';
 import {
   isUploadDateFilterActive,
   matchesUploadDateFilter,
+  runSuggestCollectionsBatch,
   sortCollectionSources,
   UploadDateFilter,
 } from './collection-filter';
@@ -59,5 +61,38 @@ describe('collection upload-date filter & sort', () => {
     expect(sortCollectionSources(rows, 'year_desc').map((r) => r.id)).toEqual(['2', '1', '3']);
     expect(sortCollectionSources(rows, 'title').map((r) => r.id)).toEqual(['2', '1', '3']);
     expect(sortCollectionSources(rows, 'default').map((r) => r.id)).toEqual(['1', '2', '3']);
+  });
+
+  it('runSuggestCollectionsBatch isolates per-item network rejections and summarizes partial failures', async () => {
+    let call = 0;
+    const api = {
+      client: {
+        POST: vi.fn(async () => {
+          call += 1;
+          if (call === 1) throw new TypeError('network blip');
+          return { data: { created: [{ id: 'p1' }, { id: 'p2' }] }, error: undefined };
+        }),
+      },
+    } as unknown as Pick<ApiService, 'client'>;
+    const toasts: Array<{ msg: string; kind?: string }> = [];
+    const toast = { show: (msg: string, kind?: 'info' | 'success' | 'error') => toasts.push({ msg, kind }) };
+    const progress: Array<{ current: number; total: number } | null> = [];
+    const refresh = vi.fn(async () => {});
+
+    const res = await runSuggestCollectionsBatch({
+      api,
+      toast,
+      sourceIds: ['s1', 's2'],
+      isCancelled: () => false,
+      onProgress: (p) => progress.push(p),
+      onRefreshWorkspace: refresh,
+    });
+    expect(res).toEqual({ totalCreated: 2, processed: 2, failed: 1 });
+    expect(progress).toEqual([
+      { current: 1, total: 2 },
+      { current: 2, total: 2 },
+    ]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(toasts).toEqual([{ msg: 'Queued 2 collection suggestion(s) on Desk (1 failed)', kind: 'info' }]);
   });
 });

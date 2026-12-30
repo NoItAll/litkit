@@ -5,7 +5,7 @@ import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService, watchEventsJobEvents, watchEventsTables } from '../../core/events.service';
 import { WordSegment } from '../../core/text-diff';
-import { type NoteTodoItem, formatDeadlineBadge, localTodayIso } from '../../core/todo-block';
+import { type NoteTodoItem, formatDeadlineBadge, localTodayIso, toggleNoteTodo } from '../../core/todo-block';
 import { ToastService } from '../../core/toast.service';
 import { extractError, kindLabel, shortModelName, truncateText } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
@@ -165,7 +165,7 @@ const DESK_SSE_TABLES = new Set([
                 [checked]="t.done"
                 [disabled]="togglingTodoKey() === t.note_slug + ':' + t.line_no"
                 [attr.aria-label]="'Complete TODO: ' + t.text"
-                (change)="toggleDeskTodo(t, $any($event.target).checked)"
+                (change)="toggleDeskTodo(t, $any($event.target).checked, $any($event.target))"
               />
               <span class="todo-desk-text">{{ t.text }}</span>
             </label>
@@ -832,22 +832,16 @@ export class DeskComponent {
     }
   }
 
-  async toggleDeskTodo(item: NoteTodoItem, done: boolean): Promise<void> {
-    const key = `${item.note_slug}:${item.line_no}`;
-    this.togglingTodoKey.set(key);
-    try {
-      const res = await this.api.client.POST('/api/notes/{ref}/todos/toggle', {
-        params: { path: { ref: item.note_slug } },
-        body: { line_no: item.line_no, done, expected_text: item.raw_text },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not update TODO item'), 'error');
-        return;
-      }
-      this.toast.show(done ? 'TODO marked done' : 'TODO reopened', 'success');
-      await this.loadUpcomingTodos();
-    } finally {
-      if (this.togglingTodoKey() === key) this.togglingTodoKey.set('');
-    }
+  async toggleDeskTodo(item: NoteTodoItem, done: boolean, checkbox?: HTMLInputElement): Promise<void> {
+    await toggleNoteTodo({
+      api: this.api,
+      toast: this.toast,
+      item,
+      done,
+      checkbox,
+      togglingKey: this.togglingTodoKey,
+      successToast: done ? 'TODO marked done' : 'TODO reopened',
+      onSuccess: () => this.loadUpcomingTodos(),
+    });
   }
 }

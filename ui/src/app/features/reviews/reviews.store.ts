@@ -5,6 +5,7 @@ import { map } from 'rxjs';
 import { ApiService } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
+import { ClaimSubmissionService } from '../../core/claim-submission.service';
 import { EventsService, watchEventsTables } from '../../core/events.service';
 import { ToastService } from '../../core/toast.service';
 import { asRecord, asStringList, downloadTextFile, extractError } from '../../core/ui-utils';
@@ -63,6 +64,7 @@ export class ReviewsStore {
   readonly check = inject(CheckService);
   readonly wsState = inject(WorkspaceStateService);
   readonly cite = inject(CiteModalService);
+  private readonly claimSubmit = inject(ClaimSubmissionService, { optional: true }) ?? new ClaimSubmissionService();
 
   readonly activeSlug = toSignal(
     this.route.paramMap.pipe(map((pm) => pm.get('slug') ?? '')),
@@ -962,13 +964,16 @@ export class ReviewsStore {
           if (!qid) {
             const qText = (entry.text || '').trim();
             if (!qText) continue;
-            const qRes = await this.api.client.POST('/api/quotes', {
-              body: { source_id: sc.sourceId, text: qText, verify_verbatim: true },
+            const qRes = await this.claimSubmit.createVerifiedQuote({
+              source_id: sc.sourceId,
+              text: qText,
+              allowUnverifiedFallback: false,
+              fallbackError: 'Could not verify verbatim quote in source',
             });
-            if (qRes.error || !qRes.data) {
-              return { error: extractError(qRes.error, 'Could not verify verbatim quote in source') };
+            if (!qRes.ok || !qRes.quoteId) {
+              return { error: qRes.error ?? 'Could not verify verbatim quote in source' };
             }
-            qid = String((qRes.data as Record<string, unknown>)['id'] ?? '');
+            qid = qRes.quoteId;
           }
           if (qid && !quoteIds.includes(qid)) quoteIds.push(qid);
         }
@@ -1004,13 +1009,16 @@ export class ReviewsStore {
         if (!qid) {
           const qText = payload.quoteText.trim();
           if (!qText) return { error: 'Select or paste a verbatim backing quote' };
-          const qRes = await this.api.client.POST('/api/quotes', {
-            body: { source_id: sc.sourceId, text: qText, verify_verbatim: true },
+          const qRes = await this.claimSubmit.createVerifiedQuote({
+            source_id: sc.sourceId,
+            text: qText,
+            allowUnverifiedFallback: false,
+            fallbackError: 'Could not verify verbatim quote in source',
           });
-          if (qRes.error || !qRes.data) {
-            return { error: extractError(qRes.error, 'Could not verify verbatim quote in source') };
+          if (!qRes.ok || !qRes.quoteId) {
+            return { error: qRes.error ?? 'Could not verify verbatim quote in source' };
           }
-          qid = String((qRes.data as Record<string, unknown>)['id'] ?? '');
+          qid = qRes.quoteId;
         }
         if (!qid || existingQuoteIds.includes(qid)) {
           return { data: {} };

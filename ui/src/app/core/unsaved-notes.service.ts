@@ -11,6 +11,7 @@ export interface UnsavedNoteDraft {
   error: string;
   updatedAt: number;
   retryCount: number;
+  seq: number;
   scope?: 'research' | 'grading';
   conflict?: boolean;
   deletedElsewhere?: boolean;
@@ -53,6 +54,13 @@ export class UnsavedNotesService {
   private readonly pendingFollowUp = new Map<string, NoteSaveOptions>();
   private readonly pendingFollowUpPromise = new Map<string, Promise<NoteSaveResult>>();
   private readonly knownHashes = new Map<string, string>();
+  private readonly draftSeq = new Map<string, number>();
+
+  private nextSeq(slug: string): number {
+    const next = (this.draftSeq.get(slug) ?? 0) + 1;
+    this.draftSeq.set(slug, next);
+    return next;
+  }
 
   readonly drafts = this.draftsMap.asReadonly();
   readonly pendingCount = computed(() => this.draftsMap().size);
@@ -145,6 +153,7 @@ export class UnsavedNotesService {
       !prev || prev.title !== draft.title || prev.body_md !== draft.body_md;
     const retryCount =
       opts?.retryCount !== undefined ? opts.retryCount : contentChanged ? 0 : prev.retryCount;
+    const seq = this.nextSeq(slug);
 
     const nextDraft: UnsavedNoteDraft = {
       slug,
@@ -154,6 +163,7 @@ export class UnsavedNotesService {
       error: draft.error,
       updatedAt: Date.now(),
       retryCount,
+      seq,
       scope: draft.scope ?? prev?.scope,
       conflict: Boolean(draft.conflict),
       deletedElsewhere: Boolean(draft.deletedElsewhere),
@@ -226,6 +236,7 @@ export class UnsavedNotesService {
       return Promise.resolve({ ok: false, saved: null, error: 'Missing note slug' });
     }
     this.cancelRetryTimer(slug);
+    const saveSeq = this.nextSeq(slug);
 
     const active = this.inFlight.get(slug);
     if (active) {
@@ -285,7 +296,7 @@ export class UnsavedNotesService {
       return followUp;
     }
 
-    const promise = this.executeSave(slug, opts);
+    const promise = this.executeSave(slug, opts, saveSeq);
     this.inFlight.set(slug, promise);
     this.inFlightSnapshot.set(slug, opts);
     void promise.finally(() => {
@@ -341,7 +352,7 @@ export class UnsavedNotesService {
     );
   }
 
-  private async executeSave(slug: string, opts: NoteSaveOptions): Promise<NoteSaveResult> {
+  private async executeSave(slug: string, opts: NoteSaveOptions, startSeq = this.nextSeq(slug)): Promise<NoteSaveResult> {
     const expectedHash = opts.force ? undefined : (opts.expectedHash || undefined);
     try {
       const res = await this.api.client.PUT('/api/notes/{slug}', {
@@ -384,9 +395,9 @@ export class UnsavedNotesService {
       const stillMatches =
         !cur || (cur.title === opts.title && cur.body_md === opts.body_md);
 
-      if (stillMatches) {
+      if (!cur || cur.seq <= startSeq || stillMatches) {
         this.clearDraft(slug);
-      } else if (cur) {
+      } else {
         this.setDraft(
           slug,
           {
@@ -394,6 +405,9 @@ export class UnsavedNotesService {
             body_md: cur.body_md,
             baseHash: nextHash || cur.baseHash,
             error: cur.error,
+            scope: cur.scope,
+            conflict: cur.conflict,
+            deletedElsewhere: cur.deletedElsewhere,
           },
           { scheduleRetry: !this.pendingFollowUp.has(slug), retryCount: 0 },
         );

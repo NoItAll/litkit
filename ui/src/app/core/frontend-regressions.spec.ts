@@ -371,4 +371,79 @@ describe('Frontend regressions from semantic-equivalence review', () => {
       'Failed to add custom claim type',
     );
   });
+
+  it('ClaimSubmissionService.createVerifiedQuote defaults locator_type to page when page and lines are omitted, and line when lines are provided without page', async () => {
+    const postedBodies: Record<string, unknown>[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (req.method === 'POST' && new URL(req.url).pathname === '/api/quotes') {
+        const body = (await req.clone().json()) as Record<string, unknown>;
+        postedBodies.push(body);
+        return jsonResponse({ id: `qt-${postedBodies.length}`, ...body });
+      }
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        ApiService,
+        ToastService,
+        ClaimSubmissionService,
+      ],
+    });
+    const claimSvc = injector.get(ClaimSubmissionService);
+
+    // Omitting locator_type, page, and lines defaults to 'page'
+    const pdfRes = await claimSvc.createVerifiedQuote({
+      source_id: 's-pdf',
+      text: 'Exact passage from PDF without explicit page',
+    });
+    expect(pdfRes.ok).toBe(true);
+    expect(postedBodies[0]).toMatchObject({
+      source_id: 's-pdf',
+      locator_type: 'page',
+      page: null,
+      lines: null,
+    });
+
+    // Providing lines without page defaults to 'line'
+    const lineRes = await claimSvc.createVerifiedQuote({
+      source_id: 's-tr',
+      text: 'Exact passage from transcript',
+      lines: [12, 14],
+    });
+    expect(lineRes.ok).toBe(true);
+    expect(postedBodies[1]).toMatchObject({
+      source_id: 's-tr',
+      locator_type: 'line',
+      page: null,
+      lines: [12, 14],
+      locator: 'l. 12–14',
+    });
+
+    // Explicit empty lines without page still defaults to 'page'
+    const emptyLinesRes = await claimSvc.createVerifiedQuote({
+      source_id: 's-pdf-2',
+      text: 'Passage with empty lines array',
+      lines: [],
+    });
+    expect(emptyLinesRes.ok).toBe(true);
+    expect(postedBodies[2]).toMatchObject({
+      source_id: 's-pdf-2',
+      locator_type: 'page',
+    });
+
+    // Explicit locator_type override is preserved
+    const explicitRes = await claimSvc.createVerifiedQuote({
+      source_id: 's-tr-2',
+      text: 'Explicit line source quote without line numbers',
+      locator_type: 'line',
+    });
+    expect(explicitRes.ok).toBe(true);
+    expect(postedBodies[3]).toMatchObject({
+      source_id: 's-tr-2',
+      locator_type: 'line',
+    });
+  });
 });

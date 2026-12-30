@@ -44,9 +44,9 @@ import {
   addDaysIso,
   isValidIsoDate,
   localTodayIso,
+  toggleNoteTodo,
 } from '../core/todo-block';
 import { ToastService } from '../core/toast.service';
-import { extractError } from '../core/ui-utils';
 import { WorkspaceStateService } from '../core/workspace-state.service';
 import { MathSymbolPickerComponent } from './math-symbol-picker.component';
 import { SafeMathComponent } from './safe-math.component';
@@ -1200,25 +1200,15 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
     }
   }
 
-  private async toggleLiveTodo(item: NoteTodoItem, done: boolean): Promise<boolean> {
-    try {
-      const pre = this.beforeTodoToggle();
-      if (pre) await pre(item.note_slug);
-      const res = await this.api.client.POST('/api/notes/{ref}/todos/toggle', {
-        params: { path: { ref: item.note_slug } },
-        body: { line_no: item.line_no, done, expected_text: item.raw_text },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not update TODO item'), 'error');
-        return false;
-      }
-      const post = this.afterTodoToggle();
-      if (post) await post(item.note_slug);
-      return true;
-    } catch (err) {
-      this.toast.show(extractError(err, 'Could not update TODO item'), 'error');
-      return false;
-    }
+  private toggleLiveTodo(item: NoteTodoItem, done: boolean): Promise<boolean> {
+    return toggleNoteTodo({
+      api: this.api,
+      toast: this.toast,
+      item,
+      done,
+      beforeToggle: this.beforeTodoToggle(),
+      afterToggle: this.afterTodoToggle(),
+    });
   }
 
   focus(): void {

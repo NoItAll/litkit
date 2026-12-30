@@ -1113,14 +1113,9 @@ export class GradingStore {
 
   openDossier(slug: string, skipConfirm = false): void {
     if (skipConfirm) this.bypassDeactivateConfirm = true;
-    void this.router
-      .navigate(['/grading', slug])
-      .then((navigated) => {
-        if (navigated) this.tab.set('overview');
-      })
-      .finally(() => {
-        this.bypassDeactivateConfirm = false;
-      });
+    void this.router.navigate(['/grading', slug]).finally(() => {
+      this.bypassDeactivateConfirm = false;
+    });
   }
 
   backToDossiers(skipConfirm = false): void {

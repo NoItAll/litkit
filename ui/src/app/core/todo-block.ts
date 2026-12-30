@@ -1,7 +1,11 @@
 /**
  * Pure helpers for parsing, serializing, and formatting ```todo container blocks
- * and @due(YYYY-MM-DD) / due:YYYY-MM-DD task deadlines.
+ * and @due(YYYY-MM-DD) / due:YYYY-MM-DD task deadlines, plus shared TODO toggle runner.
  */
+import type { WritableSignal } from '@angular/core';
+import type { ApiService } from './api.service';
+import type { ToastService } from './toast.service';
+import { extractError } from './ui-utils';
 
 export type TodoDeadlineFilter =
   | 'all'
@@ -221,4 +225,54 @@ export function replaceTodoFenceInMarkdown(
     i++;
   }
   return null;
+}
+
+export interface ToggleNoteTodoOptions {
+  api: Pick<ApiService, 'client'>;
+  toast: Pick<ToastService, 'show'>;
+  item: NoteTodoItem;
+  done: boolean;
+  checkbox?: Pick<HTMLInputElement, 'checked'> | null;
+  togglingKey?: WritableSignal<string>;
+  beforeToggle?: ((slug: string) => Promise<void>) | null;
+  afterToggle?: ((slug: string) => Promise<void>) | null;
+  onSuccess?: () => void | Promise<void>;
+  successToast?: string;
+}
+
+/**
+ * Toggle a single Markdown checklist TODO item via the backend endpoint,
+ * reverting `checkbox.checked` and toasting on API or network failure.
+ */
+export async function toggleNoteTodo(opts: ToggleNoteTodoOptions): Promise<boolean> {
+  const { api, toast, item, done, checkbox, togglingKey, beforeToggle, afterToggle, onSuccess, successToast } = opts;
+  const key = `${item.note_slug}:${item.line_no}`;
+  togglingKey?.set(key);
+  let toggled = false;
+  const revertCheckbox = () => {
+    if (checkbox && !toggled) checkbox.checked = item.done;
+  };
+  try {
+    if (beforeToggle) await beforeToggle(item.note_slug);
+    const res = await api.client.POST('/api/notes/{ref}/todos/toggle', {
+      params: { path: { ref: item.note_slug } },
+      body: { line_no: item.line_no, done, expected_text: item.raw_text },
+    });
+    if (res.error) {
+      revertCheckbox();
+      toast.show(extractError(res.error, 'Could not update TODO item'), 'error');
+      return false;
+    }
+    toggled = true;
+    if (afterToggle) await afterToggle(item.note_slug);
+    if (successToast) toast.show(successToast, 'success');
+    if (onSuccess) await onSuccess();
+    return true;
+  } catch (err) {
+    revertCheckbox();
+    toast.show(extractError(err, 'Could not update TODO item'), 'error');
+    return false;
+  } finally {
+    if (togglingKey && togglingKey() === key) togglingKey.set('');
+  }
 }

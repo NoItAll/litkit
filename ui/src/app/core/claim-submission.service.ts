@@ -93,7 +93,7 @@ export class ClaimSubmissionService {
     const body = {
       source_id: req.source_id,
       text: cleanText,
-      locator_type: req.locator_type ?? (req.page ? 'page' : 'line'),
+      locator_type: req.locator_type ?? (req.lines && req.lines.length > 0 && !req.page ? 'line' : 'page'),
       page: req.page ?? null,
       lines: req.lines ?? null,
       speaker: req.speaker ?? '',

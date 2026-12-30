@@ -10,6 +10,7 @@ import {
   UploadDatePreset,
   isUploadDateFilterActive,
   matchesUploadDateFilter,
+  runSuggestCollectionsBatch,
   sortCollectionSources,
 } from '../../core/collection-filter';
 import { formatDate, formatDateTime } from '../../core/date-format';
@@ -658,6 +659,7 @@ export class CollectionsComponent {
   readonly suggestingBatch = signal(false);
   readonly matchProgress = signal<{ current: number; total: number } | null>(null);
   private cancelBatchMatch = false;
+  private destroyed = false;
   readonly scanningCollection = signal(false);
   readonly scanningCollectionId = signal('');
   readonly scanningCollectionName = signal('');
@@ -869,6 +871,7 @@ export class CollectionsComponent {
 
   constructor() {
     this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
       this.cancelBatchMatch = true;
       this.cancelCollectionScan = true;
     });
@@ -1448,37 +1451,17 @@ export class CollectionsComponent {
     if (sourceIds.length === 0 || this.suggestingBatch()) return;
     this.suggestingBatch.set(true);
     this.cancelBatchMatch = false;
-    let totalCreated = 0;
-    let processed = 0;
-    let failed = 0;
-    let firstErr = '';
     try {
-      for (let i = 0; i < sourceIds.length; i++) {
-        if (this.cancelBatchMatch) break;
-        this.matchProgress.set({ current: i + 1, total: sourceIds.length });
-        const res = await this.api.client.POST('/api/sources/suggest-collections-batch', {
-          body: { source_ids: [sourceIds[i]] },
-        });
-        processed += 1;
-        if (res.error || !res.data) {
-          failed += 1;
-          if (!firstErr) firstErr = extractError(res.error, 'Suggestion failed');
-          continue;
-        }
-        const d = res.data as Record<string, unknown>;
-        totalCreated += (d['created'] as unknown[] | undefined)?.length ?? 0;
-      }
-      if (totalCreated > 0) {
-        await this.ws.refresh();
-      }
-      const stoppedNote = this.cancelBatchMatch ? ` (stopped after ${processed} of ${sourceIds.length})` : '';
-      if (failed > 0 && totalCreated === 0) {
-        this.toast.show(`${firstErr || 'Suggestion failed'}${stoppedNote}`, 'error');
-      } else if (totalCreated > 0) {
-        this.toast.show(`Queued ${totalCreated} collection suggestion(s) on Desk${stoppedNote}`, 'success');
-      } else {
-        this.toast.show(`No new matching collections found${stoppedNote}`, 'info');
-      }
+      await runSuggestCollectionsBatch({
+        api: this.api,
+        toast: this.toast,
+        sourceIds,
+        isCancelled: () => this.cancelBatchMatch,
+        isDestroyed: () => this.destroyed,
+        onProgress: (p) => this.matchProgress.set(p),
+        onRefreshWorkspace: () => this.ws.refresh(),
+        errorFallback: 'Suggestion failed',
+      });
     } finally {
       this.suggestingBatch.set(false);
       this.matchProgress.set(null);

@@ -8,7 +8,7 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { EventsService, watchEventsTables } from '../../core/events.service';
 import { formatPageRef } from '../../core/page-labels';
 import { ToastService } from '../../core/toast.service';
-import { downloadTextFile, extractError } from '../../core/ui-utils';
+import { downloadTextFile, extractError, runMutation } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
 import { ModelPickerComponent } from '../../shared/model-picker.component';
@@ -981,25 +981,24 @@ export class CodingComponent {
   async createCodebook(): Promise<void> {
     const title = this.newCbTitle.trim();
     if (!title || this.creatingCb()) return;
-    this.creatingCb.set(true);
-    try {
-      const res = await this.api.client.POST('/api/codebooks', {
-        body: { title, description: this.newCbDesc.trim() },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not create codebook'), 'error');
-        return;
-      }
-      const created = res.data as Record<string, unknown>;
-      this.newCbTitle = '';
-      this.newCbDesc = '';
-      this.createOpen.set(false);
-      await this.loadAll();
-      this.toast.show(`Created codebook "${title}"`, 'success');
-      void this.router.navigate(['/coding', String(created['slug'])]);
-    } finally {
-      this.creatingCb.set(false);
-    }
+    await runMutation({
+      busy: this.creatingCb,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/codebooks', {
+          body: { title, description: this.newCbDesc.trim() },
+        }),
+      okMsg: `Created codebook "${title}"`,
+      errMsg: 'Could not create codebook',
+      onSuccess: async (res) => {
+        const created = res.data as Record<string, unknown>;
+        this.newCbTitle = '';
+        this.newCbDesc = '';
+        this.createOpen.set(false);
+        await this.loadAll();
+        void this.router.navigate(['/coding', String(created['slug'])]);
+      },
+    });
   }
 
   startEditCodebook(cb: Record<string, unknown>): void {
@@ -1017,47 +1016,45 @@ export class CodingComponent {
     const title = this.editCbTitle.trim();
     if (!title || this.savingCb()) return;
     const cbId = String(cb['id']);
-    this.savingCb.set(true);
-    try {
-      const res = await this.api.client.PATCH('/api/codebooks/{ref}', {
-        params: { path: { ref: cbId } },
-        body: { title, description: this.editCbDesc.trim() },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not update codebook'), 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) {
-        this.editingCb.set(false);
-        await Promise.all([this.loadCodebookDetail(cbId), this.loadAll()]);
-      } else {
-        await this.loadAll();
-      }
-      this.toast.show('Codebook updated', 'success');
-    } finally {
-      this.savingCb.set(false);
-    }
+    await runMutation({
+      busy: this.savingCb,
+      toast: this.toast,
+      task: () =>
+        this.api.client.PATCH('/api/codebooks/{ref}', {
+          params: { path: { ref: cbId } },
+          body: { title, description: this.editCbDesc.trim() },
+        }),
+      okMsg: 'Codebook updated',
+      errMsg: 'Could not update codebook',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) {
+          this.editingCb.set(false);
+          await Promise.all([this.loadCodebookDetail(cbId), this.loadAll()]);
+        } else {
+          await this.loadAll();
+        }
+      },
+    });
   }
 
   async deleteCodebook(id: string): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.DELETE('/api/codebooks/{ref}', { params: { path: { ref: id } } });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not delete codebook'), 'error');
-        return;
-      }
-      ++this.detailLoadSeq;
-      this.activeCodebook.set(null);
-      this.editingCb.set(false);
-      this.confirmDeleteCb.set(false);
-      await this.loadAll();
-      void this.router.navigate(['/coding']);
-      this.toast.show('Codebook deleted', 'info');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () => this.api.client.DELETE('/api/codebooks/{ref}', { params: { path: { ref: id } } }),
+      okMsg: 'Codebook deleted',
+      okKind: 'info',
+      errMsg: 'Could not delete codebook',
+      onSuccess: async () => {
+        ++this.detailLoadSeq;
+        this.activeCodebook.set(null);
+        this.editingCb.set(false);
+        this.confirmDeleteCb.set(false);
+        await this.loadAll();
+        void this.router.navigate(['/coding']);
+      },
+    });
   }
 
   openAddNode(parentId: string | null): void {
@@ -1086,36 +1083,35 @@ export class CodingComponent {
   async submitAddNode(cbId: string, parentId: string | null): Promise<void> {
     const name = this.addNodeName.trim();
     if (!name || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/codebooks/{ref}/nodes', {
-        params: { path: { ref: cbId } },
-        body: {
-          name,
-          parent_id: parentId,
-          definition: this.addNodeDef.trim(),
-          migrate_parent_quotes: this.migrateParentQuotes,
-        },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not add code'), 'error');
-        return;
-      }
-      const created = res.data as Record<string, unknown>;
-      if (this.isCodebookStillActive(cbId)) {
-        this.cancelAddNode();
-        await this.loadCodebookDetail(cbId);
-      }
-      await this.loadAll();
-      if (created['id'] && this.isCodebookStillActive(cbId)) {
-        const nextId = String(created['id']);
-        this.selectedNodeId.set(nextId);
-        this.syncCodeQueryParam(nextId);
-      }
-      this.toast.show(`Added code "${name}"`, 'success');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/codebooks/{ref}/nodes', {
+          params: { path: { ref: cbId } },
+          body: {
+            name,
+            parent_id: parentId,
+            definition: this.addNodeDef.trim(),
+            migrate_parent_quotes: this.migrateParentQuotes,
+          },
+        }),
+      okMsg: `Added code "${name}"`,
+      errMsg: 'Could not add code',
+      onSuccess: async (res) => {
+        const created = res.data as Record<string, unknown>;
+        if (this.isCodebookStillActive(cbId)) {
+          this.cancelAddNode();
+          await this.loadCodebookDetail(cbId);
+        }
+        await this.loadAll();
+        if (created['id'] && this.isCodebookStillActive(cbId)) {
+          const nextId = String(created['id']);
+          this.selectedNodeId.set(nextId);
+          this.syncCodeQueryParam(nextId);
+        }
+      },
+    });
   }
 
   startEditNode(node: Record<string, unknown>): void {
@@ -1130,52 +1126,50 @@ export class CodingComponent {
   async saveEditNode(cbId: string, codeId: string): Promise<void> {
     const name = this.editNodeName.trim();
     if (!name || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const cur = this.selectedNode();
-      const oldParent = cur?.['parent_id'] ? String(cur['parent_id']) : '';
-      const moved = this.editNodeParent !== oldParent;
-      const res = await this.api.client.PATCH('/api/codebooks/{ref}/nodes/{code_id}', {
-        params: { path: { ref: cbId, code_id: codeId } },
-        body: {
-          name,
-          definition: this.editNodeDef.trim(),
-          move_parent: moved,
-          parent_id: moved ? (this.editNodeParent || null) : undefined,
-        },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not update code'), 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) {
-        this.editingNodeId.set('');
-        await this.loadCodebookDetail(cbId);
-      }
-      this.toast.show('Code updated', 'success');
-    } finally {
-      this.mutating.set(false);
-    }
+    const cur = this.selectedNode();
+    const oldParent = cur?.['parent_id'] ? String(cur['parent_id']) : '';
+    const moved = this.editNodeParent !== oldParent;
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.PATCH('/api/codebooks/{ref}/nodes/{code_id}', {
+          params: { path: { ref: cbId, code_id: codeId } },
+          body: {
+            name,
+            definition: this.editNodeDef.trim(),
+            move_parent: moved,
+            parent_id: moved ? (this.editNodeParent || null) : undefined,
+          },
+        }),
+      okMsg: 'Code updated',
+      errMsg: 'Could not update code',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) {
+          this.editingNodeId.set('');
+          await this.loadCodebookDetail(cbId);
+        }
+      },
+    });
   }
 
   async checkNode(cbId: string, codeId: string, verdict: 'accept' | 'reject'): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/codebooks/{ref}/nodes/{code_id}/check', {
-        params: { path: { ref: cbId, code_id: codeId } },
-        body: { verdict, note: '' },
-      });
-      if (res.error) {
-        this.toast.show('Could not update code check', 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
-      await this.loadAll();
-      this.toast.show(verdict === 'accept' ? 'Code approved (promoted to Human)' : 'Code rejected', 'success');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/codebooks/{ref}/nodes/{code_id}/check', {
+          params: { path: { ref: cbId, code_id: codeId } },
+          body: { verdict, note: '' },
+        }),
+      okMsg: verdict === 'accept' ? 'Code approved (promoted to Human)' : 'Code rejected',
+      errMsg: 'Could not update code check',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
+        await this.loadAll();
+      },
+    });
   }
 
   toggleMerge(): void {
@@ -1194,76 +1188,74 @@ export class CodingComponent {
 
   async submitMerge(cbId: string, sourceId: string): Promise<void> {
     if (!this.mergeTargetId || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const targetId = this.mergeTargetId;
-      const res = await this.api.client.POST('/api/codebooks/{ref}/nodes/{code_id}/merge', {
-        params: { path: { ref: cbId, code_id: targetId } },
-        body: { source_ids: [sourceId] },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Merge failed'), 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) {
-        this.cancelMerge();
-        await this.loadCodebookDetail(cbId);
-      }
-      if (this.isCodebookStillActive(cbId)) {
-        this.selectedNodeId.set(targetId);
-        this.syncCodeQueryParam(targetId);
-      }
-      await this.loadAll();
-      this.toast.show('Merged code into target leaf', 'success');
-    } finally {
-      this.mutating.set(false);
-    }
+    const targetId = this.mergeTargetId;
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/codebooks/{ref}/nodes/{code_id}/merge', {
+          params: { path: { ref: cbId, code_id: targetId } },
+          body: { source_ids: [sourceId] },
+        }),
+      okMsg: 'Merged code into target leaf',
+      errMsg: 'Merge failed',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) {
+          this.cancelMerge();
+          await this.loadCodebookDetail(cbId);
+        }
+        if (this.isCodebookStillActive(cbId)) {
+          this.selectedNodeId.set(targetId);
+          this.syncCodeQueryParam(targetId);
+        }
+        await this.loadAll();
+      },
+    });
   }
 
   async deleteNode(cbId: string, codeId: string): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.DELETE('/api/codebooks/{ref}/nodes/{code_id}', {
-        params: { path: { ref: cbId, code_id: codeId } },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not delete code'), 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) {
-        this.confirmDeleteNodeId.set('');
-        this.selectedNodeId.set('');
-        await this.loadCodebookDetail(cbId);
-      }
-      if (this.isCodebookStillActive(cbId)) {
-        this.syncCodeQueryParam(this.selectedNodeId() || null);
-      }
-      await this.loadAll();
-      this.toast.show('Code deleted', 'info');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.DELETE('/api/codebooks/{ref}/nodes/{code_id}', {
+          params: { path: { ref: cbId, code_id: codeId } },
+        }),
+      okMsg: 'Code deleted',
+      okKind: 'info',
+      errMsg: 'Could not delete code',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) {
+          this.confirmDeleteNodeId.set('');
+          this.selectedNodeId.set('');
+          await this.loadCodebookDetail(cbId);
+        }
+        if (this.isCodebookStillActive(cbId)) {
+          this.syncCodeQueryParam(this.selectedNodeId() || null);
+        }
+        await this.loadAll();
+      },
+    });
   }
 
   async checkSingleAssignment(cbId: string, codeId: string, quoteId: string, verdict: 'accept' | 'reject'): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/codebooks/{ref}/assignments/check', {
-        params: { path: { ref: cbId } },
-        body: { items: [{ code_id: codeId, quote_id: quoteId }], verdict, note: '' },
-      });
-      if (res.error) {
-        this.toast.show('Action failed', 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
-      await this.loadAll();
-      this.toast.show(verdict === 'accept' ? 'Coding approved (promoted to Human)' : 'Coding rejected', 'success');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/codebooks/{ref}/assignments/check', {
+          params: { path: { ref: cbId } },
+          body: { items: [{ code_id: codeId, quote_id: quoteId }], verdict, note: '' },
+        }),
+      okMsg: verdict === 'accept' ? 'Coding approved (promoted to Human)' : 'Coding rejected',
+      errMsg: 'Action failed',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
+        await this.loadAll();
+      },
+    });
   }
 
   startRejectAssignment(key: string): void {
@@ -1273,26 +1265,26 @@ export class CodingComponent {
 
   async confirmRejectAssignment(cbId: string, codeId: string, quoteId: string): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/codebooks/{ref}/assignments/check', {
-        params: { path: { ref: cbId } },
-        body: { items: [{ code_id: codeId, quote_id: quoteId }], verdict: 'reject', note: this.rejectReason.trim() },
-      });
-      if (res.error) {
-        this.toast.show('Could not reject coding', 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) {
-        this.rejectingKey.set('');
-        this.rejectReason = '';
-        await this.loadCodebookDetail(cbId);
-      }
-      await this.loadAll();
-      this.toast.show('Coding rejected', 'info');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/codebooks/{ref}/assignments/check', {
+          params: { path: { ref: cbId } },
+          body: { items: [{ code_id: codeId, quote_id: quoteId }], verdict: 'reject', note: this.rejectReason.trim() },
+        }),
+      okMsg: 'Coding rejected',
+      okKind: 'info',
+      errMsg: 'Could not reject coding',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) {
+          this.rejectingKey.set('');
+          this.rejectReason = '';
+          await this.loadCodebookDetail(cbId);
+        }
+        await this.loadAll();
+      },
+    });
   }
 
   async approveAllVisible(cbId: string): Promise<void> {
@@ -1301,121 +1293,112 @@ export class CodingComponent {
       quote_id: String(a['quote_id']),
     }));
     if (items.length === 0 || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/codebooks/{ref}/assignments/check', {
-        params: { path: { ref: cbId } },
-        body: { items, verdict: 'accept', note: '' },
-      });
-      if (res.error) {
-        this.toast.show('Batch approval failed', 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
-      await this.loadAll();
-      this.toast.show(`Approved ${items.length} AI coding(s)`, 'success');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/codebooks/{ref}/assignments/check', {
+          params: { path: { ref: cbId } },
+          body: { items, verdict: 'accept', note: '' },
+        }),
+      okMsg: `Approved ${items.length} AI coding(s)`,
+      errMsg: 'Batch approval failed',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
+        await this.loadAll();
+      },
+    });
   }
 
   async moveAssignmentTo(cbId: string, fromCodeId: string, quoteId: string, selectEl: HTMLSelectElement): Promise<void> {
     const toCodeId = selectEl.value;
     if (!toCodeId) return;
-    if (this.mutating()) {
-      selectEl.value = '';
-      return;
-    }
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/codebooks/{ref}/assignments/move', {
-        params: { path: { ref: cbId } },
-        body: { from_code_id: fromCodeId, quote_id: quoteId, to_code_id: toCodeId },
-      });
-      selectEl.value = '';
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Move failed'), 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
-      this.toast.show('Moved passage to leaf code', 'success');
-    } finally {
-      this.mutating.set(false);
-    }
+    selectEl.value = '';
+    if (this.mutating()) return;
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/codebooks/{ref}/assignments/move', {
+          params: { path: { ref: cbId } },
+          body: { from_code_id: fromCodeId, quote_id: quoteId, to_code_id: toCodeId },
+        }),
+      okMsg: 'Moved passage to leaf code',
+      errMsg: 'Move failed',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
+      },
+    });
   }
 
   async unassign(cbId: string, codeId: string, quoteId: string): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.DELETE('/api/codebooks/{ref}/assignments', {
-        params: { path: { ref: cbId }, query: { code_id: codeId, quote_id: quoteId } },
-      });
-      if (this.isCodebookStillActive(cbId)) this.confirmUnassignKey.set('');
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not unassign passage'), 'error');
-        return;
-      }
-      if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
-      await this.loadAll();
-      this.toast.show('Passage unassigned', 'info');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: async () => {
+        const res = await this.api.client.DELETE('/api/codebooks/{ref}/assignments', {
+          params: { path: { ref: cbId }, query: { code_id: codeId, quote_id: quoteId } },
+        });
+        if (this.isCodebookStillActive(cbId)) this.confirmUnassignKey.set('');
+        return res;
+      },
+      okMsg: 'Passage unassigned',
+      okKind: 'info',
+      errMsg: 'Could not unassign passage',
+      onSuccess: async () => {
+        if (this.isCodebookStillActive(cbId)) await this.loadCodebookDetail(cbId);
+        await this.loadAll();
+      },
+    });
   }
 
   async createFindingFromCode(node: Record<string, unknown>): Promise<void> {
     const stmt = this.synthStatement.trim();
     const qids = this.activeQuoteIdsInVisible();
     if (!stmt || qids.length === 0 || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/knowledge/items', {
-        body: {
-          kind: 'synthesized',
-          statement: stmt,
-          design: 'qualitative coding',
-          scope_text: String(node['path'] ?? ''),
-          quote_ids: qids,
-        },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not create finding'), 'error');
-        return;
-      }
-      this.synthStatement = '';
-      this.synthOpen.set(false);
-      this.toast.show(`Created finding grounded in ${qids.length} coded quote(s)`, 'success');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/knowledge/items', {
+          body: {
+            kind: 'synthesized',
+            statement: stmt,
+            design: 'qualitative coding',
+            scope_text: String(node['path'] ?? ''),
+            quote_ids: qids,
+          },
+        }),
+      okMsg: `Created finding grounded in ${qids.length} coded quote(s)`,
+      errMsg: 'Could not create finding',
+      onSuccess: () => {
+        this.synthStatement = '';
+        this.synthOpen.set(false);
+      },
+    });
   }
 
   async runAiCoding(cb: Record<string, unknown>): Promise<void> {
     if (this.runningAi()) return;
-    this.runningAi.set(true);
-    try {
-      const quoteScope = (val: string) => (/[\s"'\\]/.test(val) ? JSON.stringify(val) : val);
-      const parts = [String(cb['slug']), `--mode ${this.aiMode()}`];
-      const tgt = this.aiTarget();
-      if (tgt.startsWith('src:')) parts.push(`--source ${tgt.slice(4)}`);
-      else if (tgt.startsWith('study:')) parts.push(`--in ${quoteScope('study:' + tgt.slice(6))}`);
-      else if (tgt.startsWith('col:')) parts.push(`--in ${quoteScope('collection:' + tgt.slice(4))}`);
-      const chosenModel = this.aiModel().trim();
-      const res = await this.api.client.POST('/api/jobs', {
-        body: { cmd: 'code', text: parts.join(' '), model: chosenModel || null },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not start /code'), 'error');
-        return;
-      }
-      this.toast.show(
-        `Started /code (${this.aiMode()}) on ${String(cb['slug'])}${chosenModel ? ` (${chosenModel})` : ''}`,
-        'success',
-      );
-    } finally {
-      this.runningAi.set(false);
-    }
+    const quoteScope = (val: string) => (/[\s"'\\]/.test(val) ? JSON.stringify(val) : val);
+    const mode = this.aiMode();
+    const parts = [String(cb['slug']), `--mode ${mode}`];
+    const tgt = this.aiTarget();
+    if (tgt.startsWith('src:')) parts.push(`--source ${tgt.slice(4)}`);
+    else if (tgt.startsWith('study:')) parts.push(`--in ${quoteScope('study:' + tgt.slice(6))}`);
+    else if (tgt.startsWith('col:')) parts.push(`--in ${quoteScope('collection:' + tgt.slice(4))}`);
+    const chosenModel = this.aiModel().trim();
+    await runMutation({
+      busy: this.runningAi,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/jobs', {
+          body: { cmd: 'code', text: parts.join(' '), model: chosenModel || null },
+        }),
+      okMsg: `Started /code (${mode}) on ${String(cb['slug'])}${chosenModel ? ` (${chosenModel})` : ''}`,
+      errMsg: 'Could not start /code',
+    });
   }
 
   matrixSources(cb: Record<string, unknown>): Record<string, unknown>[] {

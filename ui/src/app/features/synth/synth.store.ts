@@ -301,6 +301,7 @@ export class SynthStore implements OnDestroy {
   private pendingNotesReload = false;
   private chatsLoadSeq = 0;
   private projectDetailSeq = 0;
+  private activeDraftCancel: { cancelled: boolean } | null = null;
   private readonly subs: Subscription[] = [];
 
   readonly draftChat = signal<Record<string, unknown> | null>(null);
@@ -2140,6 +2141,8 @@ export class SynthStore implements OnDestroy {
     const wasDraft = initialChatId === DRAFT_CHAT_ID;
     const draftSnap = wasDraft ? this.draftChat() : null;
     if (wasDraft && !draftSnap) return;
+    const draftCancel = wasDraft ? { cancelled: false } : null;
+    if (draftCancel) this.activeDraftCancel = draftCancel;
 
     // Lock immediately before any await (flushAutoSave / POST /api/chats) to prevent double-submit races
     this.sendingChatIds.update((set) => {
@@ -2167,7 +2170,7 @@ export class SynthStore implements OnDestroy {
       }
 
       if (wasDraft && draftSnap) {
-        if (this.activeChatId() !== DRAFT_CHAT_ID || this.draftChat() !== draftSnap) {
+        if (draftCancel?.cancelled || this.activeChatId() !== DRAFT_CHAT_ID || this.draftChat() !== draftSnap) {
           return;
         }
         const draftTitle = String(draftSnap['title'] ?? '');
@@ -2189,6 +2192,7 @@ export class SynthStore implements OnDestroy {
           },
         });
         if (resCreate.error || !resCreate.data) {
+          if (draftCancel?.cancelled) return;
           const errMsg = extractError(resCreate.error, 'Could not create Synth chat');
           this.ws.setChatError(DRAFT_CHAT_ID, errMsg);
           this.toast.show(errMsg, 'error');
@@ -2197,11 +2201,12 @@ export class SynthStore implements OnDestroy {
         const created = resCreate.data as Record<string, unknown>;
         const newId = String(created['id'] ?? '').trim();
         if (!newId) return;
-        // If the user switched away from this draft while creation was in flight, delete the empty chat and abort
-        if (this.activeChatId() !== DRAFT_CHAT_ID || this.draftChat() !== draftSnap) {
+        // If stopped or switched away from this draft while creation was in flight, delete the empty chat and abort
+        if (draftCancel?.cancelled || this.activeChatId() !== DRAFT_CHAT_ID || this.draftChat() !== draftSnap) {
           void this.api.client.DELETE('/api/chats/{chat_id}', { params: { path: { chat_id: newId } } });
           return;
         }
+        if (this.activeDraftCancel === draftCancel) this.activeDraftCancel = null;
         chatId = newId;
         createdOnServer = true;
         prevChat = created;
@@ -2278,17 +2283,23 @@ export class SynthStore implements OnDestroy {
         }
       }
     } catch {
+      if (draftCancel?.cancelled) return;
       // On network drop mid-turn, backend may have already persisted the user message; keep chat and show error on live ID
       if (prevChat && !createdOnServer) {
         this.chats.update((list) => list.map((c) => (String(c['id']) === chatId ? prevChat! : c)));
       }
-      const errKey = this.activeChatId() || chatId;
+      const errKey = chatId;
       if (this.ws.queuedChatMessages(errKey).length > 0) this.ws.setChatQueuePaused(errKey, true);
       this.ws.setChatError(errKey, 'Synth turn failed — network error');
       this.toast.show('Synth turn failed — network error', 'error');
     } finally {
+      if (draftCancel && this.activeDraftCancel === draftCancel) {
+        this.activeDraftCancel = null;
+      }
       if (chatId && chatId !== DRAFT_CHAT_ID) this.ws.markChatInactive(chatId);
-      releaseSending(lockedId);
+      if (!(lockedId === DRAFT_CHAT_ID && draftCancel?.cancelled && this.activeDraftCancel !== null)) {
+        releaseSending(lockedId);
+      }
     }
   }
 
@@ -2308,6 +2319,20 @@ export class SynthStore implements OnDestroy {
           this.activeChat()?.['running']),
     );
     if (!chatId || !isActive) return;
+    if (chatId === DRAFT_CHAT_ID) {
+      if (this.activeDraftCancel) {
+        this.activeDraftCancel.cancelled = true;
+        this.activeDraftCancel = null;
+      }
+      this.sendingChatIds.update((set) => {
+        if (!set.has(DRAFT_CHAT_ID)) return set;
+        const next = new Set(set);
+        next.delete(DRAFT_CHAT_ID);
+        return next;
+      });
+      this.toast.show('Stopped generation', 'info');
+      return;
+    }
     const res = await this.api.client.POST('/api/chats/{chat_id}/stop', {
       params: { path: { chat_id: chatId } },
     });

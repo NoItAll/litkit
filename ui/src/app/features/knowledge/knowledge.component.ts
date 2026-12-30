@@ -6,6 +6,7 @@ import { map } from 'rxjs';
 import { ApiService } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
+import { ClaimSubmissionService } from '../../core/claim-submission.service';
 import { EventsService, watchEventsTables } from '../../core/events.service';
 import {
   type SourceFilterCriteria,
@@ -18,6 +19,7 @@ import {
   extractError,
   formatClaimTypeSlug,
   kindLabel,
+  runMutation,
   scrollIntoViewRespectingMotion,
   truncateText,
 } from '../../core/ui-utils';
@@ -742,6 +744,7 @@ export class KnowledgeComponent {
   private readonly router = inject(Router);
   private readonly toast = inject(ToastService);
   private readonly check = inject(CheckService);
+  private readonly claimSubmit = inject(ClaimSubmissionService, { optional: true }) ?? new ClaimSubmissionService();
   readonly wsState = inject(WorkspaceStateService);
   readonly cite = inject(CiteModalService);
   readonly String = String;
@@ -849,6 +852,7 @@ export class KnowledgeComponent {
   newQuoteText = '';
   readonly inspectorSourceQuotes = signal<Record<string, unknown>[]>([]);
   private quoteLoadSeq = 0;
+  private metaSeq = 0;
   readonly linkSearch = signal('');
   newLinkRel: 'supported_by' | 'supports' | 'contests' | 'answers' = 'supported_by';
   readonly reversedLinks = signal<Record<string, unknown>[]>([]);
@@ -1415,70 +1419,71 @@ export class KnowledgeComponent {
   async addCustomClaimType(): Promise<void> {
     const label = this.newCustomTypeLabel.trim();
     if (!label || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const added = await this.wsState.addCustomClaimType(label, this.newCustomTypeDesc.trim());
-      this.newCustomTypeLabel = '';
-      this.newCustomTypeDesc = '';
-      this.newCustomTypeOpen.set(false);
-      this.toast.show(`Custom claim type “${added.label}” added`, 'success');
-    } catch (err) {
-      this.toast.show(extractError(err, 'Could not add custom claim type'), 'error');
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () => this.wsState.addCustomClaimType(label, this.newCustomTypeDesc.trim()),
+      okMsg: (added) => `Custom claim type “${added.label}” added`,
+      errMsg: 'Could not add custom claim type',
+      onSuccess: () => {
+        this.newCustomTypeLabel = '';
+        this.newCustomTypeDesc = '';
+        this.newCustomTypeOpen.set(false);
+      },
+    });
   }
 
   async setClaimType(itemId: string, claimType: string): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-        params: { path: { item_id: itemId } },
-        body: { claim_type: claimType || '' },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not update claim type'), 'error');
-        return;
-      }
-      this.toast.show(claimType ? `Claim type set to ${this.wsState.claimTypeLabel(claimType)}` : 'Claim type set to Standard Finding', 'success');
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.PATCH('/api/knowledge/items/{item_id}', {
+          params: { path: { item_id: itemId } },
+          body: { claim_type: claimType || '' },
+        }),
+      okMsg: claimType
+        ? `Claim type set to ${this.wsState.claimTypeLabel(claimType)}`
+        : 'Claim type set to Standard Finding',
+      errMsg: 'Could not update claim type',
+      onSuccess: async () => {
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   async createItem(): Promise<void> {
     const stmt = this.newStatement.trim();
     if (!stmt || this.mutating()) return;
-    this.mutating.set(true);
+    const kind = this.newKind;
     this.error.set('');
-    try {
-      const res = await this.api.client.POST('/api/knowledge/items', {
-        body: {
-          kind: this.newKind,
-          model_type: '',
-          statement: stmt,
-          expected_answer: this.newKind === 'question' ? this.newExpectedAnswer.trim() : '',
-          quote_ids: [],
-          supports: [],
-          contests: [],
-          answers: [],
-        },
-      });
-      if (res.error) {
-        this.error.set(extractError(res.error, 'Create failed'));
-        return;
-      }
-      this.newStatement = '';
-      this.newExpectedAnswer = '';
-      this.newClaimOpen.set(false);
-      this.toast.show(this.newKind === 'question' ? 'Research question created' : 'Item created', 'success');
-      await this.load();
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/knowledge/items', {
+          body: {
+            kind,
+            model_type: '',
+            statement: stmt,
+            expected_answer: kind === 'question' ? this.newExpectedAnswer.trim() : '',
+            quote_ids: [],
+            supports: [],
+            contests: [],
+            answers: [],
+          },
+        }),
+      okMsg: kind === 'question' ? 'Research question created' : 'Item created',
+      errMsg: 'Create failed',
+      onSuccess: async () => {
+        this.newStatement = '';
+        this.newExpectedAnswer = '';
+        this.newClaimOpen.set(false);
+        await this.load();
+      },
+    });
   }
 
   isInspectorDirty(): boolean {
@@ -1517,6 +1522,7 @@ export class KnowledgeComponent {
       this.newQuoteId = '';
       this.newQuoteText = '';
       this.inspectorSourceQuotes.set([]);
+      this.inspectorMeta.set(null);
       this.linkSearch.set('');
       this.newLinkTargetId = '';
       const item = this.items().find((it) => String(it['id']) === itemId);
@@ -1580,6 +1586,7 @@ export class KnowledgeComponent {
     this.inspectorSourceQuotes.set([]);
     this.linkSearch.set('');
     this.newLinkTargetId = '';
+    ++this.metaSeq;
     this.inspectorMeta.set(null);
     const prev = this.prevClaimFocusEl;
     this.prevClaimFocusEl = null;
@@ -1589,15 +1596,21 @@ export class KnowledgeComponent {
   }
 
   private async loadInspectorMeta(itemId: string): Promise<void> {
-    const [imp, hist] = await Promise.all([
-      this.api.client.GET('/api/knowledge/items/{item_id}/impact', { params: { path: { item_id: itemId } } }),
-      this.api.client.GET('/api/knowledge/items/{item_id}/history', { params: { path: { item_id: itemId } } }),
-    ]);
-    if (this.selectedClaimId() !== itemId) return;
-    this.inspectorMeta.set({
-      impact: ((imp.data as Record<string, unknown>)?.['affected'] as Record<string, unknown>[]) ?? [],
-      history: (hist.data as Record<string, unknown>[]) ?? [],
-    });
+    const seq = ++this.metaSeq;
+    try {
+      const [imp, hist] = await Promise.all([
+        this.api.client.GET('/api/knowledge/items/{item_id}/impact', { params: { path: { item_id: itemId } } }),
+        this.api.client.GET('/api/knowledge/items/{item_id}/history', { params: { path: { item_id: itemId } } }),
+      ]);
+      if (seq !== this.metaSeq || this.selectedClaimId() !== itemId) return;
+      this.inspectorMeta.set({
+        impact: ((imp.data as Record<string, unknown>)?.['affected'] as Record<string, unknown>[]) ?? [],
+        history: (hist.data as Record<string, unknown>[]) ?? [],
+      });
+    } catch {
+      if (seq !== this.metaSeq || this.selectedClaimId() !== itemId) return;
+      this.inspectorMeta.set({ impact: [], history: [] });
+    }
   }
 
   startEditStatement(claim: Record<string, unknown>): void {
@@ -1655,52 +1668,53 @@ export class KnowledgeComponent {
     const existingIds = ((claim['quotes'] as Record<string, unknown>[] | undefined) ?? [])
       .map((q) => String(q['id'] ?? ''))
       .filter(Boolean);
-    let qid = this.newQuoteId.trim();
+    const presetQid = this.newQuoteId.trim();
+    const rawText = this.newQuoteText.trim();
+    if (!presetQid && (!rawText || !sid)) return;
     let unverifiedFallback = false;
-    this.mutating.set(true);
-    try {
-      if (!qid) {
-        const text = this.newQuoteText.trim();
-        if (!text || !sid) return;
-        let qRes = await this.api.client.POST('/api/quotes', {
-          body: { source_id: sid, text, verify_verbatim: true },
-        });
-        if (qRes.error && qRes.response.status === 400) {
-          unverifiedFallback = true;
-          qRes = await this.api.client.POST('/api/quotes', {
-            body: { source_id: sid, text, verify_verbatim: false },
+    let added = false;
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      errMsg: 'Could not attach quotation',
+      task: async () => {
+        let qid = presetQid;
+        if (!qid) {
+          const qRes = await this.claimSubmit.createVerifiedQuote({
+            source_id: sid,
+            text: rawText,
+            allowUnverifiedFallback: true,
+            fallbackError: 'Could not create backing quote',
           });
+          unverifiedFallback = qRes.unverifiedFallback;
+          if (!qRes.ok || !qRes.quoteId) {
+            return { error: qRes.error ?? 'Could not create backing quote' };
+          }
+          qid = qRes.quoteId;
         }
-        if (qRes.error || !qRes.data) {
-          this.toast.show(extractError(qRes.error, 'Could not create backing quote'), 'error');
-          return;
+        if (!qid || existingIds.includes(qid)) {
+          this.quoteFormOpen.set(false);
+          return { data: {} };
         }
-        qid = String((qRes.data as Record<string, unknown>)['id'] ?? '');
-      }
-      if (!qid || existingIds.includes(qid)) {
+        added = true;
+        return this.api.client.PATCH('/api/knowledge/items/{item_id}', {
+          params: { path: { item_id: itemId } },
+          body: { quote_ids: [...existingIds, qid] },
+        });
+      },
+      onSuccess: async () => {
+        if (!added) return;
         this.quoteFormOpen.set(false);
-        return;
-      }
-      const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-        params: { path: { item_id: itemId } },
-        body: { quote_ids: [...existingIds, qid] },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not attach quotation'), 'error');
-        return;
-      }
-      this.quoteFormOpen.set(false);
-      this.newQuoteId = '';
-      this.newQuoteText = '';
-      this.toast.show(
-        unverifiedFallback ? 'Quotation added (exact verbatim verification failed)' : 'Quotation added',
-        unverifiedFallback ? 'info' : 'success',
-      );
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+        this.newQuoteId = '';
+        this.newQuoteText = '';
+        this.toast.show(
+          unverifiedFallback ? 'Quotation added (exact verbatim verification failed)' : 'Quotation added',
+          unverifiedFallback ? 'info' : 'success',
+        );
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   async removeQuoteFromClaim(itemId: string, quoteId: string): Promise<void> {
@@ -1712,44 +1726,42 @@ export class KnowledgeComponent {
       .filter(Boolean);
     const nextIds = existingIds.filter((id) => id !== quoteId);
     if (nextIds.length === 0) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-        params: { path: { item_id: itemId } },
-        body: { quote_ids: nextIds },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not remove quotation'), 'error');
-        return;
-      }
-      this.toast.show('Quotation removed', 'success');
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.PATCH('/api/knowledge/items/{item_id}', {
+          params: { path: { item_id: itemId } },
+          body: { quote_ids: nextIds },
+        }),
+      okMsg: 'Quotation removed',
+      errMsg: 'Could not remove quotation',
+      onSuccess: async () => {
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   async saveStatement(itemId: string): Promise<void> {
     const clean = this.editStatementText.trim();
     if (!clean || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-        params: { path: { item_id: itemId } },
-        body: { statement: clean },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Update failed'), 'error');
-        return;
-      }
-      this.editingStatement.set(false);
-      this.toast.show('Statement updated', 'success');
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.PATCH('/api/knowledge/items/{item_id}', {
+          params: { path: { item_id: itemId } },
+          body: { statement: clean },
+        }),
+      okMsg: 'Statement updated',
+      errMsg: 'Update failed',
+      onSuccess: async () => {
+        this.editingStatement.set(false);
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   openInspectorAction(act: 'reject' | 'retract' | 'delete'): void {
@@ -1774,78 +1786,80 @@ export class KnowledgeComponent {
 
   async approveClaim(itemId: string): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      if (!(await this.check.approve(itemId, 'Claim approved (promoted to human)'))) return;
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      errMsg: 'Approve failed',
+      task: () => this.check.approve(itemId, 'Claim approved (promoted to human)'),
+      onSuccess: async (ok) => {
+        if (!ok) return;
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   async confirmRejectClaim(itemId: string): Promise<void> {
     const note = this.inspectorNote.trim();
     if (!note || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/knowledge/items/{item_id}/check', {
-        params: { path: { item_id: itemId } },
-        body: { verdict: 'reject', note },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Reject failed'), 'error');
-        return;
-      }
-      this.cancelInspectorAction();
-      this.toast.show('Claim rejected', 'info');
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/knowledge/items/{item_id}/check', {
+          params: { path: { item_id: itemId } },
+          body: { verdict: 'reject', note },
+        }),
+      okMsg: 'Claim rejected',
+      okKind: 'info',
+      errMsg: 'Reject failed',
+      onSuccess: async () => {
+        this.cancelInspectorAction();
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   async confirmRetractClaim(itemId: string): Promise<void> {
     const reason = this.inspectorNote.trim();
     if (!reason || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/knowledge/items/{item_id}/retract', {
-        params: { path: { item_id: itemId } },
-        body: { retracted: true, reason },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Retract failed'), 'error');
-        return;
-      }
-      this.cancelInspectorAction();
-      this.toast.show('Claim retracted', 'info');
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/knowledge/items/{item_id}/retract', {
+          params: { path: { item_id: itemId } },
+          body: { retracted: true, reason },
+        }),
+      okMsg: 'Claim retracted',
+      okKind: 'info',
+      errMsg: 'Retract failed',
+      onSuccess: async () => {
+        this.cancelInspectorAction();
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   async unretractClaim(itemId: string): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/knowledge/items/{item_id}/retract', {
-        params: { path: { item_id: itemId } },
-        body: { retracted: false, reason: '' },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Un-retract failed'), 'error');
-        return;
-      }
-      this.toast.show('Claim restored (un-retracted)', 'success');
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/knowledge/items/{item_id}/retract', {
+          params: { path: { item_id: itemId } },
+          body: { retracted: false, reason: '' },
+        }),
+      okMsg: 'Claim restored (un-retracted)',
+      errMsg: 'Un-retract failed',
+      onSuccess: async () => {
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   deleteDependents(claim: Record<string, unknown>): Array<{ id: string; statement: string }> {
@@ -1884,21 +1898,20 @@ export class KnowledgeComponent {
 
   async confirmDeleteClaim(itemId: string): Promise<void> {
     if (this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.DELETE('/api/knowledge/items/{item_id}', {
-        params: { path: { item_id: itemId } },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Delete failed'), 'error');
-        return;
-      }
-      this.closeClaimInspector();
-      this.toast.show('Claim deleted', 'success');
-      await this.load();
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.DELETE('/api/knowledge/items/{item_id}', {
+          params: { path: { item_id: itemId } },
+        }),
+      okMsg: 'Claim deleted',
+      errMsg: 'Delete failed',
+      onSuccess: async () => {
+        this.closeClaimInspector();
+        await this.load();
+      },
+    });
   }
 
   async addClaimLink(itemId: string): Promise<void> {
@@ -1929,20 +1942,18 @@ export class KnowledgeComponent {
 
   private async changeLink(done: string, call: () => Promise<{ error?: unknown }>): Promise<boolean> {
     if (this.mutating()) return false;
-    this.mutating.set(true);
-    try {
-      const res = await call();
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Changing the link failed'), 'error');
-        return false;
-      }
-      this.toast.show(done, 'success');
-      const open = this.selectedClaimId();
-      await Promise.all([this.load(), open ? this.loadInspectorMeta(open) : null]);
-      return true;
-    } finally {
-      this.mutating.set(false);
-    }
+    const res = await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: call,
+      okMsg: done,
+      errMsg: 'Changing the link failed',
+      onSuccess: async () => {
+        const open = this.selectedClaimId();
+        await Promise.all([this.load(), open ? this.loadInspectorMeta(open) : null]);
+      },
+    });
+    return res !== null;
   }
 
   async saveGrade(itemId: string): Promise<void> {
@@ -1952,29 +1963,28 @@ export class KnowledgeComponent {
       this.toast.show('Cannot rate GRADE on a rejected claim', 'error');
       return;
     }
-    this.mutating.set(true);
-    try {
-      const clearing = !this.gradeLevelDraft;
-      const grade: Record<string, unknown> = clearing
-        ? {}
-        : { overall: this.gradeLevelDraft, basis: this.gradeBasisDraft.trim() };
-      const res = await this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-        params: { path: { item_id: itemId } },
-        body: { grade },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Save GRADE failed'), 'error');
-        return;
-      }
-      if (clearing) this.gradeBasisDraft = '';
-      this.savedGradeLevel = this.gradeLevelDraft;
-      this.savedGradeBasis = this.gradeBasisDraft.trim();
-      this.toast.show(clearing ? 'GRADE rating cleared' : 'GRADE confidence saved', 'success');
-      await this.load();
-      await this.loadInspectorMeta(itemId);
-    } finally {
-      this.mutating.set(false);
-    }
+    const clearing = !this.gradeLevelDraft;
+    const grade: Record<string, unknown> = clearing
+      ? {}
+      : { overall: this.gradeLevelDraft, basis: this.gradeBasisDraft.trim() };
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.PATCH('/api/knowledge/items/{item_id}', {
+          params: { path: { item_id: itemId } },
+          body: { grade },
+        }),
+      okMsg: clearing ? 'GRADE rating cleared' : 'GRADE confidence saved',
+      errMsg: 'Save GRADE failed',
+      onSuccess: async () => {
+        if (clearing) this.gradeBasisDraft = '';
+        this.savedGradeLevel = this.gradeLevelDraft;
+        this.savedGradeBasis = this.gradeBasisDraft.trim();
+        await this.load();
+        await this.loadInspectorMeta(itemId);
+      },
+    });
   }
 
   jumpToClaim(itemId: string): void {
@@ -1996,29 +2006,28 @@ export class KnowledgeComponent {
   async createOpenQuestion(): Promise<void> {
     const stmt = this.newOqText.trim();
     if (!stmt || this.mutating()) return;
-    this.mutating.set(true);
-    try {
-      const res = await this.api.client.POST('/api/knowledge/items', {
-        body: {
-          kind: 'question',
-          statement: stmt,
-          quote_ids: [],
-          supports: [],
-          contests: [],
-          answers: [],
-        },
-      });
-      if (res.error) {
-        this.error.set(extractError(res.error, 'Create question failed'));
-        return;
-      }
-      this.newOqText = '';
-      this.newQuestionOpen.set(false);
-      this.toast.show('Question added', 'success');
-      await this.load();
-    } finally {
-      this.mutating.set(false);
-    }
+    await runMutation({
+      busy: this.mutating,
+      toast: this.toast,
+      task: () =>
+        this.api.client.POST('/api/knowledge/items', {
+          body: {
+            kind: 'question',
+            statement: stmt,
+            quote_ids: [],
+            supports: [],
+            contests: [],
+            answers: [],
+          },
+        }),
+      okMsg: 'Question added',
+      errMsg: 'Create question failed',
+      onSuccess: async () => {
+        this.newOqText = '';
+        this.newQuestionOpen.set(false);
+        await this.load();
+      },
+    });
   }
 
   askInSynth(text: string): void {

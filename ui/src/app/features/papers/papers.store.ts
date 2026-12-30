@@ -5,6 +5,7 @@ import { ApiService, UploadError } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { ClaimSubmissionService } from '../../core/claim-submission.service';
+import { runSuggestCollectionsBatch } from '../../core/collection-filter';
 import { DocChatController, toDocChatTarget } from '../../core/doc-chat';
 import { EventsService, watchEventsTables } from '../../core/events.service';
 import {
@@ -1343,44 +1344,17 @@ export class PapersStore {
     if (ids.length === 0 || this.bulkSuggestingCols()) return;
     this.bulkSuggestingCols.set(true);
     this.cancelBulkSuggest = false;
-    let totalCreated = 0;
-    let processed = 0;
-    let failed = 0;
-    let firstErr = '';
     try {
-      for (let i = 0; i < ids.length; i++) {
-        if (this.cancelBulkSuggest) break;
-        this.bulkMatchProgress.set({ current: i + 1, total: ids.length });
-        try {
-          const res = await this.api.client.POST('/api/sources/suggest-collections-batch', {
-            body: { source_ids: [ids[i]] },
-          });
-          processed += 1;
-          if (res.error || !res.data) {
-            failed += 1;
-            if (!firstErr) firstErr = extractError(res.error, 'Could not suggest collections');
-            continue;
-          }
-          const d = res.data as Record<string, unknown>;
-          totalCreated += (d['created'] as unknown[] | undefined)?.length ?? 0;
-        } catch {
-          processed += 1;
-          failed += 1;
-          if (!firstErr) firstErr = 'Could not suggest collections';
-        }
-      }
-      if (totalCreated > 0) await this.ws.refresh();
-      if (this.destroyed) return;
-      const stoppedNote = this.cancelBulkSuggest ? ` (stopped after ${processed} of ${ids.length})` : '';
-      if (failed > 0 && totalCreated === 0) {
-        this.toast.show(`${firstErr || 'Could not suggest collections'}${stoppedNote}`, 'error');
-      } else if (totalCreated > 0 && failed > 0) {
-        this.toast.show(`Queued ${totalCreated} collection suggestion(s) on Desk (${failed} failed)${stoppedNote}`, 'info');
-      } else if (totalCreated > 0) {
-        this.toast.show(`Queued ${totalCreated} collection suggestion(s) on Desk${stoppedNote}`, 'success');
-      } else {
-        this.toast.show(`No new matching collections found${stoppedNote}`, 'info');
-      }
+      await runSuggestCollectionsBatch({
+        api: this.api,
+        toast: this.toast,
+        sourceIds: ids,
+        isCancelled: () => this.cancelBulkSuggest,
+        isDestroyed: () => this.destroyed,
+        onProgress: (p) => this.bulkMatchProgress.set(p),
+        onRefreshWorkspace: () => this.ws.refresh(),
+        errorFallback: 'Could not suggest collections',
+      });
     } finally {
       this.bulkSuggestingCols.set(false);
       this.bulkMatchProgress.set(null);
@@ -2080,16 +2054,21 @@ export class PapersStore {
   private async loadDeletePlan(sourceId: string): Promise<void> {
     const seq = ++this.deletePlanSeq;
     this.deletePlanError.set('');
-    const res = await this.api.client.GET('/api/sources/{ref}/delete-plan', { params: { path: { ref: sourceId } } });
-    if (seq !== this.deletePlanSeq || this.loadedSourceId !== sourceId) return;
-    if (res.error || !res.data) {
-      this.deletePlanError.set(extractError(res.error, 'Could not load delete impact plan.'));
-      return;
+    try {
+      const res = await this.api.client.GET('/api/sources/{ref}/delete-plan', { params: { path: { ref: sourceId } } });
+      if (seq !== this.deletePlanSeq || this.loadedSourceId !== sourceId) return;
+      if (res.error || !res.data) {
+        this.deletePlanError.set(extractError(res.error, 'Could not load delete impact plan.'));
+        return;
+      }
+      const dp = res.data as Record<string, unknown>;
+      this.deletePlan.set(dp);
+      const items = this.deleteDirectItems(dp);
+      this.deleteCheckedIds.set(new Set(items.filter((it) => Boolean(it['pre_ticked'])).map((it) => String(it['id']))));
+    } catch (err) {
+      if (seq !== this.deletePlanSeq || this.loadedSourceId !== sourceId) return;
+      this.deletePlanError.set(extractError(err, 'Could not load delete impact plan.'));
     }
-    const dp = res.data as Record<string, unknown>;
-    this.deletePlan.set(dp);
-    const items = this.deleteDirectItems(dp);
-    this.deleteCheckedIds.set(new Set(items.filter((it) => Boolean(it['pre_ticked'])).map((it) => String(it['id']))));
   }
 
   deleteDirectItems(dp: Record<string, unknown>): Record<string, unknown>[] {
@@ -2126,13 +2105,18 @@ export class PapersStore {
       const results = await Promise.all(
         targets.map(async (src) => {
           const sid = String(src['id']);
-          const res = await this.api.client.GET('/api/sources/{ref}/delete-plan', { params: { path: { ref: sid } } });
-          return {
-            sid,
-            title: String(src['title'] ?? src['slug'] ?? sid),
-            plan: (res.data as Record<string, unknown> | undefined) ?? null,
-            failed: Boolean(res.error || !res.data),
-          };
+          const title = String(src['title'] ?? src['slug'] ?? sid);
+          try {
+            const res = await this.api.client.GET('/api/sources/{ref}/delete-plan', { params: { path: { ref: sid } } });
+            return {
+              sid,
+              title,
+              plan: (res.data as Record<string, unknown> | undefined) ?? null,
+              failed: Boolean(res.error || !res.data),
+            };
+          } catch {
+            return { sid, title, plan: null, failed: true };
+          }
         }),
       );
       if (seq !== this.deleteModalSeq || this.deleteModalSources().length === 0) return;
@@ -2156,6 +2140,9 @@ export class PapersStore {
           `Could not load delete impact plan for ${failedTitles.join(', ')}. Close and retry before deleting.`,
         );
       }
+    } catch (err) {
+      if (seq !== this.deleteModalSeq || this.deleteModalSources().length === 0) return;
+      this.deleteModalError.set(extractError(err, 'Could not load delete impact plan. Close and retry before deleting.'));
     } finally {
       if (seq === this.deleteModalSeq) this.deleteModalLoading.set(false);
     }

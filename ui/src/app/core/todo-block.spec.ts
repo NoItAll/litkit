@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Injector, runInInjectionContext } from '@angular/core';
+import { Injector, runInInjectionContext, signal } from '@angular/core';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiService } from './api.service';
 import { ClaimSubmissionService } from './claim-submission.service';
@@ -15,10 +15,12 @@ import {
 import { installRelativeRequest, restoreRequest } from './test-harness';
 import { ToastService } from './toast.service';
 import {
+  type NoteTodoItem,
   formatDeadlineBadge,
   parseTodoBlockConfig,
   replaceTodoFenceInMarkdown,
   serializeTodoBlockConfig,
+  toggleNoteTodo,
 } from './todo-block';
 
 describe('TODO container helpers, tree multi-select, multi-quote findings, and UI layout contracts', () => {
@@ -208,5 +210,89 @@ done: true
       'utf-8',
     );
     expect(railSrc).not.toContain('renameFolderParentId');
+  });
+
+  it('toggleNoteTodo handles success, API error, and network rejection while reverting checkbox state', async () => {
+    const item: NoteTodoItem = {
+      note_id: 'n1',
+      note_slug: 'alpha',
+      note_title: 'Alpha',
+      folder_id: null,
+      folder_path: '',
+      line_no: 4,
+      text: 'Finish draft',
+      raw_text: '- [ ] Finish draft',
+      done: false,
+      deadline: '2026-12-30',
+      overdue: false,
+      due_in_days: 1,
+    };
+
+    const toasts: Array<{ msg: string; kind?: string }> = [];
+    const toast = { show: (msg: string, kind?: 'info' | 'success' | 'error') => toasts.push({ msg, kind }) };
+    const togglingKey = signal('');
+
+    // 1. API error reverts checkbox and toasts error
+    const cbErr = { checked: true };
+    const apiErr = {
+      client: {
+        POST: vi.fn(async () => ({ error: { error: 'line changed' }, data: undefined })),
+      },
+    } as unknown as Pick<ApiService, 'client'>;
+    const okErr = await toggleNoteTodo({ api: apiErr, toast, item, done: true, checkbox: cbErr, togglingKey });
+    expect(okErr).toBe(false);
+    expect(cbErr.checked).toBe(false);
+    expect(togglingKey()).toBe('');
+    expect(toasts.at(-1)).toEqual({ msg: 'line changed', kind: 'error' });
+
+    // 2. Network throw reverts checkbox and toasts error
+    const cbThrow = { checked: true };
+    const apiThrow = {
+      client: {
+        POST: vi.fn(async () => {
+          throw new TypeError('offline');
+        }),
+      },
+    } as unknown as Pick<ApiService, 'client'>;
+    const okThrow = await toggleNoteTodo({ api: apiThrow, toast, item, done: true, checkbox: cbThrow, togglingKey });
+    expect(okThrow).toBe(false);
+    expect(cbThrow.checked).toBe(false);
+    expect(togglingKey()).toBe('');
+    expect(toasts.at(-1)).toEqual({ msg: 'offline', kind: 'error' });
+
+    // 3. Success runs beforeToggle, POST, afterToggle, successToast, and onSuccess
+    const order: string[] = [];
+    const cbOk = { checked: true };
+    const apiOk = {
+      client: {
+        POST: vi.fn(async () => {
+          order.push(`post:${togglingKey()}`);
+          return { data: { ok: true }, error: undefined };
+        }),
+      },
+    } as unknown as Pick<ApiService, 'client'>;
+    const okRes = await toggleNoteTodo({
+      api: apiOk,
+      toast,
+      item,
+      done: true,
+      checkbox: cbOk,
+      togglingKey,
+      beforeToggle: async (slug) => {
+        order.push(`before:${slug}`);
+      },
+      afterToggle: async (slug) => {
+        order.push(`after:${slug}`);
+      },
+      successToast: 'TODO marked done',
+      onSuccess: () => {
+        order.push('onSuccess');
+      },
+    });
+    expect(okRes).toBe(true);
+    expect(cbOk.checked).toBe(true);
+    expect(togglingKey()).toBe('');
+    expect(order).toEqual(['before:alpha', 'post:alpha:4', 'after:alpha', 'onSuccess']);
+    expect(toasts.at(-1)).toEqual({ msg: 'TODO marked done', kind: 'success' });
   });
 });

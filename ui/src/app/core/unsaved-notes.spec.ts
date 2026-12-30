@@ -238,6 +238,71 @@ describe('UnsavedNotesService (U4-2)', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('clears stale failed draft v1 after newer save v2 succeeds (never overwrites v2 after 2s) while preserving a mid-flight v3 draft', async () => {
+    const savedBodies: string[] = [];
+    let failNext = true;
+    let releaseV2!: () => void;
+    let blockV2 = false;
+    const v2Gate = new Promise<void>((r) => {
+      releaseV2 = r;
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const body = (await req.json()) as Record<string, unknown>;
+      const text = String(body['body_md'] ?? '');
+      if (failNext) {
+        failNext = false;
+        return jsonResponse({ error: 'temporary 500' }, 500);
+      }
+      if (blockV2) {
+        blockV2 = false;
+        await v2Gate;
+      }
+      savedBodies.push(text);
+      return jsonResponse({
+        id: 'n1',
+        slug: 'my-note',
+        title: body['title'],
+        body_md: text,
+        body_hash: `hash-${savedBodies.length}`,
+      });
+    });
+
+    const { unsaved } = createService(fetchMock as unknown as typeof fetch);
+
+    // 1. Save v1 fails -> stores stale draft v1 and schedules 2s retry timer
+    const r1 = await unsaved.saveNote('my-note', { title: 'My Note', body_md: 'v1', expectedHash: 'h0' });
+    expect(r1.ok).toBe(false);
+    expect(unsaved.get('my-note')?.body_md).toBe('v1');
+
+    // 2. User edits to v2 and save succeeds -> stale draft v1 MUST be cleared
+    const r2 = await unsaved.saveNote('my-note', { title: 'My Note', body_md: 'v2', expectedHash: 'h0' });
+    expect(r2.ok).toBe(true);
+    expect(unsaved.has('my-note')).toBe(false);
+    expect(savedBodies).toEqual(['v2']);
+
+    // Advancing past the 2s retry backoff MUST NOT re-send stale v1
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(savedBodies).toEqual(['v2']);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 3. Newer draft v3 explicitly written mid-flight while v2-next is saving MUST be preserved (with conflict flag)
+    blockV2 = true;
+    const p2Next = unsaved.saveNote('my-note', { title: 'My Note', body_md: 'v2-next', expectedHash: 'hash-1' });
+    unsaved.setDraft(
+      'my-note',
+      { title: 'My Note', body_md: 'v3', baseHash: 'hash-1', error: 'conflict', conflict: true },
+      { scheduleRetry: false },
+    );
+    releaseV2();
+    const r2Next = await p2Next;
+    expect(r2Next.ok).toBe(true);
+    expect(unsaved.get('my-note')?.body_md).toBe('v3');
+    expect(unsaved.get('my-note')?.baseHash).toBe('hash-2');
+    expect(unsaved.get('my-note')?.conflict).toBe(true);
+  });
 });
 
 describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent & SynthComponent (Wave 5A-2)', () => {
@@ -1001,5 +1066,121 @@ describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent
       { url: '/api/notes/alpha', body: { folder_id: 'fld-1' } },
       { url: '/api/notes/alpha', body: { clear_folder: true } },
     ]);
+  });
+
+  it('SynthStore blames the original chatId on network error after switching chats and cancels draft turns without posting to __draft__/stop', async () => {
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((r) => {
+      releaseCreate = r;
+    });
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+    const requests: Array<{ method: string; url: string }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(req.url).pathname;
+      requests.push({ method: req.method, url });
+      if (url === '/api/chats/chat-a/turn' && req.method === 'POST') {
+        await turnGate;
+        throw new TypeError('network drop');
+      }
+      if (url === '/api/chats' && req.method === 'POST') {
+        await createGate;
+        return jsonResponse({ id: 'chat-created-orphan', title: 'Draft', scope: {}, messages: [] });
+      }
+      if (url.startsWith('/api/chats/') && req.method === 'DELETE') {
+        return jsonResponse({ deleted: true });
+      }
+      return jsonResponse([]);
+    }) as unknown as typeof fetch;
+
+    const setChatError = vi.fn();
+    const setChatQueuePaused = vi.fn();
+    const queuedChatMessages = vi.fn((id: string) => (id === 'chat-a' ? [{ content: 'queued' }] : []));
+    const paramMap$ = new BehaviorSubject(convertToParamMap({}));
+    const queryParamMap$ = new BehaviorSubject(convertToParamMap({}));
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        { provide: ApiService, useClass: ApiService, deps: [] },
+        { provide: EventsService, useClass: EventsService, deps: [] },
+        { provide: ToastService, useClass: ToastService, deps: [] },
+        { provide: UnsavedNotesService, useClass: UnsavedNotesService, deps: [] },
+        { provide: GlobalSearchService, useClass: GlobalSearchService, deps: [] },
+        { provide: CiteModalService, useValue: { openItem: vi.fn(), openTarget: vi.fn(), openSource: vi.fn(), openNote: vi.fn() } },
+        {
+          provide: WorkspaceStateService,
+          useValue: {
+            online: () => true,
+            defaultModel: () => '',
+            settings: () => null,
+            openSettings: vi.fn(),
+            queuedChatMessages,
+            setChatQueuePaused,
+            setChatError,
+            clearChatQueue: vi.fn(),
+            setChatDraft: vi.fn(),
+            markChatInactive: vi.fn(),
+            activeChatStream: () => null,
+          },
+        },
+        {
+          provide: ActivatedRoute,
+          useValue: {
+            snapshot: { data: { initialView: 'chat' }, paramMap: convertToParamMap({}) },
+            paramMap: paramMap$.asObservable(),
+            queryParamMap: queryParamMap$.asObservable(),
+          },
+        },
+        { provide: Router, useValue: { navigate: vi.fn() } },
+        { provide: Location, useValue: { replaceState: vi.fn(), go: vi.fn() } },
+        { provide: ElementRef, useValue: new ElementRef({ querySelector: () => null }) },
+      ],
+    });
+
+    const synth = runInInjectionContext(injector, () => new SynthComponent());
+    synth.chats.set([
+      { id: 'chat-a', title: 'Chat A', scope: {}, messages: [] },
+      { id: 'chat-b', title: 'Chat B', scope: {}, messages: [] },
+    ]);
+    synth.activeChatId.set('chat-a');
+
+    // 1. Start turn on chat-a, switch to chat-b before network drop -> error & pause must target chat-a, not chat-b
+    const turnPromise = synth.onSendTurn({
+      content: 'Hello A',
+      model: '',
+      thinking: '',
+      stance: 'discuss',
+      propose: false,
+      linkedRefs: [],
+    });
+    synth.activeChatId.set('chat-b');
+    releaseTurn();
+    await turnPromise;
+    expect(setChatError).toHaveBeenCalledWith('chat-a', 'Synth turn failed — network error');
+    expect(setChatQueuePaused).toHaveBeenCalledWith('chat-a', true);
+
+    // 2. Stop draft chat mid-creation -> must NOT POST /api/chats/__draft__/stop and must DELETE orphan chat once created
+    await synth.createBlankChat();
+    const draftTurn = synth.onSendTurn({
+      content: 'Draft question',
+      model: '',
+      thinking: '',
+      stance: 'discuss',
+      propose: false,
+      linkedRefs: [],
+    });
+    await synth.onStopTurn();
+    expect(requests.some((r) => r.url.includes('__draft__/stop'))).toBe(false);
+    expect(synth.store.sendingChatIds().has('__draft__')).toBe(false);
+
+    releaseCreate();
+    await draftTurn;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(requests.some((r) => r.method === 'DELETE' && r.url === '/api/chats/chat-created-orphan')).toBe(true);
+    expect(requests.some((r) => r.url === '/api/chats/chat-created-orphan/turn')).toBe(false);
   });
 });
