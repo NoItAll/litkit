@@ -70,6 +70,7 @@ class NamingHelperMixin:
         model: str | None = None,
         apply: bool = True,
         inspect_more: bool | None = None,
+        keep_title: bool = False,
     ) -> dict[str, Any]:
         """Extract & verify bibliographic metadata for a source (page 1 -> optional bounded full-paper inspection -> offline heuristic)."""
         def _src_snap(s: dict[str, Any]) -> tuple[Any, ...]:
@@ -80,7 +81,7 @@ class NamingHelperMixin:
         page1 = ingest.get_source_page1(self.ws, src["id"])
         settings = self.get_settings()
         eff_inspect_more = bool(settings.get("auto_name_inspect_more", False)) if inspect_more is None else bool(inspect_more)
-        eff_model, oc_ok = self._helper_model_and_status(model, check_opencode=(src["kind"] != "manuscript"))
+        eff_model, oc_ok = self._helper_model_and_status(model, check_opencode=True)
         existing_venues = [
             str(r["venue"])
             for r in self.ws.db.conn.execute(
@@ -93,21 +94,30 @@ class NamingHelperMixin:
         verified: dict[str, Any] = {"title": "", "authors": [], "year": None, "venue": "", "doi": ""}
 
         if page1.strip():
-            if oc_ok and src["kind"] != "manuscript":
+            if oc_ok:
                 try:
-                    prompt = (
-                        "Extract bibliographic metadata from the following page 1 text.\n"
-                        "Return ONLY a single JSON object with keys: "
-                        '{"title": string, "authors": [string], "year": integer or null, "venue": string, "doi": string, '
-                        '"abstract_start": string, "abstract_end": string}.\n'
-                        'Use ONLY exact text printed on page 1. Leave any field empty ("", [], or null) if not printed on page 1.\n'
-                        'Set "abstract_start" to the exact verbatim first 6-12 words and "abstract_end" to the exact '
-                        'verbatim last 6-12 words of the abstract or whichever opening passage on page 1 is closest '
-                        'to an abstract (the word "Abstract" does not have to be present; exclude titles, authors, '
-                        'affiliations, headers, DOIs, keywords, and any Abstract heading); leave both "" only if '
-                        'no summary or opening prose appears on page 1.\n\n'
-                        f"<paper-text>\n{escape_prompt_tags(page1)}\n</paper-text>"
-                    )
+                    if src["kind"] == "paper":
+                        prompt = (
+                            "Extract bibliographic metadata from the following page 1 text.\n"
+                            "Return ONLY a single JSON object with keys: "
+                            '{"title": string, "authors": [string], "year": integer or null, "venue": string, "doi": string, '
+                            '"abstract_start": string, "abstract_end": string}.\n'
+                            'Use ONLY exact text printed on page 1. Leave any field empty ("", [], or null) if not printed on page 1.\n'
+                            'Set "abstract_start" to the exact verbatim first 6-12 words and "abstract_end" to the exact '
+                            'verbatim last 6-12 words of the abstract or whichever opening passage on page 1 is closest '
+                            'to an abstract (the word "Abstract" does not have to be present; exclude titles, authors, '
+                            'affiliations, headers, DOIs, keywords, and any Abstract heading); leave both "" only if '
+                            'no summary or opening prose appears on page 1.\n\n'
+                            f"<paper-text>\n{escape_prompt_tags(page1)}\n</paper-text>"
+                        )
+                    else:
+                        prompt = (
+                            "Extract bibliographic metadata from the following page 1 text.\n"
+                            "Return ONLY a single JSON object with keys: "
+                            '{"title": string, "authors": [string], "year": integer or null, "venue": string, "doi": string}.\n'
+                            'Use ONLY exact text printed on page 1. Leave any field empty ("", [], or null) if not printed on page 1.\n\n'
+                            f"<paper-text>\n{escape_prompt_tags(page1)}\n</paper-text>"
+                        )
                     parsed = self._run_oneshot_json(f"auto-name {src['slug']}", prompt, model=eff_model)
                     if parsed:
                         cand = _verify_page1_meta(parsed, page1)
@@ -192,8 +202,8 @@ class NamingHelperMixin:
                 latest = sources.get_source(self.ws, src["id"])
             except LookupError:
                 return {"applied": False, "method": method, "extracted": verified, "proposed_slug": proposed_slug}
-            if _src_snap(latest) != start_snapshot:
-                f_title = verified["title"] if not (latest.get("title") or "").strip() else ""
+            if _src_snap(latest) != start_snapshot or keep_title:
+                f_title = "" if keep_title else (verified["title"] if not (latest.get("title") or "").strip() else "")
                 f_authors = verified["authors"] if not (latest.get("authors") or []) else []
                 f_year = verified["year"] if latest.get("year") is None else None
                 f_venue = verified["venue"] if not (latest.get("venue") or "").strip() else ""

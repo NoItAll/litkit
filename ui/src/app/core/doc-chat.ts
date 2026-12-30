@@ -1,6 +1,6 @@
 import { WritableSignal, computed, signal } from '@angular/core';
 import { ApiService } from './api.service';
-import { ChatRecord, ChatScopePatcher, isDraftChat } from './chat-scope';
+import { ChatRecord, ChatScopePatcher, DRAFT_CHAT_PREFIX, isDraftChat, isDraftChatId } from './chat-scope';
 import { formatShortMonthDay } from './date-format';
 import { formatPageRef } from './page-labels';
 import { ToastService } from './toast.service';
@@ -76,7 +76,7 @@ export class DocChatController {
     if (this.sending() || this.creating() || this.deletingId() !== '') return true;
     const ch = this.chat();
     const cid = String(ch?.['id'] ?? '');
-    return Boolean(ch && (ch['running'] || (cid !== '' && this.cfg.ws.activeChatIds().includes(cid))));
+    return Boolean(ch && (ch['running'] || (cid !== '' && !isDraftChatId(cid) && this.cfg.ws.activeChatIds().includes(cid))));
   });
   readonly interactionBlocked = computed(() => (this.cfg.useFullBusyGuard ? this.busy() : this.sending()));
   readonly createDisabled = computed(() => (this.cfg.useFullBusyGuard ? this.busy() : this.creating() || this.sending()));
@@ -224,7 +224,7 @@ export class DocChatController {
   private makeDraftChat(target: DocChatTarget): ChatRecord {
     const sm = this.smallModel().trim();
     return {
-      id: '',
+      id: `${DRAFT_CHAT_PREFIX}:${this.cfg.mode}:${target.id}`,
       _draft: true,
       kind: this.cfg.mode,
       title: `${this.cfg.titlePrefix} ${target.title || target.slug || target.id}`,
@@ -534,8 +534,9 @@ export class DocChatController {
     const startCtx = this.cfg.getContextKey();
     const seq = ++this.turnSeq;
     const wasDraft = isDraftChat(initialChat);
+    const initialDraftId = String(initialChat['id'] ?? '').trim();
     let ch = initialChat;
-    let chatId = String(ch['id'] ?? '').trim();
+    let chatId = initialDraftId;
 
     this.sending.set(true);
     let createdOnServer = false;
@@ -560,14 +561,14 @@ export class DocChatController {
           return;
         }
         if (created.error || !created.data) {
-          this.cfg.toast.show(extractError(created.error, 'Could not start chat'), 'error');
+          this.failTurn(seq, initialDraftId, initialChat, extractError(created.error, 'Could not start chat'), initialDraftId);
           return;
         }
         ch = created.data as ChatRecord;
         chatId = String(ch['id'] ?? '').trim();
         createdOnServer = Boolean(chatId);
       }
-      if (!chatId) return;
+      if (!chatId || isDraftChatId(chatId)) return;
 
       const prevMessages = (ch['messages'] as ChatRecord[] | undefined) ?? [];
       const selPassage = (ev.selection !== undefined ? ev.selection : this.selection()).trim();
@@ -612,7 +613,7 @@ export class DocChatController {
       if (res.error) {
         if (createdOnServer) {
           void this.cfg.api.client.DELETE('/api/chats/{chat_id}', { params: { path: { chat_id: chatId } } });
-          this.failTurn(seq, chatId, initialChat, extractError(res.error, this.cfg.turnErrorFallback), '');
+          this.failTurn(seq, chatId, initialChat, extractError(res.error, this.cfg.turnErrorFallback), initialDraftId);
         } else {
           this.failTurn(seq, chatId, ch, extractError(res.error, this.cfg.turnErrorFallback));
         }
@@ -624,15 +625,17 @@ export class DocChatController {
         if (seq === this.turnSeq && String(this.chat()?.['id'] ?? '') === chatId) this.chat.set(updated);
       }
     } catch {
-      if (createdOnServer && chatId) {
+      if (createdOnServer && chatId && !isDraftChatId(chatId)) {
         // Network drop mid-turn: backend may have already persisted the user message; keep chat and report on active ID
         this.syncChatInList(ch, true);
         this.failTurn(seq, chatId, ch, `${this.cfg.turnErrorFallback} — network error`);
+      } else if (wasDraft) {
+        this.failTurn(seq, initialDraftId, initialChat, `${this.cfg.turnErrorFallback} — network error`, initialDraftId);
       } else {
         this.failTurn(seq, chatId, ch, `${this.cfg.turnErrorFallback} — network error`);
       }
     } finally {
-      if (chatId) this.cfg.ws.markChatInactive(chatId);
+      if (chatId && !isDraftChatId(chatId)) this.cfg.ws.markChatInactive(chatId);
       if (seq === this.turnSeq) this.sending.set(false);
     }
   }

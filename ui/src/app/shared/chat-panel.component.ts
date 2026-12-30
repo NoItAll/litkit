@@ -4,6 +4,7 @@ import { ApiService } from '../core/api.service';
 import {
   COMPACT_SLASH_OPT,
   type ChatVizEvent,
+  type ContextPageChip,
   DEFAULT_SLASH_MODES,
   type SlashModeOption,
   type SlashOptionGroup,
@@ -12,6 +13,7 @@ import {
   extractMsgVizEvents,
   formatMsgRotationNotice,
   formatTokens,
+  groupContextPageChips,
   groupSlashModes,
   isPermissionToolError,
   isSubagentTool,
@@ -19,6 +21,7 @@ import {
   parsePageSelectionInput,
   toolDetailTitle,
 } from '../core/chat-panel-helpers';
+import { DRAFT_CHAT_PREFIX, isDraftChatId } from '../core/chat-scope';
 import { CiteModalService } from '../core/cite-modal.service';
 import { EventsService } from '../core/events.service';
 import { formatPageRef } from '../core/page-labels';
@@ -38,9 +41,11 @@ import {
 import { ChatPageContextPopoverComponent } from './chat-page-context-popover.component';
 
 export {
+  type ContextPageChip,
   type SlashModeOption,
   type SlashOptionGroup,
   type SlashOptionKind,
+  groupContextPageChips,
   isPermissionToolError,
   isSubagentTool,
   parsePageSelectionInput,
@@ -133,15 +138,15 @@ interface PendingSend {
               </button>
             }
 
-            @for (pg of sortedContextPages(); track pg) {
+            @for (chip of contextPageChips(); track chip.key) {
               <span class="chip linked-chip page-chip">
-                <span class="page-chip-lbl">{{ formatPageChip(pg) }}</span>
+                <span class="page-chip-lbl">{{ chip.label }}</span>
                 <button
                   type="button"
                   class="linked-chip-x"
                   [disabled]="isRunning() || !chat()"
-                  (click)="removeContextPage(pg)"
-                  [attr.aria-label]="'Remove ' + formatPageChip(pg)"
+                  (click)="removeContextPages(chip.pages)"
+                  [attr.aria-label]="'Remove ' + chip.label"
                 >
                   ×
                 </button>
@@ -249,7 +254,7 @@ interface PendingSend {
             (pinCurrentPage)="pinCurrentPage()"
             (addAllPages)="addAllPages()"
             (clearContextPages)="clearContextPages()"
-            (removeContextPage)="removeContextPage($event)"
+            (removeContextPages)="removeContextPages($event)"
             (toggleIncludeAnnotations)="onToggleIncludeAnnotations($event)"
             (selectAllAnnotations)="selectAllAnnotations()"
             (enableSpecificAnnotations)="enableSpecificAnnotations()"
@@ -1243,7 +1248,12 @@ export class ChatPanelComponent implements OnDestroy {
     { key: 'collection', label: 'Collections' },
   ];
 
-  readonly chatId = computed<string>(() => String(this.chat()?.['id'] ?? ''));
+  readonly chatId = computed<string>(() => {
+    const ch = this.chat();
+    if (!ch) return '';
+    const raw = String(ch['id'] ?? '').trim();
+    return raw || (ch['_draft'] ? DRAFT_CHAT_PREFIX : '');
+  });
 
   private hasChatCaughtUp(base: Record<string, unknown> | null, ov: Record<string, unknown>): boolean {
     if (!base || String(base['id'] ?? '') !== String(ov['id'] ?? '')) return false;
@@ -1275,6 +1285,10 @@ export class ChatPanelComponent implements OnDestroy {
     return Array.from(uniq).sort((a, b) => a - b);
   });
 
+  readonly contextPageChips = computed<ContextPageChip[]>(() =>
+    groupContextPageChips(this.sortedContextPages(), (pg) => this.formatPageChip(pg)),
+  );
+
   readonly currentPageLabel = computed<string>(() => {
     const pg = this.currentPage();
     if (!pg) return '';
@@ -1301,7 +1315,7 @@ export class ChatPanelComponent implements OnDestroy {
 
   readonly liveStream = computed<ChatLiveStream | null>(() => {
     const cid = this.chatId();
-    return cid ? this.ws.activeChatStream(cid) : null;
+    return cid && !isDraftChatId(cid) ? this.ws.activeChatStream(cid) : null;
   });
 
   readonly isRunning = computed<boolean>(() => {
@@ -1309,7 +1323,7 @@ export class ChatPanelComponent implements OnDestroy {
     const ch = this.effectiveChat();
     if (ch && Boolean(ch['running'])) return true;
     const cid = this.chatId();
-    if (cid && this.ws.activeChatIds().includes(cid)) return true;
+    if (cid && !isDraftChatId(cid) && this.ws.activeChatIds().includes(cid)) return true;
     return Boolean(this.liveStream()?.running);
   });
 
@@ -1636,6 +1650,7 @@ export class ChatPanelComponent implements OnDestroy {
     effect(() => {
       const cid = this.chatId();
       if (cid !== this.lastChatId) {
+        const prevCid = this.lastChatId;
         this.lastChatId = cid;
         this.stickToBottom = true;
         this.syncedOverrideFromBase = null;
@@ -1643,6 +1658,44 @@ export class ChatPanelComponent implements OnDestroy {
         this.undoingMessageIndex.set(null);
         this.stopReconcilePoll();
         untracked(() => {
+          const prevPending = prevCid ? this.getPendingSend(prevCid) : null;
+          const promotingDraft = Boolean(prevCid && cid && isDraftChatId(prevCid) && !isDraftChatId(cid) && (this.sending() || prevPending));
+          const rollingBackDraft = Boolean(prevCid && cid && !isDraftChatId(prevCid) && isDraftChatId(cid) && prevPending);
+          if (promotingDraft || rollingBackDraft) {
+            if (prevPending) {
+              this.setPendingSend(prevCid, null);
+              this.setPendingSend(cid, { ...prevPending, chatId: cid, sawRunning: prevPending.sawRunning || this.sending() });
+            }
+            const wasPrevSending = this.prevSendingByChat.get(prevCid);
+            if (wasPrevSending !== undefined) {
+              this.prevSendingByChat.delete(prevCid);
+              this.prevSendingByChat.set(cid, wasPrevSending);
+            }
+            const prevQueued = this.ws.queuedChatMessages(prevCid);
+            const wasPaused = Boolean(this.ws.chatQueuePaused()[prevCid]);
+            if (prevQueued.length > 0) {
+              for (const qm of prevQueued) {
+                this.ws.enqueueChatMessage(cid, {
+                  rawDraft: qm.rawDraft,
+                  content: qm.content,
+                  stance: qm.stance,
+                  selection: qm.selection,
+                });
+              }
+              this.ws.clearChatQueue(prevCid);
+              if (wasPaused) {
+                this.ws.setChatQueuePaused(cid, true);
+              }
+            }
+            const curDraft = this.draft();
+            if (curDraft) {
+              this.ws.setChatDraft(prevCid, '');
+              this.ws.setChatDraft(cid, curDraft);
+            } else {
+              this.draft.set(this.ws.getChatDraft(cid));
+            }
+            return;
+          }
           this.optionsMenuOpen.set(false);
           this.modelMenuOpen.set(false);
           this.contextMenuOpen.set(false);
@@ -1869,6 +1922,7 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   private async reconcileChatFromServer(chatId: string): Promise<void> {
+    if (!chatId || isDraftChatId(chatId)) return;
     const seq = ++this.reconcileSeq;
     try {
       const ch = this.chat();
@@ -1917,7 +1971,7 @@ export class ChatPanelComponent implements OnDestroy {
       this.ws.setChatQueuePaused(cid, true);
     }
     this.stop.emit();
-    if (cid && !this.sending()) {
+    if (cid && !isDraftChatId(cid) && !this.sending()) {
       try {
         await this.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: cid } } });
       } catch {
@@ -1958,7 +2012,7 @@ export class ChatPanelComponent implements OnDestroy {
         : isObj
           ? this.messages().indexOf(msgOrSessionId)
           : -1;
-    if (cid && idx >= 0) {
+    if (cid && !isDraftChatId(cid) && idx >= 0) {
       const body: { expected_ts?: string; expected_session_id?: string } = {};
       if (isObj) {
         const msgTs = String(msgOrSessionId['ts'] ?? msgOrSessionId['at'] ?? '');
@@ -2131,7 +2185,12 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   removeContextPage(pg: number): void {
-    this.contextPagesChange.emit(this.sortedContextPages().filter((p) => p !== pg));
+    this.removeContextPages([pg]);
+  }
+
+  removeContextPages(pages: readonly number[]): void {
+    const drop = new Set(pages);
+    this.contextPagesChange.emit(this.sortedContextPages().filter((p) => !drop.has(p)));
   }
 
   clearContextPages(): void {
@@ -2180,7 +2239,7 @@ export class ChatPanelComponent implements OnDestroy {
 
   async compactChat(): Promise<void> {
     const cid = this.chatId();
-    if (!cid || this.compactingChatIds().has(cid)) return;
+    if (!cid || isDraftChatId(cid) || this.compactingChatIds().has(cid)) return;
     if (!this.hasSessionHistory()) {
       this.toast.show('Send at least one message before compacting this chat.', 'info');
       return;

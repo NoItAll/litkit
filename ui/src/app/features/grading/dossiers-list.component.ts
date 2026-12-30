@@ -157,13 +157,13 @@ import { GradingStore } from './grading.store';
           <form class="stack" (ngSubmit)="store.createDossier()">
             <div class="form-grid">
               <label class="field grow">
-                <span class="label">Title *</span>
+                <span class="label">Title{{ store.newBodyFile ? ' (optional — auto-detected)' : ' *' }}</span>
                 <input
                   type="text"
                   [(ngModel)]="store.newTitle"
                   name="dTitle"
-                  placeholder="e.g. Exposée — Jane Doe (or Interviews Batch 1)"
-                  required
+                  [placeholder]="store.newBodyFile ? 'Leave blank to auto-detect title & metadata from paper' : 'e.g. Exposée — Jane Doe (or Interviews Batch 1)'"
+                  [required]="!store.newBodyFile"
                 />
               </label>
               <label class="field">
@@ -216,10 +216,10 @@ import { GradingStore } from './grading.store';
                 }
               </div>
               <div class="row">
-                @if (!store.newTitle.trim() && !store.saving()) {
-                  <span class="muted sub-hint">Enter a title to create</span>
+                @if (!store.newTitle.trim() && !store.newBodyFile && !store.saving()) {
+                  <span class="muted sub-hint">Enter a title or choose a file</span>
                 }
-                <button type="submit" class="primary" [disabled]="store.saving() || !store.newTitle.trim()">
+                <button type="submit" class="primary" [disabled]="store.saving() || (!store.newTitle.trim() && !store.newBodyFile)">
                   {{ store.saving() ? 'Creating…' : 'Create Dossier' }}
                 </button>
               </div>
@@ -290,6 +290,9 @@ import { GradingStore } from './grading.store';
                     <button type="button" class="link-btn title-link" (click)="store.openDossier(String(d['slug']))">
                       {{ d['title'] }}
                     </button>
+                    @if (store.dossierMetaSummary(d); as mSum) {
+                      <div class="muted sub-meta-row">{{ mSum }}</div>
+                    }
                     <div class="muted sub-meta-row">
                       <span class="chip">{{ store.docTypeLabel(d['doc_type']) }}</span>
                       @if (d['draft_label']) { <span class="chip">{{ d['draft_label'] }}</span> }

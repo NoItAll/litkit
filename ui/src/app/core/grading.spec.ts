@@ -402,7 +402,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
             queryParamMap: of(convertToParamMap({})),
           },
         },
-        { provide: Router, useValue: { navigate: vi.fn(), currentNavigation: () => null } },
+        { provide: Router, useValue: { navigate: vi.fn(() => Promise.resolve(true)), currentNavigation: () => null } },
       ],
     });
     const comp = runInInjectionContext(injector, () => new GradingComponent());
@@ -987,7 +987,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
             queryParamMap: of(convertToParamMap({})),
           },
         },
-        { provide: Router, useValue: { navigate: vi.fn(), currentNavigation: () => null } },
+        { provide: Router, useValue: { navigate: vi.fn(() => Promise.resolve(true)), currentNavigation: () => null } },
       ],
     });
     const comp = runInInjectionContext(injector, () => new GradingComponent());
@@ -1052,5 +1052,158 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       'utf-8',
     );
     expect(src).toContain('(saveFinding)="openReviewNoteFromChat($event)"');
+  });
+
+  it('Check… popover mirrors Extract… with selectable manuscript check targets, comma --only, and model override', async () => {
+    const jobPosts: Array<Record<string, unknown> | null> = [];
+    const ms = { id: 'src-ms1', slug: 'ms-alpha', title: 'Alpha Draft', has_body: true, pages: 10 };
+    const dossierPayload = {
+      evaluation: { id: 'ev-1', slug: 'ms-alpha', title: 'Alpha Draft' },
+      manuscript: ms,
+      attachments: [{ id: 'att-1', title: 'Interview 1' }],
+      follows: { source_id: 'src-prev', slug: 'ms-prev', title: 'Prev' },
+    };
+    const { comp, paramMap$, flushEffects } = createGrading((url, method, body) => {
+      if (method === 'GET' && url.includes('/api/dossiers/ms-alpha')) {
+        return new Response(JSON.stringify(dossierPayload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'POST' && url.includes('/api/jobs')) {
+        jobPosts.push(body);
+        return new Response(JSON.stringify({ id: 'job-1', status: 'running' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    paramMap$.next(convertToParamMap({ slug: 'ms-alpha' }));
+    flushEffects();
+    await new Promise((r) => setTimeout(r, 0));
+    comp.store.dossierData.set(dossierPayload);
+
+    // All 5 manuscript check types available when body + attachments + follows exist
+    expect(comp.store.checkTargets(ms).map((t) => t.key)).toEqual([
+      'quality',
+      'results',
+      'citations',
+      'materials',
+      'followup',
+    ]);
+
+    // All ticked by default -> full verify without --only
+    comp.store.runSelectedChecks(ms);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(jobPosts).toHaveLength(1);
+    expect(jobPosts[0]).toEqual({ cmd: 'verify', text: '--manuscript src-ms1' });
+
+    // Uncheck some types + set model override -> comma-separated --only + model
+    comp.store.toggleCheckTarget('citations', false);
+    comp.store.toggleCheckTarget('materials', false);
+    comp.store.toggleCheckTarget('followup', false);
+    comp.store.checkModel.set('openai/gpt-5');
+    comp.store.runSelectedChecks(ms);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(jobPosts).toHaveLength(2);
+    expect(jobPosts[1]).toEqual({
+      cmd: 'verify',
+      text: '--manuscript src-ms1 --only quality,results',
+      model: 'openai/gpt-5',
+    });
+  });
+
+  it('Manuscript upload & Dossier Settings extract, display, and save paper title & bibliographic metadata', async () => {
+    const patchCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    const bodyUploadUrls: string[] = [];
+    const { comp, paramMap$, flushEffects } = createGrading((url, method, body) => {
+      if (method === 'POST' && url.endsWith('/api/dossiers')) {
+        return new Response(
+          JSON.stringify({ source: { id: 'src-new', slug: 'raw-file', title: 'raw file' }, evaluation_id: 'ev-new' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (method === 'POST' && url.includes('/api/dossiers/src-new/body')) {
+        bodyUploadUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            id: 'src-new',
+            slug: 'extracted-slug',
+            title: 'Extracted Paper Title',
+            authors: ['Alice Mercer', 'Bob Chen'],
+            year: 2025,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (method === 'PATCH') {
+        patchCalls.push({ url, body });
+        return new Response(JSON.stringify({ id: 'src-new' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (method === 'GET' && url.includes('/api/dossiers/extracted-slug')) {
+        return new Response(
+          JSON.stringify({
+            evaluation: { id: 'ev-new', slug: 'extracted-slug', title: 'Extracted Paper Title', doc_type: 'manuscript' },
+            manuscript: {
+              id: 'src-new',
+              slug: 'extracted-slug',
+              title: 'Extracted Paper Title',
+              authors: ['Alice Mercer', 'Bob Chen'],
+              year: 2025,
+              venue: 'ICML',
+              doi: '10.1234/test',
+              has_body: true,
+              pages: 8,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    // Drop upload requests auto_meta=true & auto_title=true
+    const fakeFile = new File(['%PDF-1.4'], 'raw_file.pdf', { type: 'application/pdf' });
+    await comp.store.uploadDossierFiles([fakeFile]);
+    expect(bodyUploadUrls).toHaveLength(1);
+    expect(bodyUploadUrls[0]).toContain('auto_meta=true');
+    expect(bodyUploadUrls[0]).toContain('auto_title=true');
+
+    // Create dossier with file and blank title succeeds and passes auto_title=true
+    comp.store.newTitle = '';
+    comp.store.newBodyFile = fakeFile;
+    await comp.store.createDossier();
+    expect(bodyUploadUrls).toHaveLength(2);
+    expect(bodyUploadUrls[1]).toContain('auto_title=true');
+
+    // Hydrating and saving Dossier Settings patches authors/year/venue/doi to /api/sources/{ref}/meta
+    paramMap$.next(convertToParamMap({ slug: 'extracted-slug' }));
+    flushEffects();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(comp.store.metaAuthors).toBe('Alice Mercer; Bob Chen');
+    expect(comp.store.metaYear).toBe('2025');
+    expect(comp.store.metaVenue).toBe('ICML');
+    expect(comp.store.metaDoi).toBe('10.1234/test');
+    expect(comp.store.dossierMetaSummary({ authors: ['Alice Mercer', 'Bob Chen', 'Cara Diaz'], year: 2025, venue: 'ICML' }))
+      .toBe('Alice Mercer et al. · 2025 · ICML');
+
+    comp.store.metaAuthors = 'Alice Mercer; Cara Diaz';
+    comp.store.metaYear = '2026';
+    comp.store.metaVenue = 'NeurIPS';
+    comp.store.metaDoi = '10.9999/updated';
+    await comp.store.saveDossierMeta();
+    const metaPatch = patchCalls.find((c) => c.url.includes('/api/sources/src-new/meta'));
+    expect(metaPatch?.body).toMatchObject({
+      authors: ['Alice Mercer', 'Cara Diaz'],
+      year: 2026,
+      clear_year: false,
+      venue: 'NeurIPS',
+      doi: '10.9999/updated',
+    });
   });
 });

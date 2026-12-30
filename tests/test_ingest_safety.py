@@ -924,6 +924,63 @@ class TestPdfCsvAndCitationRegressions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cap"):
                 ingest._csv_bytes_to_markdown(b"col1,col2\n" + b"abcdef,ghijkl\n" * 10)
 
+    def test_manuscript_body_upload_extracts_title_and_metadata_without_fts_leak(self) -> None:
+        from litkit.services import reviews
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                pdf_path = Path(tmp) / "draft_submission_v1.pdf"
+                make_pdf(
+                    pdf_path,
+                    "Scaling Neural Retrieval Systems\n"
+                    "Alice Mercer, Bob Chen\n"
+                    "Proceedings of ICML 2025\n"
+                    "DOI: 10.1234/icml.2025.99\n\n"
+                    "Abstract\nWe evaluate retrieval scaling across benchmarks.",
+                )
+
+                # 1. auto_title=True (e.g. drag-and-drop or blank title) extracts title, metadata, slug, and syncs evaluation title
+                d1 = ingest.create_manuscript_dossier(ws, "draft submission v1", doc_type="manuscript", actor="human")
+                src1 = ingest.attach_manuscript_body(
+                    ws, d1["source"]["id"], pdf_path, filename="draft_submission_v1.pdf", auto_meta=True, auto_title=True, actor="human"
+                )
+                self.assertEqual(src1["title"], "Scaling Neural Retrieval Systems")
+                self.assertEqual(src1["authors"], ["Alice Mercer", "Bob Chen"])
+                self.assertEqual(src1["year"], 2025)
+                self.assertEqual(src1["doi"], "10.1234/icml.2025.99")
+                self.assertIn("mercer", src1["slug"])
+
+                ev1 = reviews.get_evaluation(ws, src1["id"])
+                self.assertEqual(ev1["evaluation"]["title"], "Scaling Neural Retrieval Systems")
+
+                dossiers = reviews.list_dossiers(ws)
+                entry1 = next(d for d in dossiers if d["source_id"] == src1["id"])
+                self.assertEqual(entry1["authors"], ["Alice Mercer", "Bob Chen"])
+                self.assertEqual(entry1["year"], 2025)
+                self.assertEqual(entry1["doi"], "10.1234/icml.2025.99")
+
+                # 2. auto_title=False preserves human title and slug while still filling missing metadata
+                d2 = ingest.create_manuscript_dossier(ws, "Custom Human Dossier Name", doc_type="thesis", actor="human")
+                orig_slug2 = d2["source"]["slug"]
+                src2 = ingest.attach_manuscript_body(
+                    ws, d2["source"]["id"], pdf_path, filename="draft_submission_v1.pdf", auto_meta=True, auto_title=False, actor="human"
+                )
+                self.assertEqual(src2["title"], "Custom Human Dossier Name")
+                self.assertEqual(src2["slug"], orig_slug2)
+                self.assertEqual(src2["authors"], ["Alice Mercer", "Bob Chen"])
+                self.assertEqual(src2["year"], 2025)
+                self.assertEqual(src2["doi"], "10.1234/icml.2025.99")
+
+                # 3. Manuscript never leaks into global search_units / search_fts
+                fts_cnt = ws.db.conn.execute(
+                    "SELECT COUNT(*) FROM search_units WHERE source_id IN (?, ?)",
+                    (src1["id"], src2["id"]),
+                ).fetchone()[0]
+                self.assertEqual(fts_cnt, 0)
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

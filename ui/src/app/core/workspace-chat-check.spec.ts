@@ -7,7 +7,9 @@ import { CheckComponent } from '../features/check/check.component';
 import { DeskComponent } from '../features/desk/desk.component';
 import { PapersComponent } from '../features/papers/papers.component';
 import { AgentPromptsCardComponent } from '../shared/agent-prompts-card.component';
-import { ChatPanelComponent, isPermissionToolError, isSubagentTool, parsePageSelectionInput, toolDetailTitle } from '../shared/chat-panel.component';
+import { ChatPanelComponent, groupContextPageChips, isPermissionToolError, isSubagentTool, parsePageSelectionInput, toolDetailTitle } from '../shared/chat-panel.component';
+import { SourcePageStageComponent } from '../shared/source-page-stage.component';
+import { PDF_ZOOM_STORAGE_KEY, SourceViewerComponent, clampPdfZoom } from '../shared/source-viewer.component';
 import { ChatVizCardComponent, type ChatVizEvent } from '../shared/chat-viz-card.component';
 import { EvidenceMapComponent } from '../shared/evidence-map.component';
 import { computeExportMenuPosition } from '../shared/export-menu.component';
@@ -788,6 +790,26 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
     expect(parsePageSelectionInput('i-ii, #4', 10, ['i', 'ii', '1', '2', '3', '4', '5', '6', '7', '8'])).toEqual([1, 2, 4]);
     expect(parsePageSelectionInput('99, -2', 5)).toEqual([]);
 
+    // 3b. Consecutive page runs > 2 collapse into a single range chip (e.g. p. 1-7); 1–2 consecutive pages stay separate
+    const fmt = (pg: number) => `p. ${pg}`;
+    expect(groupContextPageChips([1], fmt).map((c) => c.label)).toEqual(['p. 1']);
+    expect(groupContextPageChips([1, 2], fmt).map((c) => c.label)).toEqual(['p. 1', 'p. 2']);
+    expect(groupContextPageChips([1, 2, 3], fmt)).toEqual([{ key: '1-3', label: 'p. 1-3', pages: [1, 2, 3] }]);
+    expect(groupContextPageChips([1, 2, 3, 4, 5, 6, 7], fmt)).toEqual([
+      { key: '1-7', label: 'p. 1-7', pages: [1, 2, 3, 4, 5, 6, 7] },
+    ]);
+    expect(groupContextPageChips([1, 2, 4, 5, 6, 7, 10], fmt).map((c) => c.label)).toEqual([
+      'p. 1',
+      'p. 2',
+      'p. 4-7',
+      'p. 10',
+    ]);
+    expect(
+      groupContextPageChips([1, 2, 3, 4, 5, 6, 7], (pg) => (pg <= 3 ? `PDF p. ${pg}` : `p. ${pg - 3}`)).map(
+        (c) => c.label,
+      ),
+    ).toEqual(['PDF p. 1-p. 4']);
+
     // 4. Page & annotation context helpers emit changes cleanly
     const pageEmits: number[][] = [];
     const curPageEmits: boolean[] = [];
@@ -807,6 +829,8 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
     expect(pageEmits.at(-1)).toEqual([3, 4, 6, 7]);
     panel.removeContextPage(4);
     expect(pageEmits.at(-1)).toEqual([3, 6, 7]);
+    panel.removeContextPages([3, 6]);
+    expect(pageEmits.at(-1)).toEqual([7]);
 
     // Annotations default ON; specific selection & toggling off work
     expect(panel.activeAnnotationsCountLabel()).toBe('2');
@@ -2911,7 +2935,7 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
       return jsonResponse({});
     }) as typeof fetch;
 
-    const { api, toast, ws } = makeSharedInjector(fetchMock);
+    const { injector, api, toast, ws } = makeSharedInjector(fetchMock);
     const ctrl = new DocChatController({
       mode: 'reader',
       titlePrefix: 'Reader:',
@@ -2943,6 +2967,20 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
     await ctrl.ensureChat({ id: 's1', title: 'Paper' });
     expect(postCalls).toHaveLength(0);
     expect(ctrl.chat()?.['_draft']).toBe(true);
+    expect(String(ctrl.chat()?.['id'] ?? '')).toMatch(/^__draft__:/);
+
+    // ChatPanelComponent.submit() dispatches turns on a draft chat (regression for Manuscript-Chat submit bug)
+    const draftPanel = runInInjectionContext(injector, () => new ChatPanelComponent());
+    Object.defineProperty(draftPanel, 'mode', { value: signal<'reader' | 'synth' | 'manuscript'>('manuscript') });
+    Object.defineProperty(draftPanel, 'chat', { value: ctrl.chat });
+    Object.defineProperty(draftPanel, 'sending', { value: ctrl.sending });
+    const emittedTurns: unknown[] = [];
+    draftPanel.send.subscribe((ev) => emittedTurns.push(ev));
+    draftPanel.draft.set('Check section 2 methodology');
+    draftPanel.submit();
+    expect(emittedTurns).toHaveLength(1);
+    expect((emittedTurns[0] as Record<string, unknown>)['content']).toBe('Check section 2 methodology');
+
     await ctrl.sendTurn({
       content: 'Hello',
       model: '',
@@ -2962,6 +3000,7 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
     });
     expect(postCalls).toHaveLength(1);
     expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('create failed'))).toBe(true);
+    expect(ws.chatErrors()[String(ctrl.chat()?.['id'] ?? '')]).toContain('create failed');
 
     // FC-4: out-of-order PATCH responses/errors do not clobber newer model choice, and rejection rolls back latest
     ctrl.activateChat({ id: 'c1', source_id: 's1', model: 'm0', thinking: '' });
@@ -3176,7 +3215,7 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
       return jsonResponse({});
     }) as typeof fetch;
 
-    const { api, toast, ws } = makeSharedInjector(fetchMock);
+    const { injector, api, toast, ws } = makeSharedInjector(fetchMock);
     const ctrl = new DocChatController({
       mode: 'reader',
       titlePrefix: 'Reader:',
@@ -3258,5 +3297,59 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
     expect(comp.outcomes()['fn-1']).toBe('missing');
     expect(comp.index()).toBe(1);
     expect(navSpy).toHaveBeenCalled();
+  });
+
+  it('SourceViewerComponent supports configurable zoom (50–300%), ±10% steps, Ctrl/Cmd+wheel, localStorage, and dynamic stage width', () => {
+    expect(clampPdfZoom(10)).toBe(50);
+    expect(clampPdfZoom(113.4)).toBe(113);
+    expect(clampPdfZoom(500)).toBe(300);
+    expect(clampPdfZoom(Number.NaN)).toBe(100);
+
+    const store = new Map<string, string>([[PDF_ZOOM_STORAGE_KEY, '115']]);
+    const prevLS = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+      },
+    });
+    let viewer: SourceViewerComponent | null = null;
+    try {
+      const { injector } = makeSharedInjector(vi.fn(async () => jsonResponse({})) as typeof fetch);
+      viewer = runInInjectionContext(injector, () => new SourceViewerComponent());
+      expect(viewer.zoom()).toBe(115);
+
+      viewer.stepZoom(1);
+      expect(viewer.zoom()).toBe(125);
+      expect(store.get(PDF_ZOOM_STORAGE_KEY)).toBe('125');
+
+      viewer.setZoom(137);
+      expect(viewer.zoom()).toBe(137);
+      expect(store.get(PDF_ZOOM_STORAGE_KEY)).toBe('137');
+
+      // Clearing the zoom input restores current zoom instead of clamping "" -> 0 -> 50%
+      const fakeZoomEl = { value: '', blur: vi.fn() } as unknown as HTMLInputElement;
+      viewer.onZoomInputChange({ target: fakeZoomEl } as unknown as Event);
+      expect(viewer.zoom()).toBe(137);
+      expect(fakeZoomEl.value).toBe('137');
+      expect(fakeZoomEl.blur).not.toHaveBeenCalled();
+
+      const preventDefault = vi.fn();
+      viewer.onPdfWheel({ ctrlKey: true, metaKey: false, deltaY: -100, preventDefault } as unknown as WheelEvent);
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(viewer.zoom()).toBe(147);
+
+      const stage = runInInjectionContext(injector, () => new SourcePageStageComponent());
+      const zoomSig = signal(150);
+      Object.defineProperty(stage, 'zoom', { value: zoomSig });
+      expect(stage.stageWidthPx()).toBe(1080);
+      zoomSig.set(110);
+      expect(stage.stageWidthPx()).toBe(792);
+    } finally {
+      viewer?.ngOnDestroy();
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevLS });
+    }
   });
 });

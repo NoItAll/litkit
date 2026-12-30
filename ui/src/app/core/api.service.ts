@@ -126,8 +126,14 @@ export class ApiService {
     return this.postBinary(`/api/sources/upload?${qs.toString()}`, file, { asUploadError: true });
   }
 
-  async uploadDossierBody(dossierRef: string, file: File): Promise<Record<string, unknown>> {
+  async uploadDossierBody(
+    dossierRef: string,
+    file: File,
+    opts?: { autoMeta?: boolean; autoTitle?: boolean },
+  ): Promise<Record<string, unknown>> {
     const qs = new URLSearchParams({ filename: file.name });
+    if (opts?.autoMeta !== undefined) qs.set('auto_meta', String(opts.autoMeta));
+    if (opts?.autoTitle !== undefined) qs.set('auto_title', String(opts.autoTitle));
     return this.postBinary(`/api/dossiers/${encodeURIComponent(dossierRef)}/body?${qs.toString()}`, file);
   }
 

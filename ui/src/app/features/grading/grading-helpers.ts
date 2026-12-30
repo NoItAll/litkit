@@ -1,6 +1,7 @@
 import { asRecord, slugify } from '../../core/ui-utils';
 
 export type DocType = 'expose' | 'manuscript' | 'thesis' | 'artifacts' | 'other';
+export type CheckTargetKey = 'quality' | 'results' | 'citations' | 'materials' | 'followup';
 export type WorkbenchTab = 'overview' | 'citations' | 'findings' | 'highlights' | 'grade' | 'chat';
 export type CitationViewMode = 'refs' | 'occurrences' | 'anomalies';
 export type FindingCategory = 'all' | 'quality' | 'own_results' | 'materials' | 'cited_claims' | 'draft_followup';

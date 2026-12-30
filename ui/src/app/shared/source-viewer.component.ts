@@ -56,8 +56,29 @@ export type { HlColor } from '../core/annotations.service';
 export { findQuoteMatchInRows } from '../core/pdf-word-geometry';
 export type ViewerMode = 'paper' | 'grading';
 export type AutoSelectMode = 'off' | 'note' | 'code';
-type ZoomLevel = 75 | 100 | 125 | 150 | 175;
 type PdfLayout = 'scroll' | 'page';
+
+export const MIN_PDF_ZOOM = 50;
+export const MAX_PDF_ZOOM = 300;
+export const DEFAULT_PDF_ZOOM = 100;
+export const PDF_ZOOM_STEP = 10;
+export const PDF_ZOOM_STORAGE_KEY = 'litkit-pdf-zoom';
+
+export function clampPdfZoom(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_PDF_ZOOM;
+  return Math.max(MIN_PDF_ZOOM, Math.min(MAX_PDF_ZOOM, Math.round(raw)));
+}
+
+function readZoomDefault(): number {
+  try {
+    const saved = localStorage.getItem(PDF_ZOOM_STORAGE_KEY);
+    if (!saved) return DEFAULT_PDF_ZOOM;
+    const parsed = Number(saved);
+    return Number.isFinite(parsed) ? clampPdfZoom(parsed) : DEFAULT_PDF_ZOOM;
+  } catch {
+    return DEFAULT_PDF_ZOOM;
+  }
+}
 
 export interface SourceSelectionEvent {
   text: string;
@@ -125,7 +146,6 @@ interface SearchOrigin {
 
 const AUTO_NOTE_STORAGE_KEY = 'litkit-auto-note';
 const AUTO_MODE_STORAGE_KEY = 'litkit-auto-mode';
-const ZOOM_STEPS: ZoomLevel[] = [75, 100, 125, 150, 175];
 
 function readAutoModeDefault(): AutoSelectMode {
   try {
@@ -203,9 +223,22 @@ function readAutoModeDefault(): AutoSelectMode {
               </div>
 
               <div class="tb-group">
-                <button type="button" class="ghost sm" [disabled]="zoom() <= 75" (click)="stepZoom(-1)" aria-label="Zoom out">−</button>
-                <span class="mono zoom-lbl">{{ zoom() }}%</span>
-                <button type="button" class="ghost sm" [disabled]="zoom() >= 175" (click)="stepZoom(1)" aria-label="Zoom in">+</button>
+                <button type="button" class="ghost sm" [disabled]="zoom() <= minZoom" (click)="stepZoom(-1)" aria-label="Zoom out" title="Zoom out (−10%)">−</button>
+                <input
+                  type="number"
+                  class="zoom-in mono"
+                  [value]="zoom()"
+                  [min]="minZoom"
+                  [max]="maxZoom"
+                  step="5"
+                  (change)="onZoomInputChange($event)"
+                  (keydown.enter)="onZoomInputEnter($event)"
+                  (keydown.escape)="onZoomInputEscape($event)"
+                  aria-label="Zoom percentage"
+                  title="Zoom percentage (50–300%; Ctrl/Cmd+scroll also zooms)"
+                />
+                <span class="muted mono zoom-unit">%</span>
+                <button type="button" class="ghost sm" [disabled]="zoom() >= maxZoom" (click)="stepZoom(1)" aria-label="Zoom in" title="Zoom in (+10%)">+</button>
               </div>
             }
           </div>
@@ -428,7 +461,7 @@ function readAutoModeDefault(): AutoSelectMode {
             class="pdf-scroll"
             #pdfScrollContainer
             (scroll)="onPdfScroll()"
-            (wheel)="onUserPdfInteract()"
+            (wheel)="onPdfWheel($event)"
             (pointerdown)="onUserPdfInteract()"
           >
             @if (pdfLayout() === 'scroll') {
@@ -553,7 +586,8 @@ function readAutoModeDefault(): AutoSelectMode {
     .page-num-in { width: 48px; min-height: 26px; padding: 0 0.35rem; text-align: center; font-size: 0.8rem; }
     .page-label-in { width: 68px; }
     .page-total { font-size: 0.78rem; }
-    .zoom-lbl { font-size: 0.78rem; min-width: 40px; text-align: center; }
+    .zoom-in { width: 50px; min-height: 26px; padding: 0 0.25rem; text-align: right; font-size: 0.78rem; }
+    .zoom-unit { font-size: 0.76rem; margin-right: 0.1rem; }
     .active-btn { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 
     .hl-dots { gap: 0.28rem; transition: opacity 120ms ease; }
@@ -637,6 +671,8 @@ export class SourceViewerComponent implements OnDestroy {
   readonly String = String;
   readonly Number = Number;
   readonly Math = Math;
+  readonly minZoom = MIN_PDF_ZOOM;
+  readonly maxZoom = MAX_PDF_ZOOM;
   readonly hlColors = HL_COLORS;
   readonly docSearchShortcut = isMacPlatform() ? '⌘F' : 'Ctrl+F';
   readonly formatSeparatorBound = (pg: number): string => this.formatSeparator(pg);
@@ -672,7 +708,7 @@ export class SourceViewerComponent implements OnDestroy {
   readonly viewMode = signal<'pdf' | 'text'>('pdf');
   readonly pdfLayout = signal<PdfLayout>('scroll');
   readonly page = signal(1);
-  readonly zoom = signal<ZoomLevel>(100);
+  readonly zoom = signal<number>(readZoomDefault());
   readonly loadedPages = signal<Set<number>>(new Set([1, 2, 3]));
   readonly decodedPages = signal<Set<number>>(new Set());
   readonly failedPageImages = signal<Set<number>>(new Set());
@@ -1606,10 +1642,57 @@ export class SourceViewerComponent implements OnDestroy {
     this.pageImageRetry.update((m) => ({ ...m, [pg]: (m[pg] ?? 0) + 1 }));
   }
 
-  stepZoom(delta: number): void {
-    const idx = ZOOM_STEPS.indexOf(this.zoom());
-    const next = ZOOM_STEPS[Math.max(0, Math.min(ZOOM_STEPS.length - 1, idx + delta))];
-    if (!next || next === this.zoom()) return;
+  private skipNextZoomChange = false;
+
+  onPdfWheel(ev: WheelEvent): void {
+    this.onUserPdfInteract();
+    if (!(ev.ctrlKey || ev.metaKey) || ev.deltaY === 0) return;
+    ev.preventDefault();
+    const step = Math.abs(ev.deltaY) < 20 ? 5 : PDF_ZOOM_STEP;
+    this.stepZoom(ev.deltaY < 0 ? 1 : -1, step);
+  }
+
+  private commitZoomInput(el: HTMLInputElement): void {
+    const text = String(el.value ?? '').trim();
+    if (text !== '') {
+      const raw = Number(text);
+      if (Number.isFinite(raw)) {
+        this.setZoom(raw);
+      }
+    }
+    el.value = String(this.zoom());
+  }
+
+  onZoomInputChange(ev: Event): void {
+    if (this.skipNextZoomChange) {
+      this.skipNextZoomChange = false;
+      return;
+    }
+    this.commitZoomInput(ev.target as HTMLInputElement);
+  }
+
+  onZoomInputEnter(ev: Event): void {
+    ev.preventDefault();
+    this.skipNextZoomChange = true;
+    const el = ev.target as HTMLInputElement;
+    this.commitZoomInput(el);
+    el.blur();
+    queueMicrotask(() => { this.skipNextZoomChange = false; });
+  }
+
+  onZoomInputEscape(ev: Event): void {
+    ev.preventDefault();
+    ev.stopPropagation();
+    this.skipNextZoomChange = true;
+    const el = ev.target as HTMLInputElement;
+    el.value = String(this.zoom());
+    el.blur();
+    queueMicrotask(() => { this.skipNextZoomChange = false; });
+  }
+
+  setZoom(nextRaw: number): void {
+    const next = clampPdfZoom(nextRaw);
+    if (next === this.zoom()) return;
     if (this.searchOpen()) this.searchCommitted = true;
     const curPage = this.page();
     let pageOffsetRatio = 0;
@@ -1623,6 +1706,11 @@ export class SourceViewerComponent implements OnDestroy {
       }
     }
     this.zoom.set(next);
+    try {
+      localStorage.setItem(PDF_ZOOM_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
     if (this.pdfLayout() === 'scroll') {
       this.suppressScrollSync(300);
       this.scheduleJump(() => {
@@ -1641,6 +1729,10 @@ export class SourceViewerComponent implements OnDestroy {
         });
       }, 0);
     }
+  }
+
+  stepZoom(delta: number, step = PDF_ZOOM_STEP): void {
+    this.setZoom(this.zoom() + delta * step);
   }
 
   private suppressScrollSync(durationMs: number): void {

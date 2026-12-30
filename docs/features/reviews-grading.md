@@ -13,9 +13,10 @@ Detail for [FEATURES.md](../FEATURES.md). Slash commands & export formats: [REFE
   and CSV export.
 
 ## Grading Mode
-- Artifact-first manuscript dossiers strictly segregated from Research (`sources/manuscripts/`), with PDF reference page
-  labels and manual `page_offset` support in dossier metadata.
-- Deterministic citation inventory (`author_year`/`numbered`) with selective sampling, rubrics, and `Follows` draft
-  comparison.
+- Artifact-first manuscript dossiers strictly segregated from Research (`sources/manuscripts/`), with automatic page-1
+  title & bibliographic metadata detection (heuristic + optional page-1 auto-naming), PDF reference page labels, and
+  manual `page_offset` support in dossier settings.
+- Configurable `Check…` popover (selectable check types + optional model override) and deterministic citation inventory
+  (`author_year`/`numbered`) with selective sampling, rubrics, and `Follows` draft comparison.
 - Desk-isolated Grading review notes (`+ Review note` with auto-filled PDF line numbers, and opt-in
   **Allow annotations & review notes** in `manuscript-chat`), reports, and annotated PDF export.

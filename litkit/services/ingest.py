@@ -344,11 +344,49 @@ def _unique_slug(ws: Workspace, base: str, *, conn: Any | None = None) -> str:
     return unique_slug(conn or ws.db.conn, "sources", base)
 
 
-def _safe_manuscript_slug(ws: Workspace, base: str, *, conn: Any | None = None) -> str:
+def _safe_manuscript_slug(
+    ws: Workspace,
+    base: str,
+    *,
+    conn: Any | None = None,
+    exclude_id: str | None = None,
+) -> str:
     s = slugify(base)
     if s == "rubrics":
         s = "rubrics-manuscript"
-    return unique_slug(conn or ws.db.conn, "sources", s, reserved=("rubrics",))
+    extra_where = "id != ?" if exclude_id else ""
+    extra_params = (exclude_id,) if exclude_id else ()
+    return unique_slug(
+        conn or ws.db.conn,
+        "sources",
+        s,
+        reserved=("rubrics",),
+        extra_where=extra_where,
+        extra_params=extra_params,
+    )
+
+
+def _extract_page1_meta_from_raw(
+    ws: Workspace,
+    raw_md: str,
+    *,
+    pdf_meta: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Run offline page-1 bibliographic heuristic extraction against non-manuscript workspace venues."""
+    existing_venues = [
+        str(r["venue"])
+        for r in ws.db.conn.execute(
+            "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript'"
+        ).fetchall()
+    ]
+    page1_head = re.sub(
+        r"<!--\s*(?:page|line)\s+\d+\s*-->",
+        "",
+        re.split(r"<!--\s*page\s+2\s*-->", raw_md, maxsplit=1)[0],
+    ).strip()[:INBOX_PAGE1_CAP]
+    if not page1_head:
+        return {}, existing_venues
+    return extract_page1_heuristic(page1_head, pdf_meta=pdf_meta, existing_venues=existing_venues), existing_venues
 
 
 def _unique_review_slug(ws: Workspace, base: str, *, conn: Any | None = None) -> str:
@@ -520,21 +558,16 @@ def ingest_pdf(
         raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing)
 
     raw_md, pages, extractor, docling_figs, pdf_meta, page_labels = _extract_pdf_text(src_file)
-    existing_venues = [
-        str(r["venue"])
-        for r in ws.db.conn.execute(
-            "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript'"
-        ).fetchall()
-    ]
     extracted_meta: dict[str, Any] = {}
     if auto_meta:
-        page1_head = re.sub(
-            r"<!--\s*(?:page|line)\s+\d+\s*-->",
-            "",
-            re.split(r"<!--\s*page\s+2\s*-->", raw_md, maxsplit=1)[0],
-        ).strip()[:INBOX_PAGE1_CAP]
-        if page1_head:
-            extracted_meta = extract_page1_heuristic(page1_head, pdf_meta=pdf_meta, existing_venues=existing_venues)
+        extracted_meta, existing_venues = _extract_page1_meta_from_raw(ws, raw_md, pdf_meta=pdf_meta)
+    else:
+        existing_venues = [
+            str(r["venue"])
+            for r in ws.db.conn.execute(
+                "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript'"
+            ).fetchall()
+        ]
 
     eff_title = title.strip() or str(extracted_meta.get("title") or "").strip() or src_file.stem
     eff_authors = (
@@ -895,7 +928,7 @@ def _write_manuscript_media(
     filename: str = "",
     dest_dir: Path | None = None,
     resource_kind: str = "",
-) -> tuple[str, int, int, str, dict[str, str], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+) -> tuple[str, int, int, str, dict[str, str], list[dict[str, Any]], list[dict[str, Any]], list[str], dict[str, Any]]:
     """Extract PDF/TXT/MD/CSV into sources/manuscripts/<sid>/ (strictly isolated, never indexed globally)."""
     ext = Path(filename or file_path.name).suffix.lower()
     if ext not in (".pdf", ".txt", ".md", ".csv"):
@@ -904,13 +937,13 @@ def _write_manuscript_media(
     mdir.mkdir(parents=True, exist_ok=True)
     if ext == ".pdf":
         pdf_hash = _sha256_file(file_path)
-        raw_md, pages, extractor, docling_figs, _, page_labels = _extract_pdf_text(file_path)
+        raw_md, pages, extractor, docling_figs, pdf_meta, page_labels = _extract_pdf_text(file_path)
         shutil.copy2(file_path, mdir / "source.pdf")
         (mdir / "raw.md").write_text(raw_md, encoding="utf-8")
         blocks = _parse_blocks(raw_md, is_transcript=False, allow_headings=(extractor == "docling"))
         figures = docling_figs if docling_figs else _detect_caption_figures(blocks)
         hashes = {"source.pdf": pdf_hash, "raw.md": hashlib.sha256(raw_md.encode()).hexdigest()}
-        return raw_md, pages, 0, extractor, hashes, blocks, figures, page_labels
+        return raw_md, pages, 0, extractor, hashes, blocks, figures, page_labels, pdf_meta
 
     if file_path.stat().st_size > TEXT_CAP:
         raise ValueError(f"text file exceeds {TEXT_CAP} byte cap")
@@ -954,7 +987,7 @@ def _write_manuscript_media(
         blocks = _parse_blocks(raw_md, is_transcript=True)
     (mdir / "raw.md").write_text(raw_md, encoding="utf-8")
     hashes = {f"source{ext}": h, "raw.md": hashlib.sha256(raw_md.encode()).hexdigest()}
-    return raw_md, 0, line_count, extractor, hashes, blocks, [], []
+    return raw_md, 0, line_count, extractor, hashes, blocks, [], [], {}
 
 
 def attach_manuscript_body(
@@ -964,6 +997,8 @@ def attach_manuscript_body(
     *,
     filename: str = "",
     scan_citations: bool = True,
+    auto_meta: bool = True,
+    auto_title: bool = False,
     actor: Actor = "human",
 ) -> dict[str, Any]:
     """Attach (or replace) the main manuscript body (.pdf/.txt/.md) on a dossier and run citation scan."""
@@ -988,7 +1023,7 @@ def attach_manuscript_body(
         stage_dir = mdir.parent / f".stage-{sid}-{secrets.token_hex(4)}"
         backup_dir: Path | None = None
         try:
-            new_raw_md, pages, lines_cnt, extractor, hashes, blocks, figures, page_labels = _write_manuscript_media(
+            new_raw_md, pages, lines_cnt, extractor, hashes, blocks, figures, page_labels, pdf_meta = _write_manuscript_media(
                 ws, sid, p, filename=filename or p.name, dest_dir=stage_dir
             )
             table_paths = _write_figure_tables(stage_dir, figures)
@@ -1002,26 +1037,71 @@ def attach_manuscript_body(
                 os.replace(backup_dir, mdir)
             raise
 
+        extracted_meta: dict[str, Any] = {}
+        existing_venues: list[str] = []
+        if auto_meta:
+            extracted_meta, existing_venues = _extract_page1_meta_from_raw(ws, new_raw_md, pdf_meta=pdf_meta)
+
         ts = now_iso()
         try:
             with ws.db.transaction(actor="human", tool="manuscript_body", summary=f"body {src['slug']}") as tx:
+                cur = tx.fetch_one("sources", {"id": sid})
+                if cur is None:
+                    raise LookupError(f"manuscript dossier deleted during upload: {sid}")
+                cur_authors = json.loads(cur["authors_json"] or "[]")
+                cur_title = str(cur["title"] or "")
+                eff_title = cur_title
+                ext_title = str(extracted_meta.get("title") or "").strip()
+                title_edited_concurrently = cur_title != str(src["title"] or "")
+                allow_auto_title = bool(auto_title and not title_edited_concurrently)
+
                 tx.conn.execute("DELETE FROM source_blocks WHERE source_id = ?", (sid,))
                 tx.conn.execute("DELETE FROM source_figures WHERE source_id = ?", (sid,))
-                tx.update_row(
-                    "sources",
-                    {"id": sid},
-                    {
-                        "pages": pages,
-                        "page_labels_json": dump_json(page_labels),
-                        "page_offset": None,
-                        "lines": lines_cnt,
-                        "extractor": extractor,
-                        "media_hashes_json": dump_json(hashes),
-                        "updated_at": ts,
-                    },
-                )
-                _insert_source_blocks(tx, sid, blocks, title=src["title"], kind="manuscript", index=False)
-                _insert_source_figures(tx, sid, figures, table_paths, title=src["title"], kind="manuscript")
+                src_updates: dict[str, Any] = {
+                    "pages": pages,
+                    "page_labels_json": dump_json(page_labels),
+                    "page_offset": None,
+                    "lines": lines_cnt,
+                    "extractor": extractor,
+                    "media_hashes_json": dump_json(hashes),
+                    "updated_at": ts,
+                }
+                if auto_meta:
+                    if allow_auto_title and ext_title and ext_title != cur_title:
+                        eff_title = ext_title
+                        src_updates["title"] = eff_title
+                    ext_authors = list(extracted_meta.get("authors") or [])
+                    eff_authors = cur_authors
+                    if ext_authors and (allow_auto_title or not cur_authors):
+                        eff_authors = ext_authors
+                        src_updates["authors_json"] = dump_json(eff_authors)
+                    ext_year = extracted_meta.get("year")
+                    eff_year = cur["year"]
+                    if ext_year is not None and (allow_auto_title or cur["year"] is None):
+                        eff_year = ext_year
+                        src_updates["year"] = eff_year
+                    raw_venue_in = str(extracted_meta.get("venue_raw") or extracted_meta.get("venue") or "").strip()
+                    if raw_venue_in and (allow_auto_title or not str(cur["venue"] or "").strip()):
+                        eff_venue = venues_svc.normalize_venue(raw_venue_in, existing_venues=existing_venues)
+                        src_updates["venue"] = eff_venue
+                        src_updates["venue_raw"] = raw_venue_in if raw_venue_in != eff_venue else ""
+                    ext_doi = str(extracted_meta.get("doi") or "").strip()
+                    if ext_doi and (allow_auto_title or not str(cur["doi"] or "").strip()):
+                        src_updates["doi"] = ext_doi
+                    if allow_auto_title and (ext_title or ext_authors or ext_year is not None):
+                        base_slug = make_default_slug(eff_title, eff_authors, eff_year)
+                        if base_slug:
+                            src_updates["slug"] = _safe_manuscript_slug(ws, base_slug, conn=tx.conn, exclude_id=sid)
+                tx.update_row("sources", {"id": sid}, src_updates)
+                if eff_title != cur_title:
+                    ev_row = tx.conn.execute(
+                        "SELECT id FROM reviews WHERE kind = 'evaluation' AND manuscript_source_id = ? ORDER BY created_at DESC LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if ev_row is not None:
+                        tx.update_row("reviews", {"id": ev_row["id"]}, {"title": eff_title, "updated_at": ts})
+                _insert_source_blocks(tx, sid, blocks, title=eff_title, kind="manuscript", index=False)
+                _insert_source_figures(tx, sid, figures, table_paths, title=eff_title, kind="manuscript")
                 if had_prev_body and hashes.get("raw.md") != prev_hashes.get("raw.md"):
                     is_line_body = pages == 0 and lines_cnt > 0
                     new_folded = grounding.fold(new_raw_md, lines=is_line_body)
@@ -1110,7 +1190,7 @@ def ingest_manuscript_attachment(
                 created_mdir = True
             except FileExistsError:
                 pass
-            _, pages, lines_cnt, extractor, hashes, blocks, figures, page_labels = _write_manuscript_media(
+            _, pages, lines_cnt, extractor, hashes, blocks, figures, page_labels, _ = _write_manuscript_media(
                 ws, sid, p, filename=eff_name, dest_dir=mdir, resource_kind=rk
             )
             table_paths = _write_figure_tables(mdir, figures)

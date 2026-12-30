@@ -1,5 +1,6 @@
-import { Component, input, output } from '@angular/core';
+import { Component, computed, input, output } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { type ContextPageChip, groupContextPageChips } from '../core/chat-panel-helpers';
 
 @Component({
   selector: 'lk-chat-page-context-popover',
@@ -84,17 +85,17 @@ import { FormsModule } from '@angular/forms';
                 </button>
               }
             </div>
-            @if (sortedContextPages().length > 0) {
+            @if (contextPageChips().length > 0) {
               <div class="page-pinned-chips">
-                @for (pg of sortedContextPages(); track pg) {
+                @for (chip of contextPageChips(); track chip.key) {
                   <span class="chip linked-chip page-chip">
-                    <span class="page-chip-lbl">{{ formatPageChip()(pg) }}</span>
+                    <span class="page-chip-lbl">{{ chip.label }}</span>
                     <button
                       type="button"
                       class="linked-chip-x"
                       [disabled]="isRunning()"
-                      (click)="removeContextPage.emit(pg)"
-                      [attr.aria-label]="'Remove ' + formatPageChip()(pg)"
+                      (click)="onRemoveChip(chip)"
+                      [attr.aria-label]="'Remove ' + chip.label"
                     >
                       ×
                     </button>
@@ -304,8 +305,20 @@ export class ChatPageContextPopoverComponent {
   readonly addAllPages = output<void>();
   readonly clearContextPages = output<void>();
   readonly removeContextPage = output<number>();
+  readonly removeContextPages = output<number[]>();
   readonly toggleIncludeAnnotations = output<boolean>();
   readonly selectAllAnnotations = output<void>();
   readonly enableSpecificAnnotations = output<void>();
   readonly toggleAnnotationId = output<string>();
+
+  readonly contextPageChips = computed<ContextPageChip[]>(() =>
+    groupContextPageChips(this.sortedContextPages(), this.formatPageChip()),
+  );
+
+  onRemoveChip(chip: ContextPageChip): void {
+    this.removeContextPages.emit(chip.pages);
+    if (chip.pages.length === 1) {
+      this.removeContextPage.emit(chip.pages[0]);
+    }
+  }
 }

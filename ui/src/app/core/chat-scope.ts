@@ -4,9 +4,16 @@ import { asRecord, extractError } from './ui-utils';
 
 export type ChatRecord = Record<string, unknown>;
 
+export const DRAFT_CHAT_PREFIX = '__draft__';
+
+export function isDraftChatId(id: string | null | undefined): boolean {
+  const clean = String(id ?? '').trim();
+  return !clean || clean === DRAFT_CHAT_PREFIX || clean.startsWith(`${DRAFT_CHAT_PREFIX}:`);
+}
+
 export function isDraftChat(ch: ChatRecord | null | undefined): boolean {
   if (!ch) return false;
-  return Boolean(ch['_draft']) || !String(ch['id'] ?? '').trim();
+  return Boolean(ch['_draft']) || isDraftChatId(String(ch['id'] ?? ''));
 }
 
 export interface ChatScopePatcherOptions {

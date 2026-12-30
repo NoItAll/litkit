@@ -2,7 +2,7 @@
 name: lit-verify-manuscript
 description: Use for batch manuscript dossier evaluation (/verify --manuscript <eval-or-slug> [--only ...] [--citations ...]). Strictly isolates manuscripts from the Research library.
 ---
-Input: `--manuscript <eval-or-slug> [--only citations|quality|results|materials|followup] [--citations <id1,id2,...>]`.
+Input: `--manuscript <eval-or-slug> [--only <comma-list>] [--citations <id1,id2,...>]` (`--only` accepts one or comma-separated keys from `citations,quality,results,materials,followup`).
 
 ## Isolation & authority
 - Manuscripts & attached materials (`kind: "manuscript"`) live in `sources/manuscripts/` and NEVER enter knowledge items, search, reviews, or viz.

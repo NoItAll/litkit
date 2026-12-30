@@ -179,14 +179,36 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         ref: str,
         request: Request,
         filename: str = Query("manuscript.pdf"),
+        auto_meta: bool = Query(True),
+        auto_title: bool = Query(False),
     ) -> dict[str, Any]:
-        return await _run_dossier_upload(
+        src = await _run_dossier_upload(
             ref,
             request,
             filename,
             "manuscript.pdf",
-            lambda ms_id, p, safe_name: ingest.attach_manuscript_body(ws, ms_id, p, filename=safe_name, actor="human"),
+            lambda ms_id, p, safe_name: ingest.attach_manuscript_body(
+                ws, ms_id, p, filename=safe_name, auto_meta=auto_meta, auto_title=auto_title, actor="human"
+            ),
         )
+        # Enrich any missing bibliographic fields via OpenCode after releasing upload_sem (strictly page-1 verified)
+        if (
+            auto_meta
+            and runner.get_settings().get("auto_name_on_upload")
+            and (auto_title or not src.get("authors") or not src.get("venue") or not src.get("year"))
+        ):
+            def _auto_name() -> dict[str, Any]:
+                try:
+                    if (runner.oc.check() or {}).get("ok"):
+                        res = runner.auto_name_source(src["id"], apply=True, keep_title=(not auto_title))
+                        if res.get("applied") and isinstance(res.get("source"), dict):
+                            return res["source"]
+                except Exception:  # noqa: BLE001
+                    pass
+                return src
+
+            src = await asyncio.to_thread(_auto_name)
+        return src
 
     @router.post("/api/dossiers/{ref}/attachments")
     async def api_upload_dossier_attachment(

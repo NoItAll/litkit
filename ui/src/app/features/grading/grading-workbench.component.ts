@@ -5,6 +5,7 @@ import { AgentPromptsCardComponent } from '../../shared/agent-prompts-card.compo
 import { AnnotationsOverviewComponent } from '../../shared/annotations-overview.component';
 import { DocChatPaneComponent } from '../../shared/doc-chat-pane.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
+import { ModelPickerComponent } from '../../shared/model-picker.component';
 import { READER_SHELL_STYLES } from '../../shared/reader-shell.styles';
 import { SourceViewerComponent } from '../../shared/source-viewer.component';
 import { SplitHandleComponent } from '../../shared/split-handle.component';
@@ -22,6 +23,7 @@ import { GradingStore } from './grading.store';
     FocusTrapDirective,
     AgentPromptsCardComponent,
     ExportMenuComponent,
+    ModelPickerComponent,
     DocChatPaneComponent,
     SplitHandleComponent,
     SourceViewerComponent,
@@ -270,40 +272,45 @@ import { GradingStore } from './grading.store';
                   @if (store.checkMenuOpen()) {
                     <div class="popover-box check-pop" role="dialog" aria-label="Run dossier checks" (click)="$event.stopPropagation()">
                       <p class="muted tiny-note check-pop-hint">Agents record review notes as leads; confirming (✓) promotes them to your report.</p>
-                      <div class="check-pop-list">
-                        <button type="button" class="sm" [disabled]="!store.ws.online() || store.checkStarting()" (click)="store.runCheckFromMenu('quality')">
-                          Check Critique &amp; Rigor
-                        </button>
-                        @if (ms['has_body']) {
-                          <button type="button" class="sm" [disabled]="!store.ws.online() || store.checkStarting()" (click)="store.runCheckFromMenu('results')">
-                            Check Own Results
-                          </button>
-                          <button
-                            type="button"
-                            class="sm"
-                            [disabled]="!store.ws.online() || store.citBusy() || store.scanVerifyBusy()"
-                            (click)="store.scanAndVerifyCitationsFromMenu()"
-                          >
-                            {{ store.scanVerifyBusy() ? 'Scanning…' : 'Scan & verify citations' }}
-                          </button>
+                      <div class="check-checks">
+                        @for (t of store.checkTargets(ms); track t.key) {
+                          <label class="check-inline" [title]="t.hint">
+                            <input
+                              type="checkbox"
+                              [checked]="store.checkSelected().has(t.key)"
+                              (change)="store.toggleCheckTarget(t.key, $any($event.target).checked)"
+                            />
+                            <span>{{ t.label }}</span>
+                          </label>
                         }
-                        @if (store.attachments().length > 0) {
-                          <button type="button" class="sm" [disabled]="!store.ws.online() || store.checkStarting()" (click)="store.runCheckFromMenu('materials')">
-                            Check Attached Materials
-                          </button>
-                        }
-                        @if (store.followsInfo()) {
-                          <button type="button" class="sm" [disabled]="!store.ws.online() || store.checkStarting()" (click)="store.runCheckFromMenu('followup')">
-                            Check Draft Follow-up
-                          </button>
-                        }
-                        <button type="button" class="primary sm" [disabled]="!store.ws.online() || store.checkStarting()" (click)="store.runCheckFromMenu('')">
-                          Run Full Check (/verify)
-                        </button>
                       </div>
+
+                      <div class="check-model-row">
+                        <span class="muted tiny-meta">Model (optional — defaults to Verifier / Primary LLM)</span>
+                        <lk-model-picker
+                          [model]="store.checkModel()"
+                          [placeholder]="store.checkModelPlaceholder()"
+                          ariaLabel="Verification model"
+                          [disabled]="!store.ws.online()"
+                          (modelChange)="store.checkModel.set($event)"
+                        />
+                      </div>
+
                       @if (!store.ws.online()) {
                         <div class="muted tiny-meta">Agent offline — check actions require a connected model backend.</div>
                       }
+
+                      <div class="row between">
+                        <button type="button" class="ghost sm" (click)="store.closeCheckMenu()">Cancel</button>
+                        <button
+                          type="button"
+                          class="primary sm"
+                          [disabled]="!store.ws.online() || store.checkStarting() || store.selectedCheckKeys(ms).length === 0"
+                          (click)="store.runSelectedChecks(ms)"
+                        >
+                          Run
+                        </button>
+                      </div>
                     </div>
                   }
                 </div>
@@ -507,21 +514,22 @@ import { GradingStore } from './grading.store';
         right: 0;
         top: calc(100% + 4px);
         z-index: 46;
-        width: min(248px, calc(100vw - 24px));
+        width: min(300px, calc(100vw - 24px));
         max-height: calc(100vh - 140px);
         overflow-y: auto;
         background: var(--surface);
-        border: 1px solid var(--border-strong);
+        border: 1px solid var(--border);
         border-radius: var(--radius);
         box-shadow: var(--shadow-md);
-        padding: 0.6rem;
+        padding: 0.65rem 0.75rem;
         display: flex;
         flex-direction: column;
         gap: 0.45rem;
       }
       .check-pop-hint { margin: 0; }
-      .check-pop-list { display: flex; flex-direction: column; gap: 0.32rem; }
-      .check-pop-list button { justify-content: flex-start; width: 100%; }
+      .check-checks { display: flex; flex-direction: column; gap: 0.35rem; max-height: 240px; overflow-y: auto; padding-right: 0.2rem; }
+      .check-model-row { display: flex; flex-direction: column; gap: 0.25rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }
+      .check-model-row lk-model-picker { width: 100%; --model-picker-max-width: 100%; }
       .panel-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
       .panel-scroll { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0.9rem 1rem 1.5rem; }
       .grading-prompts-wrap { padding: 0.6rem 0.75rem 0; flex-shrink: 0; }

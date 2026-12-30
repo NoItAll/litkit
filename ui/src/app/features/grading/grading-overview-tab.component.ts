@@ -91,10 +91,26 @@ import { GradingStore } from './grading.store';
       <section class="sub-card">
         <div class="row between mb-xs">
           <h3 class="mb-0">Dossier Settings</h3>
-          @if (store.metaDirty()) {
-            <span class="chip warn-chip">Unsaved</span>
-          }
+          <div class="row">
+            @if (ms['has_body']) {
+              <button
+                type="button"
+                class="ghost sm"
+                [disabled]="store.autoNaming() || store.saving()"
+                (click)="store.autoNameDossier()"
+                title="Detect title, authors, year, venue, and DOI from page 1"
+              >
+                {{ store.autoNaming() ? 'Auto-naming…' : 'Auto-name from content' }}
+              </button>
+            }
+            @if (store.metaDirty()) {
+              <span class="chip warn-chip">Unsaved</span>
+            }
+          </div>
         </div>
+        @if (store.metaError()) {
+          <div class="alert warn mb-xs" role="alert">{{ store.metaError() }}</div>
+        }
         <form class="stack-xs" (ngSubmit)="store.saveDossierMeta()">
           <label class="field">
             <span class="label">Title</span>
@@ -106,6 +122,53 @@ import { GradingStore } from './grading.store';
               class="full-in"
               placeholder="Dossier title"
               required
+            />
+          </label>
+          <label class="field">
+            <span class="label">Authors (semicolon-separated)</span>
+            <input
+              type="text"
+              [ngModel]="store.metaAuthors"
+              (ngModelChange)="store.metaAuthors = $event; store.markMetaDirty()"
+              name="mAuthors"
+              class="full-in"
+              placeholder="e.g. Jane Doe; John Smith"
+            />
+          </label>
+          <div class="row">
+            <label class="field year-field">
+              <span class="label">Year</span>
+              <input
+                type="text"
+                [ngModel]="store.metaYear"
+                (ngModelChange)="store.metaYear = $event; store.markMetaDirty()"
+                name="mYear"
+                class="year-in mono"
+                placeholder="2026"
+                inputmode="numeric"
+              />
+            </label>
+            <label class="field grow">
+              <span class="label">Venue</span>
+              <input
+                type="text"
+                [ngModel]="store.metaVenue"
+                (ngModelChange)="store.metaVenue = $event; store.markMetaDirty()"
+                name="mVenue"
+                class="full-in"
+                placeholder="Journal / Conference"
+              />
+            </label>
+          </div>
+          <label class="field">
+            <span class="label">DOI</span>
+            <input
+              type="text"
+              [ngModel]="store.metaDoi"
+              (ngModelChange)="store.metaDoi = $event; store.markMetaDirty()"
+              name="mDoi"
+              class="full-in mono"
+              placeholder="10.xxxx/..."
             />
           </label>
           <div class="row">
@@ -189,7 +252,7 @@ import { GradingStore } from './grading.store';
             </div>
           }
           <div class="row end mt-xs">
-            <button type="submit" class="primary sm" [disabled]="store.saving() || !store.metaTitle.trim()">
+            <button type="submit" class="primary sm" [disabled]="store.saving() || store.autoNaming() || !store.metaTitle.trim()">
               {{ store.saving() ? 'Saving…' : 'Save Settings' }}
             </button>
           </div>
@@ -210,6 +273,8 @@ import { GradingStore } from './grading.store';
     .warn-chip { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-fg); }
     .sm-select { min-height: 28px; font-size: 0.8rem; padding: 0 0.45rem; }
     .small-in { width: 120px; min-height: 28px; font-size: 0.82rem; }
+    .year-field { width: 84px; flex: 0 0 auto; }
+    .year-in { width: 100%; min-height: 28px; font-size: 0.82rem; }
     .page-in { width: 62px; min-height: 28px; font-size: 0.82rem; }
     .full-in { width: 100%; min-height: 28px; font-size: 0.82rem; }
     .page-anchor-box { padding-top: 0.4rem; border-top: 1px solid var(--border); }

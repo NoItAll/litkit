@@ -220,7 +220,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
 
         # Enrich any missing bibliographic fields via OpenCode after releasing upload_sem (strictly page-1 verified)
         if (
-            kind == "paper"
+            kind in ("paper", "manuscript")
             and not title.strip()
             and runner.get_settings().get("auto_name_on_upload")
             and (not src.get("authors") or not src.get("venue") or not src.get("year"))

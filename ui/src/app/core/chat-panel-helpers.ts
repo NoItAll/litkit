@@ -125,6 +125,61 @@ export function parsePageSelectionInput(
   return Array.from(out).sort((a, b) => a - b);
 }
 
+export interface ContextPageChip {
+  key: string;
+  label: string;
+  pages: number[];
+}
+
+function formatPageRangeLabel(startLabel: string, endLabel: string): string {
+  for (const prefix of ['PDF p. ', 'p. ']) {
+    if (startLabel.startsWith(prefix) && endLabel.startsWith(prefix)) {
+      return `${prefix}${startLabel.slice(prefix.length)}-${endLabel.slice(prefix.length)}`;
+    }
+  }
+  return `${startLabel}-${endLabel}`;
+}
+
+/**
+ * Group sorted page numbers into display chips, collapsing contiguous runs of
+ * more than 2 consecutive pages (3+) into a single range chip (e.g. `p. 1-7`).
+ */
+export function groupContextPageChips(
+  sortedPages: readonly number[],
+  formatSinglePage: (pg: number) => string,
+): ContextPageChip[] {
+  const clean = Array.from(
+    new Set(sortedPages.filter((p) => Number.isInteger(p) && p >= 1)),
+  ).sort((a, b) => a - b);
+  if (clean.length === 0) return [];
+  const chips: ContextPageChip[] = [];
+  let runStart = 0;
+  for (let i = 1; i <= clean.length; i++) {
+    const isContiguous = i < clean.length && clean[i] === clean[i - 1] + 1;
+    if (isContiguous) continue;
+    const run = clean.slice(runStart, i);
+    if (run.length > 2) {
+      const first = run[0];
+      const last = run[run.length - 1];
+      chips.push({
+        key: `${first}-${last}`,
+        label: formatPageRangeLabel(formatSinglePage(first), formatSinglePage(last)),
+        pages: run,
+      });
+    } else {
+      for (const pg of run) {
+        chips.push({
+          key: String(pg),
+          label: formatSinglePage(pg),
+          pages: [pg],
+        });
+      }
+    }
+    runStart = i;
+  }
+  return chips;
+}
+
 export function extractMsgVizEvents(m: Record<string, unknown>): ChatVizEvent[] {
   const out: ChatVizEvent[] = [];
   const seenSlugs = new Set<string>();

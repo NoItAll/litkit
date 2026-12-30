@@ -6217,6 +6217,8 @@ export interface operations {
         parameters: {
             query?: {
                 filename?: string;
+                auto_meta?: boolean;
+                auto_title?: boolean;
             };
             header?: never;
             path: {

@@ -1534,13 +1534,59 @@ class TestPhase4APIAndMCP(unittest.TestCase):
                 self.assertEqual(an_res["extracted"]["title"], "")
                 self.assertEqual(an_res["source"]["title"], "Original Safe Title")
 
-                # Manuscript auto_name_source skips OpenCode completely
+                # Manuscript auto_name_source uses deny-all page-1 helper only (never inspect_more / filesystem read)
                 an_oc.reset_mock()
+                an_oc.check.return_value = {"ok": True}
+                an_oc.create_session.return_value = "ses-an-ms"
+                an_oc.messages.return_value = [{
+                    "type": "assistant",
+                    "content": [{
+                        "type": "text",
+                        "text": json.dumps({
+                            "title": "Secret Unpublished Manuscript Title",
+                            "authors": [],
+                            "year": None,
+                            "venue": "",
+                            "doi": "",
+                        }),
+                    }],
+                }]
                 with mock.patch("litkit.api.agent_runner.require_sandbox"):
-                    ms_an = an_runner.auto_name_source(ms["id"], apply=False)
-                self.assertEqual(ms_an["method"], "heuristic")
-                an_oc.check.assert_not_called()
-                an_oc.create_session.assert_not_called()
+                    ms_an = an_runner.auto_name_source(ms["id"], apply=False, inspect_more=True)
+                self.assertEqual(ms_an["method"], "opencode")
+                # Only one session created (deny-all helper on inline page-1 text); inspect_more analyst is never invoked
+                self.assertEqual(an_oc.create_session.call_count, 1)
+                self.assertEqual(an_oc.create_session.call_args.kwargs["agent"], "helper")
+                self.assertEqual(
+                    an_oc.create_session.call_args.kwargs["permissions"],
+                    [{"action": "*", "resource": "*", "effect": "deny"}],
+                )
+
+                # keep_title=True fills only missing metadata and preserves human ownership & existing human fields
+                sources.update_meta(ws, ms["id"], authors=["Jane Doe"], year=2026, actor="human")
+                an_oc.reset_mock()
+                an_oc.check.return_value = {"ok": True}
+                an_oc.create_session.return_value = "ses-an-ms-keep"
+                an_oc.messages.return_value = [{
+                    "type": "assistant",
+                    "content": [{
+                        "type": "text",
+                        "text": json.dumps({
+                            "title": "Secret Unpublished Manuscript Title",
+                            "authors": ["Other Author"],
+                            "year": 2024,
+                            "venue": "",
+                            "doi": "",
+                        }),
+                    }],
+                }]
+                with mock.patch("litkit.api.agent_runner.require_sandbox"):
+                    ms_keep = an_runner.auto_name_source(ms["id"], apply=True, keep_title=True)
+                self.assertFalse(ms_keep["applied"])
+                ms_after_keep = sources.get_source(ws, ms["id"])
+                self.assertEqual(ms_after_keep["owner"], "human")
+                self.assertEqual(ms_after_keep["authors"], ["Jane Doe"])
+                self.assertEqual(ms_after_keep["year"], 2026)
 
                 # --- SEC #5: chat_turn rejects manuscript even if a DB row points to one ---
                 with ws.db.transaction(actor="human", record_revision=False) as tx:

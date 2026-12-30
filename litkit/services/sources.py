@@ -547,7 +547,15 @@ def apply_source_meta_updates(
         updates["page_offset"] = off
     updated = tx.update_row("sources", {"id": sid}, updates)
     if "title" in updates and updates["title"] != cur["title"]:
-        reindex_source_title(tx, sid, updates["title"])
+        if cur["kind"] == "manuscript":
+            ev_row = tx.conn.execute(
+                "SELECT id FROM reviews WHERE kind = 'evaluation' AND manuscript_source_id = ? ORDER BY created_at DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if ev_row is not None:
+                tx.update_row("reviews", {"id": ev_row["id"]}, {"title": updates["title"], "updated_at": stamp})
+        else:
+            reindex_source_title(tx, sid, updates["title"])
     index_source(tx, updated)
     if promote_human:
         updated = promote_record_to_human(tx, "sources", {"id": sid}, ts=stamp)
@@ -665,7 +673,15 @@ def rename_from_meta(
             updates["approved_at"] = None
         updated = tx.update_row("sources", {"id": src["id"]}, updates)
         if new_title != src["title"]:
-            reindex_source_title(tx, src["id"], new_title)
+            if src["kind"] == "manuscript":
+                ev_row = tx.conn.execute(
+                    "SELECT id FROM reviews WHERE kind = 'evaluation' AND manuscript_source_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (src["id"],),
+                ).fetchone()
+                if ev_row is not None:
+                    tx.update_row("reviews", {"id": ev_row["id"]}, {"title": new_title, "updated_at": ts})
+            else:
+                reindex_source_title(tx, src["id"], new_title)
         index_source(tx, updated)
         _propagate_source_rename(tx, src, final_slug)
         if promote_human:

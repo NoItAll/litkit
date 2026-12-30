@@ -24,7 +24,7 @@ clusters, codebooks, studies, or a review (manuscripts are always excluded).
 | `/propose inclusion`, `/propose cells` | `--review <name>` |
 | `/verify` | `<claim>...`, `<source>`, or `--in <scope>`; omit for all unverified items |
 | `/verify --blind` | `<review>` (second-reader grid) or `<source>`/`<claim>`/`--in <scope>` (blind fact audit, `[--search\|--full]`) |
-| `/verify --manuscript` | `<dossier or slug> [--only citations\|quality\|results\|materials\|followup] [--citations <id1,id2,...>]` |
+| `/verify --manuscript` | `<dossier or slug> [--only <comma-list>] [--citations <id1,id2,...>]` (`citations,quality,results,materials,followup`) |
 | `/verify --note`, `/propose claims --note` | `<note>`; `/verify` also `[--lines 3,5-7] [--in <scope>]` |
 | `/lint` | `[<source> …]`; omit for whole workspace (proposes fixes on human-owned items, never overwrites them) |
 

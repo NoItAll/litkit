@@ -1,4 +1,5 @@
 import { Component, ElementRef, input, output, viewChild } from '@angular/core';
+import { isDraftChat } from '../core/chat-scope';
 import { DocChatController } from '../core/doc-chat';
 import { truncateText } from '../core/ui-utils';
 import { ChatPanelComponent } from './chat-panel.component';
@@ -68,7 +69,7 @@ import { ExportMenuComponent } from './export-menu.component';
 
       <div class="row nowrap chat-bar-actions">
         @if (ctrl().chat(); as activeCh) {
-          @if (String(activeCh['id'] || '')) {
+          @if (!isDraftChat(activeCh) && String(activeCh['id'] || '')) {
             <lk-export-menu kind="chat" [entityId]="String(activeCh['id'])" [compact]="true" />
           }
         }
@@ -191,6 +192,7 @@ export class DocChatPaneComponent {
   readonly insertVizInNote = output<string>();
 
   readonly String = String;
+  readonly isDraftChat = isDraftChat;
   private readonly chatPanelBox = viewChild<ElementRef<HTMLElement>>('chatPanelBox');
 
   truncateSel(s: string): string { return truncateText(s, 56, { trim: true }); }

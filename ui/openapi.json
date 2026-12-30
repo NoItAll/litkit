@@ -2816,6 +2816,26 @@
               "default": "manuscript.pdf",
               "title": "Filename"
             }
+          },
+          {
+            "name": "auto_meta",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Auto Meta"
+            }
+          },
+          {
+            "name": "auto_title",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Auto Title"
+            }
           }
         ],
         "responses": {

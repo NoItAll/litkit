@@ -19,6 +19,7 @@ import {
   extractError,
   readSplitPct,
   runMutation,
+  shortModelName,
   slugify,
   truncateText,
 } from '../../core/ui-utils';
@@ -33,6 +34,7 @@ import {
   SourceSelectionEvent,
 } from '../../shared/source-viewer.component';
 import {
+  CheckTargetKey,
   CitationViewMode,
   CriterionSaveState,
   DocType,
@@ -212,6 +214,10 @@ export class GradingStore {
 
   // Dossier meta & grade drafts
   metaTitle = '';
+  metaAuthors = '';
+  metaYear = '';
+  metaVenue = '';
+  metaDoi = '';
   metaDocType: DocType = 'manuscript';
   metaDraftLabel = '';
   metaFollowsId = '';
@@ -220,6 +226,8 @@ export class GradingStore {
   metaRefAnchor = 1;
   overallGradeDraft = '';
   overallCommentDraft = '';
+  readonly metaError = signal('');
+  readonly autoNaming = signal(false);
   readonly metaDirty = signal(false);
   readonly gradeDirty = signal(false);
   private hydratedDossierSlug = '';
@@ -263,8 +271,12 @@ export class GradingStore {
   editingFindingNote = '';
   private editingFindingOrigNote = '';
 
-  // Chat tab
+  // Chat tab & Check popover
   readonly checkMenuOpen = signal(false);
+  readonly checkSelected = signal<Set<CheckTargetKey>>(
+    new Set(['quality', 'results', 'citations', 'materials', 'followup']),
+  );
+  readonly checkModel = signal('');
   readonly docChat = new DocChatController({
     mode: 'manuscript',
     titlePrefix: 'Grading:',
@@ -316,7 +328,10 @@ export class GradingStore {
       if (gf === 'graded' && !isGraded) return false;
       if (gf === 'ungraded' && isGraded) return false;
       if (!q) return true;
-      return `${d['title'] ?? ''} ${d['slug'] ?? ''} ${d['draft_label'] ?? ''}`.toLowerCase().includes(q);
+      const authors = asStringList(d['authors']).join(' ');
+      return `${d['title'] ?? ''} ${d['slug'] ?? ''} ${d['draft_label'] ?? ''} ${authors} ${d['year'] ?? ''} ${d['venue'] ?? ''} ${d['doi'] ?? ''}`
+        .toLowerCase()
+        .includes(q);
     });
   });
 
@@ -564,6 +579,12 @@ export class GradingStore {
     this.commentDrafts.set({});
     this.savingCriteria.set(new Set());
     this.metaDirty.set(false);
+    this.metaError.set('');
+    this.autoNaming.set(false);
+    this.metaAuthors = '';
+    this.metaYear = '';
+    this.metaVenue = '';
+    this.metaDoi = '';
     this.gradeDirty.set(false);
     this.hydratedDossierSlug = '';
     this.dossierData.set(null);
@@ -594,7 +615,82 @@ export class GradingStore {
     this.checkMenuOpen.set(!this.checkMenuOpen());
   }
 
-  runCheckFromMenu(only: '' | 'quality' | 'results' | 'materials' | 'followup'): void {
+  closeCheckMenu(): void {
+    this.checkMenuOpen.set(false);
+  }
+
+  checkTargets(ms: Record<string, unknown>): Array<{ key: CheckTargetKey; label: string; hint: string }> {
+    const out: Array<{ key: CheckTargetKey; label: string; hint: string }> = [
+      {
+        key: 'quality',
+        label: 'Critique & Rigor',
+        hint: 'Methodological rigor, overclaims, coherence, omissions, and clarity',
+      },
+    ];
+    if (ms['has_body']) {
+      out.push(
+        {
+          key: 'results',
+          label: 'Own Results',
+          hint: 'Check abstract, discussion, and conclusions against own results/tables',
+        },
+        {
+          key: 'citations',
+          label: 'Citations',
+          hint: 'Verify in-library citations against their source PDFs',
+        },
+      );
+    }
+    if (this.attachments().length > 0) {
+      out.push({
+        key: 'materials',
+        label: 'Attached Materials',
+        hint: 'Cross-check quotes/counts against attached interviews, CSVs, or appendices',
+      });
+    }
+    if (this.followsInfo()) {
+      out.push({
+        key: 'followup',
+        label: 'Draft Follow-up',
+        hint: 'Check whether confirmed review notes from the previous draft were addressed',
+      });
+    }
+    return out;
+  }
+
+  toggleCheckTarget(key: CheckTargetKey, checked: boolean): void {
+    this.checkSelected.update((set) => {
+      const next = new Set(set);
+      if (checked) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }
+
+  selectedCheckKeys(ms: Record<string, unknown>): CheckTargetKey[] {
+    const sel = this.checkSelected();
+    return this.checkTargets(ms)
+      .map((t) => t.key)
+      .filter((k) => sel.has(k));
+  }
+
+  checkModelPlaceholder(): string {
+    const verifier = String(this.ws.settings()?.['verifier_model'] ?? '').trim();
+    if (verifier) return `Verifier (${shortModelName(verifier)})`;
+    const primary = this.ws.defaultModel();
+    return primary ? `Primary (${shortModelName(primary)})` : 'Primary (OpenCode default)';
+  }
+
+  runSelectedChecks(ms: Record<string, unknown>): void {
+    const targets = this.checkTargets(ms);
+    const chosen = this.selectedCheckKeys(ms);
+    if (chosen.length === 0) return;
+    this.checkMenuOpen.set(false);
+    const only: '' | CheckTargetKey[] = chosen.length === targets.length ? '' : chosen;
+    void this.runCheck(only, this.checkModel().trim() || undefined);
+  }
+
+  runCheckFromMenu(only: '' | CheckTargetKey): void {
     this.checkMenuOpen.set(false);
     void this.runCheck(only);
   }
@@ -724,6 +820,11 @@ export class GradingStore {
         const sameDossier = this.hydratedDossierSlug === ref;
         if (!sameDossier || !this.metaDirty()) {
           this.metaTitle = String(ev['title'] ?? ms['title'] ?? '');
+          this.metaAuthors = asStringList(ms['authors']).join('; ');
+          this.metaYear = ms['year'] ? String(ms['year']) : '';
+          this.metaVenue = String(ms['venue'] ?? '');
+          this.metaDoi = String(ms['doi'] ?? '');
+          this.metaError.set('');
           this.metaDocType = (String(ev['doc_type'] || 'manuscript') as DocType);
           this.metaDraftLabel = String(ev['draft_label'] ?? '');
           this.metaFollowsId = String(fl?.['id'] ?? ms['follows_source_id'] ?? '');
@@ -826,7 +927,6 @@ export class GradingStore {
       return;
     }
     this.newBodyFile = file;
-    if (!this.newTitle.trim()) this.newTitle = titleFromFilename(file.name);
   }
 
   onDossierFileSelect(ev: Event): void {
@@ -877,8 +977,10 @@ export class GradingStore {
         const sid = String(src['id'] ?? '');
         const slug = String(src['slug'] ?? '');
         try {
-          await this.api.uploadDossierBody(sid || slug, file);
-          created.push({ title, slug });
+          const uploaded = await this.api.uploadDossierBody(sid || slug, file, { autoMeta: true, autoTitle: true });
+          const finalSlug = String(uploaded?.['slug'] || slug);
+          const finalTitle = String(uploaded?.['title'] || title);
+          created.push({ title: finalTitle, slug: finalSlug });
         } catch (err) {
           if (sid || slug) {
             await this.api.client.DELETE('/api/dossiers/{ref}', { params: { path: { ref: sid || slug } } }).catch(() => undefined);
@@ -925,14 +1027,15 @@ export class GradingStore {
     const input = ev.target as HTMLInputElement;
     const file = input.files?.[0] ?? null;
     this.newBodyFile = file;
-    if (file && !this.newTitle.trim()) this.newTitle = titleFromFilename(file.name);
     input.value = '';
   }
 
   async createDossier(): Promise<void> {
     if (this.saving()) return;
-    const title = this.newTitle.trim();
-    if (!title) return;
+    const userTitle = this.newTitle.trim();
+    const bodyFile = this.newBodyFile;
+    if (!userTitle && !bodyFile) return;
+    const title = userTitle || (bodyFile ? (titleFromFilename(bodyFile.name) || bodyFile.name) : '');
     this.saving.set(true);
     try {
       const chosenType = this.newDocType;
@@ -959,10 +1062,14 @@ export class GradingStore {
       const created = res.data as Record<string, unknown>;
       const src = this.asRecord(created['source']);
       const sid = String(src['id'] ?? '');
-      const slug = String(src['slug'] ?? '');
-      if (this.newBodyFile && (sid || slug)) {
+      let finalSlug = String(src['slug'] ?? '');
+      if (bodyFile && (sid || finalSlug)) {
         try {
-          await this.api.uploadDossierBody(sid || slug, this.newBodyFile);
+          const uploaded = await this.api.uploadDossierBody(sid || finalSlug, bodyFile, {
+            autoMeta: true,
+            autoTitle: !userTitle,
+          });
+          if (uploaded?.['slug']) finalSlug = String(uploaded['slug']);
         } catch (err) {
           this.toast.show(err instanceof Error ? err.message : 'Manuscript upload failed', 'error');
         }
@@ -975,7 +1082,7 @@ export class GradingStore {
       this.createOpen.set(false);
       this.toast.show('Dossier created', 'success');
       await this.loadLists();
-      if (slug) this.openDossier(slug, true);
+      if (finalSlug) this.openDossier(finalSlug, true);
     } finally {
       this.saving.set(false);
     }
@@ -1285,7 +1392,7 @@ export class GradingStore {
     const isSameDossier = () => this.activeSlug() === startSlug && this.dossierSwitchSeq === switchSeq;
     this.uploadingBody.set(true);
     try {
-      const updated = await this.api.uploadDossierBody(ref, file);
+      const updated = await this.api.uploadDossierBody(ref, file, { autoMeta: true, autoTitle: false });
       this.toast.show('Manuscript uploaded & citations scanned', 'success');
       if (isSameDossier()) {
         this.confirmReplaceBody.set(false);
@@ -1355,7 +1462,7 @@ export class GradingStore {
   }
 
   async saveDossierMeta(): Promise<void> {
-    if (this.saving()) return;
+    if (this.saving() || this.autoNaming()) return;
     const startSlug = this.activeSlug();
     const switchSeq = this.dossierSwitchSeq;
     const ev = this.asRecord(this.dossierData()?.['evaluation']);
@@ -1365,6 +1472,26 @@ export class GradingStore {
     const isSameDossier = () => this.activeSlug() === startSlug && this.dossierSwitchSeq === switchSeq;
     const ms = this.asRecord(this.dossierData()?.['manuscript']);
     const msId = String(ms['id'] ?? '');
+    this.metaError.set('');
+    const rawYear = this.metaYear.trim();
+    let parsedYear: number | null = null;
+    if (rawYear !== '') {
+      if (!/^\d{4}$/.test(rawYear)) {
+        this.metaError.set('Enter a valid 4-digit year (e.g. 2024), or leave blank to clear.');
+        return;
+      }
+      const yr = Number(rawYear);
+      const maxYear = new Date().getFullYear() + 5;
+      if (yr < 1400 || yr > maxYear) {
+        this.metaError.set(`Year must be between 1400 and ${maxYear}.`);
+        return;
+      }
+      parsedYear = yr;
+    }
+    const parsedAuthors = this.metaAuthors
+      .split(/[;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     let nextOffset: number | undefined;
     let clearOffset = false;
     if (msId && Number(ms['pages'] || 0) > 0) {
@@ -1409,16 +1536,21 @@ export class GradingStore {
           return;
         }
       }
-      if (msId && (nextOffset !== undefined || clearOffset)) {
+      if (msId) {
         const pmRes = await this.api.client.PATCH('/api/sources/{ref}/meta', {
           params: { path: { ref: msId } },
           body: {
+            authors: parsedAuthors,
+            year: parsedYear,
+            clear_year: parsedYear === null,
+            venue: this.metaVenue.trim(),
+            doi: this.metaDoi.trim(),
             ...(nextOffset !== undefined ? { page_offset: nextOffset } : {}),
             clear_page_offset: clearOffset,
           },
         });
         if (pmRes.error) {
-          this.toast.show(extractError(pmRes.error, 'Could not save page numbering'), 'error');
+          this.toast.show(extractError(pmRes.error, 'Could not save paper metadata'), 'error');
           return;
         }
       }
@@ -1433,6 +1565,62 @@ export class GradingStore {
     }
   }
 
+  async autoNameDossier(): Promise<void> {
+    if (this.autoNaming() || this.saving()) return;
+    const startSlug = this.activeSlug();
+    const switchSeq = this.dossierSwitchSeq;
+    const ms = this.asRecord(this.dossierData()?.['manuscript']);
+    const msId = String(ms['id'] ?? '');
+    if (!msId || !ms['has_body']) return;
+    const isSameDossier = () => this.activeSlug() === startSlug && this.dossierSwitchSeq === switchSeq;
+    this.autoNaming.set(true);
+    try {
+      const res = await this.api.client.POST('/api/sources/{ref}/auto-name', {
+        params: { path: { ref: msId } },
+        body: { apply: true, inspect_more: false },
+      });
+      if (res.error) {
+        this.toast.show(extractError(res.error, 'Auto-name failed'), 'error');
+        return;
+      }
+      const data = this.asRecord(res.data);
+      if (data['applied']) {
+        const updated = this.asRecord(data['source']);
+        this.toast.show(`Auto-named via ${String(data['method'] ?? 'page 1')}`, 'success');
+        void this.loadLists();
+        if (isSameDossier()) {
+          this.metaDirty.set(false);
+          const newSlug = String(updated['slug'] ?? '');
+          if (newSlug && newSlug !== startSlug) {
+            this.bypassDeactivateConfirm = true;
+            void this.router
+              .navigate(['/grading', newSlug], { replaceUrl: true })
+              .finally(() => {
+                this.bypassDeactivateConfirm = false;
+              });
+          } else if (startSlug) {
+            await this.loadDossier(startSlug);
+          }
+        }
+      } else {
+        this.toast.show('No verified bibliographic metadata found on page 1', 'info');
+      }
+    } catch (err) {
+      this.toast.show(extractError(err, 'Auto-name failed'), 'error');
+    } finally {
+      this.autoNaming.set(false);
+    }
+  }
+
+  dossierMetaSummary(d: Record<string, unknown>): string {
+    const authors = asStringList(d['authors']);
+    const authorPart =
+      authors.length > 2 ? `${authors[0]} et al.` : authors.join(', ');
+    const yearPart = d['year'] ? String(d['year']) : '';
+    const venuePart = String(d['venue'] ?? '').trim();
+    return [authorPart, yearPart, venuePart].filter(Boolean).join(' · ');
+  }
+
   // ==================== CHECKS & SELECTIVE CITATION AUDIT ====================
   openCitationsTab(): void {
     this.setActiveTab('citations');
@@ -1441,17 +1629,34 @@ export class GradingStore {
     }
   }
 
-  async runCheck(only: '' | 'quality' | 'results' | 'materials' | 'followup'): Promise<void> {
+  async runCheck(
+    only: '' | CheckTargetKey | CheckTargetKey[],
+    model?: string,
+  ): Promise<void> {
     if (this.checkStarting()) return;
     const ref = this.activeDossierRef();
     if (!ref) return;
-    const text = `--manuscript ${ref}` + (only ? ` --only ${only}` : '');
-    const label = only === 'quality' ? 'Critique & Rigor' : (only || 'full check');
+    const onlyList = Array.isArray(only) ? only.filter(Boolean) : only ? [only] : [];
+    const text = `--manuscript ${ref}` + (onlyList.length > 0 ? ` --only ${onlyList.join(',')}` : '');
+    const labelMap: Record<CheckTargetKey, string> = {
+      quality: 'Critique & Rigor',
+      results: 'Own Results',
+      citations: 'Citations',
+      materials: 'Attached Materials',
+      followup: 'Draft Follow-up',
+    };
+    const label = onlyList.length === 0
+      ? 'full check'
+      : onlyList.map((k) => labelMap[k] ?? k).join(', ');
+    const chosenModel = (model ?? '').trim();
     await runMutation({
       busy: this.checkStarting,
       toast: this.toast,
-      task: () => this.api.client.POST('/api/jobs', { body: { cmd: 'verify', text } }),
-      okMsg: `Started /verify (${label})`,
+      task: () =>
+        this.api.client.POST('/api/jobs', {
+          body: { cmd: 'verify', text, ...(chosenModel ? { model: chosenModel } : {}) },
+        }),
+      okMsg: `Started /verify (${label})${chosenModel ? ` · ${chosenModel}` : ''}`,
       errMsg: 'Could not start /verify',
     });
   }

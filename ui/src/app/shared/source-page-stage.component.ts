@@ -1,11 +1,12 @@
-import { Component, input, output } from '@angular/core';
+import { Component, computed, input, output } from '@angular/core';
 
 @Component({
   selector: 'lk-source-page-stage',
   standalone: true,
   template: `
     <div
-      [class]="'page-stage zoom-' + zoom() + (imageLoaded() ? ' img-loaded' : '')"
+      [class]="'page-stage' + (imageLoaded() ? ' img-loaded' : '')"
+      [style.width.px]="stageWidthPx()"
       [style.aspect-ratio]="imageLoaded() ? null : aspectRatioCss()"
       [attr.data-page]="pageNum()"
     >
@@ -117,11 +118,6 @@ import { Component, input, output } from '@angular/core';
       position: relative;
       z-index: 4;
     }
-    .zoom-75 { width: 540px; }
-    .zoom-100 { width: 720px; }
-    .zoom-125 { width: 900px; }
-    .zoom-150 { width: 1080px; }
-    .zoom-175 { width: 1260px; }
     .page-img { display: block; width: 100%; height: auto; pointer-events: none; }
     .word-overlay { position: absolute; inset: 0; width: 100%; height: 100%; cursor: text; }
     .word-overlay.armed-cursor { cursor: crosshair; }
@@ -142,6 +138,11 @@ export class SourcePageStageComponent {
 
   readonly pageNum = input.required<number>();
   readonly zoom = input<number>(100);
+  readonly stageWidthPx = computed(() => {
+    const z = Number(this.zoom());
+    const clamped = Number.isFinite(z) ? Math.max(50, Math.min(300, Math.round(z))) : 100;
+    return Math.round((720 * clamped) / 100);
+  });
   readonly imageUrl = input<string>('');
   readonly imageAlt = input<string>('');
   readonly aspectRatioCss = input<string>('8.5 / 11');
