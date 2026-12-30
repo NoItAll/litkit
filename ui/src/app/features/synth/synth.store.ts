@@ -15,7 +15,6 @@ import {
   DRAFT_CHAT_ID,
   type ScopeState,
   hasResearchScope,
-  mergeChatMetadata,
   parseScope,
   serializeScope,
 } from '../../core/chat-scope';
@@ -27,11 +26,13 @@ import {
   NoteTreeRow,
 } from '../../core/note-tree';
 import { NoteTreeController } from '../../core/note-tree-controller';
+import { ScopedNotesController } from '../../core/scoped-notes-controller';
 import { buildReviewRqOptions, reconcileReviewRqSelection, saveSynthesizedFinding } from '../../core/synthesis';
 import { ToastService } from '../../core/toast.service';
-import { extractError, kindLabel, slugify, truncateText } from '../../core/ui-utils';
+import { extractError, kindLabel, truncateText } from '../../core/ui-utils';
 import { UnsavedNotesService } from '../../core/unsaved-notes.service';
 import { type VizPanel, toPanels } from '../../core/viz-model';
+import { WorkspaceChatController } from '../../core/workspace-chat-controller';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { ChatPanelComponent, ChatSendEvent } from '../../shared/chat-panel.component';
 import { HighlightColor } from './highlights-pane.component';
@@ -93,12 +94,7 @@ export class SynthStore implements OnDestroy {
   readonly projects = signal<Record<string, unknown>[]>([]);
   readonly activeProjectId = signal('');
   readonly activeProjectDetail = signal<Record<string, unknown> | null>(null);
-  readonly chats = signal<Record<string, unknown>[]>([]);
   readonly readerChats = signal<Record<string, unknown>[]>([]);
-  readonly activeChatId = signal('');
-  readonly notes = signal<Record<string, unknown>[]>([]);
-  readonly noteFolders = signal<NoteFolderNode[]>([]);
-  readonly activeNoteSlug = signal('');
   readonly annotations = signal<Record<string, unknown>[]>([]);
   readonly sources = signal<Record<string, unknown>[]>([]);
   readonly collections = signal<Record<string, unknown>[]>([]);
@@ -107,6 +103,103 @@ export class SynthStore implements OnDestroy {
   readonly studies = signal<Record<string, unknown>[]>([]);
   readonly reviews = signal<Record<string, unknown>[]>([]);
   readonly researchQuestions = signal<Record<string, unknown>[]>([]);
+
+  // Shared notes & chats controllers
+  readonly notesCtrl: ScopedNotesController = new ScopedNotesController({
+    scope: 'research',
+    defaultAppendSlug: 'synth-notes',
+    defaultAppendTitle: 'Synth Notes',
+    defaultReplyTitle: 'Synthesis Output',
+    defaultChatTitle: 'Synth session',
+    slugFallbackPrefix: 'synth-note',
+    appendErrorLabel: 'Could not append to note',
+    createErrorLabel: 'Could not create note',
+    selfSaveGraceMs: 1500,
+    api: this.api,
+    toast: this.toast,
+    getActiveChat: () => this.chatCtrl.activeChat(),
+    getActiveChatId: () => this.chatCtrl.activeChatId(),
+    getPrimaryNoteSlug: () => this.chatCtrl.primaryNoteSlug(),
+    getActiveProjectId: () => this.activeProjectId(),
+    getNotePane: () => this.notePaneRef(),
+    patchActiveChatNoteId: (noteId) => this.chatCtrl.patchActiveChat({ note_id: noteId }),
+    reloadNotes: () => this.reloadNotesOnly(),
+    onNoteOpenedInSplit: () => {
+      this.rightPaneMode.set('note');
+      this.stageView.set('split');
+      this.syncStageUrl('split');
+      void this.loadAll();
+    },
+  });
+
+  readonly chatCtrl: WorkspaceChatController = new WorkspaceChatController({
+    kind: 'synth',
+    defaultTitle: 'Synth session',
+    createErrorLabel: 'Could not create Synth chat',
+    turnErrorLabel: 'Synth turn failed',
+    clearSearchLibraryOnScopeChange: false,
+    allowPropose: true,
+    api: this.api,
+    toast: this.toast,
+    ws: this.ws,
+    findNote: (ref) => this.notesCtrl.findNote(ref),
+    flushNoteAutoSave: async () => {
+      await this.notePaneRef()?.flushAutoSave();
+    },
+    reloadChats: () => this.reloadChatsOnly(),
+    isDefaultTitle: (title) => {
+      const t = title.trim();
+      return !t || t === 'Synth session' || t.endsWith(' — Chat');
+    },
+    getFallbackNextChat: () => {
+      const pid = this.activeProjectId();
+      const pool = pid ? this.chats().filter((c) => String(c['project_id'] ?? '') === pid) : this.chats();
+      return this.filteredChats()[0] ?? pool[0];
+    },
+    onDraftPromoted: () => this.syncStageUrl(this.stageView()),
+    onDraftRolledBack: () => this.syncStageUrl(this.stageView()),
+    onAfterDeleteActiveChat: () => {
+      if (this.stageView() !== 'note') {
+        this.syncStageUrl(this.stageView());
+      }
+    },
+  });
+
+  readonly notes = this.notesCtrl.notes;
+  readonly noteFolders = this.notesCtrl.noteFolders;
+  readonly activeNoteSlug = this.notesCtrl.activeNoteSlug;
+  readonly notesLoadError = this.notesCtrl.notesLoadError;
+  readonly missingNoteSlug = this.notesCtrl.missingNoteSlug;
+  readonly createNoteOpen = this.notesCtrl.createNoteOpen;
+  readonly savingNewNote = this.notesCtrl.savingNewNote;
+
+  get newNoteFromReplyTitle(): string { return this.notesCtrl.newNoteFromReplyTitle; }
+  set newNoteFromReplyTitle(v: string) { this.notesCtrl.newNoteFromReplyTitle = v; }
+  get newNoteFromReplyBody(): string { return this.notesCtrl.newNoteFromReplyBody; }
+  set newNoteFromReplyBody(v: string) { this.notesCtrl.newNoteFromReplyBody = v; }
+
+  readonly chats = this.chatCtrl.chats;
+  readonly draftChat = this.chatCtrl.draftChat;
+  readonly activeChatId = this.chatCtrl.activeChatId;
+  readonly selectedModel = this.chatCtrl.selectedModel;
+  readonly chatSyncRev = this.chatCtrl.chatSyncRev;
+  readonly selectedThinking = this.chatCtrl.selectedThinking;
+  readonly stance = this.chatCtrl.stance;
+  readonly sendingChatIds = this.chatCtrl.sendingChatIds;
+  readonly isSendingActiveChat = this.chatCtrl.isSendingActiveChat;
+  readonly creatingChat = this.chatCtrl.creatingChat;
+  readonly confirmDeleteChatId = this.chatCtrl.confirmDeleteChatId;
+  readonly renamingChatId = this.chatCtrl.renamingChatId;
+  readonly renamingChatBusy = this.chatCtrl.renamingChatBusy;
+  readonly activeChat = this.chatCtrl.activeChat;
+  readonly activeScope = this.chatCtrl.activeScope;
+  readonly primaryNote = this.chatCtrl.primaryNote;
+  readonly primaryNoteSlug = this.chatCtrl.primaryNoteSlug;
+  readonly extraAttachedNotes = this.chatCtrl.extraAttachedNotes;
+  readonly allAttachedNoteSlugs = this.chatCtrl.allAttachedNoteSlugs;
+
+  get renameChatTitle(): string { return this.chatCtrl.renameChatTitle; }
+  set renameChatTitle(v: string) { this.chatCtrl.renameChatTitle = v; }
 
   // Project create / edit
   readonly newProjectOpen = signal(false);
@@ -142,11 +235,10 @@ export class SynthStore implements OnDestroy {
     selectNote: (slug) => this.selectNoteFromSidebar(slug),
     getNotePane: () => this.notePaneRef(),
     onNoteCreated: (created, finalSlug, fallbackTitle) => {
-      ++this.notesLoadSeq;
-      this.lastSelfNoteSaveAt = Date.now();
+      this.notesCtrl.markSelfSaved(finalSlug);
       this.notesLoadError.set('');
       this.missingNoteSlug.set('');
-      this.upsertNote({
+      this.notesCtrl.upsertNote({
         ...created,
         slug: finalSlug,
         title: created['title'] ?? fallbackTitle,
@@ -163,13 +255,12 @@ export class SynthStore implements OnDestroy {
       if (this.activeNoteSlug() === clean) {
         await this.onNotePaneDeleted(clean);
       } else {
-        ++this.notesLoadSeq;
-        this.selfDeletedNoteSlugs.add(clean);
+        this.notesCtrl.markSelfDeleted(clean);
         this.notes.update((list) => list.filter((n) => String(n['slug']) !== clean));
         try {
           await this.loadAll();
         } finally {
-          this.selfDeletedNoteSlugs.delete(clean);
+          this.notesCtrl.clearSelfDeleted(clean);
         }
       }
     },
@@ -218,30 +309,8 @@ export class SynthStore implements OnDestroy {
   readonly hlSearch = signal('');
 
   // Chat controls
-  readonly selectedModel = signal('');
-  readonly chatSyncRev = signal(0);
-  readonly selectedThinking = signal('');
-  readonly stance = signal('discuss');
   readonly allowPropose = signal(false);
-  readonly sendingChatIds = signal<Set<string>>(new Set());
-  readonly isSendingActiveChat = computed(() => {
-    const id = this.activeChatId();
-    return Boolean(id) && this.sendingChatIds().has(id);
-  });
-  readonly creatingChat = signal(false);
-  readonly confirmDeleteChatId = signal('');
-  readonly renamingChatId = signal('');
-  readonly renamingChatBusy = signal(false);
-  renameChatTitle = '';
-  readonly notesLoadError = signal('');
-  readonly missingNoteSlug = signal('');
   readonly missingChatId = signal('');
-
-  // Create Note from reply card
-  readonly createNoteOpen = signal(false);
-  readonly savingNewNote = signal(false);
-  newNoteFromReplyTitle = '';
-  newNoteFromReplyBody = '';
 
   // Synthesized Finding (sf-) state
   synthStatement = '';
@@ -259,28 +328,8 @@ export class SynthStore implements OnDestroy {
   private initialRouteChatId = '';
   private notesEverLoaded = false;
   private chatsEverLoaded = false;
-  private readonly selfDeletedNoteSlugs = new Set<string>();
-  private readonly chatPatchChains = new Map<string, Promise<void>>();
-  private readonly chatPatchSeq = new Map<string, number>();
-  private lastSelfNoteSaveAt = 0;
-  private notesLoadSeq = 0;
-  private noteSavingActive = false;
-  private pendingNotesReload = false;
-  private chatsLoadSeq = 0;
   private projectDetailSeq = 0;
-  private activeDraftCancel: { cancelled: boolean } | null = null;
   private readonly subs: Subscription[] = [];
-
-  readonly draftChat = signal<Record<string, unknown> | null>(null);
-
-  readonly activeChat = computed<Record<string, unknown> | null>(() => {
-    const id = this.activeChatId();
-    if (!id) return null;
-    if (id === DRAFT_CHAT_ID) return this.draftChat();
-    return this.chats().find((c) => String(c['id']) === id) ?? null;
-  });
-
-  readonly activeScope = computed<ScopeState>(() => parseScope(this.activeChat()?.['scope']));
 
   readonly scopedReview = computed<Record<string, unknown> | null>(() => {
     const ref = this.activeScope().review.trim();
@@ -298,46 +347,6 @@ export class SynthStore implements OnDestroy {
   });
 
   readonly hasPaperScope = computed(() => hasResearchScope(this.activeScope()));
-
-  readonly primaryNote = computed<Record<string, unknown> | null>(() => {
-    const ref = String(this.activeChat()?.['note_id'] ?? '').trim();
-    if (!ref) return null;
-    return this.findNote(ref) ?? { id: ref, slug: ref, title: ref };
-  });
-
-  readonly primaryNoteSlug = computed<string>(() => {
-    const pn = this.primaryNote();
-    return pn ? String(pn['slug'] ?? pn['id'] ?? '') : '';
-  });
-
-  readonly extraAttachedNotes = computed<Record<string, unknown>[]>(() => {
-    const primary = this.primaryNote();
-    const pId = primary ? String(primary['id'] ?? '') : '';
-    const pSlug = primary ? String(primary['slug'] ?? '') : '';
-    const out: Record<string, unknown>[] = [];
-    const seen = new Set<string>();
-    for (const ref of this.activeScope().note_ids) {
-      const note = this.findNote(ref) ?? { id: ref, slug: ref, title: ref };
-      const nid = String(note['id'] ?? '');
-      const nslug = String(note['slug'] ?? '');
-      if ((pId && nid === pId) || (pSlug && nslug === pSlug)) continue;
-      if (seen.has(nid || nslug)) continue;
-      seen.add(nid || nslug);
-      out.push(note);
-    }
-    return out;
-  });
-
-  readonly allAttachedNoteSlugs = computed<string[]>(() => {
-    const slugs: string[] = [];
-    const p = this.primaryNoteSlug();
-    if (p) slugs.push(p);
-    for (const n of this.extraAttachedNotes()) {
-      const s = String(n['slug'] ?? n['id'] ?? '');
-      if (s && !slugs.includes(s)) slugs.push(s);
-    }
-    return slugs;
-  });
 
   readonly activeProject = computed<Record<string, unknown> | null>(() => {
     const pid = this.activeProjectId();
@@ -604,11 +613,7 @@ export class SynthStore implements OnDestroy {
     effect(() => {
       const saved = this.unsaved.lastSavedNote();
       if (!saved || !saved['slug']) return;
-      untracked(() => {
-        ++this.notesLoadSeq;
-        this.lastSelfNoteSaveAt = Date.now();
-        this.upsertNote(saved);
-      });
+      untracked(() => this.notesCtrl.handleUnsavedSavedNote(saved));
     });
   }
 
@@ -620,7 +625,7 @@ export class SynthStore implements OnDestroy {
     const mode = untracked(() => this.sidebarMode());
     if (tables && tables.length > 0) {
       if (tables.every((t) => t === 'notes' || t === 'note_versions' || t === 'note_folders')) {
-        if (tables.every((t) => t !== 'note_folders') && Date.now() - this.lastSelfNoteSaveAt < 1500) return;
+        if (this.notesCtrl.shouldSkipSseReload(tables)) return;
         void this.reloadNotesOnly();
         return;
       }
@@ -670,20 +675,6 @@ export class SynthStore implements OnDestroy {
       const url = chatId && chatId !== DRAFT_CHAT_ID ? `/synth/${encodeURIComponent(chatId)}` : '/synth';
       this.setInternalUrl(url, { stageView: view, noteSlug, projectId }, replace);
     }
-  }
-
-  private upsertNote(note: Record<string, unknown>): void {
-    const slug = String(note['slug'] ?? '');
-    if (!slug) return;
-    this.notes.update((list) => {
-      const idx = list.findIndex((n) => String(n['slug']) === slug);
-      if (idx >= 0) {
-        const next = [...list];
-        next[idx] = { ...next[idx], ...note };
-        return next;
-      }
-      return [note, ...list];
-    });
   }
 
   openNotesPane(): void {
@@ -744,10 +735,10 @@ export class SynthStore implements OnDestroy {
       } else if (freshRouteSlug) {
         this.missingNoteSlug.set(freshRouteSlug);
         this.activeNoteSlug.set('');
-      } else if (wasLoaded && !this.selfDeletedNoteSlugs.has(curSlug)) {
+      } else if (wasLoaded && !this.notesCtrl.isSelfDeleted(curSlug)) {
         // Keep activeNoteSlug intact so NotePane shows "deleted elsewhere" without jumping focus (U4-5)
       } else {
-        this.selfDeletedNoteSlugs.delete(curSlug);
+        this.notesCtrl.clearSelfDeleted(curSlug);
         const pn = this.primaryNoteSlug();
         const nextSlug = pn && scopedList.some((n) => String(n['slug']) === pn)
           ? pn
@@ -766,18 +757,7 @@ export class SynthStore implements OnDestroy {
   private applyChatsList(list: Record<string, unknown>[]): void {
     const wasLoaded = this.chatsEverLoaded;
     this.chatsEverLoaded = true;
-    const sending = this.sendingChatIds();
-    const mergedList = sending.size > 0
-      ? (() => {
-          const existingById = new Map(this.chats().map((c) => [String(c['id']), c]));
-          return list.map((c) => {
-            const cid = String(c['id']);
-            if (!sending.has(cid)) return c;
-            const existing = existingById.get(cid);
-            return existing ? { ...c, messages: existing['messages'] ?? c['messages'] } : c;
-          });
-        })()
-      : list;
+    const mergedList = this.chatCtrl.mergeIncomingChats(list);
     this.chats.set(mergedList);
     const pid = this.activeProjectId();
     const scopedList = pid ? list.filter((c) => String(c['project_id'] ?? '') === pid) : list;
@@ -791,7 +771,7 @@ export class SynthStore implements OnDestroy {
       if (list.some((c) => String(c['id']) === targetId)) {
         this.missingChatId.set('');
         if (this.activeChatId() !== targetId) this.activeChatId.set(targetId);
-        this.syncModelFromActiveChat();
+        this.chatCtrl.syncModelFromActiveChat();
       } else {
         this.missingChatId.set(targetId);
         this.activeChatId.set('');
@@ -807,16 +787,16 @@ export class SynthStore implements OnDestroy {
     if (curValid) {
       this.missingChatId.set('');
       if (this.activeChatId() !== curId) this.activeChatId.set(curId);
-      this.syncModelFromActiveChat();
+      this.chatCtrl.syncModelFromActiveChat();
     } else if (freshRouteId) {
       this.missingChatId.set(freshRouteId);
       this.activeChatId.set('');
     } else if (!this.handlingQuery && !this.missingChatId() && scopedList.length > 0 && !curId) {
       this.activeChatId.set(String(scopedList[0]['id']));
-      this.syncModelFromActiveChat();
+      this.chatCtrl.syncModelFromActiveChat();
     } else if (curId && !curValid) {
       this.activeChatId.set(scopedList[0] ? String(scopedList[0]['id']) : '');
-      this.syncModelFromActiveChat();
+      this.chatCtrl.syncModelFromActiveChat();
     }
     const curNote = this.activeNoteSlug();
     const nlist = this.notes();
@@ -830,14 +810,14 @@ export class SynthStore implements OnDestroy {
   }
 
   async reloadNotesOnly(): Promise<void> {
-    const seq = ++this.notesLoadSeq;
+    const seq = this.notesCtrl.nextLoadSeq();
     try {
       const [notesRes, foldersRes] = await Promise.all([
         this.api.client.GET('/api/notes'),
         this.api.client.GET('/api/note-folders'),
       ]);
-      if (seq !== this.notesLoadSeq || this.noteSavingActive) {
-        if (this.noteSavingActive) this.pendingNotesReload = true;
+      if (!this.notesCtrl.isCurrentLoadSeq(seq) || this.notesCtrl.isSavingActive()) {
+        if (this.notesCtrl.isSavingActive()) this.notesCtrl.markPendingReload();
         return;
       }
       if (foldersRes.data) {
@@ -851,20 +831,20 @@ export class SynthStore implements OnDestroy {
         this.applyNotesList(notesRes.data as Record<string, unknown>[]);
       }
     } catch {
-      if (seq === this.notesLoadSeq) {
+      if (this.notesCtrl.isCurrentLoadSeq(seq)) {
         this.notesLoadError.set('Could not load notes — check your connection and retry.');
       }
     }
   }
 
   async reloadChatsOnly(): Promise<void> {
-    const seq = ++this.chatsLoadSeq;
+    const seq = this.chatCtrl.nextLoadSeq();
     try {
       const [chatsRes, readerRes] = await Promise.all([
         this.api.client.GET('/api/chats', { params: { query: { kind: 'synth' } } }),
         this.api.client.GET('/api/chats', { params: { query: { kind: 'reader' } } }),
       ]);
-      if (seq !== this.chatsLoadSeq) return;
+      if (!this.chatCtrl.isCurrentLoadSeq(seq)) return;
       if (chatsRes.data) {
         this.applyChatsList(chatsRes.data as Record<string, unknown>[]);
       }
@@ -881,8 +861,8 @@ export class SynthStore implements OnDestroy {
   private vizListLoadSeq = 0;
 
   async loadAll(): Promise<void> {
-    const chatsSeq = ++this.chatsLoadSeq;
-    const notesSeq = ++this.notesLoadSeq;
+    const chatsSeq = this.chatCtrl.nextLoadSeq();
+    const notesSeq = this.notesCtrl.nextLoadSeq();
     const dataSeq = ++this.datasetsLoadSeq;
     const vizSeq = ++this.vizListLoadSeq;
     const settled = await Promise.allSettled([
@@ -932,14 +912,14 @@ export class SynthStore implements OnDestroy {
     }
 
     if (notesRes?.data) {
-      if (notesSeq === this.notesLoadSeq && !this.noteSavingActive) {
+      if (this.notesCtrl.isCurrentLoadSeq(notesSeq) && !this.notesCtrl.isSavingActive()) {
         this.applyNotesList(notesRes.data as Record<string, unknown>[]);
-      } else if (this.noteSavingActive) {
-        this.pendingNotesReload = true;
+      } else if (this.notesCtrl.isSavingActive()) {
+        this.notesCtrl.markPendingReload();
       } else {
         void this.reloadNotesOnly();
       }
-    } else if (notesSeq === this.notesLoadSeq && !this.noteSavingActive) {
+    } else if (this.notesCtrl.isCurrentLoadSeq(notesSeq) && !this.notesCtrl.isSavingActive()) {
       const errMsg = notesRes?.error
         ? extractError(notesRes.error, 'Could not load notes')
         : 'Could not load notes — check your connection and retry.';
@@ -950,7 +930,7 @@ export class SynthStore implements OnDestroy {
       void this.loadProjectDetail(this.activeProjectId());
     }
 
-    if (chatsSeq === this.chatsLoadSeq) {
+    if (this.chatCtrl.isCurrentLoadSeq(chatsSeq)) {
       if (chatsRes?.data) this.applyChatsList(chatsRes.data as Record<string, unknown>[]);
       if (readerRes?.data) this.readerChats.set(readerRes.data as Record<string, unknown>[]);
     }
@@ -977,11 +957,11 @@ export class SynthStore implements OnDestroy {
     prefill: string;
   }): Promise<void> {
     this.handlingQuery = true;
-    ++this.chatsLoadSeq;
+    this.chatCtrl.bumpLoadSeq();
     try {
-      const notesSeq = ++this.notesLoadSeq;
+      const notesSeq = this.notesCtrl.nextLoadSeq();
       const notesRes = await this.api.client.GET('/api/notes');
-      if (notesRes.data && notesSeq === this.notesLoadSeq && !this.noteSavingActive) {
+      if (notesRes.data && this.notesCtrl.isCurrentLoadSeq(notesSeq) && !this.notesCtrl.isSavingActive()) {
         this.notes.set(notesRes.data as Record<string, unknown>[]);
       }
 
@@ -1044,10 +1024,7 @@ export class SynthStore implements OnDestroy {
   }
 
   private syncModelFromActiveChat(): void {
-    const ch = this.activeChat();
-    if (!ch) return;
-    this.selectedModel.set(String(ch['model'] ?? '').trim());
-    this.selectedThinking.set(String(ch['thinking'] ?? '').trim());
+    this.chatCtrl.syncModelFromActiveChat();
   }
 
   // --- Note Folders & Sidebar Note Actions (delegated to shared NoteTreeController) ---
@@ -1364,43 +1341,18 @@ export class SynthStore implements OnDestroy {
     }, false);
   }
 
-  onNotePaneSaving(saving: boolean): void {
-    if (saving) {
-      ++this.notesLoadSeq;
-      this.lastSelfNoteSaveAt = Date.now();
-    }
-    this.noteSavingActive = saving;
-    if (!saving && this.pendingNotesReload) {
-      this.pendingNotesReload = false;
-      void this.reloadNotesOnly();
-    }
-  }
-
-  onNotePaneSaved(savedNote?: Record<string, unknown>): void {
-    ++this.notesLoadSeq;
-    this.lastSelfNoteSaveAt = Date.now();
-    if (savedNote && savedNote['slug']) {
-      this.upsertNote(savedNote);
-    } else {
-      void this.reloadNotesOnly();
-    }
-  }
+  onNotePaneSaving(saving: boolean): void { this.notesCtrl.onNotePaneSaving(saving); }
+  onNotePaneSaved(savedNote?: Record<string, unknown>): void { this.notesCtrl.onNotePaneSaved(savedNote); }
+  onNotePaneCopyCreated(copy: Record<string, unknown>): void { this.notesCtrl.onNotePaneCopyCreated(copy); }
 
   async onNotePaneCreated(ev: { slug: string; title: string }): Promise<void> {
-    ++this.notesLoadSeq;
-    this.lastSelfNoteSaveAt = Date.now();
+    this.notesCtrl.markSelfSaved(ev.slug);
     this.notesLoadError.set('');
     this.missingNoteSlug.set('');
-    this.upsertNote({ slug: ev.slug, title: ev.title, body_md: '' });
+    this.notesCtrl.upsertNote({ slug: ev.slug, title: ev.title, body_md: '' });
     this.activeNoteSlug.set(ev.slug);
     this.syncStageUrl(this.stageView());
     void this.loadAll();
-  }
-
-  onNotePaneCopyCreated(copy: Record<string, unknown>): void {
-    ++this.notesLoadSeq;
-    this.lastSelfNoteSaveAt = Date.now();
-    if (copy['slug']) this.upsertNote(copy);
   }
 
   onNotePaneClosed(): void {
@@ -1415,8 +1367,7 @@ export class SynthStore implements OnDestroy {
   }
 
   async onNotePaneDeleted(deletedSlug: string): Promise<void> {
-    ++this.notesLoadSeq;
-    this.selfDeletedNoteSlugs.add(deletedSlug);
+    this.notesCtrl.markSelfDeleted(deletedSlug);
     if (this.confirmDeleteNoteSlug() === deletedSlug) this.confirmDeleteNoteSlug.set('');
     this.notes.update((list) => list.filter((n) => String(n['slug']) !== deletedSlug));
     const pid = this.activeProjectId();
@@ -1427,7 +1378,7 @@ export class SynthStore implements OnDestroy {
     try {
       await this.loadAll();
     } finally {
-      this.selfDeletedNoteSlugs.delete(deletedSlug);
+      this.notesCtrl.clearSelfDeleted(deletedSlug);
     }
     if (this.stageView() === 'note') {
       this.syncStageUrl('note');
@@ -1601,7 +1552,7 @@ export class SynthStore implements OnDestroy {
       this.toast.show('Already linked to current chat', 'info');
       return;
     }
-    await this.patchActiveChat({ scope: serializeScope({ ...s, linked_refs: [...s.linked_refs, ref] }) });
+    await this.chatCtrl.patchActiveChat({ scope: serializeScope({ ...s, linked_refs: [...s.linked_refs, ref] }) });
     this.toast.show('Linked to current chat', 'success');
   }
 
@@ -1629,60 +1580,9 @@ export class SynthStore implements OnDestroy {
     this.toast.show('Started follow-up chat with linked output', 'success');
   }
 
-  openCreateNoteFromReply(text: string): void {
-    const chTitle = String(this.activeChat()?.['title'] || 'Synthesis Note');
-    this.newNoteFromReplyTitle = chTitle === 'Synth session' ? 'Synthesis Output' : `${chTitle} — Note`;
-    this.newNoteFromReplyBody = text.trim();
-    this.createNoteOpen.set(true);
-  }
-
-  async submitCreateNoteFromReply(): Promise<void> {
-    const title = this.newNoteFromReplyTitle.trim();
-    const body = this.newNoteFromReplyBody.trim();
-    if (!title || !body || this.savingNewNote()) return;
-    this.savingNewNote.set(true);
-    try {
-      await this.notePaneRef()?.flushAutoSave();
-      const slug = slugify(title, 48) || `synth-note-${Date.now()}`;
-      const pid = this.activeProjectId() || null;
-      const res = await this.api.client.PUT('/api/notes/{slug}', {
-        params: { path: { slug } },
-        body: { title, body_md: body, create_only: true, ...(pid ? { project_id: pid } : {}) },
-      });
-      if (res.error || !res.data) {
-        this.toast.show(extractError(res.error, 'Could not create note'), 'error');
-        return;
-      }
-      const note = res.data as Record<string, unknown>;
-      const finalSlug = String(note['slug'] || slug);
-      ++this.notesLoadSeq;
-      this.lastSelfNoteSaveAt = Date.now();
-      this.notesLoadError.set('');
-      this.missingNoteSlug.set('');
-      this.upsertNote({ ...note, slug: finalSlug, title: note['title'] ?? title, body_md: note['body_md'] ?? body });
-      this.createNoteOpen.set(false);
-      if (this.activeChatId() && note['id']) {
-        await this.patchActiveChat({ note_id: String(note['id']) });
-      }
-      this.rightPaneMode.set('note');
-      this.activeNoteSlug.set(finalSlug);
-      this.stageView.set('split');
-      this.syncStageUrl('split');
-      void this.loadAll();
-      await this.notePaneRef()?.reloadFromServer(finalSlug);
-      this.toast.show(`Created note "${title}"`, 'success');
-    } catch {
-      this.toast.show('Could not create note', 'error');
-    } finally {
-      this.savingNewNote.set(false);
-    }
-  }
-
-  findNote(ref: string): Record<string, unknown> | null {
-    const clean = ref.trim();
-    if (!clean) return null;
-    return this.notes().find((n) => String(n['id']) === clean || String(n['slug']) === clean) ?? null;
-  }
+  openCreateNoteFromReply(text: string): void { this.notesCtrl.openCreateNoteFromReply(text); }
+  submitCreateNoteFromReply(): Promise<void> { return this.notesCtrl.submitCreateNoteFromReply(); }
+  findNote(ref: string): Record<string, unknown> | null { return this.notesCtrl.findNote(ref); }
 
   sourceLabel(ref: string): string {
     const match = this.sources().find((s) => String(s['id']) === ref || String(s['slug']) === ref);
@@ -1733,46 +1633,9 @@ export class SynthStore implements OnDestroy {
     this.syncStageUrl(nextView, false);
   }
 
-  startRenameChat(ch: Record<string, unknown>, ev: Event): void {
-    ev.stopPropagation();
-    const id = String(ch['id'] ?? '');
-    if (!id) return;
-    this.confirmDeleteChatId.set('');
-    this.renamingChatId.set(id);
-    this.renameChatTitle = String(ch['title'] ?? '');
-  }
-
-  cancelRenameChat(): void {
-    this.renamingChatId.set('');
-    this.renameChatTitle = '';
-  }
-
-  async submitRenameChat(chatId: string): Promise<void> {
-    const nextTitle = this.renameChatTitle.trim();
-    if (!chatId || !nextTitle || this.renamingChatBusy()) return;
-    this.renamingChatBusy.set(true);
-    try {
-      await this.patchChatById(chatId, { title: nextTitle });
-      this.cancelRenameChat();
-      this.toast.show('Chat renamed', 'success');
-    } finally {
-      this.renamingChatBusy.set(false);
-    }
-  }
-
-  private deriveChatTitleFromMessage(content: string): string {
-    const cleaned = content
-      .replace(/^\s*\/[a-z_-]+\s*/i, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!cleaned) return 'Synth session';
-    return cleaned.length > 56 ? `${cleaned.slice(0, 55).trimEnd()}…` : cleaned;
-  }
-
-  private isDefaultChatTitle(title: string): boolean {
-    const t = title.trim();
-    return !t || t === 'Synth session' || t.endsWith(' — Chat');
-  }
+  startRenameChat(ch: Record<string, unknown>, ev: Event): void { this.chatCtrl.startRenameChat(ch, ev); }
+  cancelRenameChat(): void { this.chatCtrl.cancelRenameChat(); }
+  submitRenameChat(chatId: string): Promise<void> { return this.chatCtrl.submitRenameChat(chatId); }
 
   async createBlankChat(): Promise<void> {
     if (this.creatingChat()) return;
@@ -1799,39 +1662,7 @@ export class SynthStore implements OnDestroy {
     this.syncStageUrl(nextView, false);
   }
 
-  async deleteChat(chatId: string): Promise<void> {
-    const res = await this.api.client.DELETE('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-    });
-    if (res.error) {
-      this.toast.show(extractError(res.error, 'Delete failed'), 'error');
-      return;
-    }
-    this.confirmDeleteChatId.set('');
-    this.ws.clearChatQueue(chatId);
-    this.ws.setChatDraft(chatId, '');
-    this.ws.setChatError(chatId, '');
-    if (this.renamingChatId() === chatId) this.cancelRenameChat();
-    ++this.chatsLoadSeq;
-    this.chats.update((list) => list.filter((c) => String(c['id']) !== chatId));
-    if (this.activeChatId() === chatId) {
-      const pid = this.activeProjectId();
-      const pool = pid ? this.chats().filter((c) => String(c['project_id'] ?? '') === pid) : this.chats();
-      const next = this.filteredChats()[0] ?? pool[0];
-      const nextId = next ? String(next['id']) : '';
-      this.activeChatId.set(nextId);
-      if (nextId) {
-        this.syncModelFromActiveChat();
-      } else {
-        this.selectedModel.set('');
-        this.selectedThinking.set('');
-      }
-      if (this.stageView() !== 'note') {
-        this.syncStageUrl(this.stageView());
-      }
-    }
-    this.toast.show('Chat deleted', 'info');
-  }
+  deleteChat(chatId: string): Promise<void> { return this.chatCtrl.deleteChat(chatId); }
 
   // --- Scope & Note Attachment Mutations ---
   toggleScopePopover(ev: Event): void {
@@ -1848,528 +1679,35 @@ export class SynthStore implements OnDestroy {
     if (this.notePopoverOpen()) this.attachNoteSearch.set('');
   }
 
-  private async patchActiveChat(patch: {
-    title?: string;
-    model?: string;
-    thinking?: string;
-    scope?: Record<string, unknown>;
-    note_id?: string | null;
-    clear_note?: boolean;
-  }): Promise<void> {
-    const chatId = this.activeChatId();
-    if (!chatId) return;
-    await this.patchChatById(chatId, patch);
-  }
+  isPaperInScope(p: Record<string, unknown>): boolean { return this.chatCtrl.isPaperInScope(p); }
+  toggleScopeCollection(name: string): Promise<void> { return this.chatCtrl.toggleScopeCollection(name); }
+  removeScopeCollection(name: string): Promise<void> { return this.chatCtrl.removeScopeCollection(name); }
+  toggleScopeSource(p: Record<string, unknown>): Promise<void> { return this.chatCtrl.toggleScopeSource(p); }
+  removeScopeSource(ref: string): Promise<void> { return this.chatCtrl.removeScopeSource(ref); }
+  toggleScopeCluster(slug: string): Promise<void> { return this.chatCtrl.toggleScopeCluster(slug); }
+  removeScopeCluster(slug: string): Promise<void> { return this.chatCtrl.removeScopeCluster(slug); }
+  toggleScopeCodebook(slug: string): Promise<void> { return this.chatCtrl.toggleScopeCodebook(slug); }
+  removeScopeCodebook(slug: string): Promise<void> { return this.chatCtrl.removeScopeCodebook(slug); }
+  toggleScopeStudy(name: string): Promise<void> { return this.chatCtrl.toggleScopeStudy(name); }
+  removeScopeStudy(name: string): Promise<void> { return this.chatCtrl.removeScopeStudy(name); }
+  toggleScopeReview(slug: string): Promise<void> { return this.chatCtrl.toggleScopeReview(slug); }
+  clearScopeReview(): Promise<void> { return this.chatCtrl.clearScopeReview(); }
+  clearAllPaperScope(): Promise<void> { return this.chatCtrl.clearAllScope(); }
 
-  private async patchChatById(
-    chatId: string,
-    patch: {
-      title?: string;
-      model?: string;
-      thinking?: string;
-      scope?: Record<string, unknown>;
-      note_id?: string | null;
-      clear_note?: boolean;
-    },
-  ): Promise<void> {
-    if (!chatId) return;
-    if (chatId === DRAFT_CHAT_ID) {
-      this.draftChat.update((c) => {
-        if (!c) return c;
-        const next: Record<string, unknown> = { ...c };
-        if (patch.title !== undefined) next['title'] = patch.title;
-        if (patch.model !== undefined) next['model'] = patch.model;
-        if (patch.thinking !== undefined) next['thinking'] = patch.thinking;
-        if (patch.scope !== undefined) next['scope'] = patch.scope;
-        if (patch.clear_note) next['note_id'] = null;
-        else if (patch.note_id !== undefined) next['note_id'] = patch.note_id;
-        return next;
-      });
-      return;
-    }
-    const seq = (this.chatPatchSeq.get(chatId) ?? 0) + 1;
-    this.chatPatchSeq.set(chatId, seq);
-
-    // Apply optimistically so rapid clicks read the latest state immediately (U4-23)
-    this.chats.update((list) =>
-      list.map((c) => {
-        if (String(c['id']) !== chatId) return c;
-        const next: Record<string, unknown> = { ...c };
-        if (patch.title !== undefined) next['title'] = patch.title;
-        if (patch.model !== undefined) next['model'] = patch.model;
-        if (patch.thinking !== undefined) next['thinking'] = patch.thinking;
-        if (patch.scope !== undefined) next['scope'] = patch.scope;
-        if (patch.clear_note) next['note_id'] = null;
-        else if (patch.note_id !== undefined) next['note_id'] = patch.note_id;
-        return next;
-      }),
-    );
-
-    const prevChain = this.chatPatchChains.get(chatId) ?? Promise.resolve();
-    const run = prevChain
-      .catch(() => {})
-      .then(async () => {
-        try {
-          const res = await this.api.client.PATCH('/api/chats/{chat_id}', {
-            params: { path: { chat_id: chatId } },
-            body: patch,
-          });
-          if (res.error) {
-            this.toast.show(extractError(res.error, 'Could not update chat'), 'error');
-            if (seq === this.chatPatchSeq.get(chatId)) {
-              void this.reloadChatsOnly();
-              if (this.activeChatId() === chatId) {
-                this.syncModelFromActiveChat();
-                this.chatSyncRev.update((v) => v + 1);
-              }
-            }
-            return;
-          }
-          if (res.data && seq === this.chatPatchSeq.get(chatId)) {
-            ++this.chatsLoadSeq;
-            const updated = res.data as Record<string, unknown>;
-            this.chats.update((list) =>
-              list.map((c) => {
-                if (String(c['id']) !== chatId) return c;
-                return this.sendingChatIds().has(chatId) ? mergeChatMetadata(c, updated) : updated;
-              }),
-            );
-            if (this.activeChatId() === chatId) {
-              this.syncModelFromActiveChat();
-            }
-          }
-        } catch {
-          this.toast.show('Could not update chat', 'error');
-          if (seq === this.chatPatchSeq.get(chatId)) {
-            void this.reloadChatsOnly();
-            if (this.activeChatId() === chatId) {
-              this.syncModelFromActiveChat();
-              this.chatSyncRev.update((v) => v + 1);
-            }
-          }
-        }
-      });
-
-    this.chatPatchChains.set(chatId, run);
-    await run;
-    if (this.chatPatchChains.get(chatId) === run) {
-      this.chatPatchChains.delete(chatId);
-    }
-  }
-
-  isPaperInScope(p: Record<string, unknown>): boolean {
-    const srcs = this.activeScope().sources;
-    return srcs.includes(String(p['id'])) || srcs.includes(String(p['slug']));
-  }
-
-  async toggleScopeCollection(name: string): Promise<void> {
-    const s = this.activeScope();
-    const cols = s.collections.includes(name) ? s.collections.filter((x) => x !== name) : [...s.collections, name];
-    await this.patchActiveChat({ scope: serializeScope({ ...s, collections: cols }) });
-  }
-
-  async removeScopeCollection(name: string): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({ scope: serializeScope({ ...s, collections: s.collections.filter((x) => x !== name) }) });
-  }
-
-  async toggleScopeSource(p: Record<string, unknown>): Promise<void> {
-    const id = String(p['id']);
-    const slug = String(p['slug']);
-    const s = this.activeScope();
-    const present = s.sources.includes(id) || s.sources.includes(slug);
-    const next = present ? s.sources.filter((x) => x !== id && x !== slug) : [...s.sources, id];
-    await this.patchActiveChat({ scope: serializeScope({ ...s, sources: next }) });
-  }
-
-  async removeScopeSource(ref: string): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({ scope: serializeScope({ ...s, sources: s.sources.filter((x) => x !== ref) }) });
-  }
-
-  async toggleScopeCluster(slug: string): Promise<void> {
-    const s = this.activeScope();
-    const next = s.clusters.includes(slug) ? s.clusters.filter((x) => x !== slug) : [...s.clusters, slug];
-    await this.patchActiveChat({ scope: serializeScope({ ...s, clusters: next }) });
-  }
-
-  async removeScopeCluster(slug: string): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({ scope: serializeScope({ ...s, clusters: s.clusters.filter((x) => x !== slug) }) });
-  }
-
-  async toggleScopeCodebook(slug: string): Promise<void> {
-    const s = this.activeScope();
-    const next = s.codebooks.includes(slug) ? s.codebooks.filter((x) => x !== slug) : [...s.codebooks, slug];
-    await this.patchActiveChat({ scope: serializeScope({ ...s, codebooks: next }) });
-  }
-
-  async removeScopeCodebook(slug: string): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({ scope: serializeScope({ ...s, codebooks: s.codebooks.filter((x) => x !== slug) }) });
-  }
-
-  async toggleScopeStudy(name: string): Promise<void> {
-    const s = this.activeScope();
-    const next = s.studies.includes(name) ? s.studies.filter((x) => x !== name) : [...s.studies, name];
-    await this.patchActiveChat({ scope: serializeScope({ ...s, studies: next }) });
-  }
-
-  async removeScopeStudy(name: string): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({ scope: serializeScope({ ...s, studies: s.studies.filter((x) => x !== name) }) });
-  }
-
-  async toggleScopeReview(slug: string): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({ scope: serializeScope({ ...s, review: s.review === slug ? '' : slug }) });
-  }
-
-  async clearScopeReview(): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({ scope: serializeScope({ ...s, review: '' }) });
-  }
-
-  async clearAllPaperScope(): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({
-      scope: serializeScope({
-        ...s,
-        manuscripts: [],
-        search_library: false,
-        collections: [],
-        sources: [],
-        clusters: [],
-        codebooks: [],
-        studies: [],
-        review: '',
-      }),
-    });
-  }
-
-  isNoteAttached(note: Record<string, unknown>): boolean {
-    const id = String(note['id'] ?? '');
-    const slug = String(note['slug'] ?? '');
-    const p = this.primaryNote();
-    if (p && (String(p['id']) === id || String(p['slug']) === slug)) return true;
-    return this.extraAttachedNotes().some((n) => String(n['id']) === id || String(n['slug']) === slug);
-  }
-
-  async toggleAttachedNote(note: Record<string, unknown>): Promise<void> {
-    const id = String(note['id']);
-    const slug = String(note['slug']);
-    const p = this.primaryNote();
-    if (!p) {
-      await this.patchActiveChat({ note_id: id });
-      return;
-    }
-    if (String(p['id']) === id || String(p['slug']) === slug) {
-      await this.detachPrimaryNote();
-      return;
-    }
-    const s = this.activeScope();
-    const alreadyExtra = s.note_ids.some((x) => x === id || x === slug);
-    const nextIds = alreadyExtra ? s.note_ids.filter((x) => x !== id && x !== slug) : [...s.note_ids, id];
-    await this.patchActiveChat({ scope: serializeScope({ ...s, note_ids: nextIds }) });
-  }
-
-  async detachPrimaryNote(): Promise<void> {
-    const extras = this.extraAttachedNotes();
-    const s = this.activeScope();
-    if (extras.length > 0) {
-      const promote = extras[0];
-      const promoteId = String(promote['id']);
-      const promoteSlug = String(promote['slug']);
-      const remaining = s.note_ids.filter((x) => x !== promoteId && x !== promoteSlug);
-      await this.patchActiveChat({
-        note_id: promoteId,
-        scope: serializeScope({ ...s, note_ids: remaining }),
-      });
-    } else {
-      await this.patchActiveChat({ clear_note: true });
-    }
-  }
-
-  async detachExtraNote(id: string, slug: string): Promise<void> {
-    const s = this.activeScope();
-    await this.patchActiveChat({
-      scope: serializeScope({ ...s, note_ids: s.note_ids.filter((x) => x !== id && x !== slug) }),
-    });
-  }
+  isNoteAttached(note: Record<string, unknown>): boolean { return this.chatCtrl.isNoteAttached(note); }
+  toggleAttachedNote(note: Record<string, unknown>): Promise<void> { return this.chatCtrl.toggleAttachedNote(note); }
+  detachPrimaryNote(): Promise<void> { return this.chatCtrl.detachPrimaryNote(); }
+  detachExtraNote(id: string, slug: string): Promise<void> { return this.chatCtrl.detachExtraNote(id, slug); }
 
   // --- Chat Turns & Actions ---
-  onModelChange(model: string): void {
-    this.selectedModel.set(model);
-    if (this.activeChatId()) void this.patchActiveChat({ model });
-  }
-
-  onThinkingChange(thinking: string): void {
-    this.selectedThinking.set(thinking);
-    if (this.activeChatId()) void this.patchActiveChat({ thinking });
-  }
-
-  onLinkedRefsChange(refs: string[]): void {
-    const s = this.activeScope();
-    if (this.activeChatId()) {
-      void this.patchActiveChat({ scope: serializeScope({ ...s, linked_refs: refs }) });
-    }
-  }
-
-  onProposeChange(val: boolean): void {
-    this.allowPropose.set(val);
-  }
-
-  async onSendTurn(ev: ChatSendEvent): Promise<void> {
-    const initialChatId = this.activeChatId();
-    if (!initialChatId || this.sendingChatIds().has(initialChatId)) return;
-    const allSlugs = this.allAttachedNoteSlugs();
-    const primarySlug = this.primaryNoteSlug();
-
-    const wasDraft = initialChatId === DRAFT_CHAT_ID;
-    const draftSnap = wasDraft ? this.draftChat() : null;
-    if (wasDraft && !draftSnap) return;
-    const draftCancel = wasDraft ? { cancelled: false } : null;
-    if (draftCancel) this.activeDraftCancel = draftCancel;
-
-    // Lock immediately before any await (flushAutoSave / POST /api/chats) to prevent double-submit races
-    this.sendingChatIds.update((set) => {
-      const next = new Set(set);
-      next.add(initialChatId);
-      return next;
-    });
-
-    let chatId = initialChatId;
-    let prevChat = wasDraft ? draftSnap : (this.chats().find((c) => String(c['id']) === chatId) ?? null);
-    let createdOnServer = false;
-    let lockedId = initialChatId;
-
-    const releaseSending = (id: string) => {
-      this.sendingChatIds.update((set) => {
-        const next = new Set(set);
-        next.delete(id);
-        return next;
-      });
-    };
-
-    try {
-      if (allSlugs.length > 0) {
-        await this.notePaneRef()?.flushAutoSave();
-      }
-
-      if (wasDraft && draftSnap) {
-        if (draftCancel?.cancelled || this.activeChatId() !== DRAFT_CHAT_ID || this.draftChat() !== draftSnap) {
-          return;
-        }
-        const draftTitle = String(draftSnap['title'] ?? '');
-        const title = this.isDefaultChatTitle(draftTitle)
-          ? this.deriveChatTitleFromMessage(ev.content)
-          : draftTitle;
-        const draftScope = (draftSnap['scope'] as Record<string, unknown> | undefined) ?? {};
-        const draftPid = draftSnap['project_id'] ? String(draftSnap['project_id']) : null;
-        const draftNoteId = draftSnap['note_id'] ? String(draftSnap['note_id']) : null;
-        const resCreate = await this.api.client.POST('/api/chats', {
-          body: {
-            kind: 'synth',
-            title,
-            scope: draftScope,
-            ...(draftPid ? { project_id: draftPid } : {}),
-            ...(draftNoteId ? { note_id: draftNoteId } : {}),
-            model: ev.model || String(draftSnap['model'] ?? '') || '',
-            thinking: ev.thinking || String(draftSnap['thinking'] ?? '') || '',
-          },
-        });
-        if (resCreate.error || !resCreate.data) {
-          if (draftCancel?.cancelled) return;
-          const errMsg = extractError(resCreate.error, 'Could not create Synth chat');
-          this.ws.setChatError(DRAFT_CHAT_ID, errMsg);
-          this.toast.show(errMsg, 'error');
-          return;
-        }
-        const created = resCreate.data as Record<string, unknown>;
-        const newId = String(created['id'] ?? '').trim();
-        if (!newId) return;
-        // If stopped or switched away from this draft while creation was in flight, delete the empty chat and abort
-        if (draftCancel?.cancelled || this.activeChatId() !== DRAFT_CHAT_ID || this.draftChat() !== draftSnap) {
-          void this.api.client.DELETE('/api/chats/{chat_id}', { params: { path: { chat_id: newId } } });
-          return;
-        }
-        if (this.activeDraftCancel === draftCancel) this.activeDraftCancel = null;
-        chatId = newId;
-        createdOnServer = true;
-        prevChat = created;
-        releaseSending(DRAFT_CHAT_ID);
-        lockedId = chatId;
-        this.sendingChatIds.update((set) => {
-          const next = new Set(set);
-          next.add(chatId);
-          return next;
-        });
-        ++this.chatsLoadSeq;
-        this.chats.update((list) => [created, ...list.filter((c) => String(c['id']) !== chatId)]);
-        this.draftChat.set(null);
-        this.activeChatId.set(chatId);
-        this.syncStageUrl(this.stageView());
-      }
-
-      const prevMsgs = (prevChat?.['messages'] as Record<string, unknown>[] | undefined) ?? [];
-      const shouldAutoTitle =
-        !wasDraft &&
-        Boolean(prevChat) &&
-        prevMsgs.length === 0 &&
-        this.isDefaultChatTitle(String(prevChat?.['title'] ?? ''));
-      const autoTitle = shouldAutoTitle ? this.deriveChatTitleFromMessage(ev.content) : '';
-      if (prevChat) {
-        this.chats.update((list) =>
-          list.map((c) =>
-            String(c['id']) === chatId
-              ? { ...c, messages: [...prevMsgs, { role: 'user', content: ev.content, stance: ev.stance || 'discuss' }] }
-              : c,
-          ),
-        );
-      }
-
-      const res = await this.api.client.POST('/api/chats/{chat_id}/turn', {
-        params: { path: { chat_id: chatId } },
-        body: {
-          content: ev.content,
-          model: ev.model || null,
-          thinking: ev.thinking,
-          stance: ev.stance || 'discuss',
-          propose: ev.propose,
-          note_slug: primarySlug || null,
-          note_slugs: allSlugs.length > 0 ? allSlugs : null,
-          linked_refs: ev.linkedRefs.length > 0 ? ev.linkedRefs : null,
-        },
-      });
-      if (res.error) {
-        let errorKey = chatId;
-        if (createdOnServer && draftSnap) {
-          void this.api.client.DELETE('/api/chats/{chat_id}', { params: { path: { chat_id: chatId } } });
-          this.ws.migrateChatState?.(chatId, DRAFT_CHAT_ID);
-          this.chats.update((list) => list.filter((c) => String(c['id']) !== chatId));
-          if (this.activeChatId() === chatId) {
-            this.draftChat.set(draftSnap);
-            this.activeChatId.set(DRAFT_CHAT_ID);
-            this.syncStageUrl(this.stageView());
-            errorKey = DRAFT_CHAT_ID;
-          } else {
-            errorKey = DRAFT_CHAT_ID;
-          }
-        } else if (prevChat) {
-          this.chats.update((list) => list.map((c) => (String(c['id']) === chatId ? prevChat! : c)));
-        }
-        if (this.ws.queuedChatMessages(errorKey).length > 0) this.ws.setChatQueuePaused(errorKey, true);
-        const errMsg = extractError(res.error, 'Synth turn failed');
-        this.ws.setChatError(errorKey, errMsg);
-        this.toast.show(errMsg, 'error');
-        return;
-      }
-      if (res.data) {
-        ++this.chatsLoadSeq;
-        const updated = res.data as Record<string, unknown>;
-        this.chats.update((list) => list.map((c) => (String(c['id']) === chatId ? updated : c)));
-        if (autoTitle && this.isDefaultChatTitle(String(updated['title'] ?? ''))) {
-          void this.patchChatById(chatId, { title: autoTitle });
-        }
-      }
-    } catch {
-      if (draftCancel?.cancelled) return;
-      // On network drop mid-turn, backend may have already persisted the user message; keep chat and show error on live ID
-      if (prevChat && !createdOnServer) {
-        this.chats.update((list) => list.map((c) => (String(c['id']) === chatId ? prevChat! : c)));
-      }
-      const errKey = chatId;
-      if (this.ws.queuedChatMessages(errKey).length > 0) this.ws.setChatQueuePaused(errKey, true);
-      this.ws.setChatError(errKey, 'Synth turn failed — network error');
-      this.toast.show('Synth turn failed — network error', 'error');
-    } finally {
-      if (draftCancel && this.activeDraftCancel === draftCancel) {
-        this.activeDraftCancel = null;
-      }
-      if (chatId && chatId !== DRAFT_CHAT_ID) this.ws.markChatInactive(chatId);
-      if (!(lockedId === DRAFT_CHAT_ID && draftCancel?.cancelled && this.activeDraftCancel !== null)) {
-        releaseSending(lockedId);
-      }
-    }
-  }
-
-  onActiveChatUpdated(updated: Record<string, unknown>): void {
-    const cid = String(updated['id'] ?? '');
-    if (!cid) return;
-    ++this.chatsLoadSeq;
-    this.chats.update((list) => list.map((c) => (String(c['id']) === cid ? updated : c)));
-  }
-
-  async onStopTurn(): Promise<void> {
-    const chatId = this.activeChatId();
-    const isActive = Boolean(
-      chatId &&
-        (this.sendingChatIds().has(chatId) ||
-          this.ws.activeChatStream(chatId)?.running ||
-          this.activeChat()?.['running']),
-    );
-    if (!chatId || !isActive) return;
-    if (chatId === DRAFT_CHAT_ID) {
-      if (this.activeDraftCancel) {
-        this.activeDraftCancel.cancelled = true;
-        this.activeDraftCancel = null;
-      }
-      this.sendingChatIds.update((set) => {
-        if (!set.has(DRAFT_CHAT_ID)) return set;
-        const next = new Set(set);
-        next.delete(DRAFT_CHAT_ID);
-        return next;
-      });
-      this.toast.show('Stopped generation', 'info');
-      return;
-    }
-    const res = await this.api.client.POST('/api/chats/{chat_id}/stop', {
-      params: { path: { chat_id: chatId } },
-    });
-    if (res.error) {
-      this.toast.show(extractError(res.error, 'Could not stop turn'), 'error');
-      return;
-    }
-    this.toast.show('Stopped generation', 'info');
-  }
-
-  async onSendToNote(text: string): Promise<void> {
-    const chunk = text.trim();
-    if (!chunk) return;
-    await this.notePaneRef()?.flushAutoSave();
-    const existingSlug = this.activeNoteSlug() || this.primaryNoteSlug();
-    const targetRef = existingSlug || 'synth-notes';
-    const res = await this.api.client.POST('/api/notes/{ref}/append', {
-      params: { path: { ref: targetRef } },
-      body: {
-        text: chunk,
-        create_title: existingSlug ? null : 'Synth Notes',
-        ...(this.activeProjectId() ? { project_id: this.activeProjectId() } : {}),
-      },
-    });
-    if (res.error || !res.data) {
-      this.toast.show(extractError(res.error, 'Could not append to note'), 'error');
-      return;
-    }
-    const note = res.data as Record<string, unknown>;
-    const noteId = String(note['id'] ?? '');
-    const noteSlug = String(note['slug'] || targetRef);
-    const noteTitle = String(note['title'] || noteSlug);
-    ++this.notesLoadSeq;
-    this.lastSelfNoteSaveAt = Date.now();
-    this.upsertNote({ ...note, slug: noteSlug, title: noteTitle });
-    if (!this.primaryNoteSlug() && noteId && this.activeChatId()) {
-      await this.patchActiveChat({ note_id: noteId });
-    }
-    this.rightPaneMode.set('note');
-    this.activeNoteSlug.set(noteSlug);
-    this.stageView.set('split');
-    this.syncStageUrl('split');
-    void this.loadAll();
-    await this.notePaneRef()?.reloadFromServer(noteSlug);
-    queueMicrotask(() => void this.notePaneRef()?.reloadFromServer(noteSlug));
-    this.toast.show(`Appended to "${noteTitle}"`, 'success');
-  }
+  onModelChange(model: string): void { this.chatCtrl.onModelChange(model); }
+  onThinkingChange(thinking: string): void { this.chatCtrl.onThinkingChange(thinking); }
+  onLinkedRefsChange(refs: string[]): void { this.chatCtrl.onLinkedRefsChange(refs); }
+  onProposeChange(val: boolean): void { this.allowPropose.set(val); }
+  onSendTurn(ev: ChatSendEvent): Promise<void> { return this.chatCtrl.onSendTurn(ev); }
+  onActiveChatUpdated(updated: Record<string, unknown>): void { this.chatCtrl.onActiveChatUpdated(updated); }
+  onStopTurn(): Promise<void> { return this.chatCtrl.onStopTurn(); }
+  onSendToNote(text: string): Promise<void> { return this.notesCtrl.onSendToNote(text); }
 
   private async resolveScopedReviewId(scopeReview: string): Promise<string | null> {
     const ref = scopeReview.trim();
