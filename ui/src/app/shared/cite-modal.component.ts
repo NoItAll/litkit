@@ -223,7 +223,7 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
                 </div>
               }
             } @else if (activeKind() === 'viz' && viz(); as v) {
-              <lk-viz-view [panels]="vizPanels()" [vizTitle]="vizTitle() || vizSlug()" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
+              <lk-viz-view [panels]="vizPanels()" [vizTitle]="vizTitle() || vizSlug()" [grading]="vizScope() === 'grading'" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
             } @else if (activeKind() === 'figure') {
               <lk-record-figure [target]="figure()" />
             } @else if (item(); as it) {

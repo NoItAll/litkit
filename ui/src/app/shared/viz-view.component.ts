@@ -232,7 +232,7 @@ const UNFILLED_MATRIX_LABELS = new Set(['not read for this', 'not addressed', 'â
                       type="button"
                       class="evidence-chip"
                       [attr.title]="citationTitle(c) || null"
-                      (click)="cite.openTarget(citationTarget(c))"
+                      (click)="openCitation(c)"
                     >{{ citationLabel(c) }}</button>
                   }
                 </div>
@@ -348,6 +348,8 @@ export class VizViewComponent implements OnDestroy {
   readonly vizTitle = input<string>('');
   /** Whether to show the full-screen expand control. */
   readonly allowFullscreen = input<boolean>(true);
+  /** True for manuscript/grading visualizations so bare dossier source refs open directly instead of research reference resolution. */
+  readonly grading = input<boolean>(false);
   /** Source slugs and ids that can be opened, next to knowledge items and quotes. */
   readonly sourceRefs = input<ReadonlySet<string>>(new Set());
   /** Extra buttons for the selected element. */
@@ -392,7 +394,6 @@ export class VizViewComponent implements OnDestroy {
   protected readonly FLOW_H = FLOW_H;
   protected readonly max = Math.max;
   protected readonly clip = clip;
-  protected readonly citationTarget = citationTarget;
 
   constructor() {
     let lastTick = 0;
@@ -455,6 +456,15 @@ export class VizViewComponent implements OnDestroy {
   protected isCellSelected(cell: MatrixCell): boolean {
     const id = this.selected()?.id;
     return id === cell.detail.id || id === cell.row || id === cell.col;
+  }
+
+  openCitation(raw: string): void {
+    const target = citationTarget(raw);
+    if (this.grading()) {
+      this.cite.openVizRecord(target, true);
+    } else {
+      this.cite.openTarget(target);
+    }
   }
 
   citationLabel(raw: string): string {

@@ -332,6 +332,8 @@ describe('relation wording', () => {
 describe('citations', () => {
   it('maps page, table, note, and collection citations to resolvable targets', () => {
     expect(citationTarget('smith-2024, p. 3')).toBe('smith-2024#p3');
+    expect(citationTarget('smith-2024, PDF p. 3')).toBe('smith-2024#p3');
+    expect(citationTarget('src-038be922d2, Section 2')).toBe('src-038be922d2');
     expect(citationTarget('smith-2024, pp. 5-7')).toBe('smith-2024#p5');
     expect(citationTarget('smith-2024, tab-2')).toBe('smith-2024');
     expect(citationTarget('fn-7c2a91b0')).toBe('fn-7c2a91b0');
@@ -344,8 +346,10 @@ describe('citations', () => {
     expect(citationTarget('col:col-123')).toBe('col:col-123');
   });
 
-  it('recognises record, note, collection, review, and viz ids', () => {
+  it('recognises record, source, note, collection, review, and viz ids', () => {
     expect(isRecordId('sf-12ab34cd')).toBe(true);
+    expect(isRecordId('src-038be922d2')).toBe(true);
+    expect(isRecordId('src-domain')).toBe(false);
     expect(isRecordId('note:sleep-ideas')).toBe(true);
     expect(isRecordId('notes/sleep-ideas')).toBe(true);
     expect(isRecordId('col:sleep')).toBe(true);
@@ -485,5 +489,43 @@ describe('citations', () => {
     } finally {
       (globalThis as Record<string, unknown>)['document'] = origDoc;
     }
+  });
+
+  it('routes grading viz evidence chips through openVizRecord so dossier src- refs open directly instead of /api/references/resolve', () => {
+    const cite = new CiteModalService();
+    const panelsSig = signal<VizPanel[]>(
+      toPanels({
+        kind: 'graph',
+        nodes: [{ id: 'n1', label: 'Claim', citations: ['src-038be922d2', 'src-038be922d2, Section 2', 'src-038be922d2, PDF p. 3', 'fn-7c2a91b0'] }],
+        edges: [],
+      }),
+    );
+    const gradingSig = signal(true);
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(),
+        { provide: CiteModalService, useValue: cite },
+        { provide: ThemeService, useValue: { mode: signal('light') } },
+      ],
+    });
+    const view = runInInjectionContext(injector, () => new VizViewComponent());
+    Object.defineProperty(view, 'panels', { value: panelsSig });
+    Object.defineProperty(view, 'grading', { value: gradingSig });
+
+    view.openCitation('src-038be922d2');
+    expect(cite.state()).toEqual({ kind: 'source', sourceRef: 'src-038be922d2', page: undefined, quote: undefined, blockId: undefined });
+
+    view.openCitation('src-038be922d2, Section 2');
+    expect(cite.state()).toEqual({ kind: 'source', sourceRef: 'src-038be922d2', page: undefined, quote: undefined, blockId: undefined });
+
+    view.openCitation('src-038be922d2, PDF p. 3');
+    expect(cite.state()).toEqual({ kind: 'source', sourceRef: 'src-038be922d2', page: 3, quote: undefined, blockId: undefined });
+
+    view.openCitation('fn-7c2a91b0');
+    expect(cite.state()).toEqual({ kind: 'item', itemId: 'fn-7c2a91b0' });
+
+    gradingSig.set(false);
+    view.openCitation('src-038be922d2');
+    expect(cite.state()).toEqual({ kind: 'resolve', target: 'src-038be922d2' });
   });
 });

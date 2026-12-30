@@ -29,7 +29,7 @@ const WATCHED = {
       } @else if (kind() === 'map') {
         <lk-evidence-map [root]="ref()" (openRecord)="cite.openTarget($event)" (start)="open($event)" />
       } @else if (panels(); as p) {
-        <lk-viz-view [panels]="p" [vizTitle]="caption()" (openRecord)="cite.openTarget($event)" />
+        <lk-viz-view [panels]="p" [vizTitle]="caption()" [grading]="vizScope() === 'grading'" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
       } @else if (tables(); as list) {
         @for (t of list; track t.type) {
           <div class="table-wrap">
@@ -103,6 +103,7 @@ export class RecordFigureComponent {
   readonly resultText = resultText;
   readonly error = signal('');
   readonly caption = signal('');
+  readonly vizScope = signal<'research' | 'grading'>('research');
   readonly panels = signal<VizPanel[] | null>(null);
   private readonly comparison = signal<Comparison | null>(null);
   readonly tables = computed(() => this.comparison()?.tables.filter((t) => t.candidates.length > 0) ?? null);
@@ -147,6 +148,7 @@ export class RecordFigureComponent {
   private resetState(): void {
     this.error.set('');
     this.caption.set('');
+    this.vizScope.set('research');
     this.panels.set(null);
     this.comparison.set(null);
   }
@@ -167,8 +169,10 @@ export class RecordFigureComponent {
       const data = res.data as Record<string, unknown>;
       if (kind === 'viz') {
         this.comparison.set(null);
+        const meta = (data['meta'] as Record<string, unknown> | undefined) ?? {};
+        this.vizScope.set(String(meta['scope'] || '') === 'grading' ? 'grading' : 'research');
         this.panels.set(toPanels(data['layout'] as Record<string, unknown>));
-        this.caption.set(String((data['meta'] as Record<string, unknown>)['title']));
+        this.caption.set(String(meta['title'] ?? ''));
       } else {
         this.panels.set(null);
         this.comparison.set(data as unknown as Comparison);

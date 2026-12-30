@@ -213,7 +213,7 @@ export function vizColor(value: unknown, index = 0): string {
   return COLOR_RE.test(s) ? s : VIZ_PALETTE[Math.abs(index) % VIZ_PALETTE.length];
 }
 
-/** Map agent citation forms (`slug, p. 3`, `slug, tab-2`, `note:slug`, `col:id`) onto targets the reference resolver understands. */
+/** Map agent citation forms (`slug, p. 3`, `slug, PDF p. 3`, `slug, tab-2`, `note:slug`, `col:id`) onto targets the reference resolver understands. */
 export function citationTarget(citation: string): string {
   const clean = citation.trim();
   const notePref = clean.match(/^note:(.+)$/i);
@@ -221,7 +221,7 @@ export function citationTarget(citation: string): string {
   const m = clean.match(/^([a-z0-9][a-z0-9._-]*)\s*,\s*(.+)$/i);
   if (!m) return clean;
   if (/^(?:fn|fa|sf|mo|rq|q)-[a-z0-9_-]+$/i.test(m[1])) return m[1];
-  const page = m[2].match(/^pp?\.?\s*(\d+)/i);
+  const page = m[2].match(/^(?:pdf\s+)?pp?\.?\s*(\d+)/i);
   return page ? `${m[1]}#p${page[1]}` : m[1];
 }
 
@@ -239,9 +239,9 @@ export function relationLabel(rel: string, incoming = false): string {
   return names[rel]?.[incoming ? 1 : 0] ?? rel;
 }
 
-/** True for ids that name a knowledge item, quote, note, collection, review, or visualization. */
+/** True for ids that name a knowledge item, quote, source, note, collection, review, or visualization. */
 export function isRecordId(id: string): boolean {
-  return /^(?:(?:fn|fa|sf|mo|rq|q)-[a-z0-9_-]+|(?:note|col|collection|rev|review|viz|visualization):.+|notes\/.+)$/i.test(id);
+  return /^(?:(?:fn|fa|sf|mo|rq|q)-[a-z0-9_-]+|src-[0-9a-f]{10}|(?:note|col|collection|rev|review|viz|visualization):.+|notes\/.+)$/i.test(id);
 }
 
 export function detailOf(raw: VizRec, id: string, label: string, value?: string): VizDetail {
