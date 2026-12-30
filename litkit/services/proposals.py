@@ -16,7 +16,8 @@ from ..db import (
     promote_record_to_human,
     require_non_manuscript,
 )
-from ..models import Actor, GradeAssessment, forbid_user_keys, now_iso, short_id
+from ..models import Actor, GradeAssessment, PROFILE_FIELDS, forbid_user_keys, now_iso, short_id
+from . import clusters
 from .coding import delete_code_node, move_assignment, unassign_code, update_code_node
 from .comparisons import VALUES as COMPARE_VALUES, describe_cell, set_cell
 from .knowledge import (
@@ -181,12 +182,13 @@ def _extract_refinement_meta(after: dict[str, Any]) -> dict[str, Any]:
 
 
 def _source_target_candidates(kind: str, target_type: str, target_id: str) -> list[str]:
-    candidates = [target_id]
-    if ":" in target_id:
-        left, right = target_id.split(":", 1)
-        candidates.append(left)
+    tid = target_id.strip()
+    candidates = [tid]
+    if ":" in tid:
+        left, right = tid.split(":", 1)
+        candidates.append(left.strip())
         if kind == "inclusion" or target_type in ("inclusion", "review_inclusion"):
-            candidates.append(right)
+            candidates.append(right.strip())
     return list(dict.fromkeys(c for c in candidates if c))
 
 
@@ -199,11 +201,12 @@ def _resolve_viz_after(
     try:
         if isinstance(after.get("title"), str):
             explicit_title = viz_spec.safe_str(after["title"], "title", limit=200)
-        if isinstance(after.get("spec"), dict):
+        if isinstance(after.get("patch"), dict):
+            final_spec = apply_viz_patch(old_spec, after["patch"], title=explicit_title or None, fallback_title=fallback_title)
+        elif isinstance(after.get("spec"), dict):
             final_spec = normalize_viz_spec(after["spec"], title=explicit_title or None, fallback_title=fallback_title)
         else:
-            patch = after["patch"] if isinstance(after.get("patch"), dict) else {}
-            final_spec = apply_viz_patch(old_spec, patch, title=explicit_title or None, fallback_title=fallback_title)
+            final_spec = apply_viz_patch(old_spec, {}, title=explicit_title or None, fallback_title=fallback_title)
     except ValueError:
         if not fallback_on_error:
             raise
@@ -234,18 +237,66 @@ def _parse_cluster_target(tid: str, after: dict[str, Any]) -> tuple[str, str, st
     return cid, gref, label
 
 
-def _by_source_id(ws: Workspace, kind: str, target_type: str, target_id: str) -> str:
-    """Name the target's source by its ID, so that a rename keeps the proposal valid."""
-    if kind == "inclusion":
+def _require_compound_tid(tid: str, expected: str) -> tuple[str, str]:
+    raw = str(tid or "")
+    if ":" not in raw:
+        raise ValueError(f"proposal target_id must be {expected!r}, got {tid!r}")
+    left, right = raw.split(":", 1)
+    left, right = left.strip(), right.strip()
+    if not left or not right:
+        raise ValueError(f"proposal target_id must be {expected!r}, got {tid!r}")
+    return left, right
+
+
+def _resolve_about_source_id(conn: Any, raw: Any) -> str | None:
+    """Resolve an item's `about_source_id` by id or slug; normalize empty/blank string to None and block manuscripts."""
+    if raw is None:
+        return None
+    ref = str(raw).strip()
+    if not ref:
+        return None
+    srow = conn.execute("SELECT id, slug, kind FROM sources WHERE id = ? OR slug = ?", (ref, ref)).fetchone()
+    if srow is None:
+        raise LookupError(f"about_source not found: {ref}")
+    if srow["kind"] == "manuscript":
+        raise ManuscriptError(f"{srow['slug']} is a manuscript and cannot be used in proposal")
+    return str(srow["id"])
+
+
+def _canonical_target_id(ws: Workspace, kind: str, target_type: str, target_id: str) -> str:
+    """Canonicalize slug-based heads (sources, reviews, visualizations, clusters) to immutable IDs."""
+    conn = ws.db.conn
+    if kind == "inclusion" or target_type in ("inclusion", "review_inclusion"):
         head, sep, ref = target_id.partition(":")
-        prefix, suffix = head + sep, ""
-    elif target_type in _SOURCE_TARGET_TYPES or kind == "refinement":
+        head_c, ref_c = head.strip(), ref.strip()
+        rrow = conn.execute("SELECT id FROM reviews WHERE id = ? OR slug = ?", (head_c, head_c)).fetchone()
+        rev_id = str(rrow["id"]) if rrow is not None else head_c
+        if not sep:
+            return rev_id
+        srow = conn.execute("SELECT id FROM sources WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
+        src_id = str(srow["id"]) if srow is not None else ref_c
+        return f"{rev_id}:{src_id}"
+    if target_type == "viz":
+        ref_c = target_id.strip()
+        vrow = conn.execute("SELECT id FROM visualizations WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
+        return str(vrow["id"]) if vrow is not None else ref_c
+    if target_type == "cluster" or kind == "cluster_label":
+        head, sep, rest = target_id.partition(":")
+        head_c = head.strip()
+        crow = conn.execute("SELECT id FROM clusters WHERE id = ? OR slug = ?", (head_c, head_c)).fetchone()
+        cl_id = str(crow["id"]) if crow is not None else head_c
+        return f"{cl_id}:{rest.strip()}" if sep else cl_id
+    if target_type in _SOURCE_TARGET_TYPES or kind == "refinement":
         ref, sep, rest = target_id.partition(":")
-        prefix, suffix = "", sep + rest
-    else:
-        return target_id
-    row = ws.db.conn.execute("SELECT id FROM sources WHERE slug = ?", (ref,)).fetchone()
-    return f"{prefix}{row['id']}{suffix}" if row else target_id
+        ref_c = ref.strip()
+        srow = conn.execute("SELECT id FROM sources WHERE id = ? OR slug = ?", (ref_c, ref_c)).fetchone()
+        src_id = str(srow["id"]) if srow is not None else ref_c
+        return f"{src_id}:{rest.strip()}" if sep else src_id
+    return target_id
+
+
+def _by_source_id(ws: Workspace, kind: str, target_type: str, target_id: str) -> str:
+    return _canonical_target_id(ws, kind, target_type, target_id)
 
 
 def _normalize_after(val: Any) -> Any:
@@ -434,8 +485,10 @@ def _enrich_edit_item(ws: Workspace, row: dict[str, Any], tid: str, before: Any,
     })
 
 
-def _accept_edit_item(ws: Workspace, _tx: Any, _row: dict[str, Any], tid: str, after: dict[str, Any], _ov: dict[str, Any] | None) -> None:
+def _accept_edit_item(ws: Workspace, tx: Any, _row: dict[str, Any], tid: str, after: dict[str, Any], _ov: dict[str, Any] | None) -> None:
     edit_fields = dict(after)
+    if "about_source_id" in edit_fields:
+        edit_fields["about_source_id"] = _resolve_about_source_id(tx.conn, edit_fields["about_source_id"])
     qids = edit_fields.pop("quote_ids", None)
     update_item(ws, tid, edit_fields, quote_ids=qids, actor="human")
 
@@ -545,7 +598,10 @@ def _accept_link_item(ws: Workspace, _tx: Any, _row: dict[str, Any], tid: str, a
 
 # --- (edit, profile) ---
 
-def _val_edit_profile(_tid: str, after: dict[str, Any]) -> None:
+def _val_edit_profile(tid: str, after: dict[str, Any]) -> None:
+    _, field = _require_compound_tid(tid, "source_id:field")
+    if field not in PROFILE_FIELDS:
+        raise ValueError(f"unknown profile field {field!r}; expected one of {', '.join(PROFILE_FIELDS)}")
     if "value" not in after or not isinstance(after["value"], str):
         raise ValueError("profile proposal requires string 'value' in 'after'")
     if "quote_id" in after and after["quote_id"] is not None and not isinstance(after["quote_id"], str):
@@ -811,13 +867,19 @@ def _accept_drop_code_node(ws: Workspace, _tx: Any, _row: dict[str, Any], tid: s
 
 # --- (edit|drop, code_assignment) ---
 
-def _val_edit_code_assignment(_tid: str, after: dict[str, Any]) -> None:
+def _val_edit_code_assignment(tid: str, after: dict[str, Any]) -> None:
+    _require_compound_tid(tid, "code_id:quote_id")
     if not after:
         raise ValueError("code_assignment edit proposal requires at least one field in 'after'")
     if "code_id" in after and after["code_id"] is not None and not isinstance(after["code_id"], str):
         raise ValueError("code_assignment proposal 'code_id' must be a string")
     if "note" in after and after["note"] is not None and not isinstance(after["note"], str):
         raise ValueError("code_assignment proposal 'note' must be a string")
+
+
+def _val_drop_code_assignment(tid: str, after: dict[str, Any]) -> None:
+    _require_compound_tid(tid, "code_id:quote_id")
+    _val_drop(tid, after)
 
 
 def _exists_code_assignment(ws: Workspace, row: dict[str, Any], tid: str, after: dict[str, Any] | None) -> bool:
@@ -890,7 +952,8 @@ def _accept_drop_code_assignment(ws: Workspace, _tx: Any, _row: dict[str, Any], 
 
 # --- (edit, compare_cell) ---
 
-def _val_edit_compare_cell(_tid: str, after: dict[str, Any]) -> None:
+def _val_edit_compare_cell(tid: str, after: dict[str, Any]) -> None:
+    _require_compound_tid(tid, "row_id:column_id")
     _validate_compare_cell_after(after)
 
 
@@ -972,7 +1035,8 @@ def _accept_edit_viz(_ws: Workspace, tx: Any, _row: dict[str, Any], tid: str, af
 
 # --- (inclusion, review_inclusion | inclusion) ---
 
-def _val_inclusion(_tid: str, after: dict[str, Any]) -> None:
+def _val_inclusion(tid: str, after: dict[str, Any]) -> None:
+    _require_compound_tid(tid, "review_id:source_id")
     decision = after.get("decision")
     if not isinstance(decision, str) or decision.strip() not in _VALID_INCLUSIONS:
         raise ValueError("inclusion decision must be include, exclude, or maybe")
@@ -1252,22 +1316,15 @@ def _enrich_cluster_label(ws: Workspace, row: dict[str, Any], tid: str, before: 
     })
 
 
-def _accept_cluster_label(_ws: Workspace, tx: Any, _row: dict[str, Any], tid: str, after: dict[str, Any], _ov: dict[str, Any] | None) -> None:
-    ts = now_iso()
+def _accept_cluster_label(ws: Workspace, tx: Any, _row: dict[str, Any], tid: str, after: dict[str, Any], _ov: dict[str, Any] | None) -> None:
     cid, gref, label = _parse_cluster_target(tid, after)
-    cl = tx.conn.execute("SELECT * FROM clusters WHERE id = ? OR slug = ?", (cid, cid)).fetchone()
+    cl = tx.conn.execute("SELECT id FROM clusters WHERE id = ? OR slug = ?", (cid, cid)).fetchone()
     if cl is None:
         raise LookupError(f"cluster not found: {cid}")
     if gref:
-        groups = json.loads(cl["groups_json"] or "[]")
-        grp = _find_cluster_group(groups, gref)
-        if grp is None:
-            raise LookupError(f"cluster group not found: {cid}:{gref}")
-        grp["name"] = label
-        grp["owner"] = "human"
-        tx.update_row("clusters", {"id": cl["id"]}, {"groups_json": dump_json(groups), "updated_at": ts})
+        clusters.edit_cluster(ws, cl["id"], "rename_group", {"group_id": gref, "name": label}, actor="human")
     else:
-        tx.update_row("clusters", {"id": cl["id"]}, {"title": label, "updated_at": ts})
+        clusters.rename_cluster(ws, cl["id"], label, actor="human")
 
 
 # ---------------------------------------------------------------------------
@@ -1307,7 +1364,7 @@ _PROPOSAL_HANDLERS: dict[tuple[str, str], ProposalHandler] = {
     ("edit", "viz"): ProposalHandler(frozenset({"title", "spec", "patch", "prompt", "summary"}), _val_edit_viz, _exists_viz, _enrich_edit_viz, _accept_edit_viz),
     ("drop", "item"): ProposalHandler(frozenset({"action"}), _val_drop, _exists_item, _enrich_drop_item, _accept_drop_item),
     ("drop", "code_node"): ProposalHandler(frozenset({"action"}), _val_drop, _exists_code_node, _enrich_code_node, _accept_drop_code_node),
-    ("drop", "code_assignment"): ProposalHandler(frozenset({"action"}), _val_drop, _exists_code_assignment, _enrich_code_assignment, _accept_drop_code_assignment),
+    ("drop", "code_assignment"): ProposalHandler(frozenset({"action"}), _val_drop_code_assignment, _exists_code_assignment, _enrich_code_assignment, _accept_drop_code_assignment),
     ("link", "item"): ProposalHandler(frozenset({"src_item_id", "rel", "dst_item_id", "action"}), _val_link_item, _exists_link_item, _enrich_link_item, _accept_link_item),
     ("inclusion", "review_inclusion"): _INCLUSION_HANDLER,
     ("inclusion", "inclusion"): _INCLUSION_HANDLER,
@@ -1369,6 +1426,9 @@ def create_proposal(
     session_id: str | None = None,
     allow_grading_viz: bool = False,
 ) -> dict[str, Any]:
+    if kind == "inclusion" and target_type == "inclusion":
+        target_type = "review_inclusion"
+    target_id = _canonical_target_id(ws, kind, target_type, target_id)
     if actor == "agent":
         forbid_user_keys(after, "after")
         if msg := _find_manuscript_target_error(ws.db.conn, kind, target_type, target_id):
@@ -1383,10 +1443,9 @@ def create_proposal(
             if vhit is not None and ((vhit["scope"] or "research") == "grading" or vhit["source_kind"] == "manuscript"):
                 raise ManuscriptError(f"{vhit['slug']} is a grading visualization and cannot be targeted by Research proposals")
     _validate_proposal(kind, target_type, target_id, after)
-    if (kind, target_type) == ("edit", "item") and after.get("about_source_id"):
-        about_ref = str(after["about_source_id"]).strip()
-        if about_ref and (ms_slug := _is_manuscript_source_ref(ws.db.conn, about_ref)):
-            raise ManuscriptError(f"{ms_slug} is a manuscript and cannot be used in proposal")
+    if (kind, target_type) == ("edit", "item") and "about_source_id" in after:
+        resolved_about = _resolve_about_source_id(ws.db.conn, after["about_source_id"])
+        after = {**after, "about_source_id": resolved_about}
     if (kind, target_type) == ("edit", "item") and after.get("claim_type"):
         ct_clean = str(after["claim_type"]).strip().lower()
         configured = {
@@ -1396,21 +1455,28 @@ def create_proposal(
         }
         if ct_clean and ct_clean not in configured:
             raise ValueError(f"unknown claim_type {ct_clean!r}; configure it in workspace custom_claim_types first")
-    if (kind, target_type) == ("edit", "viz") and isinstance(after.get("patch"), dict) and "spec" not in after:
+    if (kind, target_type) == ("edit", "viz") and isinstance(after.get("patch"), dict):
         vrow = ws.db.conn.execute("SELECT spec_json FROM visualizations WHERE slug = ? OR id = ?", (target_id, target_id)).fetchone()
         if vrow is None:
             raise LookupError(f"visualization not found: {target_id}")
         viz_spec.patch_spec(json.loads(vrow["spec_json"] or "{}"), after["patch"])
-    target_id = _by_source_id(ws, kind, target_type, target_id)
     norm_after_json = dump_json(_normalize_after(after))
     ts = now_iso()
     with ws.db.transaction(actor=actor, session_id=session_id, tool="propose", summary=f"propose {kind} {target_id}") as tx:
-        existing_rows = tx.conn.execute(
-            "SELECT * FROM proposals WHERE kind = ? AND target_type = ? AND target_id = ? "
-            "AND status IN ('open', 'dismissed') "
-            "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC",
-            (kind, target_type, target_id),
-        ).fetchall()
+        if kind == "inclusion":
+            existing_rows = tx.conn.execute(
+                "SELECT * FROM proposals WHERE kind = ? AND target_type IN ('review_inclusion', 'inclusion') AND target_id = ? "
+                "AND status IN ('open', 'dismissed') "
+                "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC",
+                (kind, target_id),
+            ).fetchall()
+        else:
+            existing_rows = tx.conn.execute(
+                "SELECT * FROM proposals WHERE kind = ? AND target_type = ? AND target_id = ? "
+                "AND status IN ('open', 'dismissed') "
+                "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC",
+                (kind, target_type, target_id),
+            ).fetchall()
         for erow in existing_rows:
             try:
                 erow_after = json.loads(erow["after_json"] or "{}")
@@ -1721,8 +1787,8 @@ def apply_viz_proposal_as_copy(
                 "prompt": proposed_prompt,
                 "spec_json": dump_json(final_spec),
                 "owner": "human",
-                "origin_actor": "human",
-                "origin_model": None,
+                "origin_actor": prow["origin_actor"] or "human",
+                "origin_model": prow["origin_model"],
                 "created_at": ts,
                 "updated_at": ts,
                 "approved_at": ts,

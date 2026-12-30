@@ -189,7 +189,12 @@ def _join_wrapped_lines(lines: list[str]) -> str:
     return "\n\n".join(p for p in paras if p).strip()
 
 
-def _anchor_norm_with_map(text: str, *, strip_intra_hyphens: bool = False) -> tuple[str, list[int]]:
+def _anchor_norm_with_map(
+    text: str,
+    *,
+    strip_intra_hyphens: bool = False,
+    unwrap_hyphens: bool = True,
+) -> tuple[str, list[int]]:
     """Build a normalized string and original-char index map tolerating PDF line wraps, ligatures, and punctuation."""
     out_chars: list[str] = []
     idx_map: list[int] = []
@@ -198,7 +203,7 @@ def _anchor_norm_with_map(text: str, *, strip_intra_hyphens: bool = False) -> tu
     i = 0
     while i < n:
         ch = text[i]
-        if ch == "\u00ad" or (ch in _LINE_WRAP_HYPHENS and i > 0 and text[i - 1].isalpha()):
+        if unwrap_hyphens and (ch == "\u00ad" or (ch in _LINE_WRAP_HYPHENS and i > 0 and text[i - 1].isalpha())):
             j = i + 1
             while j < n and text[j] in " \t":
                 j += 1
@@ -490,7 +495,7 @@ def get_source_abstract(
         "SELECT id, kind, abstract_text, abstract_status FROM sources WHERE id = ? OR slug = ?",
         (ref, ref),
     ).fetchone()
-    if row is None:
+    if row is None or str(row["kind"]) == "manuscript":
         return {"text": "", "is_abstract": False}
     sid = str(row["id"])
     kind = str(row["kind"])
@@ -715,41 +720,11 @@ def pick_verbatim_reason_from_abstract(
     return clamp_sentences(chosen, max_sentences=max_sentences, max_chars=max_chars)
 
 
-def _folded_with_index_map(text: str) -> tuple[str, list[int]]:
-    """Build a lowercase whitespace-collapsed string along with each character's original index in ``text``."""
-    out_chars: list[str] = []
-    idx_map: list[int] = []
-    prev_space = True
-    for i, ch in enumerate(text):
-        low = ch.lower()
-        # Normalize curly quotes & dashes for resilient verbatim matching
-        if low in ("\u2018", "\u2019"):
-            low = "'"
-        elif low in ("\u201c", "\u201d"):
-            low = '"'
-        elif low in ("\u2013", "\u2014"):
-            low = "-"
-        if low.isspace():
-            if not prev_space:
-                out_chars.append(" ")
-                idx_map.append(i)
-                prev_space = True
-        else:
-            for c in low:
-                out_chars.append(c)
-                idx_map.append(i)
-            prev_space = False
-    if out_chars and out_chars[-1] == " ":
-        out_chars.pop()
-        idx_map.pop()
-    return "".join(out_chars), idx_map
-
-
 def find_abstract_spans(abstract: str, reason: str) -> list[dict[str, int]]:
     """Locate verbatim (or whitespace/case-normalized) spans of ``reason`` inside ``abstract``."""
     if not abstract or not reason:
         return []
-    abs_fold, idx_map = _folded_with_index_map(abstract)
+    abs_fold, idx_map = _anchor_norm_with_map(abstract, unwrap_hyphens=False)
     if not abs_fold:
         return []
 
@@ -757,7 +732,7 @@ def find_abstract_spans(abstract: str, reason: str) -> list[dict[str, int]]:
         clean = needle.strip().strip('"\'“”‘’')
         if len(clean) < 12:
             return None
-        n_fold, _ = _folded_with_index_map(clean)
+        n_fold, _ = _anchor_norm_with_map(clean, unwrap_hyphens=False)
         if len(n_fold) < 12:
             return None
         pos = abs_fold.find(n_fold)

@@ -700,14 +700,14 @@ def blind_review_metadata(ws: Workspace, review_ref: str) -> dict[str, Any]:
     rev = get_review(ws, review_ref)
     if rev["kind"] != "review":
         raise ValueError(f"{rev['slug']} is not a literature review")
-    inclusions = ws.db.conn.execute(
-        "SELECT source_id FROM review_inclusions WHERE review_id = ? AND decision = 'include' AND owner = 'human' ORDER BY source_id",
+    rows = ws.db.conn.execute(
+        "SELECT s.id, s.slug, s.title "
+        "FROM review_inclusions ri JOIN sources s ON s.id = ri.source_id "
+        "WHERE ri.review_id = ? AND ri.decision = 'include' AND ri.owner = 'human' AND s.kind != 'manuscript' "
+        "ORDER BY ri.source_id",
         (rev["id"],),
     ).fetchall()
-    included = []
-    for r in inclusions:
-        src = get_source(ws, r["source_id"])
-        included.append({"source_id": src["id"], "slug": src["slug"], "title": src["title"]})
+    included = [{"source_id": r["id"], "slug": r["slug"], "title": r["title"]} for r in rows]
     return {
         "review_id": rev["id"],
         "slug": rev["slug"],
@@ -1089,8 +1089,10 @@ def upsert_rubric(ws: Workspace, slug: str, *, title: str, scale: list[str], cri
     with ws.db.transaction(actor="human", tool="rubric", summary=f"rubric {clean}") as tx:
         existing = tx.conn.execute("SELECT id FROM rubrics WHERE slug = ?", (clean,)).fetchone()
         if existing:
-            return tx.update_row("rubrics", {"id": existing["id"]}, {"title": title.strip(), "scale_json": dump_json(scale), "criteria_json": dump_json(criteria), "updated_at": ts})
-        return tx.insert_row("rubrics", {"id": rid, "slug": clean, "title": title.strip(), "scale_json": dump_json(scale), "criteria_json": dump_json(criteria), "updated_at": ts}, {"id": rid})
+            row = tx.update_row("rubrics", {"id": existing["id"]}, {"title": title.strip(), "scale_json": dump_json(scale), "criteria_json": dump_json(criteria), "updated_at": ts})
+        else:
+            row = tx.insert_row("rubrics", {"id": rid, "slug": clean, "title": title.strip(), "scale_json": dump_json(scale), "criteria_json": dump_json(criteria), "updated_at": ts}, {"id": rid})
+    return _hydrate_rubric(row)
 
 
 def _verify_eval_payload_quotes(ws: Workspace, rev: dict[str, Any], payload: dict[str, Any], cit_id: str | None) -> None:

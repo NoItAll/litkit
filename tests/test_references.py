@@ -85,7 +85,7 @@ class TestReferences(unittest.TestCase):
         notes_chats.create_note_version(ws, note["id"], name="v1", actor="human")
         rev = reviews.create_review(ws, "r1", title="R", scope={"sources": ["alpha-2020"]})
         chat = notes_chats.create_chat(ws, kind="synth", title="C", scope={"linked_refs": ["alpha-2020", "beta-2021"]})
-        prop = proposals.create_proposal(ws, kind="edit", target_type="profile", target_id="alpha-2020:n", after={"value": "40"}, actor="agent", model="m/1")
+        prop = proposals.create_proposal(ws, kind="edit", target_type="profile", target_id="alpha-2020:population", after={"value": "40"}, actor="agent", model="m/1")
         viz_spec = {
             "title": "alpha-2020 overview",
             "citations": ["alpha-2020", "alpha-2020#p1", "alpha-2020, p. 2", "alpha-2020-b"],
@@ -107,7 +107,7 @@ class TestReferences(unittest.TestCase):
         self.assertEqual(got_viz["title"], "alpha-2020 overview")
         self.assertEqual(got_viz["citations"], ["gamma-2020", "gamma-2020#p1", "gamma-2020, p. 2", "alpha-2020-b"])
         self.assertEqual(got_viz["nodes"], [{"label": "alpha-2020", "citations": ["gamma-2020#p3"]}])
-        self.assertEqual(prop["target_id"], f"{sid}:n")
+        self.assertEqual(prop["target_id"], f"{sid}:population")
         self.assertEqual([p["id"] for p in proposals.list_proposals(ws)], [prop["id"]])
 
     def test_marks_go_stale_with_their_sentence_or_evidence(self) -> None:
@@ -261,6 +261,54 @@ class TestReferences(unittest.TestCase):
         citations.link_works(ws, source_id=self.p1["id"], actor="human")
         got = ws.db.conn.execute("SELECT matched_source_id FROM works WHERE id = ?", (work["id"],)).fetchone()
         self.assertEqual(got["matched_source_id"], self.p1["id"])
+
+    def test_note_colon_prefix_resolution_backlinks_and_rejected_exclusion(self) -> None:
+        ws = self.ws
+        n_target = notes_chats.upsert_note(ws, "target-note", title="Target Note", body_md="Target body", scope="research")
+        n_linker = notes_chats.upsert_note(
+            ws,
+            "linker-note",
+            title="Linker Note",
+            body_md=f"Links [[note:{n_target['slug']}]] and [[{self.p1['slug']}]].",
+            scope="research",
+        )
+
+        # [[note:<slug>]] resolves in Research scope and appears in outgoing & backlinks
+        res = notes_chats.resolve_reference(ws, f"note:{n_target['slug']}", scope="research")
+        self.assertEqual((res["kind"], res["id"]), ("note", n_target["id"]))
+        linker_links = notes_chats.get_note_links(ws, n_linker["slug"])
+        self.assertIn(n_target["id"], [o["id"] for o in linker_links["outgoing"]])
+        target_links = notes_chats.get_note_links(ws, n_target["slug"])
+        self.assertIn(n_linker["id"], [b["id"] for b in target_links["backlinks"]])
+        # get_note_linked_sources skips [[note:...]] and batch-hydrates linked sources
+        linked = notes_chats.get_note_linked_sources(ws, n_linker["slug"])
+        self.assertEqual([s["id"] for s in linked], [self.p1["id"]])
+
+        # Rejected items and rejected quotes excluded from suggest_references & resolve_reference answering_items
+        rq = self.item("Does spacing help adults?", kind="question")
+        q_ok = knowledge.add_quote(ws, self.p1["id"], TEXT, page=1, actor="human")
+        q_rej = knowledge.add_quote(ws, self.p2["id"], TEXT, page=1, actor="agent", model="m/1")
+        knowledge.check_quote(ws, q_rej["id"], "reject", note="bad quote", actor="human")
+        fn_ok = knowledge.create_item(
+            ws, kind="finding", statement="Valid answer finding.", source_id=self.p1["id"], quote_ids=[q_ok["id"]], answers=[rq["id"]], actor="human"
+        )
+        fn_rej = knowledge.create_item(
+            ws, kind="finding", statement="Rejected answer finding.", source_id=self.p1["id"], quote_ids=[q_ok["id"]], answers=[rq["id"]], actor="agent", model="m/1"
+        )
+        knowledge.check_item(ws, fn_rej["id"], "reject", note="wrong", actor="human")
+
+        sug_items = {it["id"] for it in notes_chats.suggest_references(ws, "", kind="finding")["items"]}
+        self.assertIn(fn_ok["id"], sug_items)
+        self.assertNotIn(fn_rej["id"], sug_items)
+
+        sug_quotes = {it["id"] for it in notes_chats.suggest_references(ws, "", kind="quote")["items"]}
+        self.assertIn(q_ok["id"], sug_quotes)
+        self.assertNotIn(q_rej["id"], sug_quotes)
+
+        rq_resolved = notes_chats.resolve_reference(ws, rq["id"])
+        ans_ids = [a["id"] for a in rq_resolved["data"]["answering_items"]]
+        self.assertIn(fn_ok["id"], ans_ids)
+        self.assertNotIn(fn_rej["id"], ans_ids)
 
 
 if __name__ == "__main__":

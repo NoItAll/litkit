@@ -577,17 +577,34 @@ class TestDomainRegressions(unittest.TestCase):
                     )
                 with self.assertRaises(ValueError):
                     proposals.accept_proposal(ws, "pr-legacy-bad-prof", actor="human")
-                bad_prof_tid = proposals.create_proposal(
-                    ws,
-                    kind="edit",
-                    target_type="profile",
-                    target_id=p1["id"],
-                    after={"value": "80 students"},
-                    actor="agent",
-                    model="m1",
-                )
                 with self.assertRaises(ValueError):
-                    proposals.accept_proposal(ws, bad_prof_tid["id"], actor="human")
+                    proposals.create_proposal(
+                        ws,
+                        kind="edit",
+                        target_type="profile",
+                        target_id=p1["id"],
+                        after={"value": "80 students"},
+                        actor="agent",
+                        model="m1",
+                    )
+                with ws.db.transaction() as tx:
+                    tx.conn.execute(
+                        "INSERT INTO proposals(id, kind, target_type, target_id, after_json, status, origin_actor, origin_model, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            "pr-legacy-bad-prof-tid",
+                            "edit",
+                            "profile",
+                            p1["id"],
+                            '{"value": "80 students"}',
+                            "open",
+                            "agent",
+                            "m1",
+                            "2026-01-01T00:00:00Z",
+                        ),
+                    )
+                with self.assertRaises(ValueError):
+                    proposals.accept_proposal(ws, "pr-legacy-bad-prof-tid", actor="human")
 
                 # 5. delete_note logs full undo deltas for note_versions and chats.note_id
                 note = notes_chats.upsert_note(ws, "undo-note", title="Undo Note", body_md="Version 1 text")
@@ -1246,6 +1263,159 @@ class TestDomainRegressions(unittest.TestCase):
                 self.assertIsNone(
                     ws.db.conn.execute("SELECT finding_id FROM manuscript_citations WHERE id = ?", (cit_id,)).fetchone()["finding_id"]
                 )
+            finally:
+                ws.close()
+
+    def test_search_cluster_derived_scope_and_auto_embed_dim_and_timeout_guards(self) -> None:
+        import sqlite3
+        import numpy as np
+        from litkit.services import search
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "p1.pdf", "Spaced practice aids delayed recall."), title="Paper 1", actor="human")
+                p2 = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "p2.pdf", "Consolidation occurs during slow-wave sleep."), title="Paper 2", actor="human")
+                p3 = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "p3.pdf", "Testing effect persists after one month."), title="Paper 3", actor="human")
+                p4 = ingest.ingest_pdf(ws, _make_pdf(Path(tmp) / "p4.pdf", "Meta-analysis covers spacing across domains."), title="Paper 4", actor="human")
+                q1 = knowledge.add_quote(ws, p1["id"], "Spaced practice aids delayed recall.", page=1, actor="human")
+                q2 = knowledge.add_quote(ws, p2["id"], "Consolidation occurs during slow-wave sleep.", page=1, actor="human")
+                q3 = knowledge.add_quote(ws, p3["id"], "Testing effect persists after one month.", page=1, actor="human")
+
+                fn1 = knowledge.create_item(ws, kind="finding", statement="Spacing aids recall.", source_id=p1["id"], quote_ids=[q1["id"]], actor="human")
+                fn3 = knowledge.create_item(ws, kind="finding", statement="Testing effect lasts.", source_id=p3["id"], quote_ids=[q3["id"]], actor="human")
+                # Derived items with source_id IS NULL: synthesized via supports, model via item_quotes, question via answers + rq_coverage
+                sf = knowledge.create_item(ws, kind="synthesized", statement="Spacing improves retention.", supports=[fn1["id"]], actor="human")
+                mo = knowledge.create_item(ws, kind="model", model_type="explanation", statement="Slow-wave consolidation model.", quote_ids=[q2["id"]], actor="human")
+                rq = knowledge.create_item(ws, kind="question", statement="What boosts long-term retention?", actor="human")
+                knowledge.link_items(ws, fn3["id"], "answers", rq["id"], actor="human")
+                sources.set_rq_coverage(ws, p4["id"], rq["id"], "addressed", actor="human")
+
+                cl_sf = synthesis.build_cluster(ws, "cl-sf", title="Synths", item_type="synthesized")
+                cl_mo = synthesis.build_cluster(ws, "cl-mo", title="Models", item_type="model:explanation")
+                cl_rq = synthesis.build_cluster(ws, "cl-rq", title="RQs", item_type="question")
+
+                self.assertEqual(search.resolve_scope(ws, {"clusters": [cl_sf["slug"]]}), [p1["id"]])
+                self.assertEqual(search.resolve_scope(ws, {"clusters": [cl_mo["slug"]]}), [p2["id"]])
+                self.assertEqual(search.resolve_scope(ws, {"clusters": [cl_rq["slug"]]}), sorted([p3["id"], p4["id"]]))
+                self.assertTrue(sf["id"] and mo["id"])
+
+                # _auto_embed_missing_units rejects wrong-dimension vectors when expected_dim is passed
+                def _fake_embed_mismatch(texts: list[str], *, query: bool = False, s=None):
+                    if query:
+                        return np.ones((len(texts), 4), dtype=np.float32)
+                    return np.ones((len(texts), 8), dtype=np.float32)  # wrong dim!
+
+                with mock.patch("litkit.embeddings.embed", side_effect=_fake_embed_mismatch):
+                    res = search.search_workspace(ws, "delayed recall", auto_embed_max=50)
+                self.assertEqual(res["mode"], "lexical")
+                self.assertEqual(ws.db.conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0], 0)
+
+                # Post-auto-embed _run_hybrid_safe handles ValueError (dim mismatch) and OperationalError (timeout)
+                real_hybrid = ws.embeddings.hybrid_search
+                call_n = {"n": 0}
+
+                def _hybrid_fail_second(*args, **kwargs):
+                    call_n["n"] += 1
+                    if call_n["n"] == 2:
+                        raise ValueError("vector dim mismatch")
+                    return real_hybrid(*args, **kwargs)
+
+                with (
+                    mock.patch("litkit.embeddings.embed", side_effect=lambda texts, query=False, s=None: np.ones((len(texts), 4), dtype=np.float32)),
+                    mock.patch.object(ws.embeddings, "hybrid_search", side_effect=_hybrid_fail_second),
+                ):
+                    res_dim = search.search_workspace(ws, "delayed recall", auto_embed_max=50)
+                self.assertTrue(res_dim.get("dim_mismatch"))
+                self.assertEqual(res_dim["mode"], "lexical")
+
+                call_t = {"n": 0}
+
+                def _hybrid_timeout_second(*args, **kwargs):
+                    call_t["n"] += 1
+                    if call_t["n"] == 2:
+                        raise sqlite3.OperationalError("interrupted")
+                    if call_t["n"] == 1:
+                        kwargs["stats"]["unindexed"] = 1
+                        return [], "lexical"
+                    return [], "lexical"
+
+                with (
+                    mock.patch("litkit.embeddings.embed", side_effect=lambda texts, query=False, s=None: np.ones((len(texts), 4), dtype=np.float32)),
+                    mock.patch.object(search, "_auto_embed_missing_units", return_value=True),
+                    mock.patch.object(ws.embeddings, "hybrid_search", side_effect=_hybrid_timeout_second),
+                ):
+                    res_to = search.search_workspace(ws, "delayed recall", auto_embed_max=50)
+                self.assertTrue(res_to.get("timed_out"))
+                self.assertEqual(res_to["hits"], [])
+            finally:
+                ws.close()
+
+    def test_screening_manuscript_isolation_chats_and_reviews_regressions(self) -> None:
+        from litkit.services import screening
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1 = ingest.ingest_pdf(
+                    ws,
+                    _make_pdf(Path(tmp) / "p1.pdf", "Abstract\nSpaced practice improves long-term recall.\n\n1. Introduction\nBody text."),
+                    title="Paper 1",
+                    actor="human",
+                )
+                ms = ingest.ingest_pdf(
+                    ws,
+                    _make_pdf(Path(tmp) / "ms.pdf", "Abstract\nConfidential thesis abstract text here.\n\n1. Introduction\nThesis body."),
+                    title="Thesis MS",
+                    kind="manuscript",
+                    actor="human",
+                )
+
+                # screening.get_source_abstract excludes manuscripts even with allow_fallback=True
+                self.assertEqual(screening.get_source_abstract(ws, ms["id"], allow_fallback=True), {"text": "", "is_abstract": False})
+                self.assertEqual(screening.get_source_abstract(ws, ms["slug"], allow_fallback=False), {"text": "", "is_abstract": False})
+                self.assertTrue(screening.get_source_abstract(ws, p1["id"])["is_abstract"])
+                spans = screening.find_abstract_spans(
+                    "We found “ef\ufb01cient” recall\u2014across cohorts.",
+                    'We found "efficient" recall-across cohorts.',
+                )
+                self.assertEqual(len(spans), 1)
+
+                # chats._hydrate_project_summary excludes rejected items; pop_last_user_message checks ts or at
+                proj = notes_chats.create_synth_project(ws, title="Count Project", actor="human")
+                rq_ok = knowledge.create_item(ws, kind="question", statement="Active Q?", project_id=proj["id"], actor="human")
+                rq_rej = knowledge.create_item(ws, kind="question", statement="Rejected Q?", project_id=proj["id"], actor="agent", model="m/1")
+                knowledge.check_item(ws, rq_rej["id"], "reject", note="off-topic", actor="human")
+                summary = next(p for p in notes_chats.list_synth_projects(ws) if p["id"] == proj["id"])
+                self.assertEqual(summary["item_count"], 1)
+                self.assertTrue(rq_ok["id"])
+
+                ch = notes_chats.create_chat(ws, kind="synth", title="Pop Chat", project_id=proj["id"])
+                appended = notes_chats.append_chat_message(ws, ch["id"], role="user", content="Hello via at")
+                at_ts = appended["messages"][-1]["at"]
+                self.assertTrue(notes_chats.pop_last_user_message(ws, ch["id"], expected_ts=at_ts, expected_content="Hello via at"))
+                self.assertEqual(json.loads(ws.db.conn.execute("SELECT messages_json FROM chats WHERE id = ?", (ch["id"],)).fetchone()[0]), [])
+
+                # reviews.upsert_rubric returns hydrated scale and criteria on both insert and update
+                rub_ins = reviews.upsert_rubric(ws, "hyd-rub", title="Hydrated Rubric", scale=["A", "B"], criteria=[{"key": "c1", "label": "C1"}])
+                self.assertEqual(rub_ins["scale"], ["A", "B"])
+                self.assertEqual(rub_ins["criteria"], [{"key": "c1", "label": "C1"}])
+                rub_upd = reviews.upsert_rubric(ws, "hyd-rub", title="Hydrated Rubric v2", scale=["1", "2"], criteria=[{"key": "c2", "label": "C2"}])
+                self.assertEqual(rub_upd["scale"], ["1", "2"])
+                self.assertEqual(rub_upd["criteria"], [{"key": "c2", "label": "C2"}])
+
+                # reviews.blind_review_metadata excludes manuscripts and avoids N+1 get_source
+                rev = reviews.create_review(ws, "blind-meta-rev", title="Blind Meta Rev")
+                reviews.set_inclusion(ws, rev["id"], p1["id"], "include", actor="human")
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    tx.conn.execute(
+                        "INSERT INTO review_inclusions(review_id, source_id, decision, reason, owner, origin_actor, created_at, updated_at, approved_at) "
+                        "VALUES (?, ?, 'include', '', 'human', 'human', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                        (rev["id"], ms["id"]),
+                    )
+                with mock.patch.object(reviews, "get_source", side_effect=AssertionError("should not call get_source")):
+                    meta = reviews.blind_review_metadata(ws, rev["id"])
+                self.assertEqual([s["source_id"] for s in meta["included_sources"]], [p1["id"]])
             finally:
                 ws.close()
 

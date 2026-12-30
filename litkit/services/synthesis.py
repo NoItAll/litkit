@@ -42,6 +42,7 @@ from .clusters import (
     resolve_cluster_seeds,
 )
 from .knowledge import get_item, list_items
+from .references import parse_wikilink_prefix
 from .search import embedding_settings, resolve_scope
 from .sources import format_page_ref, get_source, resolve_page_labels, resolve_source_page_labels
 from .workspace import Workspace, dump_json, valid_slug
@@ -444,10 +445,6 @@ def viz_for_agent(ws: Workspace, slug: str) -> dict[str, Any]:
 
 _VIZ_ITEM_RE = re.compile(r"^((?:fn|fa|sf|mo|rq)-[A-Za-z0-9_-]+)(?:\s*,\s*(.+))?$", re.I)
 _VIZ_QUOTE_RE = re.compile(r"^(q-[A-Za-z0-9_-]+)(?:\s*,\s*(.+))?$", re.I)
-_VIZ_NOTE_RE = re.compile(r"^(?:note:|notes/)(.+)$", re.I)
-_VIZ_COL_RE = re.compile(r"^(?:col|collection):(.+)$", re.I)
-_VIZ_REV_RE = re.compile(r"^(?:rev|review):(.+)$", re.I)
-_VIZ_VIZ_RE = re.compile(r"^(?:viz|visualization):(.+)$", re.I)
 _VIZ_SRC_COMMA_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*,\s*(.+)$")
 _VIZ_SRC_PAGE_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)#p(\d+)(?:[-–](\d+))?$", re.I)
 _VIZ_SRC_BLOCK_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)#\^?(.+)$")
@@ -591,18 +588,17 @@ def resolve_viz_citation_labels(
             item_entries.append((raw, m.group(1), (m.group(2) or "").strip()))
         elif m := _VIZ_QUOTE_RE.match(clean):
             quote_entries.append((raw, m.group(1), (m.group(2) or "").strip()))
-        elif m := _VIZ_NOTE_RE.match(clean):
-            if ref := m.group(1).split("#", 1)[0].strip():
-                note_entries.append((raw, ref))
-        elif m := _VIZ_COL_RE.match(clean):
-            if ref := m.group(1).strip():
-                col_entries.append((raw, ref))
-        elif m := _VIZ_REV_RE.match(clean):
-            if ref := m.group(1).strip():
-                rev_entries.append((raw, ref))
-        elif m := _VIZ_VIZ_RE.match(clean):
-            if ref := m.group(1).strip():
-                viz_entries.append((raw, ref))
+        elif (prefixed := parse_wikilink_prefix(clean)) is not None:
+            pkind, ref = prefixed
+            if ref:
+                if pkind == "note":
+                    note_entries.append((raw, ref))
+                elif pkind == "collection":
+                    col_entries.append((raw, ref))
+                elif pkind == "review":
+                    rev_entries.append((raw, ref))
+                elif pkind == "viz":
+                    viz_entries.append((raw, ref))
         elif m := _VIZ_SRC_COMMA_RE.match(clean):
             src_entries.append((raw, "comma", m.group(1), m.group(2).strip()))
         elif m := _VIZ_SRC_PAGE_RE.match(clean):

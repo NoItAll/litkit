@@ -68,6 +68,81 @@ def _add_scope_ids(conn: Any, ids: set[str], sql: str, params: tuple[Any, ...]) 
     ids.update(r[0] for r in conn.execute(sql, params).fetchall())
 
 
+def _collect_cluster_item_sources(conn: Any, ids: set[str], item_ids: set[str]) -> None:
+    """Collect non-manuscript source_ids for cluster items, expanding derived items via quotes, RQ coverage, and relations."""
+    if not item_ids:
+        return
+    j_init = json_id_array(sorted(item_ids))
+    _add_scope_ids(
+        conn, ids,
+        f"SELECT DISTINCT i.source_id FROM items i JOIN sources s ON s.id = i.source_id "
+        f"WHERE i.id IN ({JSON_EACH_SQL}) AND i.source_id IS NOT NULL AND s.kind != 'manuscript'",
+        (j_init,),
+    )
+    derived_frontier = {
+        str(r["id"])
+        for r in conn.execute(
+            f"SELECT id FROM items WHERE id IN ({JSON_EACH_SQL}) "
+            f"AND source_id IS NULL AND kind IN ('synthesized', 'model', 'question')",
+            (j_init,),
+        ).fetchall()
+    }
+    if not derived_frontier:
+        return
+    closure: set[str] = set(derived_frontier)
+    frontier: set[str] = set(derived_frontier)
+    while frontier:
+        fj = json_id_array(sorted(frontier))
+        rows = conn.execute(
+            f"SELECT DISTINCT nxt.id, nxt.source_id, nxt.kind FROM ("
+            f"  SELECT r.dst_item_id AS nid FROM item_relations r "
+            f"  JOIN items cur ON cur.id = r.src_item_id "
+            f"  WHERE r.src_item_id IN ({JSON_EACH_SQL}) AND r.rel IN ('supports', 'contests') "
+            f"    AND cur.kind IN ('synthesized', 'model') "
+            f"  UNION "
+            f"  SELECT r.src_item_id AS nid FROM item_relations r "
+            f"  JOIN items cur ON cur.id = r.dst_item_id "
+            f"  WHERE r.dst_item_id IN ({JSON_EACH_SQL}) AND ("
+            f"    (r.rel IN ('supports', 'contests') AND cur.kind IN ('synthesized', 'model')) "
+            f"    OR (r.rel = 'answers' AND cur.kind = 'question')"
+            f"  )"
+            f") edges JOIN items nxt ON nxt.id = edges.nid "
+            f"WHERE nxt.retracted = 0 AND nxt.check_state != 'rejected'",
+            (fj, fj),
+        ).fetchall()
+        next_frontier: set[str] = set()
+        for r in rows:
+            nid = str(r["id"])
+            if nid not in closure:
+                closure.add(nid)
+                if r["source_id"] is None and r["kind"] in ("synthesized", "model", "question"):
+                    next_frontier.add(nid)
+        frontier = next_frontier
+
+    cj = json_id_array(sorted(closure))
+    _add_scope_ids(
+        conn, ids,
+        f"SELECT DISTINCT i.source_id FROM items i JOIN sources s ON s.id = i.source_id "
+        f"WHERE i.id IN ({JSON_EACH_SQL}) AND i.source_id IS NOT NULL AND s.kind != 'manuscript'",
+        (cj,),
+    )
+    _add_scope_ids(
+        conn, ids,
+        f"SELECT DISTINCT q.source_id FROM item_quotes iq "
+        f"JOIN quotes q ON q.id = iq.quote_id "
+        f"JOIN sources s ON s.id = q.source_id "
+        f"WHERE iq.item_id IN ({JSON_EACH_SQL}) AND q.check_state != 'rejected' AND s.kind != 'manuscript'",
+        (cj,),
+    )
+    _add_scope_ids(
+        conn, ids,
+        f"SELECT DISTINCT c.source_id FROM source_rq_coverage c "
+        f"JOIN sources s ON s.id = c.source_id "
+        f"WHERE c.rq_id IN ({JSON_EACH_SQL}) AND c.check_state != 'rejected' AND s.kind != 'manuscript'",
+        (cj,),
+    )
+
+
 def resolve_scope(ws: Workspace, spec: dict[str, Any] | None) -> list[str] | None:
     """Resolve collections (incl. sub-collections) ∪ sources ∪ clusters ∪ codebooks ∪ studies ∪ reviews -> non-manuscript source_ids."""
     if not spec:
@@ -143,12 +218,7 @@ def resolve_scope(ws: Workspace, spec: dict[str, Any] | None) -> list[str] | Non
                 else:
                     (quote_ids if is_q else item_ids).add(sid_str)
         if item_ids:
-            _add_scope_ids(
-                conn, ids,
-                f"SELECT DISTINCT i.source_id FROM items i JOIN sources s ON s.id = i.source_id "
-                f"WHERE i.id IN ({JSON_EACH_SQL}) AND i.source_id IS NOT NULL AND s.kind != 'manuscript'",
-                (json_id_array(sorted(item_ids)),),
-            )
+            _collect_cluster_item_sources(conn, ids, item_ids)
         if quote_ids:
             _add_scope_ids(
                 conn, ids,
@@ -402,6 +472,7 @@ def _auto_embed_missing_units(
     active_only: bool,
     max_items: int,
     unindexed: int,
+    expected_dim: int | None = None,
 ) -> bool:
     """Opportunistically embed a small batch of missing units; returns True when new embeddings were written."""
     if not ws.embeddings.auto_embed_lock.acquire(blocking=False):
@@ -424,6 +495,7 @@ def _auto_embed_missing_units(
         vecs = _embed_batch_checked(
             [t[:MAX_EMBED_CHARS] for _, t in missing_pairs],
             lambda ts: emb_client.embed(ts, query=False, s=s),
+            expected_dim=expected_dim,
             raise_on_invalid=False,
         )
         if vecs is None:
@@ -538,35 +610,49 @@ def search_workspace(
             warn_missing=warn_m,
         )
 
-    try:
-        hits, mode = _run_hybrid(qvec, eff_sem_w, not can_auto_embed)
-    except ValueError as exc:
-        dim_mismatch = "dim" in str(exc).lower()
-        logger.warning(
-            "search_workspace: vector search failed (%s); falling back to lexical search%s",
-            exc,
-            " (re-run index_embeddings to rebuild vectors for the current model dimension)" if dim_mismatch else "",
-        )
-        can_auto_embed = False
-        stats = {}
+    def _run_hybrid_safe(
+        vec: np.ndarray | None, sem_w: float, warn_m: bool,
+    ) -> tuple[list[dict[str, Any]], str, bool]:
+        nonlocal stats, dim_mismatch, can_auto_embed
         try:
-            hits, mode = _run_hybrid(None, 0.0, False)
+            h, m = _run_hybrid(vec, sem_w, warn_m)
+            return h, m, False
+        except ValueError as exc:
+            dim_mismatch = dim_mismatch or ("dim" in str(exc).lower())
+            logger.warning(
+                "search_workspace: vector search failed (%s); falling back to lexical search%s",
+                exc,
+                " (re-run index_embeddings to rebuild vectors for the current model dimension)" if dim_mismatch else "",
+            )
+            can_auto_embed = False
+            stats = {}
+            try:
+                h, m = _run_hybrid(None, 0.0, False)
+                return h, m, False
+            except sqlite3.OperationalError as sqle:
+                if "interrupted" not in str(sqle).lower():
+                    raise
+                logger.warning("search_workspace: FTS5 query timed out (%s)", sqle)
+                return [], "lexical", True
         except sqlite3.OperationalError as sqle:
             if "interrupted" not in str(sqle).lower():
                 raise
             logger.warning("search_workspace: FTS5 query timed out (%s)", sqle)
-            out: dict[str, Any] = {"mode": "lexical", "hits": [], "unindexed": 0, "timed_out": True, "context": eff_context}
-            if dim_mismatch:
-                out["dim_mismatch"] = True
-            return out
-    except sqlite3.OperationalError as sqle:
-        if "interrupted" not in str(sqle).lower():
-            raise
-        logger.warning("search_workspace: FTS5 query timed out (%s)", sqle)
-        return {"mode": "lexical", "hits": [], "unindexed": 0, "timed_out": True, "context": eff_context}
+            return [], "lexical", True
+
+    def _timeout_response() -> dict[str, Any]:
+        out: dict[str, Any] = {"mode": "lexical", "hits": [], "unindexed": 0, "timed_out": True, "context": eff_context}
+        if dim_mismatch:
+            out["dim_mismatch"] = True
+        return out
+
+    hits, mode, timed_out = _run_hybrid_safe(qvec, eff_sem_w, not can_auto_embed)
+    if timed_out:
+        return _timeout_response()
 
     unindexed = stats.get("unindexed", 0)
     if can_auto_embed and eff_auto_embed_max > 0 and 0 < unindexed <= eff_auto_embed_max:
+        qdim = int(np.asarray(qvec).size) if qvec is not None else None
         if _auto_embed_missing_units(
             ws,
             s,
@@ -578,9 +664,12 @@ def search_workspace(
             active_only=active_only,
             max_items=eff_auto_embed_max,
             unindexed=unindexed,
+            expected_dim=qdim,
         ):
             stats = {}
-            hits, mode = _run_hybrid(qvec, eff_sem_w, False)
+            hits, mode, timed_out = _run_hybrid_safe(qvec, eff_sem_w, False)
+            if timed_out:
+                return _timeout_response()
 
     final_unindexed = stats.get("unindexed", 0)
     if can_auto_embed and final_unindexed > 0:

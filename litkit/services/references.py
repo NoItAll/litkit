@@ -8,13 +8,32 @@ from typing import Any
 from ..db import JSON_EACH_SQL, json_id_array
 from . import knowledge as knowledge_svc
 from . import reviews as reviews_svc
-from . import synthesis as synthesis_svc
 from ._common import truncate_label
 from .sources import descendant_collection_ids, get_source, list_collections
 from .workspace import Workspace
 
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
 _FIGURE_PREFIX_RE = re.compile(r"^(?:map|compare):\s*", re.I)
+
+_WIKILINK_PREFIX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("note", re.compile(r"^(?:notes/|note:)(.+)$", re.I)),
+    ("collection", re.compile(r"^(?:col|collection):(.+)$", re.I)),
+    ("review", re.compile(r"^(?:rev|review):(.+)$", re.I)),
+    ("viz", re.compile(r"^(?:viz|visualization):(.+)$", re.I)),
+)
+
+
+def parse_wikilink_prefix(raw: str) -> tuple[str, str] | None:
+    """Parse a prefixed wikilink or citation (`notes/`, `note:`, `col:`, `rev:`, `viz:`) -> `(kind, ref)` or None."""
+    clean = (raw or "").strip()
+    for kind, pat in _WIKILINK_PREFIX_PATTERNS:
+        m = pat.match(clean)
+        if m is not None:
+            ref = m.group(1)
+            if kind == "note":
+                ref = ref.split("#", 1)[0]
+            return kind, ref.strip()
+    return None
 
 REF_PREFIX_MAP: dict[str, tuple[str, ...]] = {
     "paper": ("paper",),
@@ -204,7 +223,8 @@ def suggest_references(
         for r in ws.db.conn.execute(
             f"SELECT i.id, i.kind, i.statement, i.scope_text, s.slug AS source_slug "
             f"FROM items i LEFT JOIN sources s ON s.id = i.source_id "
-            f"WHERE i.kind IN ({JSON_EACH_SQL}) AND i.retracted = 0 AND (s.kind IS NULL OR s.kind != 'manuscript') "
+            f"WHERE i.kind IN ({JSON_EACH_SQL}) AND i.retracted = 0 AND i.check_state != 'rejected' "
+            f"AND (s.kind IS NULL OR s.kind != 'manuscript') "
             f"ORDER BY i.updated_at DESC",
             (json_id_array(list(kind_map.keys())),),
         ).fetchall():
@@ -227,7 +247,7 @@ def suggest_references(
         for r in ws.db.conn.execute(
             "SELECT q.id, q.text, q.page, q.locator, q.label AS qlabel, s.slug AS source_slug, s.title AS source_title "
             "FROM quotes q JOIN sources s ON s.id = q.source_id "
-            "WHERE s.kind != 'manuscript' ORDER BY q.updated_at DESC"
+            "WHERE s.kind != 'manuscript' AND q.check_state != 'rejected' ORDER BY q.updated_at DESC"
         ).fetchall():
             label = truncate_label(r["text"], 72)
             loc = f"p. {r['page']}" if r["page"] else (r["locator"] or "")
@@ -319,6 +339,7 @@ def resolve_reference(
     In 'research' scope (default): strictly excludes grading notes.
     In 'grading' scope: resolves ONLY grading notes (strictly excludes all Research entities).
     """
+    from . import synthesis as synthesis_svc
     from .notes_chats import _hydrate_note, get_note
 
     eff_scope = (scope or "research").strip().lower()
@@ -329,84 +350,78 @@ def resolve_reference(
     if not clean:
         raise ValueError("target cannot be empty")
 
+    prefixed = parse_wikilink_prefix(clean)
+
     if eff_scope == "grading":
-        m_note = re.match(r"^(?:notes/|note:)(.+)$", clean, re.I)
-        slug = (m_note.group(1) if m_note else clean).split("#", 1)[0].strip()
+        slug = prefixed[1] if (prefixed is not None and prefixed[0] == "note") else clean.split("#", 1)[0].strip()
         if not slug:
             raise LookupError(f"reference not found: {clean}")
         note = get_note(ws, slug, scope="grading")
         return {"kind": "note", "id": note["id"], "ref": note["slug"], "label": note["title"], "data": note}
 
-    m_note = re.match(r"^notes/(.+)$", clean, re.I)
-    if m_note:
-        slug = m_note.group(1).split("#", 1)[0].strip()
-        note = get_note(ws, slug, scope="research")
-        return {"kind": "note", "id": note["id"], "ref": note["slug"], "label": note["title"], "data": note}
-
-    m_col = re.match(r"^(?:col|collection):(.+)$", clean, re.I)
-    if m_col:
-        cref = m_col.group(1).strip()
-        row = ws.db.conn.execute(
-            "SELECT * FROM collections WHERE id = ? OR lower(name) = lower(?)",
-            (cref, cref),
-        ).fetchone()
-        if row is None:
-            raise LookupError(f"collection not found: {cref}")
-        col = dict(row)
-        all_cids = descendant_collection_ids(ws, [col["id"]]) or [col["id"]]
-        srows = ws.db.conn.execute(
-            f"SELECT DISTINCT s.id, s.slug, s.title, s.year, s.authors_json, s.kind "
-            f"FROM source_collections sc JOIN sources s ON s.id = sc.source_id "
-            f"WHERE sc.collection_id IN ({JSON_EACH_SQL}) AND s.kind != 'manuscript' ORDER BY s.year DESC, s.title ASC",
-            (json_id_array(all_cids),),
-        ).fetchall()
-        members = [
-            {
-                "id": sr["id"],
-                "slug": sr["slug"],
-                "title": sr["title"],
-                "year": sr["year"],
-                "authors": json.loads(sr["authors_json"] or "[]"),
-                "kind": sr["kind"],
+    if prefixed is not None:
+        pkind, pref = prefixed
+        if pkind == "note":
+            if not pref:
+                raise LookupError(f"reference not found: {clean}")
+            note = get_note(ws, pref, scope="research")
+            return {"kind": "note", "id": note["id"], "ref": note["slug"], "label": note["title"], "data": note}
+        if pkind == "collection":
+            row = ws.db.conn.execute(
+                "SELECT * FROM collections WHERE id = ? OR lower(name) = lower(?)",
+                (pref, pref),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"collection not found: {pref}")
+            col = dict(row)
+            all_cids = descendant_collection_ids(ws, [col["id"]]) or [col["id"]]
+            srows = ws.db.conn.execute(
+                f"SELECT DISTINCT s.id, s.slug, s.title, s.year, s.authors_json, s.kind "
+                f"FROM source_collections sc JOIN sources s ON s.id = sc.source_id "
+                f"WHERE sc.collection_id IN ({JSON_EACH_SQL}) AND s.kind != 'manuscript' ORDER BY s.year DESC, s.title ASC",
+                (json_id_array(all_cids),),
+            ).fetchall()
+            members = [
+                {
+                    "id": sr["id"],
+                    "slug": sr["slug"],
+                    "title": sr["title"],
+                    "year": sr["year"],
+                    "authors": json.loads(sr["authors_json"] or "[]"),
+                    "kind": sr["kind"],
+                }
+                for sr in srows
+            ]
+            col_meta = next((c for c in list_collections(ws) if c["id"] == col["id"]), None)
+            col["path"] = col_meta["path"] if col_meta else col["name"]
+            col["sources"] = members
+            col["source_count"] = len(members)
+            return {"kind": "collection", "id": col["id"], "ref": col["id"], "label": col["path"], "data": col}
+        if pkind == "review":
+            rev = reviews_svc.get_review(ws, pref)
+            if rev.get("kind") != "review":
+                raise LookupError(f"review not found: {pref}")
+            inc_rows = ws.db.conn.execute(
+                "SELECT decision, COUNT(*) AS cnt FROM review_inclusions WHERE review_id = ? AND owner = 'human' GROUP BY decision",
+                (rev["id"],),
+            ).fetchall()
+            inc_counts = {ir["decision"]: int(ir["cnt"]) for ir in inc_rows}
+            rev["inclusion_counts"] = {
+                "include": inc_counts.get("include", 0),
+                "exclude": inc_counts.get("exclude", 0),
+                "maybe": inc_counts.get("maybe", 0),
             }
-            for sr in srows
-        ]
-        col_meta = next((c for c in list_collections(ws) if c["id"] == col["id"]), None)
-        col["path"] = col_meta["path"] if col_meta else col["name"]
-        col["sources"] = members
-        col["source_count"] = len(members)
-        return {"kind": "collection", "id": col["id"], "ref": col["id"], "label": col["path"], "data": col}
-
-    m_rev = re.match(r"^(?:rev|review):(.+)$", clean, re.I)
-    if m_rev:
-        rref = m_rev.group(1).strip()
-        rev = reviews_svc.get_review(ws, rref)
-        if rev.get("kind") != "review":
-            raise LookupError(f"review not found: {rref}")
-        inc_rows = ws.db.conn.execute(
-            "SELECT decision, COUNT(*) AS cnt FROM review_inclusions WHERE review_id = ? AND owner = 'human' GROUP BY decision",
-            (rev["id"],),
-        ).fetchall()
-        inc_counts = {ir["decision"]: int(ir["cnt"]) for ir in inc_rows}
-        rev["inclusion_counts"] = {
-            "include": inc_counts.get("include", 0),
-            "exclude": inc_counts.get("exclude", 0),
-            "maybe": inc_counts.get("maybe", 0),
-        }
-        return {"kind": "review", "id": rev["id"], "ref": rev["slug"], "label": rev["title"], "data": rev}
-
-    m_viz = re.match(r"^(?:viz|visualization):(.+)$", clean, re.I)
-    if m_viz:
-        vref = m_viz.group(1).strip()
-        row = ws.db.conn.execute(
-            "SELECT slug FROM visualizations WHERE scope = 'research' AND (id = ? OR slug = ?)",
-            (vref, vref),
-        ).fetchone()
-        if row is None:
-            raise LookupError(f"visualization not found: {vref}")
-        layout = synthesis_svc.render_viz(ws, row["slug"], fmt="layout")
-        meta = layout["meta"]
-        return {"kind": "viz", "id": meta["id"], "ref": meta["slug"], "label": meta["title"], "data": layout}
+            return {"kind": "review", "id": rev["id"], "ref": rev["slug"], "label": rev["title"], "data": rev}
+        if pkind == "viz":
+            row = ws.db.conn.execute(
+                "SELECT slug FROM visualizations WHERE scope = 'research' AND (id = ? OR slug = ?)",
+                (pref, pref),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"visualization not found: {pref}")
+            layout = synthesis_svc.render_viz(ws, row["slug"], fmt="layout")
+            meta = layout["meta"]
+            return {"kind": "viz", "id": meta["id"], "ref": meta["slug"], "label": meta["title"], "data": layout}
 
     m_fig = re.match(r"^(map|compare):(.+)$", clean, re.I)
     if m_fig:
@@ -443,7 +458,7 @@ def resolve_reference(
             ans_rows = ws.db.conn.execute(
                 "SELECT i.id, i.kind, i.statement, i.owner, i.check_state "
                 "FROM item_relations r JOIN items i ON i.id = r.src_item_id "
-                "WHERE r.dst_item_id = ? AND r.rel = 'answers' AND i.retracted = 0",
+                "WHERE r.dst_item_id = ? AND r.rel = 'answers' AND i.retracted = 0 AND i.check_state != 'rejected'",
                 (item["id"],),
             ).fetchall()
             item["paper_coverage"] = [dict(r) for r in cov_rows]
@@ -519,10 +534,13 @@ def get_note_links(ws: Workspace, ref: str) -> dict[str, Any]:
             (note["slug"], note["slug"]),
         ).fetchone() is not None
     )
-    my_tokens = {note["id"].lower(), f"notes/{note['slug']}".lower(), f"notes/{note['id']}".lower()}
-    if note_scope == "grading":
-        my_tokens.add(f"note:{note['slug']}".lower())
-        my_tokens.add(f"note:{note['id']}".lower())
+    my_tokens = {
+        note["id"].lower(),
+        f"notes/{note['slug']}".lower(),
+        f"notes/{note['id']}".lower(),
+        f"note:{note['slug']}".lower(),
+        f"note:{note['id']}".lower(),
+    }
     if not source_owns_slug:
         my_tokens.add(note["slug"].lower())
     for other in ws.db.conn.execute(

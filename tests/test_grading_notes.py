@@ -66,15 +66,29 @@ class TestGradingNotes(unittest.TestCase):
         with self.assertRaises(ValueError):
             notes_chats.update_note_meta(self.ws, rn["slug"], folder_id=gf["id"], actor="human")
 
-        # Cross-scope get_note and upsert_note must raise LookupError
+        # Cross-scope get_note raises LookupError; explicit cross-scope upsert_note raises ValueError (slug collision)
         with self.assertRaises(LookupError):
             notes_chats.get_note(self.ws, gn["slug"], scope="research")
         with self.assertRaises(LookupError):
             notes_chats.get_note(self.ws, rn["slug"], scope="grading")
-        with self.assertRaises(LookupError):
+        with self.assertRaises(ValueError):
             notes_chats.upsert_note(self.ws, gn["slug"], title="Hijack", body_md="x", scope="research")
-        with self.assertRaises(LookupError):
+        with self.assertRaises(ValueError):
             notes_chats.upsert_note(self.ws, rn["slug"], title="Hijack", body_md="x", scope="grading")
+
+        # Cross-scope append_to_note: explicit update raises ValueError; create_title disambiguates slug
+        with self.assertRaises(ValueError):
+            notes_chats.append_to_note(self.ws, gn["slug"], "Attempt append", scope="research")
+        with self.assertRaises(LookupError):
+            notes_chats.append_to_note(self.ws, "missing-slug", "Attempt append", scope="research")
+        created_disambig = notes_chats.append_to_note(
+            self.ws, gn["slug"], "Research note with same base slug", create_title="Research Copy", scope="research"
+        )
+        self.assertEqual(created_disambig["scope"], "research")
+        self.assertNotEqual(created_disambig["slug"], gn["slug"])
+        self.assertTrue(created_disambig["slug"].startswith(f"{gn['slug']}-"))
+        # Original grading note untouched
+        self.assertEqual(notes_chats.get_note(self.ws, gn["slug"], scope="grading")["body_md"], "Grading body")
 
         # Grading notes cannot be evidence, assigned to projects, agent-written, or marked
         proj = notes_chats.create_synth_project(self.ws, title="P1", actor="human")

@@ -1217,6 +1217,358 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
         self.assertEqual(row["decision"], "include")
         self.assertIsNotNone(row["approved_at"])
 
+    def test_accept_cluster_label_syncs_tree_groups_and_labels(self) -> None:
+        src, (q1, q2) = self._transcript("cl_sync", "Spaced practice boosts recall.", "Retrieval strengthens traces.")
+        knowledge.create_item(
+            self.ws, kind="finding", statement="Spaced practice boosts recall.", source_id=src["id"], quote_ids=[q1["id"]], actor="human"
+        )
+        knowledge.create_item(
+            self.ws, kind="finding", statement="Retrieval strengthens traces.", source_id=src["id"], quote_ids=[q2["id"]], actor="human"
+        )
+        cl = synthesis.build_cluster(self.ws, "sync-cl", title="Original Cluster", groups_count=2)
+        gid = synthesis.get_cluster(self.ws, cl["id"])["groups"][0]["id"]
+
+        # 1. Group rename proposal syncs tree_json, groups_json, and groups[*].labels[0]
+        p_grp = proposals.create_proposal(
+            self.ws,
+            kind="cluster_label",
+            target_type="cluster",
+            target_id=f"{cl['slug']}:{gid}",
+            after={"label": "Spaced Retrieval"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_grp["target_id"], f"{cl['id']}:{gid}")
+        proposals.accept_proposal(self.ws, p_grp["id"], actor="human")
+
+        got = synthesis.get_cluster(self.ws, cl["id"])
+        tree_node = next(n for n in got["tree"]["nodes"] if n["id"] == gid)
+        grp_entry = next(g for g in got["groups"] if g["id"] == gid)
+        self.assertEqual(tree_node["label"], "Spaced Retrieval")
+        self.assertEqual(tree_node["owner"], "human")
+        self.assertEqual(grp_entry["name"], "Spaced Retrieval")
+        self.assertEqual(grp_entry["owner"], "human")
+        self.assertEqual(grp_entry["labels"][0]["name"], "Spaced Retrieval")
+        self.assertEqual(grp_entry["labels"][0]["owner"], "human")
+
+        # 2. Cluster title rename proposal (no group) delegates to rename_cluster
+        p_title = proposals.create_proposal(
+            self.ws,
+            kind="cluster_label",
+            target_type="cluster",
+            target_id=cl["slug"],
+            after={"label": "Renamed Cluster Title"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_title["target_id"], cl["id"])
+        proposals.accept_proposal(self.ws, p_title["id"], actor="human")
+        self.assertEqual(synthesis.get_cluster(self.ws, cl["id"])["title"], "Renamed Cluster Title")
+
+    def test_edit_item_about_source_id_slug_resolution_and_clear(self) -> None:
+        src1, (q1,) = self._transcript("about_a", "Study A evaluated method X.")
+        src2, _ = self._transcript("about_b", "Study B proposed method X.")
+        fn = knowledge.create_item(
+            self.ws, kind="finding", statement="Study A evaluated method X.", source_id=src1["id"], quote_ids=[q1["id"]], actor="human"
+        )
+
+        # Slug resolves to canonical source_id at create and applies on accept
+        p_set = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="item",
+            target_id=fn["id"],
+            after={"about_source_id": src2["slug"]},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(json.loads(p_set["after_json"])["about_source_id"], src2["id"])
+        proposals.accept_proposal(self.ws, p_set["id"], actor="human")
+        self.assertEqual(knowledge.get_item(self.ws, fn["id"])["about_source_id"], src2["id"])
+
+        # Empty/whitespace string normalizes to None and clears about_source_id
+        p_clr = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="item",
+            target_id=fn["id"],
+            after={"about_source_id": "   "},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertIsNone(json.loads(p_clr["after_json"])["about_source_id"])
+        proposals.accept_proposal(self.ws, p_clr["id"], actor="human")
+        self.assertIsNone(knowledge.get_item(self.ws, fn["id"])["about_source_id"])
+
+        # Legacy raw proposal with slug also resolves in _accept_edit_item
+        self._insert_raw_proposal(
+            pid="prop-legacy-about-slug",
+            kind="edit",
+            target_type="item",
+            target_id=fn["id"],
+            after_json=json.dumps({"about_source_id": src2["slug"]}),
+        )
+        proposals.accept_proposal(self.ws, "prop-legacy-about-slug", actor="human")
+        self.assertEqual(knowledge.get_item(self.ws, fn["id"])["about_source_id"], src2["id"])
+
+    def test_compound_target_id_and_profile_field_validation(self) -> None:
+        src, (q1,) = self._transcript("cmp_tid", "Randomized controlled trial in adults.")
+        bad_cases = [
+            ("edit", "profile", src["id"], {"value": "RCT"}),
+            ("edit", "profile", f"{src['id']}:", {"value": "RCT"}),
+            ("edit", "profile", ":design", {"value": "RCT"}),
+            ("edit", "profile", f"{src['id']}:unknown_field", {"value": "RCT"}),
+            ("inclusion", "review_inclusion", "rev-1", {"decision": "include"}),
+            ("inclusion", "review_inclusion", "rev-1:", {"decision": "include"}),
+            ("inclusion", "review_inclusion", f":{src['id']}", {"decision": "include"}),
+            ("edit", "code_assignment", "cn-1", {"note": "x"}),
+            ("edit", "code_assignment", "cn-1:", {"note": "x"}),
+            ("drop", "code_assignment", "cn-1", {"action": "unassign"}),
+            ("drop", "code_assignment", f":{q1['id']}", {"action": "unassign"}),
+            ("edit", "compare_cell", "cr-1", {"value": "yes"}),
+            ("edit", "compare_cell", "cr-1:   ", {"value": "yes"}),
+        ]
+        for idx, (kind, ttype, tid, after) in enumerate(bad_cases):
+            with self.subTest(idx=idx, kind=kind, ttype=ttype, tid=tid):
+                with self.assertRaises(ValueError):
+                    proposals.create_proposal(
+                        self.ws, kind=kind, target_type=ttype, target_id=tid, after=after, actor="agent", model="m/1"
+                    )
+                pid = f"prop-bad-tid-{idx}"
+                self._insert_raw_proposal(
+                    pid=pid, kind=kind, target_type=ttype, target_id=tid, after_json=json.dumps(after)
+                )
+                with self.assertRaises(ValueError):
+                    proposals.accept_proposal(self.ws, pid, actor="human")
+                proposals.dismiss_proposal(self.ws, pid, actor="human")
+
+    def test_dedup_and_dismissal_canonicalizes_inclusion_viz_and_cluster_heads(self) -> None:
+        src, (q1,) = self._transcript("dedup_src", "Sleep spindles predict consolidation.")
+        knowledge.create_item(
+            self.ws, kind="finding", statement="Spindles predict consolidation.", source_id=src["id"], quote_ids=[q1["id"]], actor="human"
+        )
+        rev = reviews.create_review(self.ws, "dedup-rev", title="Dedup Review")
+        cl = synthesis.build_cluster(self.ws, "dedup-cl", title="Dedup Cluster")
+        vz = synthesis.save_viz(
+            self.ws,
+            "dedup-viz",
+            title="Dedup Viz",
+            spec={"kind": "graph", "nodes": [{"id": "a", "label": "A"}], "edges": []},
+            actor="human",
+        )
+
+        # 1. inclusion: target_type="inclusion" with slugs normalizes to review_inclusion + canonical IDs
+        p_inc1 = proposals.create_proposal(
+            self.ws,
+            kind="inclusion",
+            target_type="inclusion",
+            target_id=f"{rev['slug']}:{src['slug']}",
+            after={"decision": "include", "reason": "Matches"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_inc1["target_type"], "review_inclusion")
+        self.assertEqual(p_inc1["target_id"], f"{rev['id']}:{src['id']}")
+        p_inc2 = proposals.create_proposal(
+            self.ws,
+            kind="inclusion",
+            target_type="review_inclusion",
+            target_id=f"{rev['id']}:{src['id']}",
+            after={"decision": "include", "reason": "Matches"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_inc2["id"], p_inc1["id"])
+        proposals.dismiss_proposal(self.ws, p_inc1["id"], actor="human")
+        p_inc3 = proposals.create_proposal(
+            self.ws,
+            kind="inclusion",
+            target_type="inclusion",
+            target_id=f"{rev['slug']}:{src['slug']}",
+            after={"decision": "include", "reason": "Matches"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertTrue(p_inc3.get("already_dismissed"))
+
+        # 2. viz: slug vs id deduplicates & suppresses after dismissal
+        p_v1 = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="viz",
+            target_id=vz["slug"],
+            after={"title": "Updated Viz"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_v1["target_id"], vz["id"])
+        p_v2 = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="viz",
+            target_id=vz["id"],
+            after={"title": "Updated Viz"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_v2["id"], p_v1["id"])
+        proposals.dismiss_proposal(self.ws, p_v1["id"], actor="human")
+        p_v3 = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="viz",
+            target_id=vz["slug"],
+            after={"title": "Updated Viz"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertTrue(p_v3.get("already_dismissed"))
+
+        # 3. cluster: slug vs id deduplicates & suppresses after dismissal
+        p_c1 = proposals.create_proposal(
+            self.ws,
+            kind="cluster_label",
+            target_type="cluster",
+            target_id=cl["slug"],
+            after={"label": "Memory Themes"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_c1["target_id"], cl["id"])
+        p_c2 = proposals.create_proposal(
+            self.ws,
+            kind="cluster_label",
+            target_type="cluster",
+            target_id=cl["id"],
+            after={"label": "Memory Themes"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_c2["id"], p_c1["id"])
+        proposals.dismiss_proposal(self.ws, p_c1["id"], actor="human")
+        p_c3 = proposals.create_proposal(
+            self.ws,
+            kind="cluster_label",
+            target_type="cluster",
+            target_id=cl["slug"],
+            after={"label": "Memory Themes"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertTrue(p_c3.get("already_dismissed"))
+
+    def test_viz_patch_proposal_preserves_intervening_human_edits_and_copy_provenance(self) -> None:
+        base_spec = {"kind": "graph", "nodes": [{"id": "a", "label": "A"}], "edges": []}
+        synthesis.save_viz(self.ws, "live-viz", title="Live Viz", spec=base_spec, actor="human")
+
+        # Agent proposes a patch alongside a precomputed snapshot spec (as _agent_policy.propose_viz_update does)
+        stale_snapshot = {
+            "kind": "graph",
+            "title": "Live Viz",
+            "nodes": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+            "edges": [],
+        }
+        p_patch = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="viz",
+            target_id="live-viz",
+            after={"patch": {"add_nodes": [{"id": "b", "label": "B"}]}, "spec": stale_snapshot},
+            actor="agent",
+            model="openai/gpt-5",
+        )
+
+        # Intervening human edit adds node "h"
+        synthesis.patch_viz(self.ws, "live-viz", patch={"add_nodes": [{"id": "h", "label": "Human Node"}]}, actor="human")
+
+        # Preview & accept must apply patch to current spec, preserving human node "h"
+        prev = proposals.preview_viz_proposal(self.ws, p_patch["id"])
+        self.assertEqual({n["id"] for n in prev["spec"]["nodes"]}, {"a", "h", "b"})
+        proposals.accept_proposal(self.ws, p_patch["id"], actor="human")
+        final_nodes = {n["id"] for n in synthesis.render_viz(self.ws, "live-viz")["spec"]["nodes"]}
+        self.assertEqual(final_nodes, {"a", "h", "b"})
+
+        # apply_viz_proposal_as_copy preserves origin_actor & origin_model while promoting owner='human'
+        p_copy = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="viz",
+            target_id="live-viz",
+            after={"title": "Copied Viz", "patch": {"add_nodes": [{"id": "c", "label": "C"}]}},
+            actor="agent",
+            model="anthropic/claude-sonnet-4",
+        )
+        res = proposals.apply_viz_proposal_as_copy(self.ws, p_copy["id"], actor="human")
+        copied_viz = res["viz"]
+        self.assertEqual(copied_viz["owner"], "human")
+        self.assertIsNotNone(copied_viz["approved_at"])
+        self.assertEqual(copied_viz["origin_actor"], "agent")
+        self.assertEqual(copied_viz["origin_model"], "anthropic/claude-sonnet-4")
+        self.assertEqual({n["id"] for n in json.loads(copied_viz["spec_json"])["nodes"]}, {"a", "h", "b", "c"})
+
+    def test_whitespace_padded_targets_canonicalized_before_manuscript_and_grading_viz_checks(self) -> None:
+        src, (q1,) = self._transcript("padsrc", "Sleep stabilizes declarative traces.")
+        knowledge.create_item(
+            self.ws, kind="finding", statement="Sleep stabilizes traces.", source_id=src["id"], quote_ids=[q1["id"]], actor="human"
+        )
+        rev = reviews.create_review(self.ws, "pad-rev", title="Pad Review", actor="human")
+        dossier = ingest.create_manuscript_dossier(self.ws, "Padded Manuscript", actor="human")
+        ms = dossier["source"]
+        ev_slug = dossier["evaluation_slug"]
+
+        # Whitespace-padded manuscript target_id blocked for source proposals and review_inclusion/inclusion
+        for kind, ttype, tid, after in (
+            ("edit", "card", f" {ms['slug']} ", {"summary": "Leaked"}),
+            ("edit", "card", f" {ms['id']} ", {"summary": "Leaked"}),
+            ("inclusion", "review_inclusion", f"{rev['slug']}: {ms['slug']} ", {"decision": "include"}),
+            ("inclusion", "inclusion", f" {rev['slug']} : {ms['slug']} ", {"decision": "include"}),
+            ("inclusion", "inclusion", f" {ev_slug} : {src['slug']} ", {"decision": "include"}),
+        ):
+            with self.subTest(kind=kind, ttype=ttype, tid=tid):
+                with self.assertRaises(ManuscriptError):
+                    proposals.create_proposal(
+                        self.ws, kind=kind, target_type=ttype, target_id=tid, after=after, actor="agent", model="m/1"
+                    )
+
+        # Whitespace-padded grading viz target_id blocked for Research agent proposals
+        base_spec = {"kind": "graph", "nodes": [{"id": "a", "label": "A"}], "edges": []}
+        gviz = synthesis.save_viz(
+            self.ws, "grading-viz-slug", title="Grading Viz", spec=base_spec, viz_scope="grading", source_id=ms["id"], actor="human"
+        )
+        for tid in (f" {gviz['slug']} ", f" {gviz['id']} "):
+            with self.subTest(gviz_tid=tid):
+                with self.assertRaises(ManuscriptError):
+                    proposals.create_proposal(
+                        self.ws, kind="edit", target_type="viz", target_id=tid, after={"title": "Hijacked"}, actor="agent", model="m/1"
+                    )
+
+        # Whitespace-padded normal viz patch proposal resolves cleanly to canonical viz ID
+        rviz = synthesis.save_viz(self.ws, "research-viz-slug", title="Research Viz", spec=base_spec, actor="human")
+        p_viz = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="viz",
+            target_id=f" {rviz['slug']} ",
+            after={"patch": {"add_nodes": [{"id": "b", "label": "B"}]}},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_viz["target_id"], rviz["id"])
+
+        # Whitespace-padded cluster_label group target_id strips both cluster slug and group id
+        cl = synthesis.build_cluster(self.ws, "pad-cluster", title="Pad Cluster")
+        gid = synthesis.get_cluster(self.ws, cl["id"])["groups"][0]["id"]
+        p_cl = proposals.create_proposal(
+            self.ws,
+            kind="cluster_label",
+            target_type="cluster",
+            target_id=f" {cl['slug']} : {gid} ",
+            after={"label": "Stripped Group"},
+            actor="agent",
+            model="m/1",
+        )
+        self.assertEqual(p_cl["target_id"], f"{cl['id']}:{gid}")
+
 
 if __name__ == "__main__":
     unittest.main()

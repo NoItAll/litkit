@@ -48,10 +48,11 @@ from .references import (
     _WIKILINK_RE,
     _score_match,
     get_note_links,
+    parse_wikilink_prefix,
     resolve_reference,
     suggest_references,
 )
-from .sources import descendant_collection_ids, get_source, list_collections
+from .sources import _hydrate_sources_batch, descendant_collection_ids, get_source, list_collections
 from .workspace import Workspace, dump_json, refuse_remote, slugify, unique_slug
 
 
@@ -408,23 +409,38 @@ def delete_note_folder(ws: Workspace, ref: str, *, scope: str | None = None, act
     return {"deleted": True, "id": fid, "reparented_to": parent_id}
 
 
-def _hydrate_note(ws: Workspace, row: Any, *, folder_paths: dict[str, str] | None = None) -> dict[str, Any]:
+def _hydrate_note(
+    ws: Workspace,
+    row: Any,
+    *,
+    folder_paths: dict[str, str] | None = None,
+    version_counts: dict[str, int] | None = None,
+    proj_map: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     d = dict(row)
     eff_scope = d.get("scope") or "research"
     d["scope"] = eff_scope
-    cnt_row = ws.db.conn.execute(
-        "SELECT COUNT(*) FROM note_versions WHERE note_id = ?",
-        (d["id"],),
-    ).fetchone()
     d["marks"] = [] if eff_scope == "grading" else live_marks(ws, d)
     d["body_hash"] = _note_body_hash(d["title"], d["body_md"] or "")
     d["include_in_evidence"] = False if eff_scope == "grading" else bool(d.get("include_in_evidence"))
-    d["version_count"] = int(cnt_row[0]) if cnt_row else 0
+    if version_counts is not None:
+        d["version_count"] = version_counts.get(d["id"], 0)
+    else:
+        cnt_row = ws.db.conn.execute(
+            "SELECT COUNT(*) FROM note_versions WHERE note_id = ?",
+            (d["id"],),
+        ).fetchone()
+        d["version_count"] = int(cnt_row[0]) if cnt_row else 0
     pid = d.get("project_id")
     if pid and eff_scope == "research":
-        prow = ws.db.conn.execute("SELECT title, slug FROM synth_projects WHERE id = ?", (pid,)).fetchone()
-        d["project_title"] = prow["title"] if prow else ""
-        d["project_slug"] = prow["slug"] if prow else ""
+        if proj_map is not None:
+            pt, ps = proj_map.get(pid, ("", ""))
+            d["project_title"] = pt
+            d["project_slug"] = ps
+        else:
+            prow = ws.db.conn.execute("SELECT title, slug FROM synth_projects WHERE id = ?", (pid,)).fetchone()
+            d["project_title"] = prow["title"] if prow else ""
+            d["project_slug"] = prow["slug"] if prow else ""
     else:
         d["project_title"] = ""
         d["project_slug"] = ""
@@ -475,24 +491,10 @@ def list_notes(
         r["id"]: (r["title"], r["slug"])
         for r in ws.db.conn.execute("SELECT id, title, slug FROM synth_projects").fetchall()
     } if eff_scope == "research" else {}
-    out: list[dict[str, Any]] = []
-    for r in rows:
-        d = dict(r)
-        pt, ps = proj_map.get(d.get("project_id") or "", ("", ""))
-        fid = d.get("folder_id")
-        out.append({
-            **d,
-            "scope": d.get("scope") or eff_scope,
-            "marks": [] if eff_scope == "grading" else live_marks(ws, d),
-            "body_hash": _note_body_hash(d["title"], d["body_md"] or ""),
-            "include_in_evidence": False if eff_scope == "grading" else bool(d.get("include_in_evidence")),
-            "version_count": counts.get(d["id"], 0),
-            "project_title": pt,
-            "project_slug": ps,
-            "folder_id": fid,
-            "folder_path": folder_paths.get(str(fid), "") if fid else "",
-        })
-    return out
+    return [
+        _hydrate_note(ws, r, folder_paths=folder_paths, version_counts=counts, proj_map=proj_map)
+        for r in rows
+    ]
 
 
 def get_note(ws: Workspace, ref: str, *, scope: str | None = None) -> dict[str, Any]:
@@ -576,7 +578,7 @@ def upsert_note(
         else:
             existing = tx.conn.execute("SELECT * FROM notes WHERE slug = ? OR id = ?", (clean_slug, slug)).fetchone()
             if existing is not None and (existing["scope"] or "research") != eff_scope:
-                raise LookupError(f"note not found: {slug}")
+                raise ValueError(f"note slug {existing['slug']!r} belongs to another workspace mode")
             if expected_hash is not None:
                 if existing is not None:
                     cur_hash = _note_body_hash(existing["title"], existing["body_md"] or "")
@@ -713,16 +715,21 @@ def append_to_note(
     prov = new_provenance(actor, model=model, ts=ts)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="note_append", summary=f"append {clean_slug}") as tx:
         row = tx.conn.execute(
-            "SELECT * FROM notes WHERE id = ? OR slug = ? OR slug = ?",
-            (ref, ref, clean_slug),
+            "SELECT * FROM notes WHERE scope = ? AND (id = ? OR slug = ? OR slug = ?)",
+            (eff_scope, ref, ref, clean_slug),
         ).fetchone()
-        if row is not None and (row["scope"] or "research") != eff_scope:
-            raise LookupError(f"note not found: {ref}")
         if row is None:
+            other = tx.conn.execute(
+                "SELECT slug FROM notes WHERE id = ? OR slug = ? OR slug = ?",
+                (ref, ref, clean_slug),
+            ).fetchone()
             if create_title is None:
+                if other is not None:
+                    raise ValueError(f"note {ref!r} belongs to another workspace mode")
                 raise LookupError(f"note not found: {ref}")
+            final_slug = _unique_note_slug(tx.conn, clean_slug) if other is not None else clean_slug
             updated = _insert_note_row(
-                tx, slug=clean_slug, title=create_title, fallback_title=ref, body_md=chunk,
+                tx, slug=final_slug, title=create_title, fallback_title=ref, body_md=chunk,
                 project_id=resolved_pid, folder_id=resolved_fid, scope=eff_scope, include_in_evidence=False, prov=prov, ts=ts,
             )
         else:
@@ -803,25 +810,26 @@ def get_note_linked_sources(ws: Workspace, ref: str) -> list[dict[str, Any]]:
                 _collect_item_sources(rrow["rel_id"], visited)
 
     for tok in note_links(body):
-        if not tok or tok.startswith("notes/"):
+        if not tok:
             continue
-        m_col = re.match(r"^(?:col|collection):(.+)$", tok, re.I)
-        if m_col:
-            cref = m_col.group(1).strip()
-            crow = ws.db.conn.execute(
-                "SELECT id FROM collections WHERE id = ? OR lower(name) = lower(?)",
-                (cref, cref),
-            ).fetchone()
-            if crow is not None:
-                all_cids = descendant_collection_ids(ws, [crow["id"]]) or [crow["id"]]
-                for sr in ws.db.conn.execute(
-                    f"SELECT DISTINCT sc.source_id FROM source_collections sc "
-                    f"JOIN sources s ON s.id = sc.source_id "
-                    f"WHERE sc.collection_id IN ({JSON_EACH_SQL}) AND s.kind != 'manuscript' "
-                    f"ORDER BY s.year DESC, s.title ASC",
-                    (json_id_array(all_cids),),
-                ).fetchall():
-                    _add_if_evidence(sr["source_id"])
+        prefixed = parse_wikilink_prefix(tok)
+        if prefixed is not None:
+            pkind, pref = prefixed
+            if pkind == "collection" and pref:
+                crow = ws.db.conn.execute(
+                    "SELECT id FROM collections WHERE id = ? OR lower(name) = lower(?)",
+                    (pref, pref),
+                ).fetchone()
+                if crow is not None:
+                    all_cids = descendant_collection_ids(ws, [crow["id"]]) or [crow["id"]]
+                    for sr in ws.db.conn.execute(
+                        f"SELECT DISTINCT sc.source_id FROM source_collections sc "
+                        f"JOIN sources s ON s.id = sc.source_id "
+                        f"WHERE sc.collection_id IN ({JSON_EACH_SQL}) AND s.kind != 'manuscript' "
+                        f"ORDER BY s.year DESC, s.title ASC",
+                        (json_id_array(all_cids),),
+                    ).fetchall():
+                        _add_if_evidence(sr["source_id"])
             continue
         srow = ws.db.conn.execute(
             "SELECT id, kind FROM sources WHERE slug = ? OR id = ?",
@@ -843,7 +851,17 @@ def get_note_linked_sources(ws: Workspace, ref: str) -> list[dict[str, Any]]:
         if qrow is not None:
             _add_if_evidence(qrow["source_id"])
 
-    return [get_source(ws, sid) for sid in source_ids]
+    if not source_ids:
+        return []
+    rows_by_id = {
+        str(r["id"]): dict(r)
+        for r in ws.db.conn.execute(
+            f"SELECT * FROM sources WHERE id IN ({JSON_EACH_SQL})",
+            (json_id_array(source_ids),),
+        ).fetchall()
+    }
+    ordered_rows = [rows_by_id[sid] for sid in source_ids if sid in rows_by_id]
+    return _hydrate_sources_batch(ws, ordered_rows)
 
 
 def delete_note(ws: Workspace, ref: str, *, actor: Actor = "human") -> None:

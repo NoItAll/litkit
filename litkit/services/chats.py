@@ -89,7 +89,12 @@ def _hydrate_project_summary(ws: Workspace, row: dict[str, Any]) -> dict[str, An
     pid = row["id"]
     chat_cnt = int(ws.db.conn.execute("SELECT COUNT(*) FROM chats WHERE project_id = ?", (pid,)).fetchone()[0])
     note_cnt = int(ws.db.conn.execute("SELECT COUNT(*) FROM notes WHERE project_id = ?", (pid,)).fetchone()[0])
-    item_cnt = int(ws.db.conn.execute("SELECT COUNT(*) FROM items WHERE project_id = ? AND retracted = 0", (pid,)).fetchone()[0])
+    item_cnt = int(
+        ws.db.conn.execute(
+            "SELECT COUNT(*) FROM items WHERE project_id = ? AND retracted = 0 AND check_state != 'rejected'",
+            (pid,),
+        ).fetchone()[0]
+    )
     return {
         **row,
         "scope": json.loads(row.get("scope_json") or "{}"),
@@ -410,7 +415,7 @@ def pop_last_user_message(
         last = msgs[-1]
         if not isinstance(last, dict) or last.get("role") != "user":
             return False
-        if expected_ts is not None and last.get("ts") != expected_ts:
+        if expected_ts is not None and (last.get("ts") or last.get("at")) != expected_ts:
             return False
         if expected_content is not None and last.get("content") != expected_content:
             return False
