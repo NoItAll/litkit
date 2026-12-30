@@ -23,6 +23,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -236,12 +237,37 @@ def _discover_local_ollama(merged: dict) -> None:
             if not isinstance(items, list):
                 continue
             models = {}
+            show_deadline = time.monotonic() + 3.0
+            show_cap = 512 * 1024
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 mid = str(item.get("name") or item.get("model") or "").strip()
                 if mid and len(mid) <= 200 and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in mid):
-                    models[mid] = {"name": mid, "capabilities": {"tools": True}}
+                    caps: dict = {"tools": True}
+                    remaining = show_deadline - time.monotonic()
+                    if remaining > 0.05:
+                        try:
+                            show_body = json.dumps({"name": mid}, ensure_ascii=True).encode("utf-8")
+                            show_req = urllib.request.Request(
+                                f"{base}/api/show",
+                                data=show_body,
+                                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                                method="POST",
+                            )
+                            with opener.open(show_req, timeout=min(1.0, remaining)) as sresp:
+                                sraw = sresp.read(show_cap + 1)
+                            if len(sraw) <= show_cap:
+                                sdata = json.loads(sraw.decode("utf-8", "replace"))
+                                scaps = sdata.get("capabilities") if isinstance(sdata, dict) else None
+                                if isinstance(scaps, list) and any(
+                                    isinstance(c, str) and c.strip().lower() == "vision" for c in scaps
+                                ):
+                                    caps["input"] = {"text": True, "image": True}
+                                    caps["attachment"] = True
+                        except Exception:
+                            pass
+                    models[mid] = {"name": mid, "capabilities": caps}
             if models:
                 has_plural = isinstance(merged.get("providers"), dict) and bool(merged["providers"])
                 pkey = "provider" if isinstance(merged.get("provider"), dict) and not has_plural else "providers"

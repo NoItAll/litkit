@@ -102,7 +102,8 @@ LISTED = {  # slug: (title, year, DOI) of each entry its reference list gives
              ("Unsupervised representation learning with deep convolutional generative adversarial networks", 2016, None),
              ("Wasserstein generative adversarial networks", 2017, "10.5555/3305381.3305404"),
              ("Old widget polymers", 1997, "10.1002/(SICI)1097-4636(199709)35:4<469::AID-JBM7>3.0.CO;2-F")],
-    "de": [("Grundlagen der Widgetforschung", 2019, None),  # with the next entry (an organisation: not split)
+    "de": [("Grundlagen der Widgetforschung", 2019, None),
+           ("Fast Widgets via Sparse Attention", 2020, None),
            ("Widgets im Alltag der Verwaltung", 2018, None),
            ("Barrierefreie Widgets", 2017, None), ("Kernel attention for user interface parsing", 2023, "10.5555/KIM.23"),
            ("Verwaltung und digitale Teilhabe", 2016, None), ("Deep learning", 2016, None)]}

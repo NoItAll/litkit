@@ -67,7 +67,7 @@ CMD_AGENTS = {
     "verify": frozenset({"verify"}),
     "analyst": frozenset({"query", "discuss", "brainstorm", "criticize", "counterfactual", "devil"}),
 }
-_PAPER_READ_RE = re.compile(r"^sources/papers/(?:\*|[A-Za-z0-9_-]{1,80}/(?:\*|raw\.md))\Z")
+_PAPER_READ_RE = re.compile(r"^sources/papers/(?:\*|[A-Za-z0-9_-]{1,80}/(?:\*|raw\.md|figures/[A-Za-z0-9_-]{1,80}\.png))\Z")
 READ_TOOLS = frozenset(
     "search grep glob k_read source_get source_read "
     "review_grid workspace_list code_read viz_read note_read".split()

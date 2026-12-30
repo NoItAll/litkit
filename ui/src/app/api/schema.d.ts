@@ -517,6 +517,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sources/{ref}/figures/{fig_id}.png": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Figure Png */
+        get: operations["api_figure_png_api_sources__ref__figures__fig_id__png_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sources/{ref}/figures/describe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Describe Figures */
+        post: operations["api_describe_figures_api_sources__ref__figures_describe_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sources/{ref}/page/{page}.png": {
         parameters: {
             query?: never;
@@ -3280,6 +3314,18 @@ export interface components {
              */
             description: string;
         };
+        /** DescribeFiguresBody */
+        DescribeFiguresBody: {
+            /** Fig Id */
+            fig_id?: string | null;
+            /** Model */
+            model?: string | null;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+        };
         /** DossierCreateBody */
         DossierCreateBody: {
             /** Title */
@@ -4121,6 +4167,8 @@ export interface components {
             verifier_model?: string | null;
             /** Second Reader Model */
             second_reader_model?: string | null;
+            /** Vision Model */
+            vision_model?: string | null;
             /** Embed Model */
             embed_model?: string | null;
             /** Embed Query Prefix */
@@ -4149,6 +4197,8 @@ export interface components {
             auto_name_on_upload?: boolean | null;
             /** Auto Name Inspect More */
             auto_name_inspect_more?: boolean | null;
+            /** Describe Figures On Upload */
+            describe_figures_on_upload?: boolean | null;
             /** Extract On Add */
             extract_on_add?: boolean | null;
             /** Verify After Read */
@@ -5288,6 +5338,75 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_figure_png_api_sources__ref__figures__fig_id__png_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ref: string;
+                fig_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_describe_figures_api_sources__ref__figures_describe_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ref: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DescribeFiguresBody"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

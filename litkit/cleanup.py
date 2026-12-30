@@ -15,6 +15,8 @@ Fidelity first: wording and numbers never change, only layout artifacts go.
   elsewhere is never changed; anything unclear stays as the extractor wrote it: "Git-\\nHub", "Java-\\nScript" and
   "Monte-\\nCarlo" are joined unless the paper prints "Monte-Carlo" elsewhere. "W- R" and a line-end hyphen left in
   the markdown follow the same rule.
+- Paragraph reflow & float boundaries: spurious mid-paragraph single line breaks are unwrapped while preserving
+  code fences, pipe tables, headings, list items, blockquotes, HTML comments, blank lines, and `[Table|Figure|Image ... — start/end]` delimiters.
 Reads and writes nothing: `pages(texts, printed)` returns the cleaned page texts.
 """
 import re
@@ -28,6 +30,44 @@ PAGENO = re.compile(r"(?:page )?[-–—]? ?# ?[-–—]?(?: ?(?:/|of) ?#)?")  #
 LINK = {"the", "of", "to", "and", "or", "in", "on", "by", "for", "a", "an", "as", "per", "vs"}  # state-of-the-art
 BREAK = re.compile(r"(?<!\S)(\S*\w)-\n[ \t]*(\w\S*)")  # a word hyphenated at a line end
 WORD = re.compile(r"\w+(?:-\w+)*")
+FLOAT_START_RE = re.compile(r"^\[(?:Extended\s+Data\s+)?(Table|Figure|Image)[^\]]*\s—\sstart\]$")
+FLOAT_END_RE = re.compile(r"^\[(?:Extended\s+Data\s+)?(Table|Figure|Image)[^\]]*\s—\send\]$")
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+•▪◦‣]\s+|(?:\d{1,3}[.)]|\(\d{1,3}\)|\[\d{1,3}\])\s+)")
+_HEADING_MD_RE = re.compile(r"^[ \t]*#{1,6}\s")
+_HR_RE = re.compile(r"^[ \t]*(?:[-*_][ \t]*){3,}$")
+_NUM_HEADING_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?|[IVXL]+\.)\s+[A-Z][A-Za-z0-9\s:–—-]{1,75}$")
+_CAPTION_START_RE = re.compile(
+    r"^(?:Extended\s+Data\s+)?(?:Figure|Fig\.|Table|Tab\.)\s*(?:[A-Z]{0,2}\d+|[IVXL]+)\b\s*(?:[.:|–—]|-\s|$)",
+    re.I,
+)
+_SENT_END_RE = re.compile(r"""[.!?:]["”’)\]]*$""")
+_TAB_NUM_RE = re.compile(r"(?<![A-Za-z])\d+(?:[.,]\d+)?%?")
+_TAB_MULTI_NUM_RE = re.compile(r"(?:(?<![A-Za-z])\d+(?:[.,]\d+)?%?|—|–)")
+_TAB_VAL_END_RE = re.compile(r"(?:\d%?|—|–|\b(?:yes|no|n/a|true|false|none))\s*[\])%†‡*]*$", re.I)
+_PROSE_MID_SENT_RE = re.compile(r"[a-z]{3,}[.!?]\s+[A-Z]")
+_PROSE_END_WORD_RE = re.compile(
+    r"\b(?:the|a|an|and|or|of|to|in|on|for|with|by|from|that|which|are|is|was|were)\s*$",
+    re.I,
+)
+_SMALL_TITLE_WORDS = frozenset({
+    "a", "an", "the", "and", "or", "but", "for", "nor", "on", "at", "to", "from", "by",
+    "of", "in", "with", "via", "as", "vs", "vs.", "per", "et", "al.", "del", "de", "van", "von",
+})
+
+
+def wrap_float_block(kind: str, label: str, body: str) -> str:
+    """Wrap a table, figure, or image block with unambiguous `[<label> — start]` / `[<label> — end]` delimiters."""
+    k = str(kind or "").strip().lower()
+    default_lbl = "Table" if k == "table" else ("Image" if k == "image" else "Figure")
+    lbl = " ".join(str(label or "").split()).replace("[", "").replace("]", "")
+    if not lbl:
+        lbl = default_lbl
+    elif not re.match(r"^(?:Extended\s+Data\s+)?(?:Table|Figure|Image)\b", lbl):
+        lbl = f"{default_lbl} {lbl}"
+    clean_body = str(body or "").strip()
+    if clean_body:
+        return f"[{lbl} — start]\n{clean_body}\n[{lbl} — end]"
+    return f"[{lbl} — start]\n[{lbl} — end]"
 
 
 def chars(text):
@@ -45,10 +85,12 @@ def chars(text):
 
 def _candidates(ps):
     """{index: (key, numbers)} of a page's paragraphs that could be a running header or footer: short, among the
-    first or last EDGE (a bare page number: first or last only), no heading, caption, table or comment. The key is
-    the text with case, markdown marks and digits (#) ignored."""
+    first or last EDGE (a bare page number: first or last only), no heading, caption, table, comment or float delimiter.
+    The key is the text with case, markdown marks and digits (#) ignored."""
     out, last = {}, len(ps) - 1
     for i in sorted(set(range(len(ps))[:EDGE]) | set(range(len(ps))[-EDGE:])):
+        if any(FLOAT_START_RE.match(ln.strip()) or FLOAT_END_RE.match(ln.strip()) for ln in ps[i].splitlines()):
+            continue
         text = " ".join(re.sub(r"[#*_`>]", " ", ps[i]).lower().split())
         key = re.sub(r"\d+", "#", text)
         if (text and len(text.split()) <= SHORT and not re.match(r"\s*(?:[|#]|<!--|[*_]*(?:fig|tab))", ps[i], re.I)
@@ -121,6 +163,199 @@ def repairs(printed, vocab):
     return out
 
 
+def _is_atomic_line(line: str) -> bool:
+    s = line.strip()
+    return (
+        not s
+        or bool(FENCE.match(line))
+        or s.startswith("|")
+        or bool(_HEADING_MD_RE.match(line))
+        or s.startswith("<!--")
+        or s.endswith("-->")
+        or bool(FLOAT_START_RE.match(s))
+        or bool(FLOAT_END_RE.match(s))
+        or bool(_HR_RE.match(line))
+        or s.startswith(">")
+    )
+
+
+def _starts_new_block(line: str) -> bool:
+    s = line.strip()
+    return bool(_LIST_ITEM_RE.match(line) or _CAPTION_START_RE.match(s) or _NUM_HEADING_RE.match(s))
+
+
+_BIB_OR_SECTION_HEAD_RE = re.compile(
+    r"^(?:Proceedings\s+of|Journal\s+of|Transactions\s+on|International\s+Conference|"
+    r"Conference\s+on|Symposium\s+on|Workshop\s+on|Accepted\s+(?:at|to|in)|Published\s+in|"
+    r"DOI:|arXiv:|Appendix(?:\s+[A-Z0-9]+)?\b|"
+    r"(?:Abstract|Introduction|Background|Related\s+Work|Methods?|Methodology|Results?|"
+    r"Discussion|Conclusions?|References|Reference\s+List|Bibliography|"
+    r"Literatur(?:verzeichnis|angaben)?|Acknowledgm?ents?)\b)",
+    re.I,
+)
+
+
+def _is_heading_like(line: str) -> bool:
+    s = line.strip()
+    if not s or len(s) > 120:
+        return False
+    if _NUM_HEADING_RE.match(s) and not s.endswith((".", ",", ";")):
+        return True
+    if _BIB_OR_SECTION_HEAD_RE.match(s) and len(s.split()) <= 16 and not s.endswith((".", ",", ";", "-", "—")):
+        return True
+    if len(s) > 75:
+        return False
+    if s.endswith((",", ";", "-", "—")):
+        return False
+    if _SENT_END_RE.search(s):
+        return s.endswith(":") and len(s.split()) <= 3
+    letters = [c for c in s if c.isalpha()]
+    if len(letters) >= 2 and s == s.upper():
+        return True
+    words = s.split()
+    if 1 <= len(words) <= 9:
+        has_upper = False
+        for raw_w in words:
+            w = raw_w.strip("()[]{}.,:;\"'“”‘’*†‡")
+            if not w:
+                continue
+            if w.lower() in _SMALL_TITLE_WORDS:
+                continue
+            if w[0].isupper():
+                has_upper = True
+                continue
+            if w[0].isdigit():
+                continue
+            return False
+        return has_upper
+    return False
+
+
+def is_compact_tabular_block(para: str) -> bool:
+    """True when `para` looks like a compact table body (pipe table or short numeric/columnar rows)."""
+    lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if all(ln.startswith("|") for ln in lines):
+        return True
+    if len(lines) < 2 or len(lines) > 40:
+        return False
+    if (
+        _CAPTION_START_RE.match(lines[0])
+        or lines[0].startswith(("#", ">", "<!--"))
+        or FENCE.match(lines[0])
+        or FLOAT_START_RE.match(lines[0])
+        or FLOAT_END_RE.match(lines[0])
+        or any(_LIST_ITEM_RE.match(ln) for ln in lines)
+    ):
+        return False
+    lengths = [len(ln) for ln in lines]
+    if max(lengths) > 140 or (sum(lengths) / len(lines)) > 90:
+        return False
+    if any(_PROSE_MID_SENT_RE.search(ln) for ln in lines):
+        return False
+    if any(_SENT_END_RE.search(ln) for ln in lines):
+        return False
+    tok_counts = [len(ln.split()) for ln in lines]
+    if sum(1 for c in tok_counts if c <= 12) * 2 < len(lines):
+        return False
+    digit_lines = sum(1 for ln in lines if _TAB_NUM_RE.search(ln))
+    if digit_lines < 2:
+        return False
+    val_end_lines = sum(1 for ln in lines if _TAB_VAL_END_RE.search(ln))
+    avg_tokens = sum(tok_counts) / len(lines)
+    if val_end_lines < 2 and any(_PROSE_END_WORD_RE.search(ln) for ln in lines):
+        return False
+    multi_num_lines = sum(1 for ln in lines if len(_TAB_MULTI_NUM_RE.findall(ln)) >= 2)
+    if multi_num_lines * 2 >= len(lines) and (val_end_lines >= 2 or avg_tokens <= 7):
+        return True
+    if len(lines) >= 3 and max(tok_counts) <= 10 and (val_end_lines >= 2 or avg_tokens <= 6):
+        return True
+    if len(lines) == 2 and digit_lines == 2 and val_end_lines == 2 and max(tok_counts) <= 8:
+        return True
+    return False
+
+
+def _reflow_paragraph(lines: list[str]) -> list[str]:
+    """Reflow a single contiguous non-atomic paragraph while preserving headings, lists, and compact tables."""
+    if not lines:
+        return []
+    if is_compact_tabular_block("\n".join(lines)):
+        return list(lines)
+    out: list[str] = []
+    prev_raw: str | None = None
+    prev_merged = False
+    for line in lines:
+        s = line.strip()
+        if prev_raw is None or _starts_new_block(line):
+            out.append(line)
+            prev_raw = line
+            prev_merged = False
+            continue
+        prev_s = prev_raw.strip()
+        prev_ind = len(prev_raw) - len(prev_raw.lstrip(" \t"))
+        cur_ind = len(line) - len(line.lstrip(" \t"))
+        keep_break = (
+            (not prev_merged and _is_heading_like(prev_raw) and not s[0].islower())
+            or (bool(_SENT_END_RE.search(prev_s)) and (cur_ind > prev_ind + 1 or _is_heading_like(line)))
+        )
+        if keep_break:
+            out.append(line)
+            prev_raw = line
+            prev_merged = False
+        else:
+            out[-1] = out[-1].rstrip() + " " + s
+            prev_raw = line
+            prev_merged = True
+    return out
+
+
+def reflow(text: str) -> str:
+    """Unwrap spurious mid-paragraph single line breaks into spaces while preserving structural markdown."""
+    out: list[str] = []
+    buf: list[str] = []
+    fence = False
+    in_table_float = False
+
+    def _flush() -> None:
+        if buf:
+            out.extend(_reflow_paragraph(buf))
+            buf.clear()
+
+    for line in text.split("\n"):
+        if FENCE.match(line):
+            _flush()
+            fence = not fence
+            out.append(line)
+            continue
+        if fence:
+            out.append(line)
+            continue
+        s = line.strip()
+        m_start = FLOAT_START_RE.match(s)
+        if m_start and m_start.group(1) == "Table":
+            _flush()
+            in_table_float = True
+            out.append(line)
+            continue
+        m_end = FLOAT_END_RE.match(s)
+        if m_end and m_end.group(1) == "Table":
+            _flush()
+            in_table_float = False
+            out.append(line)
+            continue
+        if in_table_float:
+            out.append(line)
+            continue
+        if _is_atomic_line(line):
+            _flush()
+            out.append(line)
+            continue
+        buf.append(line)
+    _flush()
+    return "\n".join(out)
+
+
 def pages(texts, printed=None):
     """The cleaned page texts (module doc). `printed`: the PDF's text layer per page (e.g. pypdfium2 text extraction),
     the evidence for line-end hyphens; without it the texts' own words are."""
@@ -131,5 +366,6 @@ def pages(texts, printed=None):
     out = []
     for t in texts:
         t = BREAK.sub(lambda m: m.group(1) + "-" * compound(m.group(1), m.group(2), vocab) + m.group(2), t)
-        out.append(rx.sub(lambda m: fix[m.group()], t) if fix else t)
+        t = rx.sub(lambda m: fix[m.group()], t) if fix else t
+        out.append(reflow(t))
     return out

@@ -58,7 +58,7 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 | Path (in `$LITKIT_WORKSPACE`) | Owner | Role |
 |---|---|---|
 | `.litkit/litkit.db` (`-wal`, `-shm`) & `settings.json` | `litkit-docker` only | canonical SQLite DB (`0600`, WAL) + persisted settings (`0600`): sources, blocks, quotes, items, relations, checks, proposals, reviews, notes, chats, clusters, viz, FTS5, `embeddings`, `revisions` |
-| `sources/papers/<id>/` | `litkit-docker` rw; `sbx` `:ro` | immutable extracted media: `source.pdf`/`.txt`, `raw.md`, `tables/` |
+| `sources/papers/<id>/` | `litkit-docker` rw; `sbx` `:ro` | immutable extracted media: `source.pdf`/`.txt`, `raw.md`, `tables/`, `figures/` |
 | `sources/manuscripts/<id>/` | `litkit-docker` rw (not mounted in `sbx`; MCP only for `verify`/`manuscript-chat`) | segregated manuscript bodies & attached materials (never enter Research evidence, search, knowledge, reviews, or Research viz) |
 | `inbox/` | host / `litkit-docker` only (not mounted in `sbx`) | waiting PDFs/texts; `inbox` subagent reads capped page-1 excerpts via `litkit_inbox_list` and files via `litkit_inbox_file` |
 | `exports/` | `litkit-docker` | CLI/agent export output directory (ZIP-slip and symlink checked) |

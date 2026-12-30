@@ -823,11 +823,13 @@ def _norm_doc_lex(text: str) -> str:
 def _score_manuscript_lexical(rows: list[dict[str, Any]], query: str) -> list[tuple[float, int]]:
     q_low = _norm_doc_lex(query)
     q_terms = list(dict.fromkeys(_WORD_RE.findall(q_low)))[:24]
+    q_is_cjk = bool(_CJK_RE.search(q_low))
+    q_phrase_re = None if (not q_low or q_is_cjk) else re.compile(rf"(?<!\w){re.escape(q_low)}(?!\w)")
     lex_scored: list[tuple[float, int]] = []
     for i, r in enumerate(rows):
         txt_low = _norm_doc_lex(str(r["text"]))
         score = 0.0
-        if q_low and q_low in txt_low:
+        if q_low and (q_low in txt_low if q_is_cjk else bool(q_phrase_re and q_phrase_re.search(txt_low))):
             score += 3.0
         if q_terms:
             blk_tokens = set(_WORD_RE.findall(txt_low))

@@ -16,6 +16,7 @@ Reads the PDF, writes nothing.
 import hashlib, os, re, shutil, sys, warnings
 from pathlib import Path
 
+from . import cleanup
 from .anchor import PDFIUM_LOCK
 from .grounding import norm
 
@@ -176,6 +177,15 @@ def _esc(text):
     return text.replace("<!--", "&lt;!--")
 
 
+def _unwrap_inline(text):
+    """Normalize internal single newlines inside a non-code item, preserving word-end hyphens (`-\\n`) for cleanup."""
+    t = text.replace("\r\n", "\n").replace("\r", "\n")
+    parts = re.split(r"(?<=\w)-[ \t]*\n[ \t]*(?=\w)", t)
+    if len(parts) == 1:
+        return re.sub(r"[ \t]*\n+[ \t]*", " ", t)
+    return "-\n".join(re.sub(r"[ \t]*\n+[ \t]*", " ", p) for p in parts)
+
+
 def _line(item):
     """The markdown of one text item: heading, list item, code or paragraph ("" if empty)."""
     raw = getattr(item, "text", None)
@@ -183,9 +193,12 @@ def _line(item):
         raw = " ".join(t.strip() for c in cells if isinstance(t := getattr(c, "text", None), str) and t.strip())
     if not isinstance(raw, str):
         return ""
-    text, label = _esc(raw.strip()), _label(item)
+    label = _label(item)
+    text = _esc(raw.strip())
     if not text:
         return ""
+    if label != "code":
+        text = _unwrap_inline(text)
     if label == "title":
         return "# " + text
     if label == "section_header":
@@ -201,6 +214,16 @@ def _cap_id(m):
     is_tab = "tab" in g1
     ed = "ed" if g1.startswith("ext") else ""
     return f"{'tab' if is_tab else 'fig'}-{ed}{m.group(2).lower()}"
+
+
+def _display_label(kind, cm):
+    if cm is not None:
+        g1 = cm.group(1).lower()
+        is_tab = "tab" in g1
+        prefix = "Extended Data " if g1.startswith("ext") else ""
+        noun = "Table" if is_tab else "Figure"
+        return f"{prefix}{noun} {cm.group(2)}"
+    return "Table" if kind == "table" else "Figure"
 
 
 def chunks(doc, n):
@@ -220,23 +243,36 @@ def chunks(doc, n):
             cap = _esc(" ".join(item.caption_text(doc).split()))
             box = _box(doc, prov)
             md = _esc(item.export_to_markdown(doc=doc)) if kind == "table" else None
-            if cap and (cm := CAP_LABEL.match(cap)):
-                o["text"].append(cap)
-                reg = {"bbox": box, "table_md": md}
-                o["regions"][norm(cap)] = reg
-                o["regions"].setdefault("id:" + _cap_id(cm), reg)
-            else:
-                if cap:
-                    o["text"].append(cap)
-                if (kind == "picture" and box and box[2] - box[0] > MIN_UNCAP and box[3] - box[1] > MIN_UNCAP
+            cm = CAP_LABEL.match(cap) if cap else None
+            if kind == "table":
+                disp = _display_label("table", cm)
+                if cap and cm:
+                    reg = {"bbox": box, "table_md": md}
+                    o["regions"][norm(cap)] = reg
+                    o["regions"].setdefault("id:" + _cap_id(cm), reg)
+                parts = [p for p in (cap, md) if p]
+                if parts:
+                    o["text"].append(cleanup.wrap_float_block("table", disp, "\n\n".join(parts)))
+            else:  # picture
+                if cap and cm:
+                    disp = _display_label("figure", cm)
+                    o["text"].append(cleanup.wrap_float_block("figure", disp, cap))
+                    reg = {"bbox": box, "table_md": None}
+                    o["regions"][norm(cap)] = reg
+                    o["regions"].setdefault("id:" + _cap_id(cm), reg)
+                elif (box and box[2] - box[0] > MIN_UNCAP and box[3] - box[1] > MIN_UNCAP
                         and page_uncap[page - 1] < MAX_UNCAP_PAGE and uncap < MAX_UNCAP_DOC):
                     uncap += 1
                     page_uncap[page - 1] += 1
                     region = ",".join(f"{x:.2f}" for x in box)
                     uid = "fig-image" + hashlib.sha256(f"{page}:{region}".encode()).hexdigest()[:16]
-                    o["text"].append(f"<!-- litkit:{uid} -->")
-                    o["regions"][uid] = {"bbox": box, "table_md": None, "label": f"Image {uncap}"}
-            o["text"] += [md] if md else []
+                    img_label = f"Image {uncap}"
+                    marker = f"<!-- litkit:{uid} -->"
+                    body = f"{cap}\n{marker}" if cap else marker
+                    o["text"].append(cleanup.wrap_float_block("image", img_label, body))
+                    o["regions"][uid] = {"bbox": box, "table_md": None, "label": img_label}
+                elif cap:
+                    o["text"].append(cleanup.wrap_float_block("figure", "Figure", cap))
         elif line := _line(item):
             o["text"].append(line)
     return [{"text": "\n\n".join(o["text"]), "regions": o["regions"]} for o in out]

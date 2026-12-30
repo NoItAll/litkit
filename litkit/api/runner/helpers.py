@@ -18,6 +18,7 @@ from .helper_screening import (
     _safe_heuristic_collection_reason,
     _suggest_new_collections_heuristic,
 )
+from .helper_vision import VisionHelperMixin
 
 __all__ = [
     "HelpersMixin",
@@ -52,7 +53,7 @@ def _parse_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
-class HelpersMixin(NamingHelperMixin, ScreeningHelperMixin, BlindHelperMixin, ClusteringHelperMixin):
+class HelpersMixin(NamingHelperMixin, ScreeningHelperMixin, BlindHelperMixin, ClusteringHelperMixin, VisionHelperMixin):
     """Mixin composing one-shot helper LLM tasks and offline fallbacks for AgentRunner."""
 
     def _helper_model_and_status(

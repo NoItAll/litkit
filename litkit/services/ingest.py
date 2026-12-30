@@ -19,7 +19,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from .. import grounding
+from .. import cleanup, grounding
 from ..db import AuthorityError, index_block, index_figure, index_source, require_non_manuscript
 from ..models import Actor, new_provenance, now_iso, short_id
 from . import citations as citations_svc
@@ -87,6 +87,7 @@ from .pdf_viewer import (
     export_annotated_pdf,
     get_page_words,
     render_page_png,
+    render_region_png,
     search_source,
 )
 from .sources import add_to_collection, delete_source, get_source, make_default_slug, normalize_pdf_page_labels, set_study_profile
@@ -361,11 +362,12 @@ def _sha256_file(path: Path) -> str:
 
 
 def _parse_blocks(raw_md: str, *, is_transcript: bool = False, allow_headings: bool = True) -> list[dict[str, Any]]:
-    """Parse raw.md into deterministic page- or line-anchored blocks."""
+    """Parse raw.md into deterministic page- or line-anchored blocks (tracking float Table/Figure kinds)."""
     blocks: list[dict[str, Any]] = []
     cur_page: int | None = 1 if not is_transcript else None
     cur_line: int | None = 1 if is_transcript else None
     section = ""
+    float_kind: str | None = None
     buf: list[str] = []
 
     def flush() -> None:
@@ -374,8 +376,16 @@ def _parse_blocks(raw_md: str, *, is_transcript: bool = False, allow_headings: b
         buf = []
         if not text:
             return
+        if not re.sub(r"<!--.*?-->", "", text, flags=re.S).strip():
+            return
         prefix = f"l{cur_line or 1}" if is_transcript else f"p{cur_page or 1}"
         bid = f"{prefix}-{hashlib.sha1(grounding.norm(text).encode()).hexdigest()[:6]}"
+        if float_kind is not None:
+            blk_kind = float_kind
+        elif not is_transcript and all(ln.strip().startswith("|") for ln in text.splitlines() if ln.strip()):
+            blk_kind = "table"
+        else:
+            blk_kind = "paragraph"
         blocks.append({
             "block_id": bid,
             "page": None if is_transcript else (cur_page or 1),
@@ -384,24 +394,36 @@ def _parse_blocks(raw_md: str, *, is_transcript: bool = False, allow_headings: b
             "section": section,
             "speaker": "",
             "text": text,
-            "kind": "paragraph",
+            "kind": blk_kind,
         })
 
     for line in raw_md.splitlines():
-        m = grounding.PAGE.match(line.strip())
+        stripped = line.strip()
+        m = grounding.PAGE.match(stripped)
         if m:
             flush()
+            float_kind = None
             num = int(m.group(1))
             if is_transcript:
                 cur_line = num
             else:
                 cur_page = num
             continue
-        if allow_headings and _HEADING_RE.match(line):
+        if not is_transcript:
+            m_start = cleanup.FLOAT_START_RE.match(stripped)
+            if m_start:
+                flush()
+                float_kind = "table" if m_start.group(1) == "Table" else "figure"
+                continue
+            if cleanup.FLOAT_END_RE.match(stripped):
+                flush()
+                float_kind = None
+                continue
+        if allow_headings and float_kind is None and _HEADING_RE.match(line):
             flush()
             section = line.lstrip("#").strip()
             continue
-        if not line.strip():
+        if not stripped:
             flush()
         else:
             buf.append(line)
@@ -483,6 +505,35 @@ def _write_figure_tables(mdir: Path, figures: list[dict[str, Any]]) -> list[str 
     return table_paths
 
 
+def _write_figure_images(mdir: Path, pdf_path: Path, figures: list[dict[str, Any]]) -> list[str | None]:
+    """Best-effort crop PNGs for figures with valid bbox & page under `<mdir>/figures/` and return parallel relative paths."""
+    used_image_files: set[str] = set()
+    image_paths: list[str | None] = []
+    has_pdf = pdf_path.is_file()
+    for fig in figures:
+        image_rel: str | None = None
+        if has_pdf and fig.get("kind") == "figure" and fig.get("bbox") and fig.get("page"):
+            try:
+                png_bytes = render_region_png(pdf_path, int(fig["page"]), fig["bbox"])
+            except Exception:  # noqa: BLE001
+                png_bytes = None
+            if png_bytes:
+                fdir = safe_child(mdir, "figures")
+                fdir.mkdir(parents=True, exist_ok=True)
+                base_fname = slugify(fig["fig_id"], 40)
+                fname = f"{base_fname}.png"
+                n = 2
+                while fname in used_image_files or (fdir / fname).exists():
+                    fname = f"{base_fname}-{n}.png"
+                    n += 1
+                used_image_files.add(fname)
+                ffile = safe_child(mdir, Path("figures") / fname)
+                ffile.write_bytes(png_bytes)
+                image_rel = str(ffile.relative_to(mdir))
+        image_paths.append(image_rel)
+    return image_paths
+
+
 def _insert_source_blocks(
     tx: Any,
     sid: str,
@@ -526,9 +577,11 @@ def _insert_source_figures(
     *,
     title: str,
     kind: str,
+    image_paths: list[str | None] | None = None,
 ) -> None:
     """Insert `source_figures` rows for `sid` and index them for non-manuscript sources."""
-    for fig, table_md_path in zip(figures, table_paths):
+    eff_images = image_paths if image_paths is not None else [None] * len(figures)
+    for fig, table_md_path, image_path in zip(figures, table_paths, eff_images):
         tx.insert_row(
             "source_figures",
             {
@@ -538,7 +591,7 @@ def _insert_source_figures(
                 "label": fig["label"],
                 "page": fig["page"],
                 "caption": fig["caption"],
-                "image_path": None,
+                "image_path": image_path,
                 "table_md_path": table_md_path,
                 "ai_description": None,
                 "description_model": None,
@@ -664,6 +717,7 @@ def ingest_pdf(
             shutil.copy2(src_file, stage_dir / "source.pdf")
             (stage_dir / "raw.md").write_text(raw_md, encoding="utf-8")
             table_paths = _write_figure_tables(stage_dir, figures)
+            image_paths = _write_figure_images(stage_dir, stage_dir / "source.pdf", figures)
             swap_dir()
             with ws.db.transaction(actor=actor, session_id=session_id, tool="ingest_pdf", summary=f"ingest {final_slug}") as tx:
                 if tx.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
@@ -702,7 +756,7 @@ def ingest_pdf(
                     {"id": sid},
                 )
                 _insert_source_blocks(tx, sid, blocks, title=eff_title, kind=kind, index=True)
-                _insert_source_figures(tx, sid, figures, table_paths, title=eff_title, kind=kind)
+                _insert_source_figures(tx, sid, figures, table_paths, title=eff_title, kind=kind, image_paths=image_paths)
                 if kind == "manuscript":
                     eval_slug = _unique_review_slug(ws, final_slug, conn=tx.conn)
                     _insert_evaluation_review(
@@ -1045,6 +1099,7 @@ def attach_manuscript_body(
                 ws, sid, p, filename=filename or p.name, dest_dir=stage_dir
             )
             table_paths = _write_figure_tables(stage_dir, figures)
+            image_paths = _write_figure_images(stage_dir, stage_dir / "source.pdf", figures)
             if mdir.exists():
                 backup_dir = mdir.parent / f".backup-{sid}-{secrets.token_hex(4)}"
                 os.replace(mdir, backup_dir)
@@ -1121,7 +1176,7 @@ def attach_manuscript_body(
                     if ev_row is not None:
                         tx.update_row("reviews", {"id": ev_row["id"]}, {"title": eff_title, "updated_at": ts})
                 _insert_source_blocks(tx, sid, blocks, title=eff_title, kind="manuscript", index=False)
-                _insert_source_figures(tx, sid, figures, table_paths, title=eff_title, kind="manuscript")
+                _insert_source_figures(tx, sid, figures, table_paths, title=eff_title, kind="manuscript", image_paths=image_paths)
                 if had_prev_body and hashes.get("raw.md") != prev_hashes.get("raw.md"):
                     is_line_body = pages == 0 and lines_cnt > 0
                     new_folded = grounding.fold(new_raw_md, lines=is_line_body)
@@ -1214,6 +1269,7 @@ def ingest_manuscript_attachment(
                 ws, sid, p, filename=eff_name, dest_dir=mdir, resource_kind=rk
             )
             table_paths = _write_figure_tables(mdir, figures)
+            image_paths = _write_figure_images(mdir, mdir / "source.pdf", figures)
             with ws.db.transaction(actor="human", tool="manuscript_attach", summary=f"attach {final_slug} -> {parent['slug']}") as tx:
                 final_slug = _safe_manuscript_slug(ws, base_slug, conn=tx.conn)
                 tx.insert_row(
@@ -1240,7 +1296,7 @@ def ingest_manuscript_attachment(
                     {"id": sid},
                 )
                 _insert_source_blocks(tx, sid, blocks, title=clean_title, kind="manuscript", index=False)
-                _insert_source_figures(tx, sid, figures, table_paths, title=clean_title, kind="manuscript")
+                _insert_source_figures(tx, sid, figures, table_paths, title=clean_title, kind="manuscript", image_paths=image_paths)
         except BaseException:
             if created_mdir and mdir is not None:
                 shutil.rmtree(mdir, ignore_errors=True)

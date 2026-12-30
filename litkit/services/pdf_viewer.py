@@ -296,6 +296,87 @@ _PDF_HL_COLORS: dict[str, tuple[float, float, float]] = {
 }
 
 
+def render_region_png(
+    pdf_path: Path,
+    page: int,
+    bbox: list[float] | tuple[float, float, float, float],
+    *,
+    dpi: int = 150,
+    max_dim: int = 1600,
+) -> bytes | None:
+    """Render and crop a PDF page region `[x0, y0, x1, y1]` (top-left PDF points) to PNG bytes, or None if invalid."""
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+        pg_num = int(page)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)) or x1 <= x0 or y1 <= y0 or pg_num < 1:
+        return None
+    p = Path(pdf_path)
+    if not p.is_file():
+        return None
+
+    import pypdfium2 as pdfium
+
+    max_pixels = int(_ingest_attr("MAX_PIXELS", MAX_PIXELS))
+    try:
+        with anchor.PDFIUM_LOCK:
+            doc = pdfium.PdfDocument(str(p))
+            try:
+                if pg_num > len(doc):
+                    return None
+                pg = doc[pg_num - 1]
+                try:
+                    w_pt, h_pt = pg.get_size()
+                    w_pt_f, h_pt_f = float(w_pt), float(h_pt)
+                    if w_pt_f <= 0.0 or h_pt_f <= 0.0:
+                        return None
+                    pad = 4.0
+                    cx0 = max(0.0, min(w_pt_f, x0 - pad))
+                    cy0 = max(0.0, min(h_pt_f, y0 - pad))
+                    cx1 = max(0.0, min(w_pt_f, x1 + pad))
+                    cy1 = max(0.0, min(h_pt_f, y1 + pad))
+                    if cx1 <= cx0 + 1.0 or cy1 <= cy0 + 1.0:
+                        return None
+
+                    eff_dpi = float(min(max(int(dpi), 72), 250))
+                    area_pt2 = max(w_pt_f * h_pt_f, 1.0)
+                    if area_pt2 > max_pixels:
+                        return None
+                    if area_pt2 * ((eff_dpi / 72.0) ** 2) > max_pixels:
+                        eff_dpi = max(1.0, float(math.floor(72.0 * math.sqrt(max_pixels / area_pt2))))
+
+                    bm = pg.render(scale=eff_dpi / 72.0, rev_byteorder=True)
+                    try:
+                        arr = np.array(bm.to_numpy(), copy=True)
+                    finally:
+                        bm.close()
+                finally:
+                    pg.close()
+            finally:
+                doc.close()
+    except Exception:  # noqa: BLE001
+        return None
+
+    h_px, w_px = arr.shape[0], arr.shape[1]
+    px0 = max(0, min(w_px, int(math.floor((cx0 / w_pt_f) * w_px))))
+    px1 = max(0, min(w_px, int(math.ceil((cx1 / w_pt_f) * w_px))))
+    py0 = max(0, min(h_px, int(math.floor((cy0 / h_pt_f) * h_px))))
+    py1 = max(0, min(h_px, int(math.ceil((cy1 / h_pt_f) * h_px))))
+    if px1 <= px0 or py1 <= py0:
+        return None
+    crop = arr[py0:py1, px0:px1, :3]
+    max_side = max(crop.shape[0], crop.shape[1])
+    if max_dim > 0 and max_side > max_dim:
+        step = int(math.ceil(max_side / float(max_dim)))
+        crop = crop[::step, ::step, :]
+    if crop.shape[0] <= 0 or crop.shape[1] <= 0:
+        return None
+    return _encode_png_rgb(crop)
+
+
 def render_page_png(ws: Workspace, ref: str, page: int, *, quote: str | None = None, dpi: int = 150) -> tuple[bytes, int, int]:
     """Render a PDF page PNG server-side with optional verbatim quote highlight (LRU cached)."""
     src = get_source(ws, ref)

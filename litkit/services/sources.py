@@ -8,8 +8,7 @@ import re
 import secrets
 from typing import Any
 
-from .. import anchor
-from .. import grounding
+from .. import anchor, cleanup, grounding
 from ..db import (
     AuthorityError,
     JSON_EACH_SQL,
@@ -313,7 +312,11 @@ def _hydrate_sources_batch(ws: Workspace, rows: list[dict[str, Any]]) -> list[di
                 try:
                     raw_txt = raw_path.read_text(encoding="utf-8", errors="replace")
                     cleaned = re.sub(r"<!--.*?-->", "", raw_txt, flags=re.S)
-                    text_chars = len("".join(cleaned.split()))
+                    cleaned_lines = [
+                        ln for ln in cleaned.splitlines()
+                        if not (cleanup.FLOAT_START_RE.match(ln.strip()) or cleanup.FLOAT_END_RE.match(ln.strip()))
+                    ]
+                    text_chars = len("".join("\n".join(cleaned_lines).split()))
                 except OSError:
                     text_chars = 0
         raw_page_labels: list[Any] = []

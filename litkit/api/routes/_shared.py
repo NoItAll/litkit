@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -192,6 +193,44 @@ async def maybe_auto_name_source(
         return src
 
     return await asyncio.to_thread(_auto_name)
+
+
+def schedule_describe_source_figures(
+    runner: AgentRunner,
+    src: dict[str, Any],
+    *,
+    bus: EventBus | None = None,
+) -> threading.Thread | None:
+    """Kick off best-effort background figure descriptions after upload without blocking the HTTP response."""
+    if not runner.get_settings().get("describe_figures_on_upload"):
+        return None
+    if src.get("kind") != "paper":
+        return None
+    pending = [
+        f
+        for f in (src.get("figures") or [])
+        if f.get("kind") == "figure" and f.get("image_path") and not str(f.get("ai_description") or "").strip()
+    ]
+    if not pending:
+        return None
+    source_id = str(src["id"])
+
+    def _describe() -> None:
+        try:
+            ws = getattr(runner, "ws", None)
+            if ws is None or getattr(getattr(ws, "db", None), "conn", None) is None or not ws.root.exists():
+                return
+            if not (runner.oc.check() or {}).get("ok"):
+                return
+            res = runner.describe_source_figures(source_id)
+            if res.get("described") and bus is not None:
+                bus.publish({"t": "change", "tables": ["source_figures"]})
+        except Exception:  # noqa: BLE001
+            pass
+
+    t = threading.Thread(target=_describe, name=f"litkit-describe-figs-{source_id}", daemon=True)
+    t.start()
+    return t
 
 
 QUOTE_SELECT_SQL = (

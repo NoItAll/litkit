@@ -33,6 +33,7 @@ class SettingsUpdateBody(StrictModel):
     small_model: str | None = None
     verifier_model: str | None = None
     second_reader_model: str | None = None
+    vision_model: str | None = None
     embed_model: str | None = None
     embed_query_prefix: str | None = None
     embed_doc_prefix: str | None = None
@@ -47,6 +48,7 @@ class SettingsUpdateBody(StrictModel):
     search_auto_embed_max: int | None = None
     auto_name_on_upload: bool | None = None
     auto_name_inspect_more: bool | None = None
+    describe_figures_on_upload: bool | None = None
     extract_on_add: bool | None = None
     verify_after_read: bool | None = None
     todo_upcoming_days: int | None = None

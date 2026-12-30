@@ -29,15 +29,15 @@ RESERVED_CLAIM_TYPE_SLUGS = frozenset({
 JSON_ESC = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
 _UNJSON = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 PROMPT_TAG_RE = re.compile(
-    r"<(/?(?:system|user-question|user|assistant|tool|reader-context|manuscript-context|source-extract|source-page|source-page-note|detached-page|reader-annotations|detached-annotations|paper-text|papers|paper|inbox-text|full-source|current-note|attached-notes|attached-context|detached-note|detached-context|note|spar-stance|ask-scope|library-scope|propose-mode|viz-request|recent-chat|chat-history|collections|collection|sources|existing-collections|review|custom-claim-types|cell-pairs|frontier|items|existing-groups|previous-groups|user-guidance)[^>]*)>",
+    r"<(/?(?:system|user-question|user|assistant|tool|reader-context|manuscript-context|source-extract|source-page|source-page-note|detached-page|reader-annotations|detached-annotations|paper-text|papers|paper|inbox-text|full-source|current-note|attached-notes|attached-context|detached-note|detached-context|note|spar-stance|ask-scope|library-scope|propose-mode|viz-request|recent-chat|chat-history|collections|collection|sources|existing-collections|review|custom-claim-types|cell-pairs|frontier|items|existing-groups|previous-groups|user-guidance|caption-context)[^>]*)>",
     re.I,
 )
 _EXTRACT_DEFAULTS_ALLOWLIST = frozenset({
     "profile", "findings", "cited", "claims", "questions", "paper_rqs",
     "methods", "limitations", "assumptions", "future_work", "definitions", "critique",
 })
-_MODEL_SETTING_KEYS = frozenset({"default_model", "small_model", "verifier_model", "second_reader_model"})
-_BOOL_SETTING_KEYS = frozenset({"auto_name_on_upload", "auto_name_inspect_more", "extract_on_add", "verify_after_read", "search_score_floor", "search_context_paragraphs"})
+_MODEL_SETTING_KEYS = frozenset({"default_model", "small_model", "verifier_model", "second_reader_model", "vision_model"})
+_BOOL_SETTING_KEYS = frozenset({"auto_name_on_upload", "auto_name_inspect_more", "describe_figures_on_upload", "extract_on_add", "verify_after_read", "search_score_floor", "search_context_paragraphs"})
 _INT_SETTING_BOUNDS: dict[str, tuple[int, int]] = {
     "search_rrf_k": (1, 1000),
     "search_candidate_pool": (20, 2000),
@@ -61,6 +61,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "small_model": "",
     "verifier_model": "",
     "second_reader_model": "",
+    "vision_model": "",
     "embed_model": "",
     "embed_query_prefix": "",
     "embed_doc_prefix": "",
@@ -75,6 +76,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "search_auto_embed_max": 32,
     "auto_name_on_upload": True,
     "auto_name_inspect_more": False,
+    "describe_figures_on_upload": False,
     "extract_on_add": False,
     "verify_after_read": True,
     "todo_upcoming_days": 4,

@@ -107,6 +107,30 @@ def _extract_context_limit(info: dict) -> int | None:
     return None
 
 
+def _extract_vision(info: dict) -> bool | None:
+    """Extract boolean image/vision input capability from OpenCode v2 Model.Info when advertised."""
+    caps = info.get("capabilities")
+    if isinstance(caps, dict):
+        inp = caps.get("input")
+        if isinstance(inp, dict) and isinstance(inp.get("image"), bool):
+            return inp["image"]
+        if isinstance(caps.get("vision"), bool):
+            return caps["vision"]
+        if isinstance(caps.get("attachment"), bool):
+            return caps["attachment"]
+    mods = info.get("modalities")
+    if isinstance(mods, dict):
+        minp = mods.get("input")
+        if isinstance(minp, (list, tuple)):
+            return any(isinstance(x, str) and x.strip().lower() == "image" for x in minp)
+    in_mods = info.get("input_modalities")
+    if isinstance(in_mods, (list, tuple)):
+        return any(isinstance(x, str) and x.strip().lower() == "image" for x in in_mods)
+    if isinstance(info.get("vision"), bool):
+        return info["vision"]
+    return None
+
+
 def model_ref(spec):
     """Convert 'provider/model' into OpenCode v2's Model.Ref {'providerID', 'id'}, or None."""
     if not (m := parse_model_spec(spec)):
@@ -116,9 +140,10 @@ def model_ref(spec):
 
 
 def normalize_model(info):
-    """Normalize an OpenCode Model.Info object (or 'provider/model' string) -> {id, provider, model, name, variants, context_limit}."""
+    """Normalize an OpenCode Model.Info object (or 'provider/model' string) -> {id, provider, model, name, variants, context_limit, vision}."""
     variants: list[str] = []
     context_limit: int | None = None
+    vision: bool | None = None
     if isinstance(info, str):
         p, _, mid = info.strip().partition("/")
         name = mid
@@ -133,6 +158,7 @@ def normalize_model(info):
         name = str(info.get("name") or mid).strip()
         variants = _extract_variants(info)
         context_limit = _extract_context_limit(info)
+        vision = _extract_vision(info)
     else:
         return None
     if not p or not mid or "/" in p:
@@ -141,4 +167,4 @@ def normalize_model(info):
         spec = parse_model_spec(f"{p}/{mid}")
     except ValueError:
         return None
-    return spec and {"id": spec, "provider": p, "model": mid, "name": name, "variants": variants, "context_limit": context_limit}
+    return spec and {"id": spec, "provider": p, "model": mid, "name": name, "variants": variants, "context_limit": context_limit, "vision": vision}

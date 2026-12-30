@@ -18,10 +18,12 @@ from ._shared import (
     CheckVerdictBody,
     HumanAppContext,
     delete_source_and_forget_chats,
+    etag_matches,
     export_response,
     maybe_auto_name_source,
     pdf_cache_etag,
     pdf_not_modified,
+    schedule_describe_source_figures,
 )
 
 
@@ -95,6 +97,12 @@ class AutoNameBody(StrictModel):
     model: str | None = None
     apply: bool = True
     inspect_more: bool | None = None
+
+
+class DescribeFiguresBody(StrictModel):
+    fig_id: str | None = None
+    model: str | None = None
+    force: bool = False
 
 
 class CollectionBody(StrictModel):
@@ -222,6 +230,8 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         # Enrich any missing bibliographic fields via OpenCode after releasing upload_sem (strictly page-1 verified)
         if kind in ("paper", "manuscript") and not title.strip():
             src = await maybe_auto_name_source(runner, src)
+        if kind == "paper":
+            schedule_describe_source_figures(runner, src, bus=bus)
         return src
 
     @router.post("/api/sources/standardize-venues")
@@ -321,6 +331,39 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         src = sources.get_source(ws, ref)
         ids = [x for x in delete_items.split(",") if x] if delete_items else []
         return delete_source_and_forget_chats(ws, src["id"], runner=runner, delete_item_ids=ids)
+
+    @router.get("/api/sources/{ref}/figures/{fig_id}.png")
+    def api_figure_png(ref: str, fig_id: str, request: Request) -> Response:
+        src = sources.get_source(ws, ref)
+        fig = next((f for f in (src.get("figures") or []) if f.get("fig_id") == fig_id), None)
+        if fig is None or not fig.get("image_path"):
+            raise FileNotFoundError(f"figure image not found: {fig_id}")
+        img_path = safe_child(ws.source_dir(src["id"], src["kind"]), str(fig["image_path"]))
+        if not img_path.is_file():
+            raise FileNotFoundError(f"figure image not found: {fig_id}")
+        etag = pdf_cache_etag(src, kind=f"fig:{fig_id}", page=int(fig.get("page") or 0))
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, no-cache",
+            "Content-Security-Policy": PDF_CSP,
+            "X-Content-Type-Options": "nosniff",
+        }
+        if etag_matches(request, etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content=img_path.read_bytes(), media_type="image/png", headers=headers)
+
+    @router.post("/api/sources/{ref}/figures/describe")
+    async def api_describe_figures(ref: str, body: DescribeFiguresBody | None = None) -> dict[str, Any]:
+        b = body or DescribeFiguresBody()
+        res = await asyncio.to_thread(
+            runner.describe_source_figures,
+            ref,
+            fig_id=b.fig_id,
+            model=b.model,
+            force=b.force,
+        )
+        bus.publish({"t": "change", "tables": ["source_figures"]})
+        return res
 
     @router.get("/api/sources/{ref}/page/{page}.png")
     def api_page_png(ref: str, page: int, request: Request, q: str | None = None, dpi: int = 150) -> Response:

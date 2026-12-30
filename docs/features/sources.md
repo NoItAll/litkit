@@ -3,9 +3,9 @@
 Detail for [FEATURES.md](../FEATURES.md). CLI/API arguments and export catalog: [REFERENCE.md](../REFERENCE.md).
 
 ## Ingestion
-- PDF extraction (pypdfium2 or offline Docling + Tesseract in EN/DE/FR/ES) to immutable `sources/{papers,manuscripts}/<id>/`
-  (`source.pdf`, `raw.md`, `tables/`), with page/pixel/text caps and page-1-verified bibliographic metadata (title,
-  authors, year, DOI, clean slug; configurable in Settings).
+- PDF extraction (geometry-aware pypdfium2 or offline Docling + Tesseract in EN/DE/FR/ES, with paragraph reflow and
+  `[Table/Figure — start/end]` delimiters) to immutable `sources/{papers,manuscripts}/<id>/` (`source.pdf`, `raw.md`,
+  `tables/`, cropped `figures/*.png`), with page/pixel/text caps and page-1-verified bibliographic metadata.
 - Line-cited transcripts and attached manuscript materials (`.pdf`, `.txt`, `.md`, `.csv`) with normalized block
   anchors (`p<page>-<hash6>`, `l<line>-<hash6>`).
 - Server-side `inbox/` in `litkit-docker`: `/inbox` uses `litkit_inbox_list` (capped, tag-escaped page-1 text) and
@@ -28,6 +28,7 @@ Detail for [FEATURES.md](../FEATURES.md). CLI/API arguments and export catalog: 
   via *Make this my default*. Manual PDF-Editor annotation & `+Claim` support all built-in/custom types and multi-quote
   findings; verbatim quotes store PDF `rects` and labels (`limitation`, `assumption`, `future-work`, `definition`,
   `critique`); shared `methods` (`mt-`, mergeable names).
-- AI figure/table descriptions and focus summaries stored as leads only (never evidence); server-side PDF page PNGs
-  (`GET /api/sources/{ref}/page/{page}.png?q=…`) with quote highlights and toggleable **Fit** auto-scaling (on by default
-  in Sources & Grading).
+- AI figure/table descriptions (on-demand or opt-in on upload via existing configured LLMs, optional `vision_model`
+  override, cropped `GET /api/sources/{ref}/figures/{fig_id}.png`) and focus summaries stored as leads only (never
+  evidence); server-side PDF page PNGs (`GET /api/sources/{ref}/page/{page}.png?q=…`) with quote highlights and
+  toggleable **Fit** auto-scaling (on by default in Sources & Grading).

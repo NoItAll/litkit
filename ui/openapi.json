@@ -1571,6 +1571,110 @@
         }
       }
     },
+    "/api/sources/{ref}/figures/{fig_id}.png": {
+      "get": {
+        "summary": "Api Figure Png",
+        "operationId": "api_figure_png_api_sources__ref__figures__fig_id__png_get",
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Ref"
+            }
+          },
+          {
+            "name": "fig_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Fig Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sources/{ref}/figures/describe": {
+      "post": {
+        "summary": "Api Describe Figures",
+        "operationId": "api_describe_figures_api_sources__ref__figures_describe_post",
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Ref"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DescribeFiguresBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Describe Figures Api Sources  Ref  Figures Describe Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/sources/{ref}/page/{page}.png": {
       "get": {
         "summary": "Api Page Png",
@@ -11217,6 +11321,40 @@
         ],
         "title": "CustomClaimTypeInput"
       },
+      "DescribeFiguresBody": {
+        "properties": {
+          "fig_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fig Id"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "DescribeFiguresBody"
+      },
       "DossierCreateBody": {
         "properties": {
           "title": {
@@ -13559,6 +13697,17 @@
             ],
             "title": "Second Reader Model"
           },
+          "vision_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vision Model"
+          },
           "embed_model": {
             "anyOf": [
               {
@@ -13712,6 +13861,17 @@
               }
             ],
             "title": "Auto Name Inspect More"
+          },
+          "describe_figures_on_upload": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Describe Figures On Upload"
           },
           "extract_on_add": {
             "anyOf": [
