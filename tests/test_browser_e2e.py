@@ -3338,6 +3338,136 @@ class TestBrowserE2E(unittest.TestCase):
 
         self._assert_clean_browser(page, *errors)
 
+    def test_grading_notes_comparison_chat_and_mermaid_fullscreen(self) -> None:
+        """Grading Notes comparison chat (manuscripts + research scope, -> Note) and full-screen Mermaid viewer."""
+        from playwright.sync_api import expect
+
+        # Seed a grading note, a manuscript dossier, and a research source
+        gn = notes_chats.upsert_note(
+            self.ws,
+            "cohort-compare-e2e",
+            title="Cohort Comparison E2E",
+            body_md="Initial rubric comparison draft.",
+            scope="grading",
+            actor="human",
+        )
+        tmp_dir = Path(self._tmp.name)
+        paper_pdf = _make_pdf(
+            tmp_dir / "ref-paper-e2e.pdf",
+            ["Reference Method Paper", "Section 1: The benchmark achieved 91% accuracy on the cohort."],
+        )
+        ref_src = ingest.ingest_pdf(
+            self.ws, paper_pdf, title="Reference Method Paper", authors=["R. Bench"], year=2025, actor="human"
+        )
+        ms_pdf = _make_pdf(
+            tmp_dir / "student-ms-e2e.pdf",
+            ["Student Thesis Draft E2E", "Results: Our pipeline achieved 88% accuracy on the same cohort."],
+        )
+        ms_src = ingest.ingest_pdf(
+            self.ws, ms_pdf, title="Student Thesis Draft E2E", kind="manuscript", actor="human"
+        )
+
+        self.oc.answer = (
+            "Comparison summary between Student Thesis Draft E2E and Reference Method Paper.\n\n"
+            "```mermaid\n"
+            "graph LR\n"
+            "  MS[Student Draft 88%] --> CMP[Comparison]\n"
+            "  REF[Reference Paper 91%] --> CMP\n"
+            "```\n"
+        )
+
+        _ctx, page, *errors = self._open_authenticated_page()
+        page.goto(f"{self.base_url}/grading/notes/{gn['slug']}", wait_until="domcontentloaded")
+        expect(page.locator("lk-grading-notes")).to_be_visible(timeout=10000)
+
+        # Start a new comparison chat from the Grading Notes sidebar -> opens Split view with active note attached
+        page.locator("lk-workspace-chat-list").get_by_role("button", name="+ Chat").click()
+        expect(page.locator("lk-chat-scope-bar")).to_be_visible(timeout=5000)
+        expect(page.locator("lk-chat-scope-bar")).to_contain_text("Cohort Comparison E2E")
+
+        # Open + Scope and select BOTH a Manuscript dossier AND a Research source
+        page.locator("lk-chat-scope-bar").get_by_role("button", name="+ Scope").click()
+        scope_pop = page.locator("lk-chat-scope-bar .popover-panel")
+        expect(scope_pop).to_be_visible(timeout=5000)
+        scope_pop.get_by_role("button", name=re.compile("Student Thesis Draft E2E")).click()
+        scope_pop.get_by_role("button", name=re.compile("Reference Method Paper")).click()
+        page.keyboard.press("Escape")
+        expect(page.locator("lk-chat-scope-bar")).to_contain_text("Student Thesis Draft E2E")
+        expect(page.locator("lk-chat-scope-bar")).to_contain_text("Reference Method Paper")
+
+        # Grading comparison chat is read-only: Options and + Link buttons must not appear
+        chat_panel = page.locator("lk-chat-panel")
+        expect(chat_panel.get_by_role("button", name=re.compile("^Options"))).to_have_count(0)
+        expect(chat_panel.get_by_role("button", name=re.compile(r"^\+ Link"))).to_have_count(0)
+
+        # Send prompt and verify kind='grading' chat creation + Mermaid rendering in reply
+        composer = chat_panel.locator('textarea[name="chatDraft"]')
+        composer.fill("Compare accuracy across the thesis draft and reference paper")
+        with page.expect_response(lambda r: r.url.endswith("/api/chats") and r.request.method == "POST" and r.status == 200) as create_ev:
+            with page.expect_response(lambda r: r.url.endswith("/turn") and r.request.method == "POST" and r.status == 200):
+                chat_panel.get_by_role("button", name="Send", exact=True).click()
+        created_chat = create_ev.value.json()
+        self.assertEqual(created_chat["kind"], "grading")
+        self.assertIn(ms_src["id"], created_chat["scope"].get("manuscripts", []))
+        self.assertIn(ref_src["id"], created_chat["scope"].get("sources", []))
+
+        # Inline Mermaid diagram renders inside the chat reply
+        mmd_card = chat_panel.locator("lk-safe-mermaid").first
+        expect(mmd_card.locator(".mmd-canvas svg")).to_be_visible(timeout=15000)
+
+        # Extend Mermaid figure to full screen
+        mmd_card.get_by_role("button", name="Open Mermaid diagram in full screen").click()
+        fs_backdrop = mmd_card.locator(".mmd-backdrop.mmd-fullscreen")
+        expect(fs_backdrop).to_be_visible(timeout=5000)
+        fs_modal = fs_backdrop.locator(".mmd-modal")
+        fs_svg = fs_backdrop.locator(".mmd-modal-canvas svg")
+        expect(fs_svg).to_be_visible(timeout=5000)
+
+        fs_geom = page.evaluate(
+            """() => {
+              const modal = document.querySelector('.mmd-fullscreen .mmd-modal');
+              const svg = document.querySelector('.mmd-fullscreen .mmd-modal-canvas svg');
+              const mr = modal.getBoundingClientRect();
+              const sr = svg.getBoundingClientRect();
+              return {
+                vw: window.innerWidth,
+                vh: window.innerHeight,
+                mw: mr.width,
+                mh: mr.height,
+                sw: sr.width,
+                sh: sr.height,
+                maxW: svg.style.maxWidth,
+              };
+            }"""
+        )
+        self.assertGreaterEqual(fs_geom["mw"], fs_geom["vw"] - 2, fs_geom)
+        self.assertGreaterEqual(fs_geom["mh"], fs_geom["vh"] - 2, fs_geom)
+        self.assertGreater(fs_geom["sw"], 100, fs_geom)
+        self.assertGreater(fs_geom["sh"], 40, fs_geom)
+        self.assertEqual(fs_geom["maxW"], "", fs_geom)
+
+        # Full-screen zoom controls work and scale the diagram cleanly
+        zoom_lbl = fs_modal.locator(".zoom-lbl")
+        zoom_before = zoom_lbl.inner_text()
+        fs_modal.get_by_role("button", name="Zoom in").click()
+        expect(zoom_lbl).not_to_have_text(zoom_before, timeout=3000)
+        fs_modal.get_by_role("button", name="100%", exact=True).click()
+        expect(zoom_lbl).to_have_text("100%", timeout=3000)
+        fs_modal.get_by_role("button", name="Fit", exact=True).click()
+        expect(zoom_lbl).not_to_have_text("100%", timeout=3000)
+
+        # Close full screen via Escape
+        page.keyboard.press("Escape")
+        expect(fs_backdrop).to_have_count(0)
+
+        # Append reply to active grading note via -> Note (stays in scope='grading')
+        with page.expect_response(lambda r: "/append" in r.url and r.request.method == "POST" and r.status == 200):
+            chat_panel.get_by_role("button", name="→ Note").first.click()
+        updated_note = notes_chats.get_note(self.ws, gn["slug"], scope="grading")
+        self.assertIn("Comparison summary between Student Thesis Draft E2E", updated_note["body_md"])
+
+        self._assert_clean_browser(page, *errors)
+
 
 if __name__ == "__main__":
     unittest.main()
