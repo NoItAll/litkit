@@ -59,6 +59,8 @@ export interface ItemTypeOption {
   group: 'claims' | 'other';
 }
 
+import { computeViewportPopoverPos } from '../../core/ui-utils';
+
 export interface FixedPopoverPos {
   top: number | null;
   bottom: number | null;
@@ -263,19 +265,10 @@ export function computeFixedPopoverPos(
   btn: HTMLElement | null,
   align: 'left' | 'right',
 ): FixedPopoverPos {
-  if (typeof window === 'undefined' || !btn || typeof btn.getBoundingClientRect !== 'function') {
-    return { top: 80, bottom: null, left: 16, width: 360 };
-  }
-  const rect = btn.getBoundingClientRect();
-  const vw = window.innerWidth || 1024;
-  const vh = window.innerHeight || 768;
-  const margin = 12;
-  const popW = Math.min(360, vw - margin * 2);
-  const desiredLeft = align === 'right' ? rect.right - popW : rect.left;
-  const left = Math.max(margin, Math.min(desiredLeft, vw - popW - margin));
-  const flipAbove = vh - rect.bottom < 250 && rect.top > 250;
-  if (flipAbove) {
-    return { top: null, bottom: Math.max(margin, vh - rect.top + 4), left, width: popW };
-  }
-  return { top: Math.max(margin, rect.bottom + 4), bottom: null, left, width: popW };
+  return computeViewportPopoverPos(btn, {
+    width: 360,
+    minBelowSpace: 250,
+    align,
+    anchorBottomOnFlip: true,
+  });
 }

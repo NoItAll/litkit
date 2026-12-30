@@ -19,11 +19,11 @@ import {
   isLabeledPassageKind as isLabeledPassageKindUtil,
 } from '../../core/extraction-types';
 import {
-  computePageOffset,
   describePageNumbering,
   formatPageRef,
   offsetToAnchorPair,
   sourcePdfPageLabels,
+  validateSourceMetaDraft,
 } from '../../core/page-labels';
 import {
   computeSourceFacets,
@@ -1943,38 +1943,22 @@ export class PapersStore {
       this.metaError.set('Title cannot be empty.');
       return;
     }
-    const rawYear = this.metaYear.trim();
-    let yr: number | null = null;
-    if (rawYear !== '') {
-      if (!/^\d{4}$/.test(rawYear)) {
-        this.metaError.set('Enter a valid 4-digit year (e.g. 2024), or leave blank to clear.');
-        return;
-      }
-      const parsed = Number(rawYear);
-      const maxYear = new Date().getFullYear() + 5;
-      if (parsed < 1400 || parsed > maxYear) {
-        this.metaError.set(`Year must be between 1400 and ${maxYear}.`);
-        return;
-      }
-      yr = parsed;
-    }
-    let pageOffset: number | undefined;
-    let clearPageOffset = false;
-    if (Number(sel['pages'] || 0) > 0) {
-      if (this.metaPageOffsetActive) {
-        const pdfP = Math.max(1, Math.floor(Number(this.metaPdfAnchor) || 1));
-        const refP = Math.max(1, Math.floor(Number(this.metaRefAnchor) || 1));
-        pageOffset = computePageOffset(pdfP, refP);
-        if (!Number.isFinite(pageOffset) || pageOffset < -10000 || pageOffset > 100000) {
-          this.metaError.set('Page offset must be between -10000 and 100000.');
-          return;
-        }
-      } else if (sel['page_offset'] !== null && sel['page_offset'] !== undefined) {
-        clearPageOffset = true;
-      }
+    const validated = validateSourceMetaDraft({
+      year: this.metaYear,
+      authors: this.metaAuthors,
+      pages: Number(sel['pages'] || 0),
+      existingPageOffset: sel['page_offset'],
+      pageOffsetActive: this.metaPageOffsetActive,
+      pdfAnchor: this.metaPdfAnchor,
+      refAnchor: this.metaRefAnchor,
+    });
+    if (!validated.ok) {
+      this.metaError.set(validated.error);
+      return;
     }
     this.metaError.set('');
-    const authors = this.metaAuthors.split(';').map((s) => s.trim()).filter(Boolean);
+    const { year: yr, authors, pageOffset, clearPageOffset } = validated;
+    const rawYear = this.metaYear.trim();
     const newSlug = this.metaSlug.trim();
     this.savingMeta.set(true);
     try {

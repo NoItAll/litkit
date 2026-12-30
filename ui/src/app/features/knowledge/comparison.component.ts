@@ -547,8 +547,8 @@ export class ComparisonComponent {
     );
   }
 
-  copyLink(): Promise<void> {
-    return this.toast.copy(`[[compare:${this.rqId()}]]`, 'Copied. Paste it on a line of its own in a note.');
+  async copyLink(): Promise<void> {
+    await this.toast.copy(`[[compare:${this.rqId()}]]`, 'Copied. Paste it on a line of its own in a note.');
   }
 
   async suggest(): Promise<void> {

@@ -144,3 +144,80 @@ export function describePageNumbering(source: Record<string, unknown> | null | u
   }
   return 'Technical PDF pages (1–N)';
 }
+
+export interface SourceMetaDraftInput {
+  year: string;
+  authors: string;
+  authorsSplitNewlines?: boolean;
+  pages: number;
+  existingPageOffset: unknown;
+  pageOffsetActive: boolean;
+  pdfAnchor: number;
+  refAnchor: number;
+  omitUnchangedOffset?: boolean;
+}
+
+export type SourceMetaDraftResult =
+  | { ok: false; field: 'year' | 'page_offset'; error: string }
+  | {
+      ok: true;
+      year: number | null;
+      authors: string[];
+      pageOffset: number | undefined;
+      clearPageOffset: boolean;
+    };
+
+/** Validate and normalize shared bibliographic year, authors, and PDF page_offset form fields. */
+export function validateSourceMetaDraft(input: SourceMetaDraftInput): SourceMetaDraftResult {
+  const rawYear = input.year.trim();
+  let year: number | null = null;
+  if (rawYear !== '') {
+    if (!/^\d{4}$/.test(rawYear)) {
+      return {
+        ok: false,
+        field: 'year',
+        error: 'Enter a valid 4-digit year (e.g. 2024), or leave blank to clear.',
+      };
+    }
+    const parsed = Number(rawYear);
+    const maxYear = new Date().getFullYear() + 5;
+    if (parsed < 1400 || parsed > maxYear) {
+      return {
+        ok: false,
+        field: 'year',
+        error: `Year must be between 1400 and ${maxYear}.`,
+      };
+    }
+    year = parsed;
+  }
+
+  const authors = input.authors
+    .split(input.authorsSplitNewlines ? /[;\n]+/ : ';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let pageOffset: number | undefined;
+  let clearPageOffset = false;
+  if (Number(input.pages || 0) > 0) {
+    const hadManualOffset = input.existingPageOffset !== null && input.existingPageOffset !== undefined;
+    if (input.pageOffsetActive) {
+      const pdfP = Math.max(1, Math.floor(Number(input.pdfAnchor) || 1));
+      const refP = Math.max(1, Math.floor(Number(input.refAnchor) || 1));
+      const computedVal = computePageOffset(pdfP, refP);
+      if (!Number.isFinite(computedVal) || computedVal < -10000 || computedVal > 100000) {
+        return {
+          ok: false,
+          field: 'page_offset',
+          error: 'Page offset must be between -10000 and 100000.',
+        };
+      }
+      if (!input.omitUnchangedOffset || !hadManualOffset || Number(input.existingPageOffset) !== computedVal) {
+        pageOffset = computedVal;
+      }
+    } else if (hadManualOffset) {
+      clearPageOffset = true;
+    }
+  }
+
+  return { ok: true, year, authors, pageOffset, clearPageOffset };
+}

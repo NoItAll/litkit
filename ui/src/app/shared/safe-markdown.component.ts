@@ -414,7 +414,8 @@ export class SafeMarkdownComponent implements OnDestroy {
   }
 
   async copyCode(idx: number, text: string): Promise<void> {
-    await this.copyText(text, 'Code copied');
+    const ok = await this.toast.copy(text, 'Code copied');
+    if (!ok) return;
     this.copiedIdx.set(idx);
     if (this.copyTimer) clearTimeout(this.copyTimer);
     this.copyTimer = setTimeout(() => {
@@ -424,11 +425,6 @@ export class SafeMarkdownComponent implements OnDestroy {
   }
 
   async copyText(text: string, msg: string): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(text);
-      this.toast.show(msg, 'success');
-    } catch {
-      this.toast.show('Clipboard copy failed', 'error');
-    }
+    await this.toast.copy(text, msg);
   }
 }

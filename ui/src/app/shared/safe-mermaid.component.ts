@@ -826,18 +826,14 @@ export class SafeMermaidComponent implements OnDestroy {
   }
 
   async copySource(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(this.source());
-      this.copied.set(true);
-      this.toast.show('Mermaid code copied', 'success');
-      if (this.copyTimer) clearTimeout(this.copyTimer);
-      this.copyTimer = setTimeout(() => {
-        this.copyTimer = null;
-        this.copied.set(false);
-      }, 1400);
-    } catch {
-      this.toast.show('Copy failed', 'error');
-    }
+    const ok = await this.toast.copy(this.source(), 'Mermaid code copied', { errorMessage: 'Copy failed' });
+    if (!ok) return;
+    this.copied.set(true);
+    if (this.copyTimer) clearTimeout(this.copyTimer);
+    this.copyTimer = setTimeout(() => {
+      this.copyTimer = null;
+      this.copied.set(false);
+    }, 1400);
   }
 
   downloadSvg(): void {

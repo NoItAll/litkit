@@ -23,6 +23,7 @@ import { GFM } from '@lezer/markdown';
 import { Router } from '@angular/router';
 import { ApiService } from '../core/api.service';
 import { CiteModalService } from '../core/cite-modal.service';
+import { applyDueDateCommand, applyTodoContainerCommand } from '../core/cm-commands';
 import {
   type LivePreviewCallbacks,
   buildLiveDecorations,
@@ -42,7 +43,6 @@ import {
   type NoteTodoListResponse,
   type TodoBlockConfig,
   addDaysIso,
-  isValidIsoDate,
   localTodayIso,
   toggleNoteTodo,
 } from '../core/todo-block';
@@ -1128,44 +1128,11 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
   }
 
   insertDueDate(isoDate: string): void {
-    const clean = (isoDate || '').trim();
-    if (!isValidIsoDate(clean)) return;
-    this.dueMenuOpen.set(false);
     const v = this.view;
     if (!v) return;
-    const pos = v.state.selection.main.head;
-    const line = v.state.doc.lineAt(pos);
-    const text = line.text;
-    const dueRe = /@due\(\s*\d{4}-\d{2}-\d{2}\s*\)|(?:(?<=^)|(?<=\s))due:\d{4}-\d{2}-\d{2}(?=$|\s|[,.;:!?)\]])/i;
-    const token = `@due(${clean})`;
-    let nextLine: string;
-    let cursorPos: number;
-    const taskMatch = text.match(/^(\s*[-*+]\s+\[[ xX]\])(?:\s+(.*))?$/);
-    if (dueRe.test(text)) {
-      nextLine = text.replace(dueRe, token);
-      cursorPos = line.from + nextLine.length;
-    } else if (taskMatch) {
-      const marker = taskMatch[1];
-      const rest = (taskMatch[2] ?? '').trim();
-      if (rest) {
-        nextLine = `${marker} ${rest} ${token}`;
-        cursorPos = line.from + nextLine.length;
-      } else {
-        nextLine = `${marker}  ${token}`;
-        cursorPos = line.from + marker.length + 1;
-      }
-    } else if (!text.trim()) {
-      nextLine = `- [ ]  ${token}`;
-      cursorPos = line.from + 6;
-    } else {
-      nextLine = `- [ ] ${text.trim()} ${token}`;
-      cursorPos = line.from + nextLine.length;
+    if (applyDueDateCommand(v, isoDate)) {
+      this.dueMenuOpen.set(false);
     }
-    v.dispatch({
-      changes: { from: line.from, to: line.to, insert: nextLine },
-      selection: EditorSelection.cursor(cursorPos),
-    });
-    v.focus();
   }
 
   insertTodoContainer(): void {
@@ -1173,14 +1140,7 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
     this.mermaidMenuOpen.set(false);
     const v = this.view;
     if (!v) return;
-    const { from, to } = v.state.selection.main;
-    const prefix = from > 0 && v.state.sliceDoc(from - 1, from) !== '\n' ? '\n\n' : '';
-    const block = `${prefix}\`\`\`todo\ndeadline: all\ndone: false\n\`\`\`\n`;
-    v.dispatch({
-      changes: { from, to, insert: block },
-      selection: EditorSelection.cursor(from + block.length),
-    });
-    v.focus();
+    applyTodoContainerCommand(v);
   }
 
   private async fetchLiveTodos(cfg: TodoBlockConfig): Promise<NoteTodoListResponse | null> {

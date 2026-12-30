@@ -338,6 +338,56 @@ export async function runAsyncAction<T>(opts: AsyncActionOptions<T>): Promise<T 
 
 export const runMutation = runAsyncAction;
 
+export interface ViewportPopoverRect {
+  top: number | null;
+  bottom: number | null;
+  left: number;
+  width: number;
+}
+
+/**
+ * Compute viewport-clamped `position: fixed` coordinates anchored to `trigger`.
+ * Flips above the trigger when vertical space below is smaller than `minBelowSpace`.
+ */
+export function computeViewportPopoverPos(
+  trigger: HTMLElement | null,
+  opts: {
+    width: number;
+    minBelowSpace?: number;
+    align?: 'left' | 'right';
+    margin?: number;
+    gap?: number;
+    anchorBottomOnFlip?: boolean;
+    flipHeight?: number;
+  },
+): ViewportPopoverRect {
+  const margin = opts.margin ?? 12;
+  const gap = opts.gap ?? 4;
+  if (typeof window === 'undefined' || !trigger || typeof trigger.getBoundingClientRect !== 'function') {
+    return { top: 80, bottom: null, left: 16, width: opts.width };
+  }
+  const rect = trigger.getBoundingClientRect();
+  const vw = window.innerWidth || 1024;
+  const vh = window.innerHeight || 768;
+  const width = Math.min(opts.width, vw - margin * 2);
+  const desiredLeft = opts.align === 'right' ? rect.right - width : rect.left;
+  const left = Math.max(margin, Math.min(desiredLeft, vw - width - margin));
+  const minBelow = opts.minBelowSpace ?? 180;
+  const spaceBelow = vh - rect.bottom - margin;
+  if (opts.anchorBottomOnFlip) {
+    if (vh - rect.bottom < minBelow && rect.top > minBelow) {
+      return { top: null, bottom: Math.max(margin, vh - rect.top + gap), left, width };
+    }
+    return { top: Math.max(margin, rect.bottom + gap), bottom: null, left, width };
+  }
+  const flipH = opts.flipHeight ?? minBelow;
+  const top =
+    spaceBelow >= minBelow
+      ? Math.min(vh - minBelow - margin, rect.bottom + gap)
+      : Math.max(margin, rect.top - Math.min(flipH, rect.top - margin) - gap);
+  return { top, bottom: null, left, width };
+}
+
 const bodyScrollLocks = new WeakMap<CSSStyleDeclaration, { count: number; prev: string }>();
 
 /**

@@ -6,11 +6,11 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { DocChatController, toDocChatTarget } from '../../core/doc-chat';
 import { EventsService, watchEventsJobEvents, watchEventsTables } from '../../core/events.service';
 import {
-  computePageOffset,
   describePageNumbering,
   formatPageRef,
   offsetToAnchorPair,
   sourcePdfPageLabels,
+  validateSourceMetaDraft,
 } from '../../core/page-labels';
 import { ToastService } from '../../core/toast.service';
 import {
@@ -35,7 +35,6 @@ import {
 } from '../../shared/source-viewer.component';
 import {
   CheckTargetKey,
-  CitationViewMode,
   CriterionSaveState,
   DocType,
   FindingCategory,
@@ -45,25 +44,20 @@ import {
   GradeStatusFilter,
   LAST_DOCTYPE_KEY,
   LAST_RUBRIC_KEY,
-  PRESET_RUBRIC_DEFS,
   RubricCriterionRow,
   VALID_DOC_TYPES,
   WorkbenchTab,
   buildRubricCriteriaFromRows,
   categoryLabel,
-  countRubricUsage,
   criterionRowStatus,
   docTypeLabel,
   extractFindingJumpLocator,
   extractFindingQuoteJumpLocator,
-  filterVerifiableCitationIds,
-  findRubricCollision,
   findingQuotes,
   isCitationVerifiable,
   isOffScaleMark,
   nextUniqueRubricSlug,
   parseAnnotationLine,
-  parseBulkCriteriaText,
   readGradingSession,
   readStoredPreference,
   rubricCriteria,
@@ -72,6 +66,8 @@ import {
   writeGradingSession,
   writeStoredPreference,
 } from './grading-helpers';
+import { GradingCitationsController } from './grading-citations.controller';
+import { RubricsManagerController } from './rubrics-manager.controller';
 
 export interface GradingDomHooks {
   scrollRubricForm?: () => void;
@@ -160,27 +156,54 @@ export class GradingStore {
     failures: Array<{ filename: string; reason: string }>;
   } | null>(null);
 
+  // Shared Rubrics Manager controller (/grading/rubrics)
+  readonly rubricsMgr = new RubricsManagerController({
+    api: this.api,
+    toast: this.toast,
+    saving: this.saving,
+    getRubrics: () => this.rubrics(),
+    getDossiers: () => this.dossiers(),
+    loadLists: () => this.loadLists(),
+    scrollRubricForm: () => this.domHooks?.scrollRubricForm?.(),
+  });
+
+  // Shared Citations audit controller
+  readonly citationsCtrl = new GradingCitationsController({
+    api: this.api,
+    toast: this.toast,
+    getActiveSlug: () => this.activeSlug(),
+    getDossierSwitchSeq: () => this.dossierSwitchSeq,
+    getDossierData: () => this.dossierData(),
+    getActiveDossierRef: () => this.activeDossierRef(),
+    loadDossier: (slug, background) => this.loadDossier(slug, background),
+  });
+
   // Rubric editor & inline delete confirmations
-  readonly rubricFormOpen = signal(false);
-  readonly confirmDeleteRubricId = signal('');
+  readonly rubricFormOpen = this.rubricsMgr.rubricFormOpen;
+  readonly confirmDeleteRubricId = this.rubricsMgr.confirmDeleteRubricId;
   readonly confirmDeleteDossierSlug = signal('');
   readonly deletingDossierSlug = signal('');
   readonly confirmDeleteAttId = signal('');
   readonly deletingAttId = signal('');
   readonly confirmDeleteFindingId = signal('');
   readonly deletingFindingId = signal('');
-  readonly pendingPresetCollision = signal('');
-  readonly rubricFormCollision = signal<Record<string, unknown> | null>(null);
-  readonly confirmSaveInUseRubric = signal(false);
-  readonly rubricFormError = signal('');
-  editingRubricSlug = '';
-  readonly editingRubricId = signal('');
-  private editingRubricOrigScale = '';
-  private editingRubricOrigKeys = '';
-  rbTitle = '';
-  rbScaleText = '1.0, 1.3, 1.7, 2.0, 2.3, 2.7, 3.0, 3.3, 3.7, 4.0, 5.0';
-  rbCriteriaText = '';
-  rbCriteriaRows: RubricCriterionRow[] = [{ key: '', label: '', description: '' }];
+  readonly pendingPresetCollision = this.rubricsMgr.pendingPresetCollision;
+  readonly rubricFormCollision = this.rubricsMgr.rubricFormCollision;
+  readonly confirmSaveInUseRubric = this.rubricsMgr.confirmSaveInUseRubric;
+  readonly rubricFormError = this.rubricsMgr.rubricFormError;
+  readonly editingRubricId = this.rubricsMgr.editingRubricId;
+  readonly editingRubricUsageCount = this.rubricsMgr.editingRubricUsageCount;
+
+  get editingRubricSlug(): string { return this.rubricsMgr.editingRubricSlug; }
+  set editingRubricSlug(v: string) { this.rubricsMgr.editingRubricSlug = v; }
+  get rbTitle(): string { return this.rubricsMgr.rbTitle; }
+  set rbTitle(v: string) { this.rubricsMgr.rbTitle = v; }
+  get rbScaleText(): string { return this.rubricsMgr.rbScaleText; }
+  set rbScaleText(v: string) { this.rubricsMgr.rbScaleText = v; }
+  get rbCriteriaText(): string { return this.rubricsMgr.rbCriteriaText; }
+  set rbCriteriaText(v: string) { this.rubricsMgr.rbCriteriaText = v; }
+  get rbCriteriaRows(): RubricCriterionRow[] { return this.rubricsMgr.rbCriteriaRows; }
+  set rbCriteriaRows(v: RubricCriterionRow[]) { this.rubricsMgr.rbCriteriaRows = v; }
 
   // Inline rubric creator on Grade tab
   readonly inlineRubricOpen = signal(false);
@@ -190,7 +213,7 @@ export class GradingStore {
 
   // Workbench state
   readonly dossierData = signal<Record<string, unknown> | null>(null);
-  readonly citationsData = signal<Record<string, unknown> | null>(null);
+  readonly citationsData = this.citationsCtrl.citationsData;
   readonly panelOpen = signal(true);
   readonly leftPanePct = signal<number>(readSplitPct(GRADING_SPLIT_STORAGE_KEY, GRADING_SPLIT_DEFAULT_PCT));
   readonly splitDragging = signal(false);
@@ -237,20 +260,20 @@ export class GradingStore {
   readonly savingCriteria = signal<Set<string>>(new Set());
   private markSaveSeq: Record<string, number> = {};
 
-  // Citations tab
-  readonly citBusy = signal(false);
-  readonly scanVerifyBusy = signal(false);
+  // Citations tab (aliased from GradingCitationsController)
+  readonly citBusy = this.citationsCtrl.citBusy;
+  readonly scanVerifyBusy = this.citationsCtrl.scanVerifyBusy;
   readonly checkStarting = signal(false);
-  readonly verifyingCitations = signal(false);
-  readonly citView = signal<CitationViewMode>('refs');
-  readonly citFilter = signal('');
-  readonly selectedCitationIds = signal<Set<string>>(new Set());
-  readonly citDragOver = signal(false);
-  readonly citUploadingPapers = signal(false);
-  readonly citUploadStatus = signal('');
-  readonly presetSection = signal('');
-  readonly dismissedMismatchIds = signal<Set<string>>(new Set());
-  readonly dismissingMismatchId = signal('');
+  readonly verifyingCitations = this.citationsCtrl.verifyingCitations;
+  readonly citView = this.citationsCtrl.citView;
+  readonly citFilter = this.citationsCtrl.citFilter;
+  readonly selectedCitationIds = this.citationsCtrl.selectedCitationIds;
+  readonly citDragOver = this.citationsCtrl.citDragOver;
+  readonly citUploadingPapers = this.citationsCtrl.citUploadingPapers;
+  readonly citUploadStatus = this.citationsCtrl.citUploadStatus;
+  readonly presetSection = this.citationsCtrl.presetSection;
+  readonly dismissedMismatchIds = this.citationsCtrl.dismissedMismatchIds;
+  readonly dismissingMismatchId = this.citationsCtrl.dismissingMismatchId;
 
   // Findings tab
   readonly findingFilter = signal<FindingCategory>('all');
@@ -308,8 +331,6 @@ export class GradingStore {
   private jumpSeq = 0;
   private dossierSwitchSeq = 0;
   private dossierLoadSeq = 0;
-  private citationsLoadSeq = 0;
-  private citationPresetSeq = 0;
   private rubricSelectSeq = 0;
   private pendingRestorePageSlug = '';
   private shouldRestoreLastDossier = false;
@@ -350,10 +371,6 @@ export class GradingStore {
     return ungraded[0] ?? null;
   });
 
-  readonly editingRubricUsageCount = computed(() =>
-    this.editingRubricId() ? countRubricUsage(this.editingRubricId(), this.dossiers()) : 0,
-  );
-
   readonly attachments = computed(() => (this.dossierData()?.['attachments'] as Record<string, unknown>[] | undefined) ?? []);
   readonly findings = computed(() => (this.dossierData()?.['findings'] as Record<string, unknown>[] | undefined) ?? []);
   readonly rubricMarks = computed(() => (this.dossierData()?.['rubric_marks'] as Record<string, unknown>[] | undefined) ?? []);
@@ -380,35 +397,15 @@ export class GradingStore {
     return atts[0] ?? null;
   });
 
-  readonly citationSummary = computed<Record<string, unknown>>(() => {
-    return (
-      (this.citationsData()?.['summary'] as Record<string, unknown> | undefined) ??
-      (this.dossierData()?.['citation_summary'] as Record<string, unknown> | undefined) ??
-      {}
-    );
-  });
-  readonly citationTotal = computed(() => Number(this.citationSummary()['total_occurrences'] ?? 0));
-  readonly citationRefs = computed(() => (this.citationsData()?.['references'] as Record<string, unknown>[] | undefined) ?? []);
-  readonly citationOccurrences = computed(() => (this.citationsData()?.['occurrences'] as Record<string, unknown>[] | undefined) ?? []);
-  readonly selectedVerifiableIds = computed(() =>
-    filterVerifiableCitationIds(this.selectedCitationIds(), this.citationOccurrences()),
-  );
-  readonly citationAnomalies = computed(() => (this.citationsData()?.['anomalies'] as Record<string, unknown>[] | undefined) ?? []);
-  readonly citationSections = computed(() => ((this.citationSummary()['sections'] as string[] | undefined) ?? []));
-
-  readonly filteredCitationRefs = computed(() => {
-    const q = this.citFilter().trim().toLowerCase();
-    if (!q) return this.citationRefs();
-    return this.citationRefs().filter((r) => `${r['ref_key'] ?? ''} ${r['ref_text'] ?? ''} ${r['matched_title'] ?? ''}`.toLowerCase().includes(q));
-  });
-
-  readonly filteredCitationOccurrences = computed(() => {
-    const q = this.citFilter().trim().toLowerCase();
-    if (!q) return this.citationOccurrences();
-    return this.citationOccurrences().filter((o) =>
-      `${o['ref_key'] ?? ''} ${o['citing_text'] ?? ''} ${o['section'] ?? ''} ${o['matched_slug'] ?? ''}`.toLowerCase().includes(q),
-    );
-  });
+  readonly citationSummary = this.citationsCtrl.citationSummary;
+  readonly citationTotal = this.citationsCtrl.citationTotal;
+  readonly citationRefs = this.citationsCtrl.citationRefs;
+  readonly citationOccurrences = this.citationsCtrl.citationOccurrences;
+  readonly selectedVerifiableIds = this.citationsCtrl.selectedVerifiableIds;
+  readonly citationAnomalies = this.citationsCtrl.citationAnomalies;
+  readonly citationSections = this.citationsCtrl.citationSections;
+  readonly filteredCitationRefs = this.citationsCtrl.filteredCitationRefs;
+  readonly filteredCitationOccurrences = this.citationsCtrl.filteredCitationOccurrences;
 
   readonly filteredFindings = computed(() => {
     const ff = this.findingFilter();
@@ -543,14 +540,10 @@ export class GradingStore {
   resetWorkbenchState(): void {
     ++this.dossierSwitchSeq;
     ++this.dossierLoadSeq;
-    ++this.citationsLoadSeq;
-    ++this.citationPresetSeq;
     this.markSaveSeq = {};
     this.docChat.reset();
-    this.citBusy.set(false);
-    this.scanVerifyBusy.set(false);
+    this.citationsCtrl.reset();
     this.checkStarting.set(false);
-    this.verifyingCitations.set(false);
     this.confirmDeleteAttId.set('');
     this.confirmDeleteFindingId.set('');
     this.confirmReplaceBody.set(false);
@@ -568,11 +561,7 @@ export class GradingStore {
     this.newCommentSourceLabel = '';
     this.newCommentQuote = '';
     this.newCommentText = '';
-    this.citFilter.set('');
-    this.presetSection.set('');
     this.findingFilter.set('all');
-    this.dismissedMismatchIds.set(new Set());
-    this.dismissingMismatchId.set('');
     this.viewerJump.set(null);
     this.annotations.set([]);
     this.discardFindingNoteEdits();
@@ -589,8 +578,6 @@ export class GradingStore {
     this.gradeDirty.set(false);
     this.hydratedDossierSlug = '';
     this.dossierData.set(null);
-    this.citationsData.set(null);
-    this.selectedCitationIds.set(new Set());
   }
 
   closeMenus(): void {
@@ -762,7 +749,6 @@ export class GradingStore {
 
   private listsLoadSeq = 0;
   private foregroundDossierLoads = 0;
-  private citMutationSeq = 0;
 
   async loadLists(): Promise<void> {
     const seq = ++this.listsLoadSeq;
@@ -865,8 +851,7 @@ export class GradingStore {
             }
           }
         } else {
-          ++this.citationsLoadSeq;
-          this.citationsData.set(null);
+          this.citationsCtrl.clearData();
         }
         if (this.tab() === 'chat') void this.docChat.ensureChat();
       }
@@ -887,34 +872,8 @@ export class GradingStore {
     return String(ms['id'] || this.activeSlug());
   }
 
-  async loadCitations(slug: string, apiRef = ''): Promise<void> {
-    const seq = ++this.citationsLoadSeq;
-    const ref = apiRef || this.activeDossierRef() || slug;
-    try {
-      const res = await this.api.client.GET('/api/dossiers/{ref}/citations', { params: { path: { ref } } });
-      if (seq !== this.citationsLoadSeq || this.activeSlug() !== slug) return;
-      if (res.data) {
-        const d = res.data as Record<string, unknown>;
-        this.citationsData.set(d);
-        this.pruneSelectedCitations(d);
-      }
-    } catch {
-      // Non-fatal; retried on next refresh
-    }
-  }
-
-  private pruneSelectedCitations(data: Record<string, unknown>): void {
-    const occs = (data['occurrences'] as Record<string, unknown>[] | undefined) ?? [];
-    const valid = new Set(occs.filter((o) => isCitationVerifiable(o)).map((o) => String(o['id'])));
-    this.selectedCitationIds.update((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (valid.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
+  loadCitations(slug: string, apiRef = ''): Promise<void> {
+    return this.citationsCtrl.loadCitations(slug, apiRef);
   }
 
   // ==================== QUICK MULTI-FILE DOSSIER DROP ====================
@@ -1158,216 +1117,22 @@ export class GradingStore {
   }
 
   // ==================== RUBRICS MANAGER ====================
-  rubricUsageCount(rubricId: string): number {
-    return countRubricUsage(rubricId, this.dossiers());
-  }
-
-  presetTitle(templateKey: string): string {
-    return PRESET_RUBRIC_DEFS[templateKey]?.title ?? templateKey;
-  }
-
-  nextCopySlugForTitle(title: string): string {
-    return nextUniqueRubricSlug(
-      slugify(title, 48) || 'rubric',
-      this.rubrics().map((r) => String(r['slug'] ?? '')),
-    );
-  }
-
-  async seedRubric(templateKey: string): Promise<void> {
-    if (this.saving()) return;
-    const exists = this.rubrics().some((r) => String(r['slug'] ?? '') === templateKey);
-    if (exists) {
-      this.pendingPresetCollision.set(templateKey);
-      return;
-    }
-    await this.confirmOverwritePreset(templateKey);
-  }
-
-  async confirmOverwritePreset(templateKey: string): Promise<void> {
-    if (this.saving()) return;
-    await runMutation({
-      busy: this.saving,
-      toast: this.toast,
-      task: () =>
-        this.api.client.POST('/api/rubrics/seed/{template_key}', {
-          params: { path: { template_key: templateKey } },
-        }),
-      okMsg: 'Rubric preset added',
-      errMsg: 'Could not load preset',
-      onSuccess: async () => {
-        this.pendingPresetCollision.set('');
-        await this.loadLists();
-      },
-    });
-    this.pendingPresetCollision.set('');
-  }
-
-  async addPresetCopy(templateKey: string): Promise<void> {
-    if (this.saving()) return;
-    const tpl = PRESET_RUBRIC_DEFS[templateKey];
-    if (!tpl) {
-      await this.confirmOverwritePreset(templateKey);
-      return;
-    }
-    const copySlug = nextUniqueRubricSlug(
-      templateKey,
-      this.rubrics().map((r) => String(r['slug'] ?? '')),
-    );
-    const suffix = copySlug.replace(new RegExp(`^${templateKey}-`), '') || 'copy';
-    await runMutation({
-      busy: this.saving,
-      toast: this.toast,
-      task: () =>
-        this.api.client.POST('/api/rubrics', {
-          body: {
-            slug: copySlug,
-            title: `${tpl.title} (${suffix})`,
-            scale: [...tpl.scale],
-            criteria: tpl.criteria.map((c) => ({ ...c })),
-          },
-        }),
-      okMsg: 'Rubric copy added',
-      errMsg: 'Could not add preset copy',
-      onSuccess: async () => {
-        this.pendingPresetCollision.set('');
-        await this.loadLists();
-      },
-    });
-    this.pendingPresetCollision.set('');
-  }
-
-  private resetRubricForm(open: boolean): void {
-    this.editingRubricSlug = '';
-    this.editingRubricId.set('');
-    this.editingRubricOrigScale = '';
-    this.editingRubricOrigKeys = '';
-    this.rbTitle = '';
-    if (open) this.rbScaleText = '1.0, 1.3, 1.7, 2.0, 2.3, 2.7, 3.0, 3.3, 3.7, 4.0, 5.0';
-    this.rbCriteriaText = '';
-    this.rbCriteriaRows = [{ key: '', label: '', description: '' }];
-    this.rubricFormCollision.set(null);
-    this.confirmSaveInUseRubric.set(false);
-    this.rubricFormError.set('');
-    this.rubricFormOpen.set(open);
-  }
-
-  toggleRubricForm(): void { this.resetRubricForm(!this.rubricFormOpen()); }
-
-  editRubric(rb: Record<string, unknown>): void {
-    this.editingRubricSlug = String(rb['slug'] ?? '');
-    this.editingRubricId.set(String(rb['id'] ?? ''));
-    this.rbTitle = String(rb['title'] ?? '');
-    const scale = rubricScale(rb);
-    this.rbScaleText = scale.join(', ');
-    this.editingRubricOrigScale = scale.join('|');
-    const crits = rubricCriteria(rb);
-    this.editingRubricOrigKeys = crits.map((c) => c.key).join('|');
-    this.rbCriteriaRows = crits.length > 0
-      ? crits.map((c) => ({ key: c.key, label: c.label, description: c.description ?? '' }))
-      : [{ key: '', label: '', description: '' }];
-    this.rbCriteriaText = '';
-    this.rubricFormCollision.set(null);
-    this.confirmSaveInUseRubric.set(false);
-    this.rubricFormError.set('');
-    this.rubricFormOpen.set(true);
-    setTimeout(() => this.domHooks?.scrollRubricForm?.(), 0);
-  }
-
-  cancelRubricForm(): void { this.resetRubricForm(false); }
-
-  addCriterionRow(): void {
-    this.rbCriteriaRows = [...this.rbCriteriaRows, { key: '', label: '', description: '' }];
-    this.rubricFormError.set('');
-  }
-
-  updateCriterionRow(index: number, field: 'label' | 'description', value: string): void {
-    this.rbCriteriaRows = this.rbCriteriaRows.map((row, idx) =>
-      idx === index ? { ...row, [field]: value } : row,
-    );
-    this.rubricFormError.set('');
-  }
-
-  removeCriterionRow(index: number): void {
-    if (this.rbCriteriaRows.length <= 1) return;
-    this.rbCriteriaRows = this.rbCriteriaRows.filter((_, idx) => idx !== index);
-  }
-
-  onBulkCriteriaTextChange(val: string): void {
-    this.rbCriteriaText = val;
-    this.rubricFormError.set('');
-  }
-
-  private collectFormCriteria(): Array<{ key: string; label: string; description: string }> {
-    const structured = buildRubricCriteriaFromRows(this.rbCriteriaRows);
-    const bulk = parseBulkCriteriaText(this.rbCriteriaText);
-    if (structured.length === 0) return bulk;
-    if (bulk.length === 0) return structured;
-    return buildRubricCriteriaFromRows([...structured, ...bulk]);
-  }
-
-  async saveRubric(confirmedInUse = false, forceCopySlug = ''): Promise<void> {
-    if (this.saving()) return;
-    const title = this.rbTitle.trim();
-    const scale = [...new Set(this.rbScaleText.split(',').map((s) => s.trim()).filter(Boolean))];
-    const criteria = this.collectFormCriteria();
-    if (!title) {
-      this.rubricFormError.set('Enter a rubric title.');
-      return;
-    }
-    if (criteria.length === 0) {
-      this.rubricFormError.set('Add at least one criterion.');
-      this.toast.show('Add at least one criterion', 'error');
-      return;
-    }
-    this.rubricFormError.set('');
-
-    if (!this.editingRubricSlug && !forceCopySlug) {
-      const collision = findRubricCollision(title, this.rubrics());
-      if (collision) {
-        this.rubricFormCollision.set(collision);
-        return;
-      }
-    }
-
-    if (this.editingRubricSlug && !confirmedInUse && this.editingRubricUsageCount() > 0) {
-      const scaleChanged = scale.join('|') !== this.editingRubricOrigScale;
-      const keysChanged = criteria.map((c) => c.key).join('|') !== this.editingRubricOrigKeys;
-      if (scaleChanged || keysChanged) {
-        this.confirmSaveInUseRubric.set(true);
-        return;
-      }
-    }
-
-    const slug = forceCopySlug || this.editingRubricSlug || slugify(title, 48) || 'rubric';
-    await runMutation({
-      busy: this.saving,
-      toast: this.toast,
-      task: () => this.api.client.POST('/api/rubrics', { body: { slug, title, scale, criteria } }),
-      okMsg: 'Rubric saved',
-      errMsg: 'Save rubric failed',
-      onSuccess: async () => {
-        this.cancelRubricForm();
-        await this.loadLists();
-      },
-    });
-  }
-
-  async saveRubricAsCopy(): Promise<void> {
-    const copySlug = this.nextCopySlugForTitle(this.rbTitle);
-    this.rubricFormCollision.set(null);
-    await this.saveRubric(false, copySlug);
-  }
-
-  async deleteRubric(id: string): Promise<void> {
-    const res = await this.api.client.DELETE('/api/rubrics/{ref}', { params: { path: { ref: id } } });
-    this.confirmDeleteRubricId.set('');
-    if (res.error) {
-      this.toast.show(extractError(res.error, 'Delete rubric failed'), 'error');
-      return;
-    }
-    this.toast.show('Rubric deleted', 'info');
-    await this.loadLists();
-  }
+  rubricUsageCount(rubricId: string): number { return this.rubricsMgr.rubricUsageCount(rubricId); }
+  presetTitle(templateKey: string): string { return this.rubricsMgr.presetTitle(templateKey); }
+  nextCopySlugForTitle(title: string): string { return this.rubricsMgr.nextCopySlugForTitle(title); }
+  seedRubric(templateKey: string): Promise<void> { return this.rubricsMgr.seedRubric(templateKey); }
+  confirmOverwritePreset(templateKey: string): Promise<void> { return this.rubricsMgr.confirmOverwritePreset(templateKey); }
+  addPresetCopy(templateKey: string): Promise<void> { return this.rubricsMgr.addPresetCopy(templateKey); }
+  toggleRubricForm(): void { this.rubricsMgr.toggleRubricForm(); }
+  editRubric(rb: Record<string, unknown>): void { this.rubricsMgr.editRubric(rb); }
+  cancelRubricForm(): void { this.rubricsMgr.cancelRubricForm(); }
+  addCriterionRow(): void { this.rubricsMgr.addCriterionRow(); }
+  updateCriterionRow(index: number, field: 'label' | 'description', value: string): void { this.rubricsMgr.updateCriterionRow(index, field, value); }
+  removeCriterionRow(index: number): void { this.rubricsMgr.removeCriterionRow(index); }
+  onBulkCriteriaTextChange(val: string): void { this.rubricsMgr.onBulkCriteriaTextChange(val); }
+  saveRubric(confirmedInUse = false, forceCopySlug = ''): Promise<void> { return this.rubricsMgr.saveRubric(confirmedInUse, forceCopySlug); }
+  saveRubricAsCopy(): Promise<void> { return this.rubricsMgr.saveRubricAsCopy(); }
+  deleteRubric(id: string): Promise<void> { return this.rubricsMgr.deleteRubric(id); }
 
   // ==================== WORKBENCH: BODY & ATTACHMENTS ====================
   selectActiveDoc(sourceId: string): void {
@@ -1491,42 +1256,23 @@ export class GradingStore {
     const ms = this.asRecord(this.dossierData()?.['manuscript']);
     const msId = String(ms['id'] ?? '');
     this.metaError.set('');
-    const rawYear = this.metaYear.trim();
-    let parsedYear: number | null = null;
-    if (rawYear !== '') {
-      if (!/^\d{4}$/.test(rawYear)) {
-        this.metaError.set('Enter a valid 4-digit year (e.g. 2024), or leave blank to clear.');
-        return;
-      }
-      const yr = Number(rawYear);
-      const maxYear = new Date().getFullYear() + 5;
-      if (yr < 1400 || yr > maxYear) {
-        this.metaError.set(`Year must be between 1400 and ${maxYear}.`);
-        return;
-      }
-      parsedYear = yr;
+    const validated = validateSourceMetaDraft({
+      year: this.metaYear,
+      authors: this.metaAuthors,
+      authorsSplitNewlines: true,
+      pages: msId ? Number(ms['pages'] || 0) : 0,
+      existingPageOffset: ms['page_offset'],
+      pageOffsetActive: this.metaPageOffsetActive,
+      pdfAnchor: this.metaPdfAnchor,
+      refAnchor: this.metaRefAnchor,
+      omitUnchangedOffset: true,
+    });
+    if (!validated.ok) {
+      if (validated.field === 'page_offset') this.toast.show(validated.error, 'error');
+      else this.metaError.set(validated.error);
+      return;
     }
-    const parsedAuthors = this.metaAuthors
-      .split(/[;\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    let nextOffset: number | undefined;
-    let clearOffset = false;
-    if (msId && Number(ms['pages'] || 0) > 0) {
-      const hadManualOffset = ms['page_offset'] !== null && ms['page_offset'] !== undefined;
-      if (this.metaPageOffsetActive) {
-        const pdfP = Math.max(1, Math.floor(Number(this.metaPdfAnchor) || 1));
-        const refP = Math.max(1, Math.floor(Number(this.metaRefAnchor) || 1));
-        const computedVal = computePageOffset(pdfP, refP);
-        if (!Number.isFinite(computedVal) || computedVal < -10000 || computedVal > 100000) {
-          this.toast.show('Page offset must be between -10000 and 100000.', 'error');
-          return;
-        }
-        if (!hadManualOffset || Number(ms['page_offset']) !== computedVal) nextOffset = computedVal;
-      } else if (hadManualOffset) {
-        clearOffset = true;
-      }
-    }
+    const { year: parsedYear, authors: parsedAuthors, pageOffset: nextOffset, clearPageOffset: clearOffset } = validated;
     this.saving.set(true);
     try {
       const body = {
@@ -1683,356 +1429,28 @@ export class GradingStore {
     });
   }
 
-  async scanAndVerifyCitations(): Promise<void> {
-    if (this.scanVerifyBusy() || this.citBusy()) return;
-    const slug = this.activeSlug();
-    const ref = this.activeDossierRef();
-    if (!ref) return;
-    this.scanVerifyBusy.set(true);
-    try {
-      const scanned = await this.scanCitations();
-      if (!scanned || this.activeSlug() !== slug) return;
-      const selRes = await this.api.client.POST('/api/dossiers/{ref}/citations/select', {
-        params: { path: { ref } },
-        body: { preset: 'all_in_library', count: 50, section: null, only_in_library: true, unverified_only: true },
-      });
-      if (this.activeSlug() !== slug) return;
-      if (selRes.error) {
-        this.toast.show(extractError(selRes.error, 'Could not select citations'), 'error');
-        return;
-      }
-      const ids = (((selRes.data as Record<string, unknown> | undefined)?.['citation_ids'] as string[] | undefined) ?? []).map(String);
-      this.selectedCitationIds.set(new Set(ids));
-      if (ids.length === 0) {
-        this.toast.show('No unverified in-library citations to check', 'info');
-        return;
-      }
-      await this.verifySelectedCitations();
-    } catch (err) {
-      this.toast.show(extractError(err, 'Could not scan and verify citations'), 'error');
-    } finally {
-      this.scanVerifyBusy.set(false);
-    }
-  }
-
-  async scanCitations(): Promise<boolean> {
-    const slug = this.activeSlug();
-    const ref = this.activeDossierRef();
-    if (!ref) return false;
-    const seq = ++this.citationsLoadSeq;
-    const mutSeq = ++this.citMutationSeq;
-    this.citBusy.set(true);
-    try {
-      const res = await this.api.client.POST('/api/dossiers/{ref}/citations/scan', { params: { path: { ref } } });
-      if (res.error) {
-        if (this.activeSlug() === slug) this.toast.show(extractError(res.error, 'Citation scan failed'), 'error');
-        return false;
-      }
-      if (res.data && this.activeSlug() === slug && seq >= this.citationsLoadSeq) {
-        const d = res.data as Record<string, unknown>;
-        this.citationsData.set(d);
-        this.pruneSelectedCitations(d);
-        this.toast.show('Citation inventory rescanned', 'success');
-      } else if (this.activeSlug() === slug) {
-        this.toast.show('Citation inventory rescanned', 'success');
-      }
-      return true;
-    } catch (err) {
-      if (this.activeSlug() === slug) this.toast.show(extractError(err, 'Citation scan failed'), 'error');
-      return false;
-    } finally {
-      if (mutSeq === this.citMutationSeq) this.citBusy.set(false);
-    }
-  }
-
-  async rematchCitations(): Promise<void> {
-    const slug = this.activeSlug();
-    const ref = this.activeDossierRef();
-    if (!ref) return;
-    const seq = ++this.citationsLoadSeq;
-    const mutSeq = ++this.citMutationSeq;
-    this.citBusy.set(true);
-    try {
-      const res = await this.api.client.POST('/api/dossiers/{ref}/citations/rematch', { params: { path: { ref } } });
-      if (res.error) {
-        if (this.activeSlug() === slug) this.toast.show(extractError(res.error, 'Citation rematch failed'), 'error');
-        return;
-      }
-      if (res.data && this.activeSlug() === slug && seq >= this.citationsLoadSeq) {
-        const d = res.data as Record<string, unknown>;
-        this.citationsData.set(d);
-        this.pruneSelectedCitations(d);
-        this.toast.show('Citations rematched against Research library', 'success');
-      } else if (this.activeSlug() === slug) {
-        this.toast.show('Citations rematched against Research library', 'success');
-      }
-    } catch (err) {
-      if (this.activeSlug() === slug) this.toast.show(extractError(err, 'Citation rematch failed'), 'error');
-    } finally {
-      if (mutSeq === this.citMutationSeq) this.citBusy.set(false);
-    }
-  }
-
-  async applyCitationPreset(
+  scanAndVerifyCitations(): Promise<void> { return this.citationsCtrl.scanAndVerifyCitations(); }
+  scanCitations(): Promise<boolean> { return this.citationsCtrl.scanCitations(); }
+  rematchCitations(): Promise<void> { return this.citationsCtrl.rematchCitations(); }
+  applyCitationPreset(
     preset: 'spot_check' | 'high_risk' | 'core_refs' | 'section' | 'all_in_library',
     count: number,
     section?: string,
-  ): Promise<void> {
-    const slug = this.activeSlug();
-    const ref = this.activeDossierRef();
-    if (!ref) return;
-    const seq = ++this.citationPresetSeq;
-    const res = await this.api.client.POST('/api/dossiers/{ref}/citations/select', {
-      params: { path: { ref } },
-      body: { preset, count, section: section ?? null, only_in_library: true, unverified_only: true },
-    });
-    if (seq !== this.citationPresetSeq || this.activeSlug() !== slug) return;
-    if (res.error) {
-      this.toast.show(extractError(res.error, 'Could not apply citation preset'), 'error');
-      return;
-    }
-    if (res.data) {
-      const d = res.data as Record<string, unknown>;
-      const ids = ((d['citation_ids'] as string[] | undefined) ?? []).map(String);
-      this.selectedCitationIds.set(new Set(ids));
-      this.toast.show(`Selected ${ids.length} citation occurrence(s)`, ids.length ? 'success' : 'info');
-    }
-  }
-
-  onSelectPresetSection(sec: string): void {
-    this.presetSection.set(sec);
-    if (sec) void this.applyCitationPreset('section', 30, sec);
-  }
-
-  clearSelectedCitations(): void { this.selectedCitationIds.set(new Set()); }
-  isRefVerifiable(r: Record<string, unknown>): boolean { return isCitationVerifiable(r); }
-  isOccVerifiable(o: Record<string, unknown>): boolean { return isCitationVerifiable(o); }
-
-  toggleCitationId(id: string, checked: boolean): void {
-    const occ = this.citationOccurrences().find((o) => String(o['id']) === id);
-    if (checked && !isCitationVerifiable(occ)) return;
-    this.selectedCitationIds.update((prev) => {
-      const next = new Set(prev);
-      if (checked) next.add(id);
-      else next.delete(id);
-      return next;
-    });
-  }
-
-  isRefSelected(r: Record<string, unknown>): boolean {
-    if (!isCitationVerifiable(r)) return false;
-    const ids = (r['occurrence_ids'] as string[] | undefined) ?? [];
-    if (!ids.length) return false;
-    const sel = this.selectedCitationIds();
-    return ids.every((id) => sel.has(String(id)));
-  }
-
-  isRefIndeterminate(r: Record<string, unknown>): boolean {
-    if (!isCitationVerifiable(r)) return false;
-    const ids = (r['occurrence_ids'] as string[] | undefined) ?? [];
-    if (ids.length <= 1) return false;
-    const sel = this.selectedCitationIds();
-    const count = ids.filter((id) => sel.has(String(id))).length;
-    return count > 0 && count < ids.length;
-  }
-
-  toggleRefSelection(r: Record<string, unknown>, checked: boolean): void {
-    if (checked && !isCitationVerifiable(r)) return;
-    const ids = (r['occurrence_ids'] as string[] | undefined) ?? [];
-    this.selectedCitationIds.update((prev) => {
-      const next = new Set(prev);
-      for (const id of ids) {
-        if (checked) next.add(String(id));
-        else next.delete(String(id));
-      }
-      return next;
-    });
-  }
-
-  isCitationMismatchActive(o: Record<string, unknown>): boolean {
-    if (o['quote_match'] !== 'mismatch') return false;
-    if (o['finding_verdict'] === 'supported') return false;
-    return !this.dismissedMismatchIds().has(String(o['id'] ?? ''));
-  }
-
-  async dismissQuoteMismatch(o: Record<string, unknown>): Promise<void> {
-    const citId = String(o['id'] ?? '');
-    const ev = this.asRecord(this.dossierData()?.['evaluation']);
-    const evalId = String(ev['id'] ?? '');
-    const startSlug = this.activeSlug();
-    if (!citId || !evalId || this.dismissingMismatchId()) return;
-    this.dismissingMismatchId.set(citId);
-    try {
-      const payload: Record<string, unknown> = { citation_id: citId };
-      if (o['page']) payload['page'] = Number(o['page']);
-      if (o['line_no']) payload['line'] = Number(o['line_no']);
-      if (typeof o['citing_text'] === 'string' && o['citing_text'].trim()) {
-        payload['claim_quote'] = o['citing_text'].trim();
-      }
-      if (o['matched_source_id']) payload['cited_source_id'] = String(o['matched_source_id']);
-      await runMutation({
-        toast: this.toast,
-        task: () =>
-          this.api.client.POST('/api/evaluations/{ref}/findings', {
-            params: { path: { ref: evalId } },
-            body: {
-              category: 'cited_claims',
-              verdict_kind: 'supported',
-              payload,
-              comment: 'Quote mismatch warning dismissed',
-            },
-          }),
-        okMsg: 'Quote mismatch warning dismissed',
-        errMsg: 'Could not dismiss quote mismatch',
-        onSuccess: async () => {
-          if (this.activeSlug() !== startSlug) return;
-          this.dismissedMismatchIds.update((prev) => {
-            const next = new Set(prev);
-            next.add(citId);
-            return next;
-          });
-          if (startSlug) await this.loadDossier(startSlug, true);
-        },
-      });
-    } finally {
-      if (this.dismissingMismatchId() === citId) this.dismissingMismatchId.set('');
-    }
-  }
-
-  async verifySelectedCitations(): Promise<void> {
-    if (this.verifyingCitations()) return;
-    const ref = this.activeDossierRef();
-    const ids = this.selectedVerifiableIds();
-    if (!ref || ids.length === 0) return;
-    this.verifyingCitations.set(true);
-    try {
-      const prefix = `--manuscript ${ref} --only citations --citations `;
-      const batches: string[][] = [];
-      let cur: string[] = [];
-      let curLen = prefix.length;
-      for (const id of ids) {
-        const addLen = (cur.length > 0 ? 1 : 0) + id.length;
-        if (cur.length > 0 && (cur.length >= 28 || curLen + addLen > 480)) {
-          batches.push(cur);
-          cur = [id];
-          curLen = prefix.length + id.length;
-        } else {
-          cur.push(id);
-          curLen += addLen;
-        }
-      }
-      if (cur.length > 0) batches.push(cur);
-
-      let started = 0;
-      let queuedCount = 0;
-      let failed = 0;
-      let firstErr = '';
-      for (const batch of batches) {
-        const text = prefix + batch.join(',');
-        const res = await this.api.client.POST('/api/jobs', { body: { cmd: 'verify', text } });
-        if (res.error) {
-          failed += 1;
-          if (!firstErr) firstErr = extractError(res.error, 'Could not start citation audit');
-        } else {
-          started += 1;
-          queuedCount += batch.length;
-        }
-      }
-      if (failed > 0 && started === 0) {
-        this.toast.show(firstErr || 'Could not start citation audit', 'error');
-        return;
-      }
-      if (failed > 0) {
-        this.toast.show(`Queued ${queuedCount}/${ids.length} citation(s) (${failed} batch failed: ${firstErr})`, 'error');
-        return;
-      }
-      this.toast.show(
-        batches.length > 1
-          ? `Verifying ${queuedCount} selected citation(s) in ${started} batches`
-          : `Verifying ${queuedCount} selected citation(s)`,
-        'success',
-      );
-    } finally {
-      this.verifyingCitations.set(false);
-    }
-  }
-
-  onCitBatchUpload(ev: Event): void {
-    const input = ev.target as HTMLInputElement;
-    const files = Array.from(input.files ?? []);
-    input.value = '';
-    if (files.length > 0) void this.uploadMissingPapersBatch(files);
-  }
-
-  async uploadMissingPapersBatch(files: File[]): Promise<void> {
-    const startSlug = this.activeSlug();
-    const switchSeq = this.dossierSwitchSeq;
-    const ref = this.activeDossierRef();
-    if (!startSlug || !ref || files.length === 0 || this.citUploadingPapers()) return;
-    const isSameDossier = () => this.activeSlug() === startSlug && this.dossierSwitchSeq === switchSeq;
-    this.citUploadingPapers.set(true);
-    let added = 0;
-    let duplicates = 0;
-    let failed = 0;
-    let firstErr = '';
-    try {
-      for (let i = 0; i < files.length; i += 1) {
-        const file = files[i];
-        if (!file.name.toLowerCase().endsWith('.pdf')) {
-          failed += 1;
-          if (!firstErr) firstErr = `${file.name}: only .pdf files can be added as cited papers`;
-          continue;
-        }
-        if (isSameDossier()) {
-          this.citUploadStatus.set(
-            files.length > 1 ? `Uploading ${i + 1} of ${files.length}: ${file.name}…` : `Uploading ${file.name}…`,
-          );
-        }
-        try {
-          await this.api.uploadSource(file, 'paper', {});
-          added += 1;
-        } catch (err) {
-          if (err instanceof UploadError && err.duplicate) {
-            duplicates += 1;
-          } else {
-            failed += 1;
-            if (!firstErr) firstErr = `${file.name}: ${err instanceof Error ? err.message : 'upload failed'}`;
-          }
-        }
-      }
-      if (added > 0 || duplicates > 0) {
-        const sameBeforeRematch = isSameDossier();
-        if (sameBeforeRematch) this.citUploadStatus.set('Rematching citations…');
-        const seq = sameBeforeRematch ? ++this.citationsLoadSeq : -1;
-        const rematchRes = await this.api.client.POST('/api/dossiers/{ref}/citations/rematch', {
-          params: { path: { ref } },
-        });
-        if (rematchRes.data && isSameDossier() && seq === this.citationsLoadSeq) {
-          const d = rematchRes.data as Record<string, unknown>;
-          this.citationsData.set(d);
-          this.pruneSelectedCitations(d);
-        }
-      }
-      const bits: string[] = [];
-      if (added > 0) bits.push(`Added ${added} PDF${added === 1 ? '' : 's'}`);
-      if (duplicates > 0) bits.push(`${duplicates} already in library`);
-      if (failed > 0) bits.push(`${failed} failed${firstErr ? ` (${firstErr})` : ''}`);
-      if (bits.length > 0) {
-        this.toast.show(bits.join(' · '), failed > 0 && added === 0 ? 'error' : 'success');
-      }
-    } finally {
-      this.citUploadingPapers.set(false);
-      this.citUploadStatus.set('');
-    }
-  }
-
-  async uploadMissingPaper(ev: Event, _ref: Record<string, unknown>): Promise<void> {
-    const input = ev.target as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = '';
-    if (!file) return;
-    await this.uploadMissingPapersBatch([file]);
-  }
+  ): Promise<void> { return this.citationsCtrl.applyCitationPreset(preset, count, section); }
+  onSelectPresetSection(sec: string): void { this.citationsCtrl.onSelectPresetSection(sec); }
+  clearSelectedCitations(): void { this.citationsCtrl.clearSelectedCitations(); }
+  isRefVerifiable(r: Record<string, unknown>): boolean { return this.citationsCtrl.isRefVerifiable(r); }
+  isOccVerifiable(o: Record<string, unknown>): boolean { return this.citationsCtrl.isOccVerifiable(o); }
+  toggleCitationId(id: string, checked: boolean): void { this.citationsCtrl.toggleCitationId(id, checked); }
+  isRefSelected(r: Record<string, unknown>): boolean { return this.citationsCtrl.isRefSelected(r); }
+  isRefIndeterminate(r: Record<string, unknown>): boolean { return this.citationsCtrl.isRefIndeterminate(r); }
+  toggleRefSelection(r: Record<string, unknown>, checked: boolean): void { this.citationsCtrl.toggleRefSelection(r, checked); }
+  isCitationMismatchActive(o: Record<string, unknown>): boolean { return this.citationsCtrl.isCitationMismatchActive(o); }
+  dismissQuoteMismatch(o: Record<string, unknown>): Promise<void> { return this.citationsCtrl.dismissQuoteMismatch(o); }
+  verifySelectedCitations(): Promise<void> { return this.citationsCtrl.verifySelectedCitations(); }
+  onCitBatchUpload(ev: Event): void { this.citationsCtrl.onCitBatchUpload(ev); }
+  uploadMissingPapersBatch(files: File[]): Promise<void> { return this.citationsCtrl.uploadMissingPapersBatch(files); }
+  uploadMissingPaper(ev: Event, ref: Record<string, unknown>): Promise<void> { return this.citationsCtrl.uploadMissingPaper(ev, ref); }
 
   // ==================== FINDINGS & VIEWER HOOKS ====================
   private captureActiveAttachmentForComment(): void {

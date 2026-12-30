@@ -1689,8 +1689,7 @@ export class NotePaneComponent implements OnDestroy {
     this.closeOverflow();
     try {
       const text = await this.api.fetchExportText(this.noteExportUrl());
-      await navigator.clipboard.writeText(text);
-      this.toast.show('Note Markdown copied', 'success');
+      await this.toast.copy(text, 'Note Markdown copied', { errorMessage: 'Copy failed' });
     } catch (e) {
       this.toast.show(e instanceof Error ? e.message : 'Copy failed', 'error');
     }

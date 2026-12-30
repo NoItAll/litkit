@@ -32,6 +32,7 @@ import { InlineCustomTypeFormComponent } from '../../shared/inline-custom-type-f
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 import { SourceMetaFilterPanelComponent } from '../../shared/source-meta-filter-panel.component';
 import { VizViewComponent } from '../../shared/viz-view.component';
+import { ClaimInspectorController } from './claim-inspector.controller';
 import { ClaimInspectorDrawerComponent } from './claim-inspector-drawer.component';
 import { ClusterDendrogramComponent } from './cluster-dendrogram.component';
 import {
@@ -840,30 +841,59 @@ export class KnowledgeComponent {
   readonly claimSortDir = signal<'asc' | 'desc'>('desc');
   readonly showRqTracking = computed(() => this.rqPanelOpen());
 
-  // Slide-over Claim Inspector state
-  readonly selectedClaimId = signal('');
-  readonly editingStatement = signal(false);
-  editStatementText = '';
-  readonly inspectorAction = signal<'' | 'reject' | 'retract' | 'delete'>('');
-  inspectorNote = '';
-  readonly linkFormOpen = signal(false);
-  readonly quoteFormOpen = signal(false);
-  newQuoteId = '';
-  newQuoteText = '';
-  readonly inspectorSourceQuotes = signal<Record<string, unknown>[]>([]);
-  private quoteLoadSeq = 0;
-  private metaSeq = 0;
-  readonly linkSearch = signal('');
-  newLinkRel: 'supported_by' | 'supports' | 'contests' | 'answers' = 'supported_by';
+  // Slide-over Claim Inspector controller
+  readonly inspector = new ClaimInspectorController({
+    api: this.api,
+    check: this.check,
+    claimSubmit: this.claimSubmit,
+    toast: this.toast,
+    mutating: this.mutating,
+    getItems: () => this.items(),
+    getItemById: (id) => this.itemsById().get(id),
+    itemStatementById: (id) => this.itemStatementById(id),
+    incomingRelations: (id) => this.incomingRelations(id),
+    claimTypeLabel: (slug) => this.wsState.claimTypeLabel(slug),
+    reloadKnowledge: () => this.load(),
+    onUrlSyncOpen: (itemId) => {
+      this.openedRouteItem = itemId;
+      void this.router.navigate([], { queryParams: { item: itemId }, queryParamsHandling: 'merge' });
+    },
+    onUrlSyncClose: () => {
+      this.openedRouteItem = '';
+      if (this.routeItem()) {
+        void this.router.navigate([], { queryParams: { item: null }, queryParamsHandling: 'merge', replaceUrl: true });
+      }
+    },
+  });
+
+  readonly selectedClaimId = this.inspector.selectedClaimId;
+  readonly selectedClaim = this.inspector.selectedClaim;
+  readonly editingStatement = this.inspector.editingStatement;
+  readonly inspectorAction = this.inspector.inspectorAction;
+  readonly linkFormOpen = this.inspector.linkFormOpen;
+  readonly quoteFormOpen = this.inspector.quoteFormOpen;
+  readonly inspectorSourceQuotes = this.inspector.inspectorSourceQuotes;
+  readonly linkSearch = this.inspector.linkSearch;
   readonly reversedLinks = signal<Record<string, unknown>[]>([]);
-  newLinkTargetId = '';
-  gradeLevelDraft = '';
-  gradeBasisDraft = '';
-  private savedGradeLevel = '';
-  private savedGradeBasis = '';
-  readonly confirmDiscardInspector = signal(false);
-  private pendingInspectorAction: (() => void) | null = null;
-  readonly inspectorMeta = signal<{ impact: Record<string, unknown>[]; history: Record<string, unknown>[] } | null>(null);
+  readonly confirmDiscardInspector = this.inspector.confirmDiscardInspector;
+  readonly inspectorMeta = this.inspector.inspectorMeta;
+
+  get editStatementText(): string { return this.inspector.editStatementText; }
+  set editStatementText(v: string) { this.inspector.editStatementText = v; }
+  get inspectorNote(): string { return this.inspector.inspectorNote; }
+  set inspectorNote(v: string) { this.inspector.inspectorNote = v; }
+  get newQuoteId(): string { return this.inspector.newQuoteId; }
+  set newQuoteId(v: string) { this.inspector.newQuoteId = v; }
+  get newQuoteText(): string { return this.inspector.newQuoteText; }
+  set newQuoteText(v: string) { this.inspector.newQuoteText = v; }
+  get newLinkRel(): 'supported_by' | 'supports' | 'contests' | 'answers' { return this.inspector.newLinkRel; }
+  set newLinkRel(v: 'supported_by' | 'supports' | 'contests' | 'answers') { this.inspector.newLinkRel = v; }
+  get newLinkTargetId(): string { return this.inspector.newLinkTargetId; }
+  set newLinkTargetId(v: string) { this.inspector.newLinkTargetId = v; }
+  get gradeLevelDraft(): string { return this.inspector.gradeLevelDraft; }
+  set gradeLevelDraft(v: string) { this.inspector.gradeLevelDraft = v; }
+  get gradeBasisDraft(): string { return this.inspector.gradeBasisDraft; }
+  set gradeBasisDraft(v: string) { this.inspector.gradeBasisDraft = v; }
 
   // Future Work & Open Questions tab state
   readonly newQuestionOpen = signal(false);
@@ -903,7 +933,6 @@ export class KnowledgeComponent {
   );
 
   private loadSeq = 0;
-  private prevClaimFocusEl: HTMLElement | null = null;
   private readonly compareScrollTick = signal(0);
 
   readonly answerGroupsBound = (entry: RqTrackingEntry) => this.answerGroups(entry);
@@ -914,12 +943,6 @@ export class KnowledgeComponent {
   readonly normalizedClaimTypeBound = (claim: Record<string, unknown>) => this.normalizedClaimType(claim);
   readonly claimTypeLabelBound = (slug: string) => this.wsState.claimTypeLabel(slug);
   readonly itemStatementByIdBound = (id: string) => this.itemStatementById(id);
-
-  readonly selectedClaim = computed(() => {
-    const id = this.selectedClaimId();
-    if (!id) return null;
-    return this.items().find((it) => String(it['id']) === id) ?? null;
-  });
 
   private readonly sourceFacets = computed(() => computeSourceFacets(this.sources()));
   readonly venueFacets = computed(() => this.sourceFacets().venues);
@@ -1433,26 +1456,7 @@ export class KnowledgeComponent {
     });
   }
 
-  async setClaimType(itemId: string, claimType: string): Promise<void> {
-    if (this.mutating()) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: () =>
-        this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-          params: { path: { item_id: itemId } },
-          body: { claim_type: claimType || '' },
-        }),
-      okMsg: claimType
-        ? `Claim type set to ${this.wsState.claimTypeLabel(claimType)}`
-        : 'Claim type set to Standard Finding',
-      errMsg: 'Could not update claim type',
-      onSuccess: async () => {
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
+  setClaimType(itemId: string, claimType: string): Promise<void> { return this.inspector.setClaimType(itemId, claimType); }
 
   async createItem(): Promise<void> {
     const stmt = this.newStatement.trim();
@@ -1486,521 +1490,37 @@ export class KnowledgeComponent {
     });
   }
 
-  isInspectorDirty(): boolean {
-    const claim = this.selectedClaim();
-    if (!claim) return false;
-    if (this.editingStatement() && this.editStatementText.trim() !== String(claim['statement'] ?? '').trim()) {
-      return true;
-    }
-    if ((this.inspectorAction() === 'reject' || this.inspectorAction() === 'retract') && this.inspectorNote.trim().length > 0) {
-      return true;
-    }
-    if (this.linkFormOpen() && Boolean(this.newLinkTargetId)) {
-      return true;
-    }
-    if (this.quoteFormOpen() && Boolean(this.newQuoteId || this.newQuoteText.trim())) {
-      return true;
-    }
-    if (claim['kind'] === 'synthesized' || claim['kind'] === 'model') {
-      if (this.gradeLevelDraft !== this.savedGradeLevel || this.gradeBasisDraft.trim() !== this.savedGradeBasis) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  openClaimInspector(itemId: string, syncUrl = true): void {
-    const apply = () => {
-      if (!this.selectedClaimId() && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
-        this.prevClaimFocusEl = document.activeElement;
-      }
-      this.confirmDiscardInspector.set(false);
-      this.pendingInspectorAction = null;
-      this.selectedClaimId.set(itemId);
-      this.editingStatement.set(false);
-      this.inspectorAction.set('');
-      this.inspectorNote = '';
-      this.linkFormOpen.set(false);
-      this.quoteFormOpen.set(false);
-      this.newQuoteId = '';
-      this.newQuoteText = '';
-      this.inspectorSourceQuotes.set([]);
-      this.inspectorMeta.set(null);
-      this.linkSearch.set('');
-      this.newLinkTargetId = '';
-      const item = this.items().find((it) => String(it['id']) === itemId);
-      const grade = (item?.['grade'] as Record<string, unknown> | null | undefined) ?? null;
-      const gOverall = grade?.['overall'] ?? grade?.['level'];
-      this.gradeLevelDraft = gOverall ? String(gOverall) : '';
-      this.gradeBasisDraft = grade?.['basis'] ? String(grade['basis']) : '';
-      this.savedGradeLevel = this.gradeLevelDraft;
-      this.savedGradeBasis = this.gradeBasisDraft.trim();
-      if (syncUrl) {
-        this.openedRouteItem = itemId;
-        void this.router.navigate([], { queryParams: { item: itemId }, queryParamsHandling: 'merge' });
-      }
-      void this.loadInspectorMeta(itemId);
-    };
-    if (this.selectedClaimId() && this.selectedClaimId() !== itemId && this.isInspectorDirty()) {
-      this.pendingInspectorAction = apply;
-      this.confirmDiscardInspector.set(true);
-      return;
-    }
-    apply();
-  }
-
-  requestCloseClaimInspector(): void {
-    if (this.isInspectorDirty()) {
-      this.pendingInspectorAction = () => this.closeClaimInspector(true);
-      this.confirmDiscardInspector.set(true);
-      return;
-    }
-    this.closeClaimInspector(true);
-  }
-
-  cancelDiscardInspector(): void {
-    this.confirmDiscardInspector.set(false);
-    this.pendingInspectorAction = null;
-  }
-
-  confirmDiscardAndProceed(): void {
-    const fn = this.pendingInspectorAction;
-    this.confirmDiscardInspector.set(false);
-    this.pendingInspectorAction = null;
-    if (fn) fn();
-    else this.closeClaimInspector(true);
-  }
-
+  isInspectorDirty(): boolean { return this.inspector.isDirty(); }
+  openClaimInspector(itemId: string, syncUrl = true): void { this.inspector.open(itemId, syncUrl); }
+  requestCloseClaimInspector(): void { this.inspector.requestClose(); }
+  cancelDiscardInspector(): void { this.inspector.cancelDiscard(); }
+  confirmDiscardAndProceed(): void { this.inspector.confirmDiscardAndProceed(); }
   closeClaimInspector(syncUrl = true): void {
-    this.confirmDiscardInspector.set(false);
-    this.pendingInspectorAction = null;
-    this.selectedClaimId.set('');
-    this.openedRouteItem = '';
-    if (syncUrl && this.routeItem()) {
-      void this.router.navigate([], { queryParams: { item: null }, queryParamsHandling: 'merge', replaceUrl: true });
-    }
-    this.editingStatement.set(false);
-    this.inspectorAction.set('');
-    this.inspectorNote = '';
-    this.linkFormOpen.set(false);
-    this.quoteFormOpen.set(false);
-    this.newQuoteId = '';
-    this.newQuoteText = '';
-    this.inspectorSourceQuotes.set([]);
-    this.linkSearch.set('');
-    this.newLinkTargetId = '';
-    ++this.metaSeq;
-    this.inspectorMeta.set(null);
-    const prev = this.prevClaimFocusEl;
-    this.prevClaimFocusEl = null;
-    if (prev && prev.isConnected) {
-      queueMicrotask(() => prev.focus());
-    }
+    if (!syncUrl) this.openedRouteItem = '';
+    this.inspector.close(syncUrl);
   }
-
-  private async loadInspectorMeta(itemId: string): Promise<void> {
-    const seq = ++this.metaSeq;
-    try {
-      const [imp, hist] = await Promise.all([
-        this.api.client.GET('/api/knowledge/items/{item_id}/impact', { params: { path: { item_id: itemId } } }),
-        this.api.client.GET('/api/knowledge/items/{item_id}/history', { params: { path: { item_id: itemId } } }),
-      ]);
-      if (seq !== this.metaSeq || this.selectedClaimId() !== itemId) return;
-      this.inspectorMeta.set({
-        impact: ((imp.data as Record<string, unknown>)?.['affected'] as Record<string, unknown>[]) ?? [],
-        history: (hist.data as Record<string, unknown>[]) ?? [],
-      });
-    } catch {
-      if (seq !== this.metaSeq || this.selectedClaimId() !== itemId) return;
-      this.inspectorMeta.set({ impact: [], history: [] });
-    }
-  }
-
-  startEditStatement(claim: Record<string, unknown>): void {
-    this.editStatementText = String(claim['statement'] ?? '');
-    this.editingStatement.set(true);
-  }
-
-  cancelEditStatement(): void {
-    this.editingStatement.set(false);
-    this.confirmDiscardInspector.set(false);
-  }
-
-  availableInspectorQuotes(claim: Record<string, unknown>): Record<string, unknown>[] {
-    const existing = new Set(
-      ((claim['quotes'] as Record<string, unknown>[] | undefined) ?? []).map((q) => String(q['id'] ?? '')),
-    );
-    return this.inspectorSourceQuotes().filter((q) => !existing.has(String(q['id'] ?? '')));
-  }
-
-  async toggleQuoteForm(claim: Record<string, unknown>): Promise<void> {
-    if (this.quoteFormOpen()) {
-      ++this.quoteLoadSeq;
-      this.quoteFormOpen.set(false);
-      this.newQuoteId = '';
-      this.newQuoteText = '';
-      return;
-    }
-    const seq = ++this.quoteLoadSeq;
-    const claimId = String(claim['id'] ?? '');
-    this.newQuoteId = '';
-    this.newQuoteText = '';
-    this.quoteFormOpen.set(true);
-    const sid = String(claim['source_id'] ?? '').trim();
-    try {
-      const res = sid
-        ? await this.api.client.GET('/api/quotes', { params: { query: { source_id: sid } } })
-        : await this.api.client.GET('/api/quotes');
-      if (seq !== this.quoteLoadSeq || this.selectedClaimId() !== claimId) return;
-      const raw = (res.data as Record<string, unknown>[] | undefined) ?? [];
-      this.inspectorSourceQuotes.set(
-        raw.filter((q) => String(q['check_state'] ?? '') !== 'rejected' && String(q['label'] ?? '').toLowerCase() !== 'critique'),
-      );
-    } catch {
-      if (seq === this.quoteLoadSeq && this.selectedClaimId() === claimId) {
-        this.inspectorSourceQuotes.set([]);
-      }
-    }
-  }
-
-  async addQuoteToClaim(itemId: string): Promise<void> {
-    if (this.mutating()) return;
-    const claim = this.selectedClaim();
-    if (!claim || String(claim['id']) !== itemId) return;
-    const sid = String(claim['source_id'] ?? '').trim();
-    const existingIds = ((claim['quotes'] as Record<string, unknown>[] | undefined) ?? [])
-      .map((q) => String(q['id'] ?? ''))
-      .filter(Boolean);
-    const presetQid = this.newQuoteId.trim();
-    const rawText = this.newQuoteText.trim();
-    if (!presetQid && (!rawText || !sid)) return;
-    let unverifiedFallback = false;
-    let added = false;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      errMsg: 'Could not attach quotation',
-      task: async () => {
-        let qid = presetQid;
-        if (!qid) {
-          const qRes = await this.claimSubmit.createVerifiedQuote({
-            source_id: sid,
-            text: rawText,
-            allowUnverifiedFallback: true,
-            fallbackError: 'Could not create backing quote',
-          });
-          unverifiedFallback = qRes.unverifiedFallback;
-          if (!qRes.ok || !qRes.quoteId) {
-            return { error: qRes.error ?? 'Could not create backing quote' };
-          }
-          qid = qRes.quoteId;
-        }
-        if (!qid || existingIds.includes(qid)) {
-          this.quoteFormOpen.set(false);
-          return { data: {} };
-        }
-        added = true;
-        return this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-          params: { path: { item_id: itemId } },
-          body: { quote_ids: [...existingIds, qid] },
-        });
-      },
-      onSuccess: async () => {
-        if (!added) return;
-        this.quoteFormOpen.set(false);
-        this.newQuoteId = '';
-        this.newQuoteText = '';
-        this.toast.show(
-          unverifiedFallback ? 'Quotation added (exact verbatim verification failed)' : 'Quotation added',
-          unverifiedFallback ? 'info' : 'success',
-        );
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
-
-  async removeQuoteFromClaim(itemId: string, quoteId: string): Promise<void> {
-    if (this.mutating()) return;
-    const claim = this.selectedClaim();
-    if (!claim || String(claim['id']) !== itemId) return;
-    const existingIds = ((claim['quotes'] as Record<string, unknown>[] | undefined) ?? [])
-      .map((q) => String(q['id'] ?? ''))
-      .filter(Boolean);
-    const nextIds = existingIds.filter((id) => id !== quoteId);
-    if (nextIds.length === 0) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: () =>
-        this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-          params: { path: { item_id: itemId } },
-          body: { quote_ids: nextIds },
-        }),
-      okMsg: 'Quotation removed',
-      errMsg: 'Could not remove quotation',
-      onSuccess: async () => {
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
-
-  async saveStatement(itemId: string): Promise<void> {
-    const clean = this.editStatementText.trim();
-    if (!clean || this.mutating()) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: () =>
-        this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-          params: { path: { item_id: itemId } },
-          body: { statement: clean },
-        }),
-      okMsg: 'Statement updated',
-      errMsg: 'Update failed',
-      onSuccess: async () => {
-        this.editingStatement.set(false);
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
-
-  openInspectorAction(act: 'reject' | 'retract' | 'delete'): void {
-    this.inspectorAction.set(act);
-    this.inspectorNote = '';
-  }
-
-  cancelInspectorAction(): void {
-    this.inspectorAction.set('');
-    this.inspectorNote = '';
-  }
-
-  claimCritiques(claim: Record<string, unknown>): Record<string, unknown>[] {
-    return (claim['critiques'] as Record<string, unknown>[] | undefined) ?? [];
-  }
-
-  async setModelType(itemId: string, model_type: 'explanation' | 'process'): Promise<void> {
-    if (this.mutating()) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      errMsg: 'Could not set the type',
-      task: () =>
-        this.api.client.PUT('/api/knowledge/items/{item_id}/type', {
-          params: { path: { item_id: itemId } },
-          body: { model_type },
-        }),
-      onSuccess: async () => {
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
-
-  async approveClaim(itemId: string): Promise<void> {
-    if (this.mutating()) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      errMsg: 'Approve failed',
-      task: () => this.check.approve(itemId, 'Claim approved (promoted to human)'),
-      onSuccess: async (ok) => {
-        if (!ok) return;
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
-
-  async confirmRejectClaim(itemId: string): Promise<void> {
-    const note = this.inspectorNote.trim();
-    if (!note || this.mutating()) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: () =>
-        this.api.client.POST('/api/knowledge/items/{item_id}/check', {
-          params: { path: { item_id: itemId } },
-          body: { verdict: 'reject', note },
-        }),
-      okMsg: 'Claim rejected',
-      okKind: 'info',
-      errMsg: 'Reject failed',
-      onSuccess: async () => {
-        this.cancelInspectorAction();
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
-
-  async confirmRetractClaim(itemId: string): Promise<void> {
-    const reason = this.inspectorNote.trim();
-    if (!reason || this.mutating()) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: () =>
-        this.api.client.POST('/api/knowledge/items/{item_id}/retract', {
-          params: { path: { item_id: itemId } },
-          body: { retracted: true, reason },
-        }),
-      okMsg: 'Claim retracted',
-      okKind: 'info',
-      errMsg: 'Retract failed',
-      onSuccess: async () => {
-        this.cancelInspectorAction();
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
-
-  async unretractClaim(itemId: string): Promise<void> {
-    if (this.mutating()) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: () =>
-        this.api.client.POST('/api/knowledge/items/{item_id}/retract', {
-          params: { path: { item_id: itemId } },
-          body: { retracted: false, reason: '' },
-        }),
-      okMsg: 'Claim restored (un-retracted)',
-      errMsg: 'Un-retract failed',
-      onSuccess: async () => {
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
-
-  deleteDependents(claim: Record<string, unknown>): Array<{ id: string; statement: string }> {
-    const id = String(claim['id'] ?? '');
-    const seen = new Map<string, string>();
-    for (const row of this.inspectorMeta()?.impact ?? []) {
-      const rid = String(row['id'] ?? row['item_id'] ?? '');
-      if (rid && rid !== id) {
-        seen.set(rid, String(row['statement'] ?? this.itemStatementById(rid)));
-      }
-    }
-    for (const inc of this.incomingRelations(id)) {
-      if (inc.srcId && inc.srcId !== id && !seen.has(inc.srcId)) {
-        seen.set(inc.srcId, this.itemStatementById(inc.srcId));
-      }
-    }
-    return Array.from(seen, ([did, statement]) => ({ id: did, statement }));
-  }
-
-  toggleLinkForm(): void {
-    const next = !this.linkFormOpen();
-    this.linkFormOpen.set(next);
-    if (!next) {
-      this.linkSearch.set('');
-      this.newLinkTargetId = '';
-    }
-  }
-
-  onLinkRelChange(rel: 'supported_by' | 'supports' | 'contests' | 'answers'): void {
-    this.newLinkRel = rel;
-    if (rel === 'answers' && this.newLinkTargetId) {
-      const cur = this.items().find((it) => String(it['id']) === this.newLinkTargetId);
-      if (!cur || String(cur['kind']) !== 'question') this.newLinkTargetId = '';
-    }
-  }
-
-  async confirmDeleteClaim(itemId: string): Promise<void> {
-    if (this.mutating()) return;
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: () =>
-        this.api.client.DELETE('/api/knowledge/items/{item_id}', {
-          params: { path: { item_id: itemId } },
-        }),
-      okMsg: 'Claim deleted',
-      errMsg: 'Delete failed',
-      onSuccess: async () => {
-        this.closeClaimInspector();
-        await this.load();
-      },
-    });
-  }
-
-  async addClaimLink(itemId: string): Promise<void> {
-    if (!this.newLinkTargetId) return;
-    const [src, dst] = this.newLinkRel === 'supports' ? [this.newLinkTargetId, itemId] : [itemId, this.newLinkTargetId];
-    const rel = this.newLinkRel === 'supported_by' ? 'supports' : this.newLinkRel;
-    const added = await this.changeLink('Link added', () =>
-      this.api.client.POST('/api/knowledge/links', { body: { src_item_id: src, rel, dst_item_id: dst } }),
-    );
-    if (!added) return;
-    this.newLinkTargetId = '';
-    this.linkFormOpen.set(false);
-  }
-
-  async removeLink(srcId: string, rel: string, dstId: string): Promise<void> {
-    await this.changeLink('Link removed', () =>
-      this.api.client.DELETE('/api/knowledge/links', {
-        params: { query: { src_item_id: srcId, rel: rel as 'supports' | 'contests' | 'answers' | 'about', dst_item_id: dstId } },
-      }),
-    );
-  }
-
-  async turnLinkAround(srcId: string, dstId: string): Promise<void> {
-    await this.changeLink('Link turned around', () =>
-      this.api.client.POST('/api/knowledge/links/reverse', { body: { src_item_id: srcId, dst_item_id: dstId } }),
-    );
-  }
-
-  private async changeLink(done: string, call: () => Promise<{ error?: unknown }>): Promise<boolean> {
-    if (this.mutating()) return false;
-    const res = await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: call,
-      okMsg: done,
-      errMsg: 'Changing the link failed',
-      onSuccess: async () => {
-        const open = this.selectedClaimId();
-        await Promise.all([this.load(), open ? this.loadInspectorMeta(open) : null]);
-      },
-    });
-    return res !== null;
-  }
-
-  async saveGrade(itemId: string): Promise<void> {
-    if (this.mutating()) return;
-    const claim = this.items().find((it) => String(it['id']) === itemId);
-    if (claim && String(claim['check_state']) === 'rejected') {
-      this.toast.show('Cannot rate GRADE on a rejected claim', 'error');
-      return;
-    }
-    const clearing = !this.gradeLevelDraft;
-    const grade: Record<string, unknown> = clearing
-      ? {}
-      : { overall: this.gradeLevelDraft, basis: this.gradeBasisDraft.trim() };
-    await runMutation({
-      busy: this.mutating,
-      toast: this.toast,
-      task: () =>
-        this.api.client.PATCH('/api/knowledge/items/{item_id}', {
-          params: { path: { item_id: itemId } },
-          body: { grade },
-        }),
-      okMsg: clearing ? 'GRADE rating cleared' : 'GRADE confidence saved',
-      errMsg: 'Save GRADE failed',
-      onSuccess: async () => {
-        if (clearing) this.gradeBasisDraft = '';
-        this.savedGradeLevel = this.gradeLevelDraft;
-        this.savedGradeBasis = this.gradeBasisDraft.trim();
-        await this.load();
-        await this.loadInspectorMeta(itemId);
-      },
-    });
-  }
+  startEditStatement(claim: Record<string, unknown>): void { this.inspector.startEditStatement(claim); }
+  cancelEditStatement(): void { this.inspector.cancelEditStatement(); }
+  availableInspectorQuotes(claim: Record<string, unknown>): Record<string, unknown>[] { return this.inspector.availableQuotes(claim); }
+  toggleQuoteForm(claim: Record<string, unknown>): Promise<void> { return this.inspector.toggleQuoteForm(claim); }
+  addQuoteToClaim(itemId: string): Promise<void> { return this.inspector.addQuote(itemId); }
+  removeQuoteFromClaim(itemId: string, quoteId: string): Promise<void> { return this.inspector.removeQuote(itemId, quoteId); }
+  saveStatement(itemId: string): Promise<void> { return this.inspector.saveStatement(itemId); }
+  openInspectorAction(act: 'reject' | 'retract' | 'delete'): void { this.inspector.openAction(act); }
+  cancelInspectorAction(): void { this.inspector.cancelAction(); }
+  setModelType(itemId: string, model_type: 'explanation' | 'process'): Promise<void> { return this.inspector.setModelType(itemId, model_type); }
+  approveClaim(itemId: string): Promise<void> { return this.inspector.approveClaim(itemId); }
+  confirmRejectClaim(itemId: string): Promise<void> { return this.inspector.confirmRejectClaim(itemId); }
+  confirmRetractClaim(itemId: string): Promise<void> { return this.inspector.confirmRetractClaim(itemId); }
+  unretractClaim(itemId: string): Promise<void> { return this.inspector.unretractClaim(itemId); }
+  deleteDependents(claim: Record<string, unknown>): Array<{ id: string; statement: string }> { return this.inspector.deleteDependents(claim); }
+  toggleLinkForm(): void { this.inspector.toggleLinkForm(); }
+  onLinkRelChange(rel: 'supported_by' | 'supports' | 'contests' | 'answers'): void { this.inspector.onLinkRelChange(rel); }
+  confirmDeleteClaim(itemId: string): Promise<void> { return this.inspector.confirmDeleteClaim(itemId); }
+  addClaimLink(itemId: string): Promise<void> { return this.inspector.addClaimLink(itemId); }
+  removeLink(srcId: string, rel: string, dstId: string): Promise<void> { return this.inspector.removeLink(srcId, rel, dstId); }
+  turnLinkAround(srcId: string, dstId: string): Promise<void> { return this.inspector.turnLinkAround(srcId, dstId); }
+  saveGrade(itemId: string): Promise<void> { return this.inspector.saveGrade(itemId); }
 
   jumpToClaim(itemId: string): void {
     this.error.set('');
@@ -2047,11 +1567,6 @@ export class KnowledgeComponent {
 
   askInSynth(text: string): void {
     void this.router.navigate(['/synth'], { queryParams: { prefill: text } });
-  }
-
-  rqPaperCoverage(entry: { coverage: Record<string, unknown>[] }, sourceId: string): 'addressed' | 'not_addressed' | 'not_read' {
-    const hit = entry.coverage.find((c) => String(c['source_id']) === sourceId);
-    return hit ? (hit['coverage'] === 'addressed' ? 'addressed' : 'not_addressed') : 'not_read';
   }
 
   rqModeB(): Record<string, unknown>[] {
@@ -2178,29 +1693,37 @@ export class KnowledgeComponent {
     return 'No evidence yet';
   }
 
-  claimQuotes(it: Record<string, unknown>): Record<string, unknown>[] {
-    return (it['quotes'] as Record<string, unknown>[] | undefined) ?? [];
-  }
-
   claimRelations(it: Record<string, unknown>): Record<string, unknown>[] {
     return (it['relations'] as Record<string, unknown>[] | undefined) ?? [];
   }
 
-  incomingRelations(itemId: string): Array<{ srcId: string; rel: string }> {
-    const out: Array<{ srcId: string; rel: string }> = [];
+  private readonly itemsById = computed(() => {
+    const map = new Map<string, Record<string, unknown>>();
     for (const it of this.items()) {
+      const id = String(it['id'] ?? '');
+      if (id) map.set(id, it);
+    }
+    return map;
+  });
+
+  private readonly incomingRelationsByTarget = computed(() => {
+    const map = new Map<string, Array<{ srcId: string; rel: string }>>();
+    for (const it of this.items()) {
+      const srcId = String(it['id'] ?? '');
       for (const r of this.claimRelations(it)) {
-        if (String(r['dst_item_id']) === itemId) {
-          out.push({ srcId: String(it['id']), rel: String(r['rel'] ?? '') });
-        }
+        const dstId = String(r['dst_item_id'] ?? '');
+        if (!dstId) continue;
+        const list = map.get(dstId);
+        const entry = { srcId, rel: String(r['rel'] ?? '') };
+        if (list) list.push(entry);
+        else map.set(dstId, [entry]);
       }
     }
-    return out;
-  }
+    return map;
+  });
 
-  openObjections(it: Record<string, unknown>): Record<string, unknown>[] {
-    const objs = (it['objections'] as Record<string, unknown>[] | undefined) ?? [];
-    return objs.filter((o) => !o['settled']);
+  incomingRelations(itemId: string): Array<{ srcId: string; rel: string }> {
+    return this.incomingRelationsByTarget().get(itemId) ?? [];
   }
 
   linkableItems(excludeId: string): Record<string, unknown>[] {
@@ -2218,7 +1741,7 @@ export class KnowledgeComponent {
   }
 
   itemStatementById(itemId: string): string {
-    const it = this.items().find((x) => String(x['id']) === itemId);
+    const it = this.itemsById().get(itemId);
     return it ? String(it['statement']) : itemId;
   }
 

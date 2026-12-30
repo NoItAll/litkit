@@ -1066,21 +1066,6 @@ export class SourceViewerComponent implements OnDestroy {
     return map;
   });
 
-  annotationsForLine(lineNo: number): Record<string, unknown>[] {
-    return this.annotationsByLine().get(lineNo) ?? [];
-  }
-
-  isLineAnnFocused(anns: Record<string, unknown>[]): boolean {
-    const active = this.activeNoteAnnId();
-    const hi = this.highlightedAnnId();
-    if (!active && !hi) return false;
-    return anns.some((a) => String(a['id']) === active || String(a['id']) === hi);
-  }
-
-  pillsForLine(lineNo: number): CodedLinePill[] {
-    return this.codedLines()[lineNo] ?? [];
-  }
-
   readonly selectionPreview = computed(() => {
     const t = this.selectionText().trim().replace(/\s+/g, ' ');
     return t.length > 52 ? `${t.slice(0, 52)}…` : t;
@@ -2545,11 +2530,6 @@ export class SourceViewerComponent implements OnDestroy {
     return this.annotationsByPage().get(pg) ?? [];
   }
 
-  annotationRects(ann: Record<string, unknown>): number[][] {
-    const raw = (ann['rects'] as number[][] | undefined) ?? [];
-    return raw.filter((r) => Array.isArray(r) && r.length >= 4);
-  }
-
   onSvgMouseDown(ev: MouseEvent, pg: number): void {
     if (ev.button !== 0) return;
     (document.activeElement as HTMLElement | null)?.blur?.();
@@ -2880,13 +2860,6 @@ export class SourceViewerComponent implements OnDestroy {
     if (!ok) return;
     const sel = this.source();
     if (sel) await this.loadSourceContent(String(sel['id']));
-  }
-
-  onAnnPopoverKeydown(ev: KeyboardEvent): void {
-    if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
-      ev.preventDefault();
-      void this.saveAnnNotePopover();
-    }
   }
 
   async saveAnnNotePopover(): Promise<void> {

@@ -232,8 +232,8 @@ export class EvidenceMapComponent {
     if (next) this.lossScrollTick.update((n) => n + 1);
   }
 
-  protected copyLink(): Promise<void> {
-    return this.toast.copy(`[[map:${this.root()}]]`, 'Copied. Paste it on a line of its own in a note.');
+  protected async copyLink(): Promise<void> {
+    await this.toast.copy(`[[map:${this.root()}]]`, 'Copied. Paste it on a line of its own in a note.');
   }
 
   protected toggleKind(id: string): void {

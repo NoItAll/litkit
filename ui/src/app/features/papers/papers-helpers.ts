@@ -1,4 +1,10 @@
-import { type CustomClaimType, formatAuthorsShort, formatClaimTypeSlug, parseAuthors } from '../../core/ui-utils';
+import {
+  type CustomClaimType,
+  computeViewportPopoverPos,
+  formatAuthorsShort,
+  formatClaimTypeSlug,
+  parseAuthors,
+} from '../../core/ui-utils';
 import { SOURCE_EXTRACT_ENTRIES, type SourceClaimKind } from '../../core/extraction-types';
 import type { SubtabItem } from '../../shared/subtab-bar.component';
 import { matchesClaimKindFilter } from '../knowledge/knowledge-helpers';
@@ -339,18 +345,12 @@ export function computeFixedPopoverPos(
   popWidth: number,
   popHeight: number,
 ): { top: number; left: number } {
-  if (!btn || typeof window === 'undefined') return { top: 80, left: 16 };
-  const rect = btn.getBoundingClientRect();
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const margin = 12;
-  const w = Math.min(popWidth, vw - margin * 2);
-  const spaceBelow = vh - rect.bottom - margin;
-  const top = spaceBelow >= Math.min(popHeight, 180)
-    ? Math.min(vh - Math.min(popHeight, 180) - margin, rect.bottom + 4)
-    : Math.max(margin, rect.top - Math.min(popHeight, rect.top - margin) - 4);
-  const left = Math.max(margin, Math.min(rect.left, vw - w - margin));
-  return { top, left };
+  const pos = computeViewportPopoverPos(btn, {
+    width: popWidth,
+    minBelowSpace: Math.min(popHeight, 180),
+    flipHeight: popHeight,
+  });
+  return { top: pos.top ?? 80, left: pos.left };
 }
 
 export function resolveUploadCollections(

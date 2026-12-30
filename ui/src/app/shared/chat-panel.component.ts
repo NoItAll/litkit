@@ -2441,11 +2441,6 @@ export class ChatPanelComponent implements OnDestroy {
     }
   }
 
-  onThinkingChange(ev: Event): void {
-    const el = ev.target as HTMLSelectElement;
-    this.thinkingChange.emit(el.value);
-  }
-
   formatVariant(v: string): string {
     return v ? capitalize(v) : 'Auto';
   }

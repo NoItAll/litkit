@@ -108,10 +108,8 @@ export class ReadingListComponent {
   }
 
   async copy(w: Work): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(w.entry);
-      this.toast.show('Reference copied', 'success');
-    } catch {
+    const ok = await this.toast.copy(w.entry, 'Reference copied', { silentError: true });
+    if (!ok) {
       this.toast.show(w.entry, 'info');
     }
   }

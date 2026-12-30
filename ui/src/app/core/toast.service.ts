@@ -22,13 +22,17 @@ export class ToastService {
     setTimeout(() => this.dismiss(id), ttl);
   }
 
-  /** Copy to the clipboard and say so. */
-  async copy(text: string, message: string): Promise<void> {
+  /** Copy to the clipboard and optionally toast on success/failure. Returns true when copied. */
+  async copy(text: string, message: string, opts?: { errorMessage?: string; silentError?: boolean }): Promise<boolean> {
     try {
       await navigator.clipboard.writeText(text);
-      this.show(message, 'success');
+      if (message) this.show(message, 'success');
+      return true;
     } catch {
-      this.show('Clipboard copy failed', 'error');
+      if (!opts?.silentError) {
+        this.show(opts?.errorMessage ?? 'Clipboard copy failed', 'error');
+      }
+      return false;
     }
   }
 

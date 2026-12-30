@@ -310,8 +310,7 @@ export class ExportMenuComponent {
     this.close();
     try {
       const text = await this.api.fetchExportText(this.exportUrl('md'));
-      await navigator.clipboard.writeText(text);
-      this.toast.show('Markdown copied to clipboard', 'success');
+      await this.toast.copy(text, 'Markdown copied to clipboard', { errorMessage: 'Copy failed' });
     } catch (e) {
       this.toast.show(e instanceof Error ? e.message : 'Copy failed', 'error');
     }
