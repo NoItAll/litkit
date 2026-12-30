@@ -21,6 +21,7 @@ from .api import CLISocketServer, SessionInfo, call_cli_socket, create_agent_app
 from .api.agent_app import AGENT_TOOL_ALLOWLIST
 from .api.routes._shared import delete_source_and_forget_chats, guard_undo_active_sessions
 from .export import export_artifact, export_scoped_bundle, export_workspace_bundle, supported_kinds
+from .export.registry import _mkdir_nofollow, _reject_symlink_path, pick_bundle_file
 from .model_spec import normalize_model
 from .services import Workspace, coding, ingest, knowledge, notes_chats, search, sources
 
@@ -48,52 +49,6 @@ def _configured_ws_dir(ws_root: Path | None = None) -> Path | None:
         return ws_root.resolve()
     raw = os.environ.get("LITKIT_WORKSPACE") or os.environ.get("LITKIT_VAULT")
     return Path(raw).resolve() if raw else None
-
-
-def _is_os_root_symlink(p: Path, target: Path) -> bool:
-    """Allow top-level macOS root aliases (/var, /tmp -> /private/*) only when traversed as ancestors."""
-    return (
-        p != target
-        and len(p.parts) == 2
-        and p.parts[0] == "/"
-        and p.parts[1] in ("var", "tmp")
-        and p.resolve() == Path("/private") / p.parts[1]
-    )
-
-
-def _reject_symlink_path(path: Path) -> None:
-    """Refuse symlink target or symlinked parent components across raw and lexically normalized paths."""
-    for candidate in (path, Path(os.path.normpath(str(path)))):
-        if candidate.is_symlink():
-            raise ValueError(f"refusing symlink path: {candidate}")
-        parts = candidate.parts
-        if not parts:
-            continue
-        cur = Path(parts[0])
-        for part in parts[1:]:
-            cur = cur / part
-            if cur.is_symlink() and not _is_os_root_symlink(cur, candidate):
-                raise ValueError(f"refusing symlink component in path: {cur}")
-
-
-def _mkdir_nofollow(directory: Path) -> None:
-    """Create missing directories component-by-component without crossing symlinks."""
-    _reject_symlink_path(directory)
-    missing: list[Path] = []
-    cur = directory
-    while not cur.exists():
-        if cur.is_symlink():
-            raise ValueError(f"refusing symlink directory: {cur}")
-        missing.append(cur)
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    for d in reversed(missing):
-        if d.is_symlink():
-            raise ValueError(f"refusing symlink directory: {d}")
-        d.mkdir(exist_ok=True)
-        if d.is_symlink():
-            raise ValueError(f"refusing symlink directory: {d}")
 
 
 def _write_file_nofollow(out_path: Path, data: bytes) -> None:
@@ -351,6 +306,7 @@ async def _serve_dual(ws: Workspace, *, host: str, human_port: int, agent_port: 
             date_header=False,
             limit_concurrency=64,
             timeout_keep_alive=15,
+            timeout_graceful_shutdown=5,
             h11_max_incomplete_event_size=16384,
         )
         h_srv = _DualServer(uvicorn.Config(human_app, host=host, port=human_port, **cfg_common))
@@ -360,6 +316,7 @@ async def _serve_dual(ws: Workspace, *, host: str, human_port: int, agent_port: 
 
         def _on_signal() -> None:
             nonlocal signalled
+            human_app.state.bus.close()
             if not signalled:
                 signalled = True
                 h_srv.should_exit = True
@@ -387,6 +344,8 @@ async def _serve_dual(ws: Workspace, *, host: str, human_port: int, agent_port: 
             for sig in installed_sigs:
                 with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
                     loop.remove_signal_handler(sig)
+        with contextlib.suppress(Exception):
+            human_app.state.bus.close()
         with contextlib.suppress(Exception):
             human_app.state.runner.hub.close()
         sock.stop()
@@ -553,21 +512,7 @@ def _cmd_export(ws: Workspace, args: argparse.Namespace, out_stream: Any, _runne
                     raise ValueError(
                         f"cannot export {args.kind} to single file {out_path.name!r}: pass a .zip path or a directory"
                     )
-                ext = out_path.suffix.lower()
-                if len(bundle.files) == 1:
-                    pick = next(iter(bundle.files))
-                    if not pick.lower().endswith(ext):
-                        raise ValueError(f"unsupported export format {ext.lstrip('.')!r} for {args.kind}")
-                else:
-                    pick = next(
-                        (k for k in bundle.files if "/" not in k and k.lower().endswith(ext)),
-                        None,
-                    ) or next(
-                        (k for k in bundle.files if k.lower().endswith(ext)),
-                        None,
-                    )
-                    if pick is None:
-                        raise ValueError(f"unsupported export format {ext.lstrip('.')!r} for {args.kind}")
+                pick = pick_bundle_file(bundle, out_path.suffix, kind=args.kind)
                 _write_file_nofollow(out_path, bundle.files[pick])
                 written = 1
             else:

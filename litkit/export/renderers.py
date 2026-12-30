@@ -9,6 +9,7 @@ from ._md import (
     _frontmatter,
     _grade_rows,
     _inline,
+    _item_kind_label,
     _md_table,
     _note_export_relpath,
     _origin_note,
@@ -63,6 +64,7 @@ __all__ = [
     "_frontmatter",
     "_grade_rows",
     "_inline",
+    "_item_kind_label",
     "_md_table",
     "_note_export_relpath",
     "_origin_note",
@@ -98,9 +100,16 @@ __all__ = [
 ]
 
 
+def _source_exporter(expected_kind: str):
+    def _export(ws, entity_id, **opts):
+        return export_source(ws, entity_id, expected_kind=expected_kind, **opts)
+
+    return _export
+
+
 def register_all() -> None:
     for kind in ("paper", "transcript", "resource", "manuscript"):
-        register_exporter(kind, export_source)
+        register_exporter(kind, _source_exporter(kind))
     register_exporter("item", export_item)
     register_exporter("quote", export_single_quote)
     register_exporter("quotes", export_quotes)

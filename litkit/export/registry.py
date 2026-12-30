@@ -53,6 +53,54 @@ def safe_download_filename(name: str, fallback: str = "export.md") -> str:
     return clean[:120].rstrip(".-") or fallback
 
 
+def _is_os_root_symlink(p: Path, target: Path) -> bool:
+    """Allow top-level macOS root aliases (/var, /tmp -> /private/*) only when traversed as ancestors."""
+    return (
+        p != target
+        and len(p.parts) == 2
+        and p.parts[0] == "/"
+        and p.parts[1] in ("var", "tmp")
+        and p.resolve() == Path("/private") / p.parts[1]
+    )
+
+
+def _reject_symlink_path(path: Path) -> None:
+    """Refuse symlink target or symlinked parent components across raw and lexically normalized paths."""
+    for candidate in (path, Path(os.path.normpath(str(path)))):
+        if candidate.is_symlink():
+            raise ValueError(f"refusing symlink path: {candidate}")
+        parts = candidate.parts
+        if not parts:
+            continue
+        cur = Path(parts[0])
+        if cur.is_symlink() and not _is_os_root_symlink(cur, candidate):
+            raise ValueError(f"refusing symlink component in path: {cur}")
+        for part in parts[1:]:
+            cur = cur / part
+            if cur.is_symlink() and not _is_os_root_symlink(cur, candidate):
+                raise ValueError(f"refusing symlink component in path: {cur}")
+
+
+def _mkdir_nofollow(directory: Path) -> None:
+    """Create missing directories component-by-component without crossing symlinks."""
+    _reject_symlink_path(directory)
+    missing: list[Path] = []
+    cur = directory
+    while not cur.exists():
+        if cur.is_symlink():
+            raise ValueError(f"refusing symlink directory: {cur}")
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for d in reversed(missing):
+        if d.is_symlink():
+            raise ValueError(f"refusing symlink directory: {d}")
+        d.mkdir(exist_ok=True)
+        if d.is_symlink():
+            raise ValueError(f"refusing symlink directory: {d}")
+
+
 def validate_rel_path(rel: str) -> str:
     """Validate an export member path against ZIP-slip, absolute paths, dot-segments, and control chars."""
     raw = str(rel or "")
@@ -117,10 +165,8 @@ class ExportBundle:
 
     def write_to_dir(self, dest_dir: str | Path) -> list[Path]:
         dest = Path(dest_dir)
-        if dest.is_symlink():
-            raise ValueError("refusing to write export into symlinked directory")
+        _mkdir_nofollow(dest)
         base = dest.resolve()
-        base.mkdir(parents=True, exist_ok=True)
         written: list[Path] = []
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
         for rel, data in sorted(self.files.items()):
@@ -158,6 +204,24 @@ def register_exporter(kind: str, fn: ExporterFn) -> None:
 
 def supported_kinds() -> list[str]:
     return sorted(_REGISTRY)
+
+
+def pick_bundle_file(bundle: ExportBundle, ext: str, *, kind: str = "") -> str:
+    """Pick the primary member of `bundle` matching `ext` (with or without leading '.'), preferring top-level files."""
+    clean = str(ext or "").strip().lower().lstrip(".")
+    suffix = f".{clean}" if clean else ""
+    if not suffix:
+        raise ValueError(f"unsupported export format {clean!r}" + (f" for {kind}" if kind else ""))
+    pick = next(
+        (k for k in bundle.files if "/" not in k and k.lower().endswith(suffix)),
+        None,
+    ) or next(
+        (k for k in bundle.files if k.lower().endswith(suffix)),
+        None,
+    )
+    if pick is None:
+        raise ValueError(f"unsupported export format {clean!r}" + (f" for {kind}" if kind else ""))
+    return pick
 
 
 def export_artifact(ws: Workspace, kind: str, entity_id: str | None = None, **opts: Any) -> ExportBundle:

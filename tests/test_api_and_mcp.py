@@ -7015,6 +7015,123 @@ class TestPhase4APIAndMCP(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_middleware_non_ascii_tokens_and_malformed_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                tok = "ascii-secret-token"
+                app = create_human_app(ws, token=tok)
+                client = TestClient(app, base_url="http://127.0.0.1:8765")
+
+                # Non-ASCII query token returns 401 (not 500 TypeError from hmac.compare_digest)
+                r_q_json = client.get("/?token=caf%C3%A9", headers={"Accept": "application/json"}, follow_redirects=False)
+                self.assertEqual(r_q_json.status_code, 401)
+                self.assertEqual(r_q_json.json(), {"error": "invalid session token"})
+
+                r_q_html = client.get("/?token=caf%C3%A9", headers={"Accept": "text/html"}, follow_redirects=False)
+                self.assertEqual(r_q_html.status_code, 401)
+                self.assertIn("This tab is signed out", r_q_html.text)
+
+                # Non-ASCII header and cookie tokens return 401 cleanly
+                r_hdr = client.get("/api/workspace/summary", headers={"X-Litdesk-Token": "caf\xe9"})
+                self.assertEqual(r_hdr.status_code, 401)
+                r_ck = client.get("/api/workspace/summary", headers={"Cookie": "litdesk_tok_8765=caf\xe9"})
+                self.assertEqual(r_ck.status_code, 401)
+
+                # Authenticate, then send malformed Origin: http://[invalid -> 403 (not 500 ValueError)
+                boot = client.get(f"/?token={tok}", follow_redirects=False)
+                self.assertEqual(boot.status_code, 302)
+                r_bad_origin = client.post(
+                    "/api/collections",
+                    json={"name": "c-bad-origin"},
+                    headers={"X-Litdesk": "1", "Origin": "http://[invalid"},
+                )
+                self.assertEqual(r_bad_origin.status_code, 403)
+            finally:
+                ws.close()
+
+    def test_event_bus_close_and_sse_no_slot_leak_before_stream_body(self) -> None:
+        import asyncio
+        from litkit.api.events import EventBus, MAX_SSE_SUBSCRIBERS
+
+        async def _check_bus() -> None:
+            bus = EventBus(coalesce_seconds=5.0)
+            self.assertFalse(bus.is_full())
+
+            gen = bus.subscribe()
+            first = await anext(gen)
+            self.assertIn('"connected"', first)
+            self.assertEqual(len(bus._subs), 1)
+
+            # Schedule a coalesced flush handle, then close() -> cancels handle and wakes subscriber immediately
+            bus.publish({"t": "change", "rev_id": 1, "tables": ["items"]})
+            await asyncio.sleep(0)
+            self.assertIsNotNone(bus._flush_handle)
+            bus.close()
+            self.assertIsNone(bus._flush_handle)
+
+            with self.assertRaises(StopAsyncIteration):
+                await asyncio.wait_for(anext(gen), timeout=1.0)
+            self.assertEqual(len(bus._subs), 0)
+
+            # Subscribing after close exits immediately without leaking a slot
+            gen2 = bus.subscribe()
+            with self.assertRaises(StopAsyncIteration):
+                await asyncio.wait_for(anext(gen2), timeout=1.0)
+            self.assertEqual(len(bus._subs), 0)
+
+        asyncio.run(_check_bus())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                from litkit.api.routes import workspace as ws_routes
+                from litkit.api.routes._shared import HumanAppContext
+
+                bus = EventBus()
+                tok = "tok-sse"
+                app = create_human_app(ws, token=tok, event_bus=bus)
+                client = TestClient(app, base_url="http://127.0.0.1:8765")
+                client.get(f"/?token={tok}", follow_redirects=False)
+
+                router = ws_routes.build_router(
+                    HumanAppContext(ws=ws, bus=bus, runner=app.state.runner, upload_sem=asyncio.Semaphore(2))
+                )
+                events_ep = next(r.endpoint for r in router.routes if getattr(r, "path", None) == "/api/events")
+
+                async def _check_route() -> None:
+                    # Invoking endpoint without ever consuming body_iterator must NOT register or leak a subscriber slot
+                    resp = await events_ep()
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertEqual(len(bus._subs), 0)
+
+                    # Filling bus to MAX_SSE_SUBSCRIBERS causes synchronous 503 before returning StreamingResponse
+                    dummies = [asyncio.Queue() for _ in range(MAX_SSE_SUBSCRIBERS)]
+                    bus._subs.update(dummies)
+                    self.assertTrue(bus.is_full())
+                    try:
+                        from fastapi import HTTPException
+                        with self.assertRaises(HTTPException) as cm:
+                            await events_ep()
+                        self.assertEqual(cm.exception.status_code, 503)
+                    finally:
+                        for q in dummies:
+                            bus._subs.discard(q)
+
+                asyncio.run(_check_route())
+
+                # Full HTTP stack also returns 503 when bus is full
+                dummies = [asyncio.Queue() for _ in range(MAX_SSE_SUBSCRIBERS)]
+                bus._subs.update(dummies)
+                try:
+                    r_full = client.get("/api/events")
+                    self.assertEqual(r_full.status_code, 503)
+                finally:
+                    for q in dummies:
+                        bus._subs.discard(q)
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

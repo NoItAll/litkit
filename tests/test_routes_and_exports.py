@@ -786,6 +786,89 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_jobs_list_pages_past_500_for_grading_dossier_and_research(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                dos = ingest.create_manuscript_dossier(ws, "Old Grading Dossier", doc_type="thesis", actor="human")
+                ms_slug = dos["source"]["slug"]
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    # Insert 2 older grading jobs before 520 newer research jobs
+                    tx.conn.execute(
+                        "INSERT INTO jobs(id, cmd, args_text, status, session_id, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("job-grade-old-1", "verify", f"--manuscript {ms_slug}", "done", "", "2025-01-01T00:00:01Z", "2025-01-01T00:00:02Z"),
+                    )
+                    tx.conn.execute(
+                        "INSERT INTO jobs(id, cmd, args_text, status, session_id, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("job-grade-old-2", "verify", "--manuscript other-draft", "done", "", "2025-01-01T00:00:03Z", "2025-01-01T00:00:04Z"),
+                    )
+                    for i in range(520):
+                        ts = f"2026-01-01T{i // 3600:02d}:{(i % 3600) // 60:02d}:{i % 60:02d}Z"
+                        tx.conn.execute(
+                            "INSERT INTO jobs(id, cmd, args_text, status, session_id, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (f"job-res-{i:04d}", "read", f"paper-{i}", "done", "", ts, ts),
+                        )
+
+                client, headers = self._client(ws)
+
+                r_grade = client.get("/api/jobs?scope=grading&limit=10", headers=headers)
+                self.assertEqual(r_grade.status_code, 200, r_grade.text)
+                grade_ids = [j["id"] for j in r_grade.json()]
+                self.assertEqual(grade_ids, ["job-grade-old-2", "job-grade-old-1"])
+
+                r_dos = client.get(f"/api/jobs?dossier_ref={ms_slug}&limit=10", headers=headers)
+                self.assertEqual(r_dos.status_code, 200, r_dos.text)
+                self.assertEqual([j["id"] for j in r_dos.json()], ["job-grade-old-1"])
+
+                r_res_tail = client.get("/api/jobs?scope=research&offset=500&limit=50", headers=headers)
+                self.assertEqual(r_res_tail.status_code, 200, r_res_tail.text)
+                self.assertEqual(len(r_res_tail.json()), 20)
+            finally:
+                ws.close()
+
+    def test_spa_overlong_path_falls_back_to_index_and_dossier_upload_uses_safe_name_limit(self) -> None:
+        from unittest import mock
+        from litkit.api.middleware import MAX_PDF_UPLOAD_BYTES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            (dist / "index.html").write_text("<html><app-root></app-root></html>", encoding="utf-8")
+            ws = Workspace(Path(tmp) / "ws")
+            try:
+                tok = "tok-low-fixes"
+                app = create_human_app(ws, token=tok, ui_dist=dist)
+                client = TestClient(app, base_url="http://127.0.0.1:8765")
+                client.get(f"/?token={tok}", follow_redirects=False)
+                hdr = {"X-Litdesk": "1", "Origin": "http://127.0.0.1:8765"}
+
+                # Overlong filename segment (ENAMETOOLONG on resolve/stat) falls back to index.html (200, not 500)
+                r_long = client.get("/" + "a" * 500)
+                self.assertEqual(r_long.status_code, 200)
+                self.assertIn("<app-root", r_long.text)
+
+                # Dossier body upload derives byte limit from sanitized filename (blank -> default manuscript.pdf -> PDF limit)
+                dos = ingest.create_manuscript_dossier(ws, "Limit Check Dossier", doc_type="manuscript", actor="human")
+                dos_slug = dos["source"]["slug"]
+                pdf_bytes = make_pdf(Path(tmp) / "body.pdf", "Dossier body text.").read_bytes()
+                seen_limits: list[int] = []
+                orig_read = __import__("litkit.api.routes.reviews", fromlist=["read_limited_body"]).read_limited_body
+
+                async def _spy_read(request, max_bytes: int) -> bytes:
+                    seen_limits.append(max_bytes)
+                    return await orig_read(request, max_bytes)
+
+                with mock.patch("litkit.api.routes.reviews.read_limited_body", side_effect=_spy_read):
+                    r_up = client.post(
+                        f"/api/dossiers/{dos_slug}/body?filename=%20%20%20",
+                        content=pdf_bytes,
+                        headers={**hdr, "Content-Type": "application/pdf"},
+                    )
+                self.assertEqual(r_up.status_code, 200, r_up.text)
+                self.assertEqual(seen_limits, [MAX_PDF_UPLOAD_BYTES])
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

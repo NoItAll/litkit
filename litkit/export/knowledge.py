@@ -13,6 +13,7 @@ from ._md import (
     _frontmatter,
     _grade_rows,
     _inline,
+    _item_kind_label,
     _md_table,
     _origin_note,
     _owner_label,
@@ -24,18 +25,33 @@ from ._md import (
 from .registry import ExportBundle
 
 
+def check_source_export_kind(src: dict[str, Any], expected_kind: str, ref: str) -> None:
+    """Enforce that a resolved source matches the requested export kind (including resource attachments)."""
+    if expected_kind == "resource":
+        if src["kind"] != "manuscript" or not (src.get("parent_source_id") or src.get("resource_kind")):
+            raise LookupError(f"{expected_kind} not found: {ref}")
+    elif src["kind"] != expected_kind:
+        raise LookupError(f"{expected_kind} not found: {ref}")
+
+
 def export_source(
     ws: Workspace,
     ref: str,
     *,
+    expected_kind: str | None = None,
     include_text: bool = False,
     rel_prefix: str = "../",
     labels_by_src: dict[str, list[str]] | None = None,
     claim_type_labels: dict[str, str] | None = None,
 ) -> ExportBundle:
+    if not ref:
+        raise LookupError(f"{expected_kind or 'source'} not found: {ref}")
+    src = sources.get_source(ws, ref)
+    if expected_kind is not None:
+        check_source_export_kind(src, expected_kind, ref)
     if labels_by_src is None:
         ingest.ensure_source_page_labels(ws, ref)
-    src = sources.get_source(ws, ref)
+        src = sources.get_source(ws, ref)
     sid, slug, kind = src["id"], src["slug"], src["kind"]
     lines = [f"# {src['title']}", ""]
     meta_rows = [
@@ -111,12 +127,7 @@ def export_source(
         for it in items:
             raw_stmt = _inline(it["statement"])
             stmt = f"~~{raw_stmt}~~" if it["retracted"] else raw_stmt
-            ct = str(it.get("claim_type") or "").strip()
-            kind_lbl = (
-                f"{it['kind']} ({_claim_type_label(ws, ct, claim_type_labels=claim_type_labels)})"
-                if ct and ct != it["kind"]
-                else str(it["kind"])
-            )
+            kind_lbl = _item_kind_label(ws, it, claim_type_labels=claim_type_labels)
             lines.append(f"- [`{it['id']}`]({rel_prefix}knowledge/{it['id']}.md) **{kind_lbl}** ({_owner_label(it['owner'])}, {_check_badge(it['effective_check_state'], it['retracted'])}): {stmt}")
         lines.append("")
 
@@ -144,8 +155,7 @@ def export_item(
     raw_stmt = _inline(it["statement"])
     stmt = f"~~{raw_stmt}~~" if it["retracted"] else raw_stmt
     ct = str(it.get("claim_type") or "").strip()
-    ct_lbl = _claim_type_label(ws, ct, claim_type_labels=claim_type_labels) if ct else ""
-    kind_heading = f"{it['kind']} ({ct_lbl})" if ct_lbl and ct != it["kind"] else str(it["kind"])
+    kind_heading = _item_kind_label(ws, it, claim_type_labels=claim_type_labels)
     lines = [*_frontmatter({"project_id": it.get("project_id")}), f"# {it['id']} ({kind_heading})", "", stmt, ""]
     meta = [
         ["Owner", _owner_label(it["owner"])],
@@ -153,7 +163,7 @@ def export_item(
         ["Created", it["created_at"]],
     ]
     if ct:
-        meta.append(["Claim Type", ct_lbl])
+        meta.append(["Claim Type", _claim_type_label(ws, ct, claim_type_labels=claim_type_labels)])
     if it.get("source_id"):
         s_entry = source_map.get(it["source_id"]) if source_map is not None else None
         if s_entry is None:

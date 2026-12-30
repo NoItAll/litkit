@@ -876,6 +876,119 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_cli_socket_frame_guard_error_handling_and_argv_validation(self) -> None:
+        from litkit.api.cli_sock import MAX_FRAME
+
+        sock_path = self.tmp / "guard.sock"
+        srv = CLISocketServer(lambda argv, stdin: {"exit": 0, "stdout": f"ok:{argv}", "stderr": ""}, sock_path=sock_path)
+        srv.start()
+        self.addCleanup(srv.stop)
+
+        # Client-side MAX_FRAME guard returns structured error dict without triggering BrokenPipeError
+        big = call_cli_socket(["k", "list"], stdin="x" * (MAX_FRAME + 100), sock_path=sock_path)
+        self.assertEqual(big, {"exit": 1, "stdout": "", "stderr": "frame too large"})
+
+        # Server rejects non-string argv entries cleanly
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(str(sock_path))
+            s.sendall(b'{"argv":[123],"stdin":""}\n')
+            s.shutdown(socket.SHUT_WR)
+            resp = json.loads(s.recv(4096).decode("utf-8"))
+        self.assertEqual(resp["exit"], 1)
+        self.assertIn("invalid argv or stdin", resp["stderr"])
+
+        # Client catches invalid JSON / closed connection cleanly and returns structured error dict
+        bad_sock = self.tmp / "badjson.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(bad_sock))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+
+        def _send_garbage() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"not-valid-json\n")
+
+        t = threading.Thread(target=_send_garbage, daemon=True)
+        t.start()
+        res_bad = call_cli_socket(["k", "list"], sock_path=bad_sock)
+        t.join(timeout=2.0)
+        self.assertIsNotNone(res_bad)
+        assert res_bad is not None
+        self.assertEqual(res_bad["exit"], 1)
+        self.assertIn("CLI socket error:", res_bad["stderr"])
+
+    def test_cli_export_enforces_expected_kind_and_serve_dual_closes_bus(self) -> None:
+        import asyncio
+        import signal
+        import sys
+        from typing import Any
+        from litkit.services import ingest as _ingest
+
+        ws_dir = self.tmp / "kind-guard-ws"
+        ws = Workspace(ws_dir)
+        self.addCleanup(ws.close)
+        dos = _ingest.create_manuscript_dossier(ws, "Draft MS", doc_type="thesis", actor="human")
+        ms_slug = dos["source"]["slug"]
+        with self.assertRaises(LookupError):
+            cli._run_against_ws(ws, ["export", "paper", ms_slug], out=io.StringIO())
+
+        # Verify _serve_dual sets timeout_graceful_shutdown=5 and closes bus on signal
+        ws2 = Workspace(self.tmp / "serve-bus-ws")
+        created_srvs: list[Any] = []
+        bus_closed: list[bool] = []
+
+        class _FakeServer:
+            def __init__(self, config: Any) -> None:
+                self.config = config
+                self.should_exit = False
+                self.force_exit = False
+                self._started = asyncio.Event()
+                created_srvs.append(self)
+
+            async def serve(self) -> None:
+                self._started.set()
+                while not self.should_exit and not self.force_exit:
+                    await asyncio.sleep(0.005)
+
+        fake_uvicorn = mock.MagicMock()
+        fake_uvicorn.Server = _FakeServer
+        fake_uvicorn.Config = lambda app, **kw: {"app": app, **kw}
+        fake_sock = mock.MagicMock()
+        installed: dict[int, Any] = {}
+        orig_create_human = cli.create_human_app
+
+        def _wrap_human(*a: Any, **kw: Any) -> Any:
+            app = orig_create_human(*a, **kw)
+            orig_close = app.state.bus.close
+            app.state.bus.close = lambda: (bus_closed.append(True), orig_close())
+            return app
+
+        async def _run() -> None:
+            loop = asyncio.get_running_loop()
+            with (
+                mock.patch.dict(sys.modules, {"uvicorn": fake_uvicorn}),
+                mock.patch.object(cli, "CLISocketServer", return_value=fake_sock),
+                mock.patch.object(cli, "create_human_app", side_effect=_wrap_human),
+                mock.patch.object(loop, "add_signal_handler", side_effect=lambda sig, cb, *a: installed.__setitem__(sig, cb)),
+                mock.patch.object(loop, "remove_signal_handler", side_effect=lambda sig: installed.pop(sig, None) is not None),
+            ):
+                task = asyncio.create_task(
+                    cli._serve_dual(ws2, host="127.0.0.1", human_port=18775, agent_port=18776, public_port=18775, opencode_url="http://127.0.0.1:4096")
+                )
+                while len(created_srvs) < 2:
+                    await asyncio.sleep(0.005)
+                await created_srvs[0]._started.wait()
+                await created_srvs[1]._started.wait()
+                self.assertEqual(created_srvs[0].config["timeout_graceful_shutdown"], 5)
+                self.assertEqual(created_srvs[1].config["timeout_graceful_shutdown"], 5)
+                installed[signal.SIGTERM]()
+                self.assertGreaterEqual(len(bus_closed), 1)
+                await task
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

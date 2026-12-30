@@ -15,6 +15,8 @@ from ...export import (
     export_workspace_bundle,
     supported_kinds,
 )
+from ...export.knowledge import check_source_export_kind
+from ...export.registry import pick_bundle_file
 from ...models import StrictModel
 from ...services import checking, coding, ingest, notes_chats, proposals, search, sources
 from ._shared import HumanAppContext, export_response, guard_undo_active_sessions
@@ -68,19 +70,15 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
 
     @router.get("/api/events")
     async def events_stream() -> StreamingResponse:
-        try:
-            gen = bus.subscribe()
-            first = await anext(gen)
-        except RuntimeError as e:
-            raise HTTPException(status_code=503, detail=str(e)) from e
+        if bus.is_full():
+            raise HTTPException(status_code=503, detail="too many SSE subscribers")
 
         async def _iter():
             try:
-                yield first
-                async for chunk in gen:
+                async for chunk in bus.subscribe():
                     yield chunk
-            finally:
-                await gen.aclose()
+            except RuntimeError:
+                return
 
         return StreamingResponse(_iter(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
@@ -194,16 +192,11 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         fmt: Literal["md", "zip", "csv", "svg", "graphml", "json", "pdf"] = "md",
         include_text: bool = False,
     ) -> Response:
-        if kind in ("paper", "transcript", "resource", "manuscript") and entity_id != "_":
-            src = sources.get_source(ws, entity_id)
-            if kind == "resource":
-                if src["kind"] != "manuscript" or not (src.get("parent_source_id") or src.get("resource_kind")):
-                    raise LookupError(f"{kind} not found: {entity_id}")
-            elif src["kind"] != kind:
-                raise LookupError(f"{kind} not found: {entity_id}")
         if fmt == "pdf":
             if kind not in ("paper", "resource", "manuscript") or entity_id == "_":
                 raise ValueError(f"unsupported export format {fmt!r} for {kind}")
+            src = sources.get_source(ws, entity_id)
+            check_source_export_kind(src, kind, entity_id)
             data, filename = ingest.export_annotated_pdf(ws, src["id"])
             resp = export_response(filename, data, "application/pdf")
             resp.headers["Cache-Control"] = "no-store"
@@ -212,10 +205,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         bundle = export_artifact(ws, kind, None if entity_id == "_" else entity_id, **opts)
         if fmt == "zip":
             return export_response(f"{kind}-{entity_id}.zip", bundle.to_zip_bytes(), "application/zip")
-        suffix = f".{fmt}"
-        pick = next((k for k in bundle.files if k.endswith(suffix)), None)
-        if pick is None:
-            raise ValueError(f"unsupported export format {fmt!r} for {kind}")
+        pick = pick_bundle_file(bundle, fmt, kind=kind)
         mtypes = {
             ".md": "text/markdown; charset=utf-8",
             ".csv": "text/csv; charset=utf-8",

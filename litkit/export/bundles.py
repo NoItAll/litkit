@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from ..services import knowledge, search, sources
@@ -41,6 +42,29 @@ def _merge(dst: ExportBundle, prefix: str, sub: ExportBundle) -> list[str]:
         dst.add_bytes(path, data)
         added.append(path)
     return added
+
+
+def _merge_index_entry(
+    bundle: ExportBundle,
+    folder: str,
+    export_fn: Callable[[], ExportBundle],
+    label: Any,
+    *,
+    fallback_path: str | None = None,
+    skip_prefix: str | None = None,
+    suffix: str = "",
+) -> str | None:
+    try:
+        added = _merge(bundle, folder, export_fn())
+    except LookupError:
+        return None
+    md_path = next(
+        (p for p in added if p.endswith(".md") and (skip_prefix is None or not p.startswith(skip_prefix))),
+        fallback_path,
+    )
+    if not md_path:
+        return None
+    return f"- [{_esc_md_label(str(label))}]({md_path}){suffix}"
 
 
 def _export_sources_with_annotations(
@@ -209,16 +233,19 @@ def export_scoped_bundle(ws: Workspace, scope: dict[str, Any], *, include_text: 
     if item_links:
         index += ["## Knowledge Items", "", *item_links, ""]
 
-    review_links: list[str] = []
-    for rrow in scoped_reviews:
-        try:
-            rev_bundle = export_review(ws, rrow["id"])
-            added = _merge(bundle, "reviews", rev_bundle)
-            md_link = next((p for p in added if p.endswith(".md")), f"reviews/{rrow['slug']}.md")
-            label = rrow["title"] or rrow["slug"]
-            review_links.append(f"- [{label}]({md_link})")
-        except LookupError:
-            pass
+    review_links = [
+        entry
+        for rrow in scoped_reviews
+        if (
+            entry := _merge_index_entry(
+                bundle,
+                "reviews",
+                lambda rid=rrow["id"]: export_review(ws, rid),
+                rrow["title"] or rrow["slug"],
+                fallback_path=f"reviews/{rrow['slug']}.md",
+            )
+        )
+    ]
     if review_links:
         index += ["## Review" if len(review_links) == 1 else "## Reviews", "", *review_links, ""]
 
@@ -280,14 +307,16 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
 
     comp_links: list[str] = []
     for r in ws.db.conn.execute("SELECT rq_id FROM compare_rows UNION SELECT rq_id FROM compare_columns ORDER BY rq_id").fetchall():
-        try:
-            added = _merge(bundle, "comparisons", export_comparison(ws, r["rq_id"], claim_type_labels=claim_type_labels))
-            md_path = next((p for p in added if p.endswith(".md")), f"comparisons/comparison-{r['rq_id']}.md")
-            qrow = ws.db.conn.execute("SELECT statement FROM items WHERE id = ?", (r["rq_id"],)).fetchone()
-            label = qrow["statement"] if (qrow and qrow["statement"]) else r["rq_id"]
-            comp_links.append(f"- [{_esc_md_label(label)}]({md_path})")
-        except LookupError:
-            continue
+        qrow = ws.db.conn.execute("SELECT statement FROM items WHERE id = ?", (r["rq_id"],)).fetchone()
+        label = qrow["statement"] if (qrow and qrow["statement"]) else r["rq_id"]
+        if entry := _merge_index_entry(
+            bundle,
+            "comparisons",
+            lambda rid=r["rq_id"]: export_comparison(ws, rid, claim_type_labels=claim_type_labels),
+            label,
+            fallback_path=f"comparisons/comparison-{r['rq_id']}.md",
+        ):
+            comp_links.append(entry)
 
     section_links: dict[str, list[str]] = {}
     note_links: list[str] = []
@@ -295,18 +324,14 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
     for r in ws.db.conn.execute("SELECT id, title, slug, scope FROM notes ORDER BY slug").fetchall():
         is_grading = (r["scope"] or "research") == "grading"
         folder = "manuscripts/notes" if is_grading else "notes"
-        ver_prefix = f"{folder}/versions/"
-        try:
-            added = _merge(bundle, folder, export_note(ws, r["id"]))
-        except LookupError:
-            continue
-        md_path = next((p for p in added if p.endswith(".md") and not p.startswith(ver_prefix)), None)
-        if md_path:
-            entry = f"- [{_esc_md_label(str(r['title'] or r['slug'] or r['id']))}]({md_path})"
-            if is_grading:
-                grading_note_links.append(entry)
-            else:
-                note_links.append(entry)
+        if entry := _merge_index_entry(
+            bundle,
+            folder,
+            lambda nid=r["id"]: export_note(ws, nid),
+            r["title"] or r["slug"] or r["id"],
+            skip_prefix=f"{folder}/versions/",
+        ):
+            (grading_note_links if is_grading else note_links).append(entry)
     if note_links:
         section_links["Notes"] = note_links
 
@@ -321,19 +346,18 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
     )
     for table, folder, heading, label_col, order_col, fn in section_specs:
         rows = ws.db.conn.execute(f"SELECT id, {label_col} AS _lbl, {order_col} AS _ord FROM {table} ORDER BY {order_col}").fetchall()
-        links: list[str] = []
-        for r in rows:
-            try:
-                added = _merge(bundle, folder, fn(ws, r["id"]))
-            except LookupError:
-                continue
-            md_path = next(
-                (p for p in added if p.endswith(".md") and not p.startswith("notes/versions/")),
-                None,
+        links = [
+            entry
+            for r in rows
+            if (
+                entry := _merge_index_entry(
+                    bundle,
+                    folder,
+                    lambda _fn=fn, _id=r["id"]: _fn(ws, _id),
+                    r["_lbl"] or r["_ord"] or r["id"],
+                )
             )
-            if md_path:
-                lbl = str(r["_lbl"] or r["_ord"] or r["id"])
-                links.append(f"- [{_esc_md_label(lbl)}]({md_path})")
+        ]
         if links:
             section_links[heading] = links
 
@@ -342,49 +366,44 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
     for r in ws.db.conn.execute("SELECT id, title, slug, scope FROM visualizations ORDER BY slug").fetchall():
         is_grading = (r["scope"] or "research") == "grading"
         folder = "manuscripts/visualizations" if is_grading else "visualizations"
-        try:
-            added = _merge(bundle, folder, export_viz(ws, r["id"]))
-        except LookupError:
-            continue
-        md_path = next((p for p in added if p.endswith(".md")), None)
-        if md_path:
-            entry = f"- [{_esc_md_label(str(r['title'] or r['slug'] or r['id']))}]({md_path})"
-            if is_grading:
-                grading_viz_links.append(entry)
-            else:
-                viz_links.append(entry)
+        if entry := _merge_index_entry(
+            bundle,
+            folder,
+            lambda vid=r["id"]: export_viz(ws, vid),
+            r["title"] or r["slug"] or r["id"],
+        ):
+            (grading_viz_links if is_grading else viz_links).append(entry)
     if viz_links:
         section_links["Visualizations"] = viz_links
 
     review_links: list[str] = []
     eval_links: list[str] = []
     for r in ws.db.conn.execute("SELECT id, kind, title, slug FROM reviews ORDER BY slug").fetchall():
-        try:
-            if r["kind"] == "review":
-                added = _merge(bundle, "reviews", export_review(ws, r["id"]))
-                md_path = next((p for p in added if p.endswith(".md")), f"reviews/{r['slug']}.md")
-                review_links.append(f"- [{_esc_md_label(r['title'] or r['slug'])}]({md_path})")
-            else:
-                added = _merge(bundle, "evaluations", export_evaluation(ws, r["id"], labels_by_src=labels_by_src))
-                md_path = next((p for p in added if p.endswith(".md")), f"evaluations/{r['slug']}-report.md")
-                eval_links.append(f"- [{_esc_md_label(r['title'] or r['slug'])}]({md_path})")
-        except LookupError:
-            continue
+        is_review = r["kind"] == "review"
+        folder = "reviews" if is_review else "evaluations"
+        fallback = f"reviews/{r['slug']}.md" if is_review else f"evaluations/{r['slug']}-report.md"
+        exp_fn = (
+            (lambda rid=r["id"]: export_review(ws, rid))
+            if is_review
+            else (lambda rid=r["id"]: export_evaluation(ws, rid, labels_by_src=labels_by_src))
+        )
+        if entry := _merge_index_entry(bundle, folder, exp_fn, r["title"] or r["slug"], fallback_path=fallback):
+            (review_links if is_review else eval_links).append(entry)
 
     chat_links: list[str] = []
     ms_chat_links: list[str] = []
     for r in ws.db.conn.execute("SELECT id, kind, title FROM chats ORDER BY created_at").fetchall():
-        folder = "manuscripts/chats" if r["kind"] == "manuscript" else "chats"
-        try:
-            added = _merge(bundle, folder, export_chat(ws, r["id"]))
-            md_path = next((p for p in added if p.endswith(".md")), f"{folder}/{r['id']}.md")
-            entry = f"- [{_esc_md_label(r['title'] or r['id'])}]({md_path}) (`{r['kind']}`)"
-            if r["kind"] == "manuscript":
-                ms_chat_links.append(entry)
-            else:
-                chat_links.append(entry)
-        except LookupError:
-            continue
+        is_ms = r["kind"] == "manuscript"
+        folder = "manuscripts/chats" if is_ms else "chats"
+        if entry := _merge_index_entry(
+            bundle,
+            folder,
+            lambda cid=r["id"]: export_chat(ws, cid),
+            r["title"] or r["id"],
+            fallback_path=f"{folder}/{r['id']}.md",
+            suffix=f" (`{r['kind']}`)",
+        ):
+            (ms_chat_links if is_ms else chat_links).append(entry)
 
     for heading, links in (
         ("Notes", section_links.get("Notes")),

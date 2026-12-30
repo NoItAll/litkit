@@ -130,8 +130,8 @@ def _register_spa_routes(app: FastAPI, dist_dir: Path) -> None:
         if file_path.strip("/") == "index.html":
             return serve_index(request)
         if dist_dir.is_dir():
-            cand = (dist_dir / file_path).resolve()
             try:
+                cand = (dist_dir / file_path).resolve()
                 cand.relative_to(dist_dir.resolve())
                 if cand.is_file():
                     if cand == (dist_dir / "index.html").resolve():
@@ -146,7 +146,7 @@ def _register_spa_routes(app: FastAPI, dist_dir: Path) -> None:
                         ".woff2": "font/woff2",
                     }.get(ext, "application/octet-stream")
                     return Response(content=cand.read_bytes(), media_type=mt)
-            except ValueError:
+            except (ValueError, OSError):
                 pass
         return serve_index(request)
 

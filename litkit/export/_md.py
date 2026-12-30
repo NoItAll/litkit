@@ -41,6 +41,20 @@ def _claim_type_label(ws: Workspace, slug: str, *, claim_type_labels: dict[str, 
     return labels.get(clean) or clean.replace("-", " ").title()
 
 
+def _item_kind_label(
+    ws: Workspace,
+    item: dict[str, Any],
+    *,
+    claim_type_labels: dict[str, str] | None = None,
+) -> str:
+    kind = str(item["kind"])
+    ct = str(item.get("claim_type") or "").strip()
+    if not ct or ct == kind:
+        return kind
+    ct_lbl = _claim_type_label(ws, ct, claim_type_labels=claim_type_labels)
+    return f"{kind} ({ct_lbl})" if ct_lbl else kind
+
+
 def _check_badge(state: str, retracted: bool = False) -> str:
     glyph = GLYPH.get(state, "○")
     base = f"{glyph} {state}"

@@ -13,6 +13,7 @@ from ._md import (
     _esc_md_label,
     _frontmatter,
     _inline,
+    _item_kind_label,
     _md_table,
     _note_export_relpath,
     _origin_note,
@@ -281,12 +282,7 @@ def export_synth_project(
     if items:
         lines += ["## Linked Knowledge Items", ""]
         for it in items:
-            ct = str(it.get("claim_type") or "").strip()
-            kind_lbl = (
-                f"{it['kind']} ({_claim_type_label(ws, ct, claim_type_labels=claim_type_labels)})"
-                if ct and ct != it["kind"]
-                else str(it["kind"])
-            )
+            kind_lbl = _item_kind_label(ws, it, claim_type_labels=claim_type_labels)
             lines.append(f"- [`{it['id']}`](../knowledge/{it['id']}.md) ({kind_lbl}, {_owner_label(it['owner'])}): {it['statement']}")
         lines.append("")
     if chats:

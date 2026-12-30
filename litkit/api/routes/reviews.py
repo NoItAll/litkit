@@ -12,7 +12,13 @@ from ...export import safe_download_filename
 from ...models import StrictModel
 from ...services import citations, ingest, reviews
 from ..middleware import MAX_PDF_UPLOAD_BYTES, MAX_TEXT_UPLOAD_BYTES, read_limited_body
-from ._shared import HumanAppContext, ScopeSpec, delete_source_and_forget_chats, dump_scope
+from ._shared import (
+    HumanAppContext,
+    ScopeSpec,
+    delete_source_and_forget_chats,
+    dump_scope,
+    maybe_auto_name_source,
+)
 
 
 class EvalCheckBody(StrictModel):
@@ -126,10 +132,10 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         default_name: str,
         action: Any,
     ) -> dict[str, Any]:
-        limit = MAX_PDF_UPLOAD_BYTES if Path(filename).suffix.lower() == ".pdf" else MAX_TEXT_UPLOAD_BYTES
+        safe_name = safe_download_filename(filename, default_name)
+        limit = MAX_PDF_UPLOAD_BYTES if Path(safe_name).suffix.lower() == ".pdf" else MAX_TEXT_UPLOAD_BYTES
         async with upload_sem:
             data = await read_limited_body(request, limit)
-            safe_name = safe_download_filename(filename, default_name)
 
             def _do_attach() -> dict[str, Any]:
                 ms = _require_dossier_manuscript(ref)
@@ -192,22 +198,8 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             ),
         )
         # Enrich any missing bibliographic fields via OpenCode after releasing upload_sem (strictly page-1 verified)
-        if (
-            auto_meta
-            and runner.get_settings().get("auto_name_on_upload")
-            and (auto_title or not src.get("authors") or not src.get("venue") or not src.get("year"))
-        ):
-            def _auto_name() -> dict[str, Any]:
-                try:
-                    if (runner.oc.check() or {}).get("ok"):
-                        res = runner.auto_name_source(src["id"], apply=True, keep_title=(not auto_title))
-                        if res.get("applied") and isinstance(res.get("source"), dict):
-                            return res["source"]
-                except Exception:  # noqa: BLE001
-                    pass
-                return src
-
-            src = await asyncio.to_thread(_auto_name)
+        if auto_meta:
+            src = await maybe_auto_name_source(runner, src, keep_title=(not auto_title), force=auto_title)
         return src
 
     @router.post("/api/dossiers/{ref}/attachments")

@@ -45,9 +45,13 @@ class _Handler(socketserver.StreamRequestHandler):
             req = json.loads(raw.decode("utf-8"))
             if not isinstance(req, dict):
                 raise ValueError("request must be a JSON object")
-            argv = req.get("argv") or []
-            stdin = req.get("stdin") or ""
-            if not isinstance(argv, list) or not isinstance(stdin, str):
+            argv = req.get("argv")
+            if argv is None:
+                argv = []
+            stdin = req.get("stdin")
+            if stdin is None:
+                stdin = ""
+            if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv) or not isinstance(stdin, str):
                 raise ValueError("invalid argv or stdin")
             resp = self.server.dispatch_fn(argv, stdin)  # type: ignore[attr-defined]
         except Exception as e:  # noqa: BLE001
@@ -101,12 +105,14 @@ def call_cli_socket(
     """Proxy a CLI invocation to a running litdesk instance; returns None if no server is listening."""
     if not sock_path.exists():
         return None
+    payload = (json.dumps({"argv": argv, "stdin": stdin}, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) > MAX_FRAME:
+        return {"exit": 1, "stdout": "", "stderr": "frame too large"}
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(connect_timeout)
             s.connect(str(sock_path))
             s.settimeout(None)
-            payload = (json.dumps({"argv": argv, "stdin": stdin}, ensure_ascii=False) + "\n").encode("utf-8")
             s.sendall(payload)
             s.shutdown(socket.SHUT_WR)
             chunks: list[bytes] = []
@@ -115,3 +121,5 @@ def call_cli_socket(
             return json.loads(b"".join(chunks).decode("utf-8"))
     except (FileNotFoundError, ConnectionRefusedError):
         return None
+    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError, json.JSONDecodeError) as e:
+        return {"exit": 1, "stdout": "", "stderr": f"CLI socket error: {e}"}

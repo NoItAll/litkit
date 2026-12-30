@@ -168,6 +168,32 @@ def delete_source_and_forget_chats(
     return res
 
 
+async def maybe_auto_name_source(
+    runner: AgentRunner,
+    src: dict[str, Any],
+    *,
+    keep_title: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Enrich missing bibliographic fields via OpenCode after upload (best-effort, strictly page-1 verified)."""
+    if not runner.get_settings().get("auto_name_on_upload"):
+        return src
+    if not force and src.get("authors") and src.get("venue") and src.get("year"):
+        return src
+
+    def _auto_name() -> dict[str, Any]:
+        try:
+            if (runner.oc.check() or {}).get("ok"):
+                res = runner.auto_name_source(src["id"], apply=True, keep_title=keep_title)
+                if res.get("applied") and isinstance(res.get("source"), dict):
+                    return res["source"]
+        except Exception:  # noqa: BLE001
+            pass
+        return src
+
+    return await asyncio.to_thread(_auto_name)
+
+
 QUOTE_SELECT_SQL = (
     "SELECT q.*, s.slug AS source_slug, s.title AS source_title, "
     "s.pages AS source_pages, s.page_labels_json AS source_page_labels_json, s.page_offset AS source_page_offset "

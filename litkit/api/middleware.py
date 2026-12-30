@@ -89,20 +89,23 @@ def _same_origin_ok(request: Request) -> bool:
         return False
     origin = (request.headers.get("origin") or "").strip()
     if origin:
-        parsed = urlsplit(origin)
-        host = (request.headers.get("host") or "").strip().lower()
-        if (
-            parsed.scheme not in ("http", "https")
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path
-            or parsed.query
-            or parsed.fragment
-            or "?" in origin
-            or "#" in origin
-            or not _is_local_host(parsed.netloc)
-            or parsed.netloc.lower() != host
-        ):
+        try:
+            parsed = urlsplit(origin)
+            host = (request.headers.get("host") or "").strip().lower()
+            if (
+                parsed.scheme not in ("http", "https")
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or "?" in origin
+                or "#" in origin
+                or not _is_local_host(parsed.netloc)
+                or parsed.netloc.lower() != host
+            ):
+                return False
+        except ValueError:
             return False
     return True
 
@@ -164,7 +167,11 @@ class HumanSecurityMiddleware:
     def __init__(self, app: ASGIApp, *, token: str, public_port: int = 8765) -> None:
         self.app = app
         self.token = token
+        self._token_bytes = token.encode("utf-8")
         self.cookie_name = f"litdesk_tok_{public_port}"
+
+    def _token_matches(self, candidate: str) -> bool:
+        return hmac.compare_digest(candidate.encode("utf-8"), self._token_bytes)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -181,7 +188,7 @@ class HumanSecurityMiddleware:
         # Bootstrap cookie from /?token=<secret>
         if request.method == "GET" and request.url.path == "/" and "token" in request.query_params:
             supplied = request.query_params.get("token", "")
-            if hmac.compare_digest(supplied, self.token):
+            if self._token_matches(supplied):
                 resp = RedirectResponse(url="/", status_code=302)
                 resp.headers["Cache-Control"] = "no-store"
                 resp.headers["Referrer-Policy"] = "no-referrer"
@@ -212,7 +219,7 @@ class HumanSecurityMiddleware:
         if request.url.path.startswith(("/api/", "/files/")) and request.url.path != "/api/health":
             cookie_val = request.cookies.get(self.cookie_name, "")
             header_val = request.headers.get("x-litdesk-token", "")
-            if not (hmac.compare_digest(cookie_val, self.token) or hmac.compare_digest(header_val, self.token)):
+            if not (self._token_matches(cookie_val) or self._token_matches(header_val)):
                 resp = JSONResponse({"error": "authentication required"}, status_code=401)
                 await resp(scope, receive, send)
                 return

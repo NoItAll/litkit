@@ -19,6 +19,7 @@ from ._shared import (
     HumanAppContext,
     delete_source_and_forget_chats,
     export_response,
+    maybe_auto_name_source,
     pdf_cache_etag,
     pdf_not_modified,
 )
@@ -219,23 +220,8 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             src = await asyncio.to_thread(_do_ingest, data)
 
         # Enrich any missing bibliographic fields via OpenCode after releasing upload_sem (strictly page-1 verified)
-        if (
-            kind in ("paper", "manuscript")
-            and not title.strip()
-            and runner.get_settings().get("auto_name_on_upload")
-            and (not src.get("authors") or not src.get("venue") or not src.get("year"))
-        ):
-            def _auto_name() -> dict[str, Any]:
-                try:
-                    if (runner.oc.check() or {}).get("ok"):
-                        res = runner.auto_name_source(src["id"], apply=True)
-                        if res.get("applied") and isinstance(res.get("source"), dict):
-                            return res["source"]
-                except Exception:  # noqa: BLE001
-                    pass
-                return src
-
-            src = await asyncio.to_thread(_auto_name)
+        if kind in ("paper", "manuscript") and not title.strip():
+            src = await maybe_auto_name_source(runner, src)
         return src
 
     @router.post("/api/sources/standardize-venues")

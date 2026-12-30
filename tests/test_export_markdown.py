@@ -528,6 +528,77 @@ class TestPhase3Exports(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_write_to_dir_refuses_symlinked_ancestors_and_expected_kind_and_scoped_review_escape(self) -> None:
+        import os
+
+        from litkit.export.registry import pick_bundle_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            link_parent = root / "link_parent"
+            link_parent.symlink_to(outside)
+
+            b = ExportBundle()
+            b.add_text("hello.md", "# Hello")
+            # Symlink target dir itself refused
+            with self.assertRaises(ValueError):
+                b.write_to_dir(link_parent)
+            # Non-existent child under symlinked ancestor refused (and never created inside `outside`)
+            with self.assertRaises(ValueError):
+                b.write_to_dir(link_parent / "new_subdir")
+            self.assertFalse((outside / "new_subdir").exists())
+
+            # Relative paths whose first component is a symlink are also refused
+            orig_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                for rel_target in (Path("link_parent/new_subdir"), Path("./link_parent/new_subdir")):
+                    with self.subTest(rel_target=str(rel_target)):
+                        with self.assertRaises(ValueError):
+                            b.write_to_dir(rel_target)
+                        self.assertFalse((outside / "new_subdir").exists())
+            finally:
+                os.chdir(orig_cwd)
+
+            # pick_bundle_file prefers top-level member and raises ValueError on missing ext
+            b2 = ExportBundle()
+            b2.add_text("versions/n/v1.md", "old")
+            b2.add_text("n.md", "top")
+            self.assertEqual(pick_bundle_file(b2, ".md"), "n.md")
+            with self.assertRaises(ValueError):
+                pick_bundle_file(b2, "csv", kind="note")
+
+            ws = Workspace(root / "ws")
+            try:
+                paper = ingest.ingest_pdf(ws, _make_pdf(root / "p.pdf", "Paper text."), title="My Paper", actor="human")
+                dos = ingest.create_manuscript_dossier(ws, "My Manuscript", doc_type="thesis", actor="human")
+                ms = ingest.attach_manuscript_body(ws, dos["source"]["id"], _make_pdf(root / "m.pdf", "MS text."), actor="human")
+                att_txt = root / "att.txt"
+                att_txt.write_text("P1: Attachment line.", encoding="utf-8")
+                att = ingest.ingest_manuscript_attachment(ws, ms["id"], att_txt, title="Att", resource_kind="transcript", actor="human")
+
+                # export_artifact enforces expected_kind across paper, manuscript, transcript, resource
+                with self.assertRaises(LookupError):
+                    export_artifact(ws, "paper", ms["slug"])
+                with self.assertRaises(LookupError):
+                    export_artifact(ws, "manuscript", paper["slug"])
+                with self.assertRaises(LookupError):
+                    export_artifact(ws, "resource", paper["slug"])
+                with self.assertRaises(LookupError):
+                    export_artifact(ws, "resource", ms["slug"])
+                self.assertIn(f"{att['slug']}.md", export_artifact(ws, "resource", att["slug"]).files)
+
+                # Scoped bundle escapes brackets in review title link labels
+                rev = reviews.create_review(ws, "rev-scoped-brk", title="Review [X] ] Y", actor="human")
+                reviews.set_inclusion(ws, rev["id"], paper["id"], "include", actor="human")
+                scoped = export_scoped_bundle(ws, {"review": rev["slug"]})
+                idx = scoped.files["INDEX.md"].decode("utf-8")
+                self.assertIn(r"[Review \[X\] \] Y](reviews/rev-scoped-brk.md)", idx)
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

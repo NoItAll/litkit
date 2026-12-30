@@ -339,13 +339,23 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         if scope == "all":
             jobs_list = runner.list_jobs(limit=limit, offset=offset)
         else:
-            all_rows = runner.list_jobs(limit=500, offset=0)
-            filtered = [
-                j
-                for j in all_rows
-                if ((_is_grading_job(j) and _matches_dossier(j)) if scope == "grading" else (not _is_grading_job(j)))
-            ]
-            jobs_list = filtered[offset : offset + limit]
+            needed = offset + limit
+            batch = max(200, min(500, limit * 2))
+            cursor = 0
+            matched: list[dict[str, Any]] = []
+            while len(matched) < needed:
+                chunk = runner.list_jobs(limit=batch, offset=cursor)
+                if not chunk:
+                    break
+                for j in chunk:
+                    if (_is_grading_job(j) and _matches_dossier(j)) if scope == "grading" else (not _is_grading_job(j)):
+                        matched.append(j)
+                        if len(matched) >= needed:
+                            break
+                if len(chunk) < batch:
+                    break
+                cursor += len(chunk)
+            jobs_list = matched[offset:needed]
 
         conn = ws.db.conn
         for j in jobs_list:
