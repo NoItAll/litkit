@@ -1100,19 +1100,28 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     expect(jobPosts).toHaveLength(1);
     expect(jobPosts[0]).toEqual({ cmd: 'verify', text: '--manuscript src-ms1' });
 
-    // Uncheck some types + set model override -> comma-separated --only + model
+    // Uncheck some types + switch to full mode + set model override -> comma-separated --only + --full + model
     comp.store.toggleCheckTarget('citations', false);
     comp.store.toggleCheckTarget('materials', false);
     comp.store.toggleCheckTarget('followup', false);
+    comp.store.checkMode.set('full');
     comp.store.checkModel.set('openai/gpt-5');
     comp.store.runSelectedChecks(ms);
     await new Promise((r) => setTimeout(r, 0));
     expect(jobPosts).toHaveLength(2);
     expect(jobPosts[1]).toEqual({
       cmd: 'verify',
-      text: '--manuscript src-ms1 --only quality,results',
+      text: '--manuscript src-ms1 --only quality,results --full',
       model: 'openai/gpt-5',
     });
+
+    // Placeholder defaults to Secondary LLM (falling back to Primary) unless Verifier override is set
+    comp.store.ws.settings.set({ default_model: 'anthropic/claude', small_model: 'openai/gpt-4o-mini', verifier_model: '' });
+    expect(comp.store.checkModelPlaceholder()).toBe('Secondary (gpt-4o-mini)');
+    comp.store.ws.settings.set({ default_model: 'anthropic/claude', small_model: '', verifier_model: '' });
+    expect(comp.store.checkModelPlaceholder()).toBe('Primary (claude)');
+    comp.store.ws.settings.set({ default_model: 'anthropic/claude', small_model: 'openai/gpt-4o-mini', verifier_model: 'openai/o3' });
+    expect(comp.store.checkModelPlaceholder()).toBe('Verifier (o3)');
   });
 
   it('Manuscript upload & Dossier Settings extract, display, and save paper title & bibliographic metadata', async () => {

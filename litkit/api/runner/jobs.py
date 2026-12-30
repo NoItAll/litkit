@@ -68,12 +68,13 @@ class JobsMixin:
         is_blind_verify = cmd == "verify" and bool(_VERIFY_BLIND_RE.search(text or ""))
         is_fill_cells = cmd == "propose" and bool(_PROPOSE_CELLS_RE.match((text or "").strip()))
         blind_model = second_reader_model or small_model or default_model
+        ms_verify_model = verifier_model or small_model or default_model
         if explicit:
             session_model: str | None = explicit
         elif is_blind_verify:
             session_model = blind_model or None
-        elif is_ms_verify and verifier_model:
-            session_model = verifier_model
+        elif is_ms_verify:
+            session_model = ms_verify_model or None
         elif is_fill_cells:
             session_model = small_model or default_model or None
         else:
@@ -103,8 +104,8 @@ class JobsMixin:
             recorded = agent_overrides[override_agent]
         elif is_blind_verify:
             recorded = blind_model or str(self.oc.model or "")
-        elif is_ms_verify and verifier_model:
-            recorded = verifier_model
+        elif is_ms_verify:
+            recorded = ms_verify_model or str(self.oc.model or "")
         elif is_fill_cells:
             recorded = small_model or default_model or str(self.oc.model or "")
         else:

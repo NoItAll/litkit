@@ -285,8 +285,31 @@ import { GradingStore } from './grading.store';
                         }
                       </div>
 
+                      <div class="check-mode-row">
+                        <label class="check-inline" title="Search and read targeted sections via grep">
+                          <input
+                            type="radio"
+                            name="checkMode"
+                            value="search"
+                            [checked]="store.checkMode() === 'search'"
+                            (change)="store.checkMode.set('search')"
+                          />
+                          <span>search</span>
+                        </label>
+                        <label class="check-inline" title="Read the full manuscript text and tables without skipping sections">
+                          <input
+                            type="radio"
+                            name="checkMode"
+                            value="full"
+                            [checked]="store.checkMode() === 'full'"
+                            (change)="store.checkMode.set('full')"
+                          />
+                          <span>full</span>
+                        </label>
+                      </div>
+
                       <div class="check-model-row">
-                        <span class="muted tiny-meta">Model (optional — defaults to Verifier / Primary LLM)</span>
+                        <span class="muted tiny-meta">Model (optional — defaults to Secondary LLM unless overridden)</span>
                         <lk-model-picker
                           [model]="store.checkModel()"
                           [placeholder]="store.checkModelPlaceholder()"
@@ -528,6 +551,7 @@ import { GradingStore } from './grading.store';
       }
       .check-pop-hint { margin: 0; }
       .check-checks { display: flex; flex-direction: column; gap: 0.35rem; max-height: 240px; overflow-y: auto; padding-right: 0.2rem; }
+      .check-mode-row { display: flex; gap: 0.85rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }
       .check-model-row { display: flex; flex-direction: column; gap: 0.25rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }
       .check-model-row lk-model-picker { width: 100%; --model-picker-max-width: 100%; }
       .panel-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }

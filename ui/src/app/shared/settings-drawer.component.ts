@@ -105,7 +105,7 @@ import { SettingsSearchComponent } from './settings-search.component';
                     </p>
                   }
                   <p class="field-hint muted">
-                    Secondary LLM for all /read extractions (both search and full mode, including --for and critique), review Fill cells, blind second-reader &amp; Compare blind, full-source chat briefs (also configurable per chat), abstract screening, inbox, and auto-naming. Automated verification uses the Primary LLM unless overridden below. On single-GPU Ollama setups, leave unset to avoid model swapping.
+                    Secondary LLM for all /read extractions (both search and full mode, including --for and critique), manuscript checks (/verify --manuscript unless Verifier override is set), review Fill cells, blind second-reader &amp; Compare blind, full-source chat briefs (also configurable per chat), abstract screening, inbox, and auto-naming. Claim/note verification uses the Primary LLM unless overridden below. On single-GPU Ollama setups, leave unset to avoid model swapping.
                   </p>
                 </div>
 

@@ -305,6 +305,14 @@ class MultiModelJobTests(unittest.TestCase):
             self.assertEqual(j_ms_exp["model"], "anthropic/custom")
             self.assertEqual(oc.create_session.call_args.kwargs.get("model"), "anthropic/custom")
 
+            # When verifier_model is unset, /verify --manuscript defaults to Secondary LLM (small_model) like /read
+            runner.update_settings({"verifier_model": ""})
+            oc.create_session.reset_mock()
+            j_ms_sec = runner.start_job(cmd="verify", text="--manuscript ms-1 --only quality,results --full")
+            self.assertEqual(j_ms_sec["model"], "anthropic/small")
+            self.assertEqual(oc.create_session.call_args.kwargs.get("model"), "anthropic/small")
+            runner.update_settings({"verifier_model": "openai/verifier-1"})
+
             runner.hub.set_model_policy.reset_mock()
             oc.create_session.reset_mock()
             j_ver_std = runner.start_job(cmd="verify", text="paper-d")

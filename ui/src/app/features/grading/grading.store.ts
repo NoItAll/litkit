@@ -276,6 +276,7 @@ export class GradingStore {
   readonly checkSelected = signal<Set<CheckTargetKey>>(
     new Set(['quality', 'results', 'citations', 'materials', 'followup']),
   );
+  readonly checkMode = signal<'search' | 'full'>('search');
   readonly checkModel = signal('');
   readonly docChat = new DocChatController({
     mode: 'manuscript',
@@ -677,6 +678,8 @@ export class GradingStore {
   checkModelPlaceholder(): string {
     const verifier = String(this.ws.settings()?.['verifier_model'] ?? '').trim();
     if (verifier) return `Verifier (${shortModelName(verifier)})`;
+    const small = this.ws.smallModel();
+    if (small) return `Secondary (${shortModelName(small)})`;
     const primary = this.ws.defaultModel();
     return primary ? `Primary (${shortModelName(primary)})` : 'Primary (OpenCode default)';
   }
@@ -687,7 +690,7 @@ export class GradingStore {
     if (chosen.length === 0) return;
     this.checkMenuOpen.set(false);
     const only: '' | CheckTargetKey[] = chosen.length === targets.length ? '' : chosen;
-    void this.runCheck(only, this.checkModel().trim() || undefined);
+    void this.runCheck(only, this.checkModel().trim() || undefined, this.checkMode() === 'full');
   }
 
   runCheckFromMenu(only: '' | CheckTargetKey): void {
@@ -1632,12 +1635,16 @@ export class GradingStore {
   async runCheck(
     only: '' | CheckTargetKey | CheckTargetKey[],
     model?: string,
+    full = false,
   ): Promise<void> {
     if (this.checkStarting()) return;
     const ref = this.activeDossierRef();
     if (!ref) return;
     const onlyList = Array.isArray(only) ? only.filter(Boolean) : only ? [only] : [];
-    const text = `--manuscript ${ref}` + (onlyList.length > 0 ? ` --only ${onlyList.join(',')}` : '');
+    const parts = [`--manuscript ${ref}`];
+    if (onlyList.length > 0) parts.push(`--only ${onlyList.join(',')}`);
+    if (full) parts.push('--full');
+    const text = parts.join(' ');
     const labelMap: Record<CheckTargetKey, string> = {
       quality: 'Critique & Rigor',
       results: 'Own Results',
@@ -1656,7 +1663,7 @@ export class GradingStore {
         this.api.client.POST('/api/jobs', {
           body: { cmd: 'verify', text, ...(chosenModel ? { model: chosenModel } : {}) },
         }),
-      okMsg: `Started /verify (${label})${chosenModel ? ` · ${chosenModel}` : ''}`,
+      okMsg: `Started /verify (${label}${full ? ', full text' : ''})${chosenModel ? ` · ${chosenModel}` : ''}`,
       errMsg: 'Could not start /verify',
     });
   }

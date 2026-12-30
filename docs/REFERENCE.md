@@ -24,7 +24,7 @@ clusters, codebooks, studies, or a review (manuscripts are always excluded).
 | `/propose inclusion`, `/propose cells` | `--review <name>` |
 | `/verify` | `<claim>...`, `<source>`, or `--in <scope>`; omit for all unverified items |
 | `/verify --blind` | `<review>` (second-reader grid) or `<source>`/`<claim>`/`--in <scope>` (blind fact audit, `[--search\|--full]`) |
-| `/verify --manuscript` | `<dossier or slug> [--only <comma-list>] [--citations <id1,id2,...>]` (`citations,quality,results,materials,followup`) |
+| `/verify --manuscript` | `<dossier or slug> [--only <comma-list>] [--full] [--citations <id1,id2,...>]` (`citations,quality,results,materials,followup`) |
 | `/verify --note`, `/propose claims --note` | `<note>`; `/verify` also `[--lines 3,5-7] [--in <scope>]` |
 | `/lint` | `[<source> …]`; omit for whole workspace (proposes fixes on human-owned items, never overwrites them) |
 
@@ -88,7 +88,7 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
   `critique`/`--for`, `/inbox`, `/lint`, auto-naming, closest-abstract, collection/review screening, Fill cells, Blind
   second-reader, and Compare blind) to a fast model. Verification (`/verify`, post-read checks) and dendrogram LLM
   suggestions default to the primary model (unless overridden).
-- **Verification models**: `verifier_model` (`verifier`, `point-checker`, and `/verify --manuscript`) and
+- **Verification models**: `verifier_model` (`verifier`, `point-checker`, and `/verify --manuscript`, which defaults to Secondary LLM when `verifier_model` is unset) and
   `second_reader_model` (`second-reader`, `blind-auditor`, falling back to `small_model`) override the default model for
   those checks (unless an explicit per-job model is chosen).
 - **Auto-name, extract, claim types & TODOs**: `auto_name_on_upload` (on; optional multi-page `auto_name_inspect_more`)
