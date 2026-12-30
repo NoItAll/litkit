@@ -4,7 +4,7 @@ Detail for [FEATURES.md](../FEATURES.md). Quote/number rules: [GROUNDING.md](../
 
 ## Knowledge
 - 5 item kinds (`cited`, `finding`, `synthesized`, `model` — explanation or process, never an AI model — `question`) plus
-  user-defined workspace custom claim types (`items.claim_type` across Extract, `+Claim`, Highlights, Knowledge,
+  user-defined workspace custom claim types (`items.claim_type` across Extract, `+Claim`, Annotations, Knowledge,
   Clusters, Comparisons, and Exports), multi-quote findings (editable in Reader and Claim Inspector), 4 relations
   (`supports`, `contests`, `answers`, `about`, with back-to-front link reversal in Claims), GRADE ratings, impact
   graphs, and shared scoping.

@@ -1010,7 +1010,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
         # B3-23: newest 30 highlights (Highlight 34 present, Highlight 00 omitted) + cut notice
         self.assertIn("Highlight 34", main_p)
         self.assertNotIn("Highlight 00", main_p)
-        self.assertIn("showing newest 30 of 35 highlights", main_p)
+        self.assertIn("showing newest 30 of 35 annotations", main_p)
         # B3-23: long note cut notice
         self.assertIn("characters not shown; read the rest with note_read", main_p)
         # B3-24: failed full-source brief surfaced in prompt AND tool record

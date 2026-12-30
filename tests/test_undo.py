@@ -367,11 +367,58 @@ class TestUndoDependents(unittest.TestCase):
             expected_session_id="chat-s1",
         )
         self.assertTrue(res["deleted_message"])
+        self.assertTrue(res["deleted_user_message"])
         self.assertGreaterEqual(len(res["undone_revisions"]), 1)
-        self.assertEqual([m["content"] for m in res["chat"]["messages"]], ["Turn 1", "Reply 1", "Turn 2"])
+        self.assertEqual([m["content"] for m in res["chat"]["messages"]], ["Turn 1", "Reply 1"])
         self.assertIsNotNone(knowledge.get_item(self.ws, f1["id"]))
         with self.assertRaises(LookupError):
             knowledge.get_item(self.ws, f2["id"])
+
+    def test_undo_chat_message_earlier_turn_and_non_user_predecessor(self) -> None:
+        ch = notes_chats.create_chat(self.ws, kind="reader", source_id=self.src["id"], title="Reader")
+        rev0 = int(self.ws.db.conn.execute("SELECT COALESCE(MAX(rev_id), 0) FROM revisions").fetchone()[0])
+        notes_chats.append_chat_message(self.ws, ch["id"], role="user", content="Turn 1")
+        notes_chats.append_chat_message(
+            self.ws, ch["id"], role="assistant", content="Reply 1",
+            extra={"session_id": "chat-e1", "rev_after": rev0, "rev_max": rev0, "ts": "2026-01-01T00:00:01Z"},
+        )
+        notes_chats.append_chat_message(self.ws, ch["id"], role="user", content="Turn 2")
+        notes_chats.append_chat_message(
+            self.ws, ch["id"], role="assistant", content="Reply 2",
+            extra={"session_id": "chat-e1", "rev_after": rev0, "rev_max": rev0, "ts": "2026-01-01T00:00:02Z"},
+        )
+        notes_chats.append_chat_message(self.ws, ch["id"], role="notice", content="Compacted")
+        notes_chats.append_chat_message(
+            self.ws, ch["id"], role="assistant", content="Orphan reply",
+            extra={"session_id": "chat-e1", "rev_after": rev0, "rev_max": rev0, "ts": "2026-01-01T00:00:03Z"},
+        )
+
+        # Undoing an earlier turn deletes only that turn's user+assistant pair
+        r1 = notes_chats.undo_chat_message(self.ws, ch["id"], 1, expected_ts="2026-01-01T00:00:01Z")
+        self.assertTrue(r1["deleted_user_message"])
+        self.assertEqual([m["content"] for m in r1["chat"]["messages"]], ["Turn 2", "Reply 2", "Compacted", "Orphan reply"])
+
+        # Undoing an assistant reply preceded by a notice deletes only the reply, keeping the notice
+        r2 = notes_chats.undo_chat_message(self.ws, ch["id"], 3, expected_ts="2026-01-01T00:00:03Z")
+        self.assertFalse(r2["deleted_user_message"])
+        self.assertEqual([m["content"] for m in r2["chat"]["messages"]], ["Turn 2", "Reply 2", "Compacted"])
+
+        # Seed session_id + context_state_json and verify emptying all turns clears stale session & context usage
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.update_row(
+                "chats",
+                {"id": ch["id"]},
+                {
+                    "session_id": "chat-e1",
+                    "context_state_json": '{"sid":"chat-e1","usage":{"tokens":1200,"limit":8000}}',
+                    "session_policy_sig": "sig-1",
+                },
+            )
+        r3 = notes_chats.undo_chat_message(self.ws, ch["id"], 1, expected_ts="2026-01-01T00:00:02Z")
+        self.assertTrue(r3["deleted_user_message"])
+        self.assertEqual([m["content"] for m in r3["chat"]["messages"]], ["Compacted"])
+        self.assertIsNone(r3["chat"]["session_id"])
+        self.assertIsNone(r3["chat"]["context_usage"])
 
     def test_undo_chat_message_nothing_to_undo_always_succeeds(self) -> None:
         ch = notes_chats.create_chat(self.ws, kind="reader", source_id=self.src["id"], title="Reader")
@@ -404,15 +451,18 @@ class TestUndoDependents(unittest.TestCase):
         r_stopped = notes_chats.undo_chat_message(self.ws, ch["id"], 3, guard_active=_always_busy)
         self.assertEqual(r_stopped["undone_revisions"], [])
         self.assertTrue(r_stopped["deleted_message"])
+        self.assertFalse(r_stopped["deleted_user_message"])
 
         r_done = notes_chats.undo_chat_message(self.ws, ch["id"], 2, guard_active=_always_busy)
         self.assertEqual(r_done["undone_revisions"], [])
         self.assertTrue(r_done["deleted_message"])
+        self.assertFalse(r_done["deleted_user_message"])
 
         r_ro = notes_chats.undo_chat_message(self.ws, ch["id"], 1, guard_active=_always_busy)
         self.assertEqual(r_ro["undone_revisions"], [])
         self.assertTrue(r_ro["deleted_message"])
-        self.assertEqual([m["content"] for m in r_ro["chat"]["messages"]], ["Read-only Q"])
+        self.assertTrue(r_ro["deleted_user_message"])
+        self.assertEqual([m["content"] for m in r_ro["chat"]["messages"]], [])
         self.assertIsNotNone(f)
 
     def test_undo_chat_message_conflict_keeps_message(self) -> None:

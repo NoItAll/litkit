@@ -121,10 +121,10 @@ import { PapersStore } from './papers.store';
                     role="tab"
                     [class.active]="store.readerTab() === 'highlights'"
                     [attr.aria-selected]="store.readerTab() === 'highlights'"
-                    [title]="store.commentedAnnotationsCount() > 0 ? store.annotations().length + ' highlights · ' + store.commentedAnnotationsCount() + ' with comments' : 'Highlights & annotation comments'"
+                    [title]="store.commentedAnnotationsCount() > 0 ? store.annotations().length + ' annotations · ' + store.commentedAnnotationsCount() + ' with comments' : 'Annotations & comments'"
                     (click)="store.readerTab.set('highlights')"
                   >
-                    Highlights @if (store.annotations().length > 0) { ({{ store.annotations().length }}) }
+                    Annotations @if (store.annotations().length > 0) { ({{ store.annotations().length }}) }
                   </button>
                   <button type="button" role="tab" [class.active]="store.readerTab() === 'claims'" [attr.aria-selected]="store.readerTab() === 'claims'" (click)="store.readerTab.set('claims')">
                     Claims @if (store.sourceClaims().length > 0) { ({{ store.sourceClaims().length }}) }

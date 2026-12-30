@@ -46,12 +46,12 @@ export class AnnotationsService {
         body: { color },
       });
       if (res.error) {
-        this.toast.show(extractError(res.error, opts?.errMsg ?? 'Could not update highlight color'), 'error');
+        this.toast.show(extractError(res.error, opts?.errMsg ?? 'Could not update annotation color'), 'error');
         return false;
       }
       return true;
     } catch (e) {
-      this.toast.show(extractError(e, opts?.errMsg ?? 'Could not update highlight color'), 'error');
+      this.toast.show(extractError(e, opts?.errMsg ?? 'Could not update annotation color'), 'error');
       return false;
     }
   }
@@ -63,12 +63,12 @@ export class AnnotationsService {
         params: { path: { ann_id: annId } },
       });
       if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not approve highlight'), 'error');
+        this.toast.show(extractError(res.error, 'Could not approve annotation'), 'error');
         return false;
       }
       return true;
     } catch (e) {
-      this.toast.show(extractError(e, 'Could not approve highlight'), 'error');
+      this.toast.show(extractError(e, 'Could not approve annotation'), 'error');
       return false;
     }
   }
@@ -80,12 +80,12 @@ export class AnnotationsService {
         params: { path: { ann_id: annId } },
       });
       if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not delete highlight'), 'error');
+        this.toast.show(extractError(res.error, 'Could not delete annotation'), 'error');
         return false;
       }
       return true;
     } catch (e) {
-      this.toast.show(extractError(e, 'Could not delete highlight'), 'error');
+      this.toast.show(extractError(e, 'Could not delete annotation'), 'error');
       return false;
     }
   }

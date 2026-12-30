@@ -178,8 +178,8 @@ interface PendingSend {
                     [disabled]="isRunning() || !chat()"
                     (click)="togglePageContextMenu($event)"
                     [title]="mode() === 'manuscript' && annotations().length === 0
-                      ? 'Dossier highlights & margin notes are loaded in chat — click × to exclude'
-                      : 'Your highlights & notes are loaded in chat — click to choose specific annotations or × to exclude'"
+                      ? 'Dossier annotations & margin notes are loaded in chat — click × to exclude'
+                      : 'Your annotations & notes are loaded in chat — click to choose specific annotations or × to exclude'"
                   >
                     Annotations@if (annotations().length > 0) { ({{ activeAnnotationsCountLabel() }})}
                   </button>
@@ -200,7 +200,7 @@ interface PendingSend {
                   class="chip ctx-toggle-chip"
                   [disabled]="isRunning() || !chat()"
                   (click)="onToggleIncludeAnnotations(true)"
-                  title="Include your highlights & margin notes in chat context"
+                  title="Include your annotations & margin notes in chat context"
                 >
                   + Annotations@if (annotations().length > 0) { ({{ annotations().length }})}
                 </button>
@@ -510,17 +510,17 @@ interface PendingSend {
                   [disabled]="isRunning() || !chat()"
                   (click)="toggleOptionsMenu($event)"
                   [title]="mode() === 'manuscript'
-                    ? 'AI annotations enabled — agent can add highlights & margin notes. Click to view options or × to disable.'
-                    : 'Proposals enabled — agent can propose grounded findings, highlights, and AI notes. Click to view options or × to disable.'"
+                    ? 'AI annotations & review notes enabled — agent can add annotations & review notes. Click to view options or × to disable.'
+                    : 'Proposals enabled — agent can propose grounded findings, annotations, and AI notes. Click to view options or × to disable.'"
                 >
-                  {{ mode() === 'manuscript' ? 'Annotations on' : 'Propose on' }}
+                  {{ mode() === 'manuscript' ? 'Annotations & Review Notes on' : 'Propose on' }}
                 </button>
                 <button
                   type="button"
                   class="active-opt-x"
                   [disabled]="isRunning() || !chat()"
                   (click)="onTogglePropose(false)"
-                  [attr.aria-label]="mode() === 'manuscript' ? 'Disable AI annotations' : 'Disable proposals'"
+                  [attr.aria-label]="mode() === 'manuscript' ? 'Disable AI annotations & review notes' : 'Disable proposals'"
                 >
                   ×
                 </button>
@@ -603,7 +603,7 @@ interface PendingSend {
               [title]="mode() === 'synth'
                 ? 'Chat options (proposals)'
                 : mode() === 'manuscript'
-                  ? 'Chat options (library search, full source brief, annotations)'
+                  ? 'Chat options (library search, full source brief, annotations & review notes)'
                   : 'Chat options (library search, full source brief, proposals)'"
             >
               <span>Options</span>
@@ -894,7 +894,7 @@ interface PendingSend {
       border: 1px solid var(--border);
       font-size: 0.74rem;
       font-weight: 560;
-      max-width: 210px;
+      max-width: 260px;
     }
     .active-opt-warn {
       background: var(--warn-bg);
@@ -2023,7 +2023,7 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   async undoChatSession(msgOrSessionId: Record<string, unknown> | string, msgIndex?: number): Promise<void> {
-    if (this.undoingMessageIndex() !== null) return;
+    if (this.isRunning() || this.undoingMessageIndex() !== null) return;
     const isObj = typeof msgOrSessionId === 'object' && msgOrSessionId !== null;
     const sid = (isObj ? String(msgOrSessionId['session_id'] ?? '') : String(msgOrSessionId ?? '')).trim();
     const cid = this.chatId();
@@ -2055,6 +2055,11 @@ export class ChatPanelComponent implements OnDestroy {
         if (isObj && this.mapped() === msgOrSessionId) {
           this.mapped.set(null);
         }
+        const pending = this.getPendingSend(cid);
+        if (pending) {
+          const removed = (data['deleted_message'] ? 1 : 0) + (data['deleted_user_message'] ? 1 : 0);
+          pending.prevCount = Math.max(0, pending.prevCount - removed);
+        }
         if (updated && String(updated['id'] ?? '') === cid) {
           if (this.chatId() === cid) {
             this.syncedOverrideFromBase = this.chat();
@@ -2067,8 +2072,13 @@ export class ChatPanelComponent implements OnDestroy {
           }
         }
         const undone = (data['undone_revisions'] as unknown[] | undefined)?.length ?? 0;
+        const deletedTurn = Boolean(data['deleted_user_message']);
         this.toast.show(
-          undone ? 'Chat changes undone' : 'Message removed (no recorded changes to undo)',
+          undone
+            ? 'Chat changes undone'
+            : deletedTurn
+              ? 'Messages removed (no recorded changes to undo)'
+              : 'Message removed (no recorded changes to undo)',
           'success',
         );
         await this.ws.refresh();
@@ -2163,7 +2173,7 @@ export class ChatPanelComponent implements OnDestroy {
     const pg = Number(ann['page'] ?? 0);
     if (Number.isInteger(pg) && pg >= 1) return this.formatPageChip(pg);
     const sec = String(ann['section'] ?? '').trim();
-    return sec || 'Highlight';
+    return sec || 'Annotation';
   }
 
   toggleIncludeCurrentPage(): void {

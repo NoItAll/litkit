@@ -240,10 +240,10 @@ import { GradingStore } from './grading.store';
                     role="tab"
                     [class.active]="store.tab() === 'highlights'"
                     [attr.aria-selected]="store.tab() === 'highlights'"
-                    [title]="store.commentedAnnotationsCount() > 0 ? store.annotations().length + ' highlights · ' + store.commentedAnnotationsCount() + ' with comments' : 'Highlights & annotation comments'"
+                    [title]="store.commentedAnnotationsCount() > 0 ? store.annotations().length + ' annotations · ' + store.commentedAnnotationsCount() + ' with comments' : 'Annotations & comments'"
                     (click)="store.setActiveTab('highlights')"
                   >
-                    Highlights @if (store.annotations().length > 0) { ({{ store.annotations().length }}) }
+                    Annotations @if (store.annotations().length > 0) { ({{ store.annotations().length }}) }
                   </button>
                   <button type="button" role="tab" [class.active]="store.tab() === 'findings'" [attr.aria-selected]="store.tab() === 'findings'" (click)="store.setActiveTab('findings')">
                     Review notes @if (store.findings().length > 0) { ({{ store.findings().length }}) }

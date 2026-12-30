@@ -38,14 +38,14 @@ const VALID_COLORS: ReadonlyArray<'yellow' | 'green' | 'red' | 'blue'> = ['yello
     <div class="highlights-canvas">
       <header class="highlights-head">
         <div>
-          <h1>Highlights</h1>
+          <h1>Annotations</h1>
           <p class="muted">All PDF and text annotations across your library.</p>
         </div>
       </header>
 
       @if (groupedAnnotations().length === 0) {
         <div class="empty">
-          {{ annotations().length === 0 ? 'No highlights yet. Highlight passages while reading sources to collect them here.' : 'No highlights match the current filter.' }}
+          {{ annotations().length === 0 ? 'No annotations yet. Annotate passages while reading sources to collect them here.' : 'No annotations match the current filter.' }}
         </div>
       } @else {
         @for (grp of groupedAnnotations(); track grp.sourceId) {
@@ -78,7 +78,7 @@ const VALID_COLORS: ReadonlyArray<'yellow' | 'green' | 'red' | 'blue'> = ['yello
                         [(ngModel)]="editingAnnNote"
                         name="editAnnNote"
                         rows="2"
-                        placeholder="Write a personal note on this highlight…"
+                        placeholder="Write a personal note on this annotation…"
                       ></textarea>
                       <div class="row between">
                         <button type="button" class="ghost sm" (click)="cancelEditAnnotation()">Cancel</button>
@@ -104,7 +104,7 @@ const VALID_COLORS: ReadonlyArray<'yellow' | 'green' | 'red' | 'blue'> = ['yello
 
                   <div class="hl-foot">
                     <div class="row">
-                      <div class="recolor-dots" role="group" aria-label="Highlight color">
+                      <div class="recolor-dots" role="group" aria-label="Annotation color">
                         @for (c of colorOptions; track c) {
                           <button
                             type="button"
@@ -134,7 +134,7 @@ const VALID_COLORS: ReadonlyArray<'yellow' | 'green' | 'red' | 'blue'> = ['yello
                           class="ghost sm"
                           [disabled]="approvingAnnId() === String(ann['id'])"
                           (click)="approveAnnotation(String(ann['id']))"
-                          title="Promote this AI highlight to human-owned"
+                          title="Promote this AI annotation to human-owned"
                         >
                           {{ approvingAnnId() === String(ann['id']) ? 'Approving…' : 'Approve ✓' }}
                         </button>
@@ -511,11 +511,11 @@ export class HighlightsPaneComponent implements OnDestroy {
         this.cancelEditAnnotation();
       }
       if (!opts.silent) {
-        this.toast.show('Highlight note saved', 'success');
+        this.toast.show('Annotation note saved', 'success');
       }
       this.annotationsChanged.emit();
     } catch {
-      this.toast.show('Could not update highlight note', 'error');
+      this.toast.show('Could not update annotation note', 'error');
     } finally {
       if (this.savingAnnId() === annId) {
         this.savingAnnId.set('');
@@ -634,13 +634,13 @@ export class HighlightsPaneComponent implements OnDestroy {
         params: { path: { ann_id: annId } },
       });
       if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not approve highlight'), 'error');
+        this.toast.show(extractError(res.error, 'Could not approve annotation'), 'error');
         return;
       }
-      this.toast.show('Highlight promoted to yours', 'success');
+      this.toast.show('Annotation promoted to yours', 'success');
       this.annotationsChanged.emit();
     } catch {
-      this.toast.show('Could not approve highlight', 'error');
+      this.toast.show('Could not approve annotation', 'error');
     } finally {
       this.approvingAnnId.set('');
     }
@@ -658,7 +658,7 @@ export class HighlightsPaneComponent implements OnDestroy {
         return;
       }
       this.confirmDeleteAnnId.set('');
-      this.toast.show('Highlight deleted', 'info');
+      this.toast.show('Annotation deleted', 'info');
       this.annotationsChanged.emit();
     } finally {
       this.deletingAnnId.set('');

@@ -321,7 +321,7 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator("div.search-results-list button.search-hit-row").first.click()
         page.locator('button[aria-label="Close search"]').click()
 
-        page.locator('aside.reader-right button[role="tab"]', has_text="Highlights").click()
+        page.locator('aside.reader-right button[role="tab"]', has_text="Annotations").click()
         expect(page.locator("article.ann-card")).to_have_count(1, timeout=10000)
         expect(page.locator("article.ann-card")).to_contain_text("Key retention outcome to double-check.")
         page.locator("article.ann-card button", has_text="+ Create Claim").click()
@@ -1365,10 +1365,10 @@ class TestBrowserE2E(unittest.TestCase):
         expect(ver_modal.locator(".ver-item")).to_have_count(1, timeout=10000)
         ver_modal.locator('button[aria-label="Close versions"]').click()
 
-        # 3. Highlights sidebar pane shows our seeded highlight
-        page.locator('div[aria-label="Workspace or Highlights"] button[role="tab"]', has_text="Highlights").click()
+        # 3. Annotations sidebar pane shows our seeded annotation
+        page.locator('div[aria-label="Workspace or Annotations"] button[role="tab"]', has_text="Annotations").click()
         expect(page.locator("lk-highlights-pane")).to_contain_text("Check spindle frequency band", timeout=10000)
-        page.locator('div[aria-label="Workspace or Highlights"] button[role="tab"]', has_text="Workspace").click()
+        page.locator('div[aria-label="Workspace or Annotations"] button[role="tab"]', has_text="Workspace").click()
 
         # 4. Synth Projects CRUD + "+ New Note" from chat reply twice (verifies slug deduplication, no overwrite!)
         page.locator("aside.synth-rail button", has_text="+ Project").click()
@@ -1525,9 +1525,9 @@ class TestBrowserE2E(unittest.TestCase):
         opts_pop.locator('button[aria-label="Close"]').click()
         ms_active_bar = page.locator('lk-chat-panel div.active-options-bar[aria-label="Active chat options"]')
         expect(ms_active_bar).to_contain_text("Library: All", timeout=5000)
-        expect(ms_active_bar).to_contain_text("Annotations on", timeout=5000)
-        ms_active_bar.locator('button[aria-label="Disable AI annotations"]').click()
-        expect(ms_active_bar).not_to_contain_text("Annotations on", timeout=5000)
+        expect(ms_active_bar).to_contain_text("Annotations & Review Notes on", timeout=5000)
+        ms_active_bar.locator('button[aria-label="Disable AI annotations & review notes"]').click()
+        expect(ms_active_bar).not_to_contain_text("Annotations & Review Notes on", timeout=5000)
 
         page.locator("lk-chat-panel textarea").fill("Check alignment between the methods and attached interviews.")
         page.locator("lk-chat-panel button", has_text="Send").click()
@@ -2071,8 +2071,8 @@ class TestBrowserE2E(unittest.TestCase):
             page.wait_for_selector(".pdf-scroll", timeout=10000)
             page.wait_for_timeout(300)
 
-            # 1. No empty scroll area below the reader even with 25 highlights in the Highlights tab
-            page.get_by_role("tab", name=re.compile(r"^Highlights")).click()
+            # 1. No empty scroll area below the reader even with 25 annotations in the Annotations tab
+            page.get_by_role("tab", name=re.compile(r"^Annotations")).click()
             expect(page.locator(".ann-card")).to_have_count(25, timeout=10000)
             dims = page.evaluate(
                 "() => ({ docH: document.documentElement.scrollHeight, winH: window.innerHeight })"

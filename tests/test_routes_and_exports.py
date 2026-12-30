@@ -304,7 +304,7 @@ class TestWave5B3Backend(unittest.TestCase):
 
                 client, headers = self._client(ws)
 
-                # 1. Nothing to undo -> always succeeds (200) and deletes A3
+                # 1. Nothing to undo -> always succeeds (200) and deletes Q3 + A3
                 r_noop = client.post(
                     f"/api/chats/{ch['id']}/messages/5/undo",
                     json={"expected_ts": "2026-01-01T00:00:03Z", "expected_session_id": "ses-chat-2"},
@@ -314,9 +314,10 @@ class TestWave5B3Backend(unittest.TestCase):
                 body_noop = r_noop.json()
                 self.assertEqual(body_noop["undone_revisions"], [])
                 self.assertTrue(body_noop["deleted_message"])
-                self.assertEqual(len(body_noop["chat"]["messages"]), 5)
+                self.assertTrue(body_noop["deleted_user_message"])
+                self.assertEqual([m["content"] for m in body_noop["chat"]["messages"]], ["Q1", "A1 (conflict)", "Q2", "A2 (undoable)"])
 
-                # 2. Undoable turn -> 200, reverts fn2, deletes A2
+                # 2. Undoable turn -> 200, reverts fn2, deletes Q2 + A2
                 r_ok = client.post(
                     f"/api/chats/{ch['id']}/messages/3/undo",
                     json={"expected_ts": "2026-01-01T00:00:02Z", "expected_session_id": "ses-chat-2"},
@@ -325,11 +326,12 @@ class TestWave5B3Backend(unittest.TestCase):
                 self.assertEqual(r_ok.status_code, 200)
                 body_ok = r_ok.json()
                 self.assertGreaterEqual(len(body_ok["undone_revisions"]), 1)
-                self.assertEqual([m["content"] for m in body_ok["chat"]["messages"]], ["Q1", "A1 (conflict)", "Q2", "Q3"])
+                self.assertTrue(body_ok["deleted_user_message"])
+                self.assertEqual([m["content"] for m in body_ok["chat"]["messages"]], ["Q1", "A1 (conflict)"])
                 with self.assertRaises(LookupError):
                     knowledge.get_item(ws, fn2["id"])
 
-                # 3. Conflicting turn -> 409 and A1 stays in the chat
+                # 3. Conflicting turn -> 409 and Q1 + A1 stay in the chat
                 r_conf = client.post(
                     f"/api/chats/{ch['id']}/messages/1/undo",
                     json={"expected_ts": "2026-01-01T00:00:01Z", "expected_session_id": "ses-chat-1"},
@@ -337,7 +339,7 @@ class TestWave5B3Backend(unittest.TestCase):
                 )
                 self.assertEqual(r_conf.status_code, 409)
                 chats = client.get("/api/chats", headers=headers).json()
-                self.assertEqual([m["content"] for m in chats[0]["messages"]], ["Q1", "A1 (conflict)", "Q2", "Q3"])
+                self.assertEqual([m["content"] for m in chats[0]["messages"]], ["Q1", "A1 (conflict)"])
             finally:
                 ws.close()
 

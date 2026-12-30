@@ -60,7 +60,7 @@ export {
         @if (store.sidebarMode() === 'highlights') {
           @if (store.railCollapsed()) {
             <header class="ws-topbar">
-              <button type="button" class="ghost sm" (click)="store.railCollapsed.set(false)">» Highlights</button>
+              <button type="button" class="ghost sm" (click)="store.railCollapsed.set(false)">» Annotations</button>
             </header>
           }
           <lk-highlights-pane

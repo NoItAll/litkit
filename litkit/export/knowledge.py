@@ -400,7 +400,7 @@ def export_annotations(
     src = sources.get_source(ws, source_ref)
     page_labels = (labels_by_src.get(src["id"]) if labels_by_src is not None else None) or src.get("page_labels") or []
     rows = [dict(r) for r in ws.db.conn.execute("SELECT * FROM annotations WHERE source_id = ? ORDER BY page, created_at", (src["id"],)).fetchall()]
-    lines = [f"# Highlights & Annotations — {src['title']}", "", "*Reading pointers only; never evidence.*", ""]
+    lines = [f"# Annotations — {src['title']}", "", "*Reading pointers only; never evidence.*", ""]
     for a in rows:
         pg_lbl = sources.format_page_ref(a.get("page"), page_labels) or "p. ?"
         owner_tag = f" · {_owner_label(a.get('owner', 'human'))}" if a.get("owner") == "agent" else ""

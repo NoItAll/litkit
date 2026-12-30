@@ -117,7 +117,7 @@ export interface MessageVizSlot {
                 <button
                   type="button"
                   class="ghost sm"
-                  [disabled]="undoingMessageIndex() !== null"
+                  [disabled]="isRunning() || undoingMessageIndex() !== null"
                   (click)="undoSession.emit({ msg: m, index: $index })"
                 >{{ undoingMessageIndex() === $index ? 'Undoing…' : 'Undo changes' }}</button>
               }

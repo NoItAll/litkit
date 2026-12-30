@@ -61,10 +61,10 @@ export interface SourceTextCodePill {
                   <button
                     type="button"
                     [class]="'hl-line-badge hl-badge-' + String(a['color'] || 'yellow') + (a['owner'] === 'agent' ? ' hl-badge-ai' : '')"
-                    [title]="a['note'] ? String(a['note']) : (a['owner'] === 'agent' ? 'Open AI highlight note' : 'Open highlight note')"
+                    [title]="a['note'] ? String(a['note']) : (a['owner'] === 'agent' ? 'Open AI annotation note' : 'Open annotation note')"
                     (click)="focusAnnotation.emit({ ann: a, event: $event })"
                   >
-                    {{ a['owner'] === 'agent' ? (a['note'] ? 'AI Note' : 'AI Highlight') : (a['note'] ? 'Note' : 'Highlight') }}
+                    {{ a['owner'] === 'agent' ? (a['note'] ? 'AI Note' : 'AI Annotation') : (a['note'] ? 'Note' : 'Annotation') }}
                   </button>
                 }
                 @for (p of pills; track p.code_id + $index) {

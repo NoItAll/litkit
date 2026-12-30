@@ -8,9 +8,9 @@ import { SynthStore } from './synth.store';
   standalone: true,
   imports: [FormsModule, FocusTrapDirective],
   template: `
-    <aside class="synth-rail" aria-label="Synth, notes, and highlights">
+    <aside class="synth-rail" aria-label="Synth, notes, and annotations">
       <div class="rail-head-bar">
-        <div class="seg grow-seg" role="tablist" aria-label="Workspace or Highlights">
+        <div class="seg grow-seg" role="tablist" aria-label="Workspace or Annotations">
           <button
             type="button"
             role="tab"
@@ -27,7 +27,7 @@ import { SynthStore } from './synth.store';
             [class.active]="store.sidebarMode() === 'highlights'"
             (click)="store.setSidebarMode('highlights')"
           >
-            Highlights
+            Annotations
           </button>
         </div>
         <button
@@ -723,7 +723,7 @@ import { SynthStore } from './synth.store';
             </select>
           </label>
 
-          <div class="color-filters" role="group" aria-label="Filter by highlight color">
+          <div class="color-filters" role="group" aria-label="Filter by annotation color">
             <button type="button" class="pill color-pill" [class.active]="store.hlColorFilter() === 'all'" (click)="store.hlColorFilter.set('all')">All</button>
             <button type="button" class="pill color-pill" [class.active]="store.hlColorFilter() === 'yellow'" (click)="store.hlColorFilter.set('yellow')">
               <span class="swatch swatch-yellow"></span>Yellow
@@ -744,13 +744,13 @@ import { SynthStore } from './synth.store';
             [ngModel]="store.hlSearch()"
             (ngModelChange)="store.hlSearch.set($event)"
             name="hlSearch"
-            placeholder="Search highlights…"
+            placeholder="Search annotations…"
             class="filter-input"
-            aria-label="Search highlights"
+            aria-label="Search annotations"
           />
 
           <p class="muted hl-count">
-            {{ store.filteredAnnotationsCount() }} highlight{{ store.filteredAnnotationsCount() === 1 ? '' : 's' }}
+            {{ store.filteredAnnotationsCount() }} annotation{{ store.filteredAnnotationsCount() === 1 ? '' : 's' }}
           </p>
         </div>
       }

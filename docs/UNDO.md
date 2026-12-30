@@ -25,7 +25,8 @@ How agent mutations are attributed, audited, and atomically undone via SQLite's 
   (bounded to a single chat turn when `after_rev_id`/`max_rev_id` are provided). A subagent writes under its own
   session; the agent port records its parent (`session_parents`), so undoing a job or chat turn covers its tree without
   reverting unrelated sessions or earlier turns. Undoing a chat message (`POST /api/chats/{chat_id}/messages/{index}/undo`)
-  also deletes that assistant message on success (and always succeeds when there are no recorded changes to undo).
+  also deletes that assistant reply and its preceding user message on success (and always succeeds when there are no
+  recorded changes to undo).
 - **Conflict refusal (later edits win)**: Undo scans all later non-reverted revisions, except earlier Undos. If you or
   another agent session changed a `(table, pk)` after the undone sessions did, Undo raises `UndoConflictError` (HTTP
   `409`) and leaves the database completely unchanged.

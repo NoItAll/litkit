@@ -259,7 +259,7 @@ function readAutoModeDefault(): AutoSelectMode {
                 class="btn ghost sm"
                 [href]="exportPdfUrl(String(sel['id']))"
                 [attr.download]="exportPdfFilename(sel)"
-                title="Export PDF with highlights and notes"
+                title="Export PDF with annotations and notes"
               >
                 Export PDF
               </a>
@@ -324,12 +324,12 @@ function readAutoModeDefault(): AutoSelectMode {
           aria-label="Reading and text selection actions"
         >
           <div class="row hl-tools">
-            <div class="row hl-dots" [class.hl-dots-muted]="effectiveAutoMode() === 'code'" role="group" aria-label="Arm highlighter color">
+            <div class="row hl-dots" [class.hl-dots-muted]="effectiveAutoMode() === 'code'" role="group" aria-label="Arm annotation color">
               @for (c of hlColors; track c) {
                 <button
                   type="button"
                   [class]="'hl-dot dot-' + c + (armedColor() === c ? ' armed' : '')"
-                  [title]="selectionReady() ? 'Highlight selection ' + c : (armedColor() === c ? 'Disarm ' + c + ' highlighter (Esc)' : 'Arm ' + c + ' highlighter (turns off Auto-code)')"
+                  [title]="selectionReady() ? 'Annotate selection ' + c : (armedColor() === c ? 'Disarm ' + c + ' annotation tool (Esc)' : 'Arm ' + c + ' annotation tool (turns off Auto-code)')"
                   [attr.aria-pressed]="!selectionReady() && armedColor() === c"
                   (click)="onBarColorClick(sel, c)"
                 >
@@ -356,7 +356,7 @@ function readAutoModeDefault(): AutoSelectMode {
                   [class.active]="effectiveAutoMode() === 'note'"
                   [attr.aria-checked]="effectiveAutoMode() === 'note'"
                   (click)="setAutoMode('note')"
-                  title="Open note popover after highlighting (disjoint from Auto-code)"
+                  title="Open note popover after annotating (disjoint from Auto-code)"
                 >
                   Auto-note
                 </button>
@@ -367,7 +367,7 @@ function readAutoModeDefault(): AutoSelectMode {
                     [class.active]="effectiveAutoMode() === 'code'"
                     [attr.aria-checked]="effectiveAutoMode() === 'code'"
                     (click)="setAutoMode('code')"
-                    title="Drag text to code directly without highlighting (disjoint from Auto-note and highlight colors)"
+                    title="Drag text to code directly without annotating (disjoint from Auto-note and annotation colors)"
                   >
                     Auto-code
                   </button>
@@ -418,11 +418,11 @@ function readAutoModeDefault(): AutoSelectMode {
               @if (crossPageHint()) {
                 Selections stay on one page
               } @else if (effectiveAutoMode() === 'code') {
-                Auto-code active — drag text to code directly (no highlight) · Esc to turn off
+                Auto-code active — drag text to code directly (no annotation) · Esc to turn off
               } @else if (armedColor(); as ac) {
-                {{ capitalize(ac) }} highlighter armed{{ effectiveAutoMode() === 'note' ? ' (Auto-note)' : '' }} — drag text to annotate · Esc to disarm
+                {{ capitalize(ac) }} annotation tool armed{{ effectiveAutoMode() === 'note' ? ' (Auto-note)' : '' }} — drag text to annotate · Esc to disarm
               } @else {
-                {{ mode() === 'grading' ? 'Select text to highlight, discuss, add a review note, or check a citation' : 'Select text to highlight, code, discuss, or create a claim' }}
+                {{ mode() === 'grading' ? 'Select text to annotate, discuss, add a review note, or check a citation' : 'Select text to annotate, code, discuss, or create a claim' }}
               }
             </span>
           }
@@ -2734,7 +2734,7 @@ export class SourceViewerComponent implements OnDestroy {
         body: { page: targetPage, rects, text, color, note: '', block_id: blockId, section },
       });
       if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not save highlight'), 'error');
+        this.toast.show(extractError(res.error, 'Could not save annotation'), 'error');
         return;
       }
       const created = res.data as Record<string, unknown>;
@@ -2744,7 +2744,7 @@ export class SourceViewerComponent implements OnDestroy {
         this.openAnnNotePopover(created);
       }
     } catch {
-      this.toast.show('Could not save highlight', 'error');
+      this.toast.show('Could not save annotation', 'error');
     }
   }
 
@@ -2778,7 +2778,7 @@ export class SourceViewerComponent implements OnDestroy {
     try {
       const ok = await this.annotationsSvc.approve(annId);
       if (!ok) return;
-      this.toast.show('Highlight promoted to yours', 'success');
+      this.toast.show('Annotation promoted to yours', 'success');
       const sel = this.source();
       if (sel) await this.loadSourceContent(String(sel['id']));
     } finally {
@@ -2787,7 +2787,7 @@ export class SourceViewerComponent implements OnDestroy {
   }
 
   async recolorAnnotation(annId: string, color: HlColor): Promise<void> {
-    const ok = await this.annotationsSvc.recolor(annId, color, { errMsg: 'Could not recolor highlight' });
+    const ok = await this.annotationsSvc.recolor(annId, color, { errMsg: 'Could not recolor annotation' });
     if (!ok) return;
     const sel = this.source();
     if (sel) await this.loadSourceContent(String(sel['id']));

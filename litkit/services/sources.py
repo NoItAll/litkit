@@ -1216,7 +1216,7 @@ def update_annotation(
 def approve_annotation(ws: Workspace, ann_id: str, *, actor: Actor = "human") -> dict[str, Any]:
     """Promote an AI-created annotation to human ownership while preserving origin provenance."""
     if actor != "human":
-        raise AuthorityError("approving highlights/annotations is human-only")
+        raise AuthorityError("approving annotations is human-only")
     existing = _row(ws, "SELECT * FROM annotations WHERE id = ?", (ann_id,))
     if existing is None:
         raise LookupError(f"annotation not found: {ann_id}")
@@ -1226,9 +1226,9 @@ def approve_annotation(ws: Workspace, ann_id: str, *, actor: Actor = "human") ->
 
 
 def delete_annotation(ws: Workspace, ann_id: str, *, actor: Actor = "human") -> dict[str, Any]:
-    """Delete a highlight/annotation (human-only)."""
+    """Delete an annotation (human-only)."""
     if actor != "human":
-        raise AuthorityError("deleting highlights/annotations is human-only")
+        raise AuthorityError("deleting annotations is human-only")
     existing = _row(ws, "SELECT * FROM annotations WHERE id = ?", (ann_id,))
     if existing is None:
         raise LookupError(f"annotation not found: {ann_id}")

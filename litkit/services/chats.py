@@ -446,9 +446,9 @@ def undo_chat_message(
     actor: Actor = "human",
     guard_active: Callable[[list[str]], None] | None = None,
 ) -> dict[str, Any]:
-    """Undo a chat assistant message's agent revisions and delete the message on success.
+    """Undo a chat assistant message's agent revisions and delete the turn (assistant reply and preceding user prompt).
 
-    If the message has no non-reverted agent revisions to undo, this always succeeds and deletes the message.
+    If the message has no non-reverted agent revisions to undo, this always succeeds and deletes the turn.
     """
     if actor != "human":
         raise AuthorityError("undoing chat messages is human-only")
@@ -469,6 +469,13 @@ def undo_chat_message(
     sid = str(msg.get("session_id") or "").strip()
     if expected_session_id is not None and sid != expected_session_id.strip():
         raise ValueError("chat message changed; reload and try again")
+    preceding_user = (
+        msgs[message_index - 1]
+        if message_index > 0
+        and isinstance(msgs[message_index - 1], dict)
+        and msgs[message_index - 1].get("role") == "user"
+        else None
+    )
 
     raw_after = msg.get("rev_after")
     raw_max = msg.get("rev_max")
@@ -493,24 +500,40 @@ def undo_chat_message(
         undo_res = {"undone_revisions": [], "reverted_deltas": 0}
 
     ts = now_iso()
+    deleted_user_message = False
     with ws.db.transaction(actor="human", record_revision=False) as tx:
         cur = tx.fetch_one("chats", {"id": chat_id})
         if cur is None:
             raise LookupError(f"chat not found: {chat_id}")
         cur_msgs = json.loads(cur["messages_json"] or "[]")
+        target_idx: int | None = None
         if message_index < len(cur_msgs) and cur_msgs[message_index] == msg:
-            del cur_msgs[message_index]
+            target_idx = message_index
         else:
-            idx = next((i for i, m in enumerate(cur_msgs) if m == msg), None)
-            if idx is not None:
-                del cur_msgs[idx]
-        updated = tx.update_row(
-            "chats",
-            {"id": chat_id},
-            {"messages_json": dump_json(cur_msgs), "updated_at": ts},
-        )
+            target_idx = next(
+                (
+                    i for i, m in enumerate(cur_msgs)
+                    if m == msg and (preceding_user is None or (i > 0 and cur_msgs[i - 1] == preceding_user))
+                ),
+                None,
+            )
+            if target_idx is None:
+                target_idx = next((i for i, m in enumerate(cur_msgs) if m == msg), None)
+        if target_idx is not None:
+            del cur_msgs[target_idx]
+            if preceding_user is not None and target_idx > 0 and cur_msgs[target_idx - 1] == preceding_user:
+                del cur_msgs[target_idx - 1]
+                deleted_user_message = True
+        updates: dict[str, Any] = {"messages_json": dump_json(cur_msgs), "updated_at": ts}
+        has_turns = any(isinstance(m, dict) and m.get("role") in ("user", "assistant") for m in cur_msgs)
+        if not has_turns:
+            updates["session_id"] = None
+            updates["context_state_json"] = "{}"
+            updates["session_policy_sig"] = ""
+        updated = tx.update_row("chats", {"id": chat_id}, updates)
     return {
         **undo_res,
         "deleted_message": True,
+        "deleted_user_message": deleted_user_message,
         "chat": _hydrate_chat(updated),
     }

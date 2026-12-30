@@ -172,6 +172,18 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
                         self.hub.stop(s)
                 self.hub.forget(s)
 
+    def reset_chat_session(self, chat_id: str, session_id: str | None = None) -> None:
+        """Clear cached OpenCode session state when Undo empties a chat's conversation turns."""
+        with self._state_lock:
+            if chat_id in self._active_chat_sids:
+                return
+            self._chat_policy.pop(chat_id, None)
+            self._chat_model.pop(chat_id, None)
+            self._chat_thinking.pop(chat_id, None)
+        if session_id:
+            invalidate_session_cache(session_id)
+            self.hub.forget(session_id)
+
     def _get_chat_lock(self, chat_id: str) -> threading.Lock:
         with self._state_lock:
             lock = self._chat_locks.get(chat_id)

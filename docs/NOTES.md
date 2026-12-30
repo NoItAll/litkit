@@ -1,23 +1,23 @@
-# Highlights and notes
+# Annotations and notes
 
-Highlights hold working thoughts; notes default to working thoughts and opt into evidence via the human-only
+Annotations hold working thoughts; notes default to working thoughts and opt into evidence via the human-only
 **Include in evidence** toggle. Both live in SQLite (`annotations`, `notes`) and export to GFM
 (`litkit export annotations <source>`, `litkit export note <slug>`).
 
-## Highlights (annotations)
+## Annotations
 - Colours: yellow = important, green = useful, red = doubt/disagree, blue = question/unclear; each holds **one note**
   and fractional PDF `rects` or line locator.
-- Arm a colour dot in the Reader to create human highlights; **Auto-note** (disjoint from **Auto-code**) opens the note
+- Arm a colour dot in the Reader to create human annotations; **Auto-note** (disjoint from **Auto-code**) opens the note
   popover. With **Allow annotations & review notes** (Grading) or **Allow proposals** (Reader/Synth), agents add
-  verbatim-verified AI highlights (`litkit_annotate`, `owner = "agent"`); approving (`✓`) or editing promotes to
-  `human`, and agents never modify human highlights.
-- **+ Claim** (Reader) turns a highlight into a human finding/claim backed by one or more verbatim quotes (`quotes`);
+  verbatim-verified AI annotations (`litkit_annotate`, `owner = "agent"`); approving (`✓`) or editing promotes to
+  `human`, and agents never modify human annotations.
+- **+ Claim** (Reader) turns an annotation into a human finding/claim backed by one or more verbatim quotes (`quotes`);
   **+ Review note** (Grading) adds a report note.
 
 ## Notes
 - Stored in `notes` + `note_versions` + `note_folders` (`/api/note-folders`, `PATCH /api/notes/{ref}`,
   drag-and-drop-only moves with `Shift+Click`/`Ctrl+Click` multi-select, nested GFM export under `notes/`), edited in
-  **Synth & Notes** (`/synth`, `/notes`; *Note | Split | Chat* with Note on the left in Split, projects, *Highlights*).
+  **Synth & Notes** (`/synth`, `/notes`; *Note | Split | Chat* with Note on the left in Split, projects, *Annotations*).
   Reader attaches notes to chat context and supports **→ Note**.
 - **TODO containers & deadlines**: GFM tasks (`- [ ] … @due(YYYY-MM-DD)` or `due:YYYY-MM-DD`, toolbar `📅 Due`) are
   collected by interactive ```` ```todo ```` blocks (deadline & note/folder filters, in-place toggle via

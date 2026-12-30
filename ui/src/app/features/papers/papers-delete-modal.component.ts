@@ -51,7 +51,7 @@ import { PapersStore } from './papers.store';
             } @else {
               <p class="del-summary">
                 Permanently deletes the source file(s),
-                <strong>{{ store.deleteModalStats().quotes }}</strong> quote{{ store.deleteModalStats().quotes === 1 ? '' : 's' }}@if (store.deleteModalStats().annotations > 0) {, <strong>{{ store.deleteModalStats().annotations }}</strong> highlight{{ store.deleteModalStats().annotations === 1 ? '' : 's' }}}@if (store.deleteModalStats().chats > 0) {, <strong>{{ store.deleteModalStats().chats }}</strong> chat{{ store.deleteModalStats().chats === 1 ? '' : 's' }}}@if (store.deleteModalStats().codings > 0) {, <strong>{{ store.deleteModalStats().codings }}</strong> coding{{ store.deleteModalStats().codings === 1 ? '' : 's' }}}.
+                <strong>{{ store.deleteModalStats().quotes }}</strong> quote{{ store.deleteModalStats().quotes === 1 ? '' : 's' }}@if (store.deleteModalStats().annotations > 0) {, <strong>{{ store.deleteModalStats().annotations }}</strong> annotation{{ store.deleteModalStats().annotations === 1 ? '' : 's' }}}@if (store.deleteModalStats().chats > 0) {, <strong>{{ store.deleteModalStats().chats }}</strong> chat{{ store.deleteModalStats().chats === 1 ? '' : 's' }}}@if (store.deleteModalStats().codings > 0) {, <strong>{{ store.deleteModalStats().codings }}</strong> coding{{ store.deleteModalStats().codings === 1 ? '' : 's' }}}.
                 @if (store.deleteModalStats().humanItems > 0) {
                   Human-owned items preserved by default: <strong>{{ store.deleteModalStats().humanItems }}</strong>.
                 }

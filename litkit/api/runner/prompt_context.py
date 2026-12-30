@@ -528,8 +528,8 @@ def append_reader_annotations(
         hl_lines.append(line)
     if annotation_ids is None and total_anns > len(anns):
         hl_lines.append(
-            f"[cut: showing newest {len(anns)} of {total_anns} highlights; "
-            f"{total_anns - len(anns)} older highlights not shown]"
+            f"[cut: showing newest {len(anns)} of {total_anns} annotations; "
+            f"{total_anns - len(anns)} older annotations not shown]"
         )
     ann_hash = canonical_digest(hl_lines)
     if ann_hash != prev_hashes.get("reader_anns"):

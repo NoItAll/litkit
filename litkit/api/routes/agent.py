@@ -273,7 +273,9 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         body: ChatUndoMessageBody | None = None,
     ) -> dict[str, Any]:
         b = body or ChatUndoMessageBody()
-        return notes_chats.undo_chat_message(
+        prev_row = ws.db.conn.execute("SELECT session_id FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        prev_sid = str(prev_row["session_id"] or "").strip() if prev_row is not None else ""
+        res = notes_chats.undo_chat_message(
             ws,
             chat_id,
             message_index,
@@ -282,6 +284,9 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             actor="human",
             guard_active=lambda sids: guard_undo_active_sessions(ws, sids, runner),
         )
+        if prev_sid and not (res.get("chat") or {}).get("session_id"):
+            runner.reset_chat_session(chat_id, prev_sid)
+        return res
 
     @router.get("/api/agent/status")
     def api_agent_status() -> dict[str, Any]:

@@ -154,8 +154,8 @@ export interface ChatLibSourceOption {
               <span class="opt-toggle-title">{{ mode() === 'manuscript' ? 'Allow annotations & review notes' : 'Allow proposals' }}</span>
               <span class="opt-toggle-hint muted">
                 {{ mode() === 'manuscript'
-                  ? 'Insert AI-owned highlights, margin notes & review note suggestions on this manuscript and its attachments'
-                  : 'Record quotes, findings, models, highlights/annotations & AI research notes' }}
+                  ? 'Insert AI-owned annotations, margin notes & review note suggestions on this manuscript and its attachments'
+                  : 'Record quotes, findings, models, annotations & AI research notes' }}
               </span>
             </span>
           </label>
@@ -171,7 +171,7 @@ export interface ChatLibSourceOption {
             />
             <span class="opt-toggle-body">
               <span class="opt-toggle-title">Allow proposals</span>
-              <span class="opt-toggle-hint muted">Record synthesis, model, RQ, highlight annotation &amp; AI research note proposals</span>
+              <span class="opt-toggle-hint muted">Record synthesis, model, RQ, annotation &amp; AI research note proposals</span>
             </span>
           </label>
         </div>

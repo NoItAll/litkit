@@ -193,7 +193,7 @@ import { PapersStore } from './papers.store';
         @if (store.deletePlan(); as dp) {
           <p class="del-summary">
             Permanently deletes <strong>{{ sel['slug'] }}</strong>,
-            <strong>{{ dp['quotes_count'] }}</strong> quote{{ Number(dp['quotes_count']) === 1 ? '' : 's' }}@if (Number(dp['annotations_count'] || 0) > 0) {, <strong>{{ dp['annotations_count'] }}</strong> highlight{{ Number(dp['annotations_count']) === 1 ? '' : 's' }}}@if (Number(dp['chats_count'] || 0) > 0) {, <strong>{{ dp['chats_count'] }}</strong> chat{{ Number(dp['chats_count']) === 1 ? '' : 's' }}}@if (Number(dp['code_assignments_count'] || 0) > 0) {, <strong>{{ dp['code_assignments_count'] }}</strong> coding{{ Number(dp['code_assignments_count']) === 1 ? '' : 's' }}}.
+            <strong>{{ dp['quotes_count'] }}</strong> quote{{ Number(dp['quotes_count']) === 1 ? '' : 's' }}@if (Number(dp['annotations_count'] || 0) > 0) {, <strong>{{ dp['annotations_count'] }}</strong> annotation{{ Number(dp['annotations_count']) === 1 ? '' : 's' }}}@if (Number(dp['chats_count'] || 0) > 0) {, <strong>{{ dp['chats_count'] }}</strong> chat{{ Number(dp['chats_count']) === 1 ? '' : 's' }}}@if (Number(dp['code_assignments_count'] || 0) > 0) {, <strong>{{ dp['code_assignments_count'] }}</strong> coding{{ Number(dp['code_assignments_count']) === 1 ? '' : 's' }}}.
             Human-owned items preserved by default: <strong>{{ dp['human_owned_items'] }}</strong>.
           </p>
 

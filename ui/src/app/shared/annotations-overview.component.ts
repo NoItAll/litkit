@@ -143,14 +143,14 @@ export function filterAnnotationsOverview(
     <div class="ann-overview">
       @if (docLabel()) {
         <div class="ann-doc-scope muted">
-          Showing highlights for: <strong>{{ docLabel() }}</strong>
+          Showing annotations for: <strong>{{ docLabel() }}</strong>
         </div>
       }
 
       @if (annotations().length > 0) {
         <div class="ann-summary-bar row between">
           <span class="muted ann-stats">
-            {{ annotations().length }} {{ annotations().length === 1 ? 'highlight' : 'highlights' }}
+            {{ annotations().length }} {{ annotations().length === 1 ? 'annotation' : 'annotations' }}
             · <strong>{{ commentedCount() }}</strong> {{ commentedCount() === 1 ? 'comment' : 'comments' }}
           </span>
           <button
@@ -159,13 +159,13 @@ export function filterAnnotationsOverview(
             [class.active]="commentsOnly()"
             [attr.aria-pressed]="commentsOnly()"
             (click)="commentsOnly.set(!commentsOnly())"
-            title="Show only highlights that have a comment"
+            title="Show only annotations that have a comment"
           >
             Comments only ({{ commentedCount() }})
           </button>
         </div>
 
-        <div class="row hl-filter-bar" role="group" aria-label="Filter highlights by color">
+        <div class="row hl-filter-bar" role="group" aria-label="Filter annotations by color">
           <button
             type="button"
             class="pill"
@@ -194,20 +194,20 @@ export function filterAnnotationsOverview(
           [ngModel]="query()"
           (ngModelChange)="query.set($event)"
           name="annOverviewSearch"
-          placeholder="Filter comments &amp; highlighted passages…"
-          aria-label="Filter annotation comments and highlights"
+          placeholder="Filter comments &amp; annotated passages…"
+          aria-label="Filter annotation comments and passages"
         />
       }
 
       @if (filtered().length === 0) {
         <div class="empty ann-empty">
           @if (annotations().length === 0) {
-            Drag across text on the PDF or transcript to create highlights and annotation comments.
+            Drag across text on the PDF or transcript to create annotations and comments.
           } @else if (commentsOnly() && commentedCount() === 0) {
-            <span>No annotation comments yet. Click any highlight to add a comment, or turn off <strong>Comments only</strong>.</span>
-            <button type="button" class="sm" (click)="resetFilters()">Show all highlights</button>
+            <span>No annotation comments yet. Click any annotation to add a comment, or turn off <strong>Comments only</strong>.</span>
+            <button type="button" class="sm" (click)="resetFilters()">Show all annotations</button>
           } @else {
-            <span>No highlights or comments match the current filter.</span>
+            <span>No annotations or comments match the current filter.</span>
             <button type="button" class="sm" (click)="resetFilters()">Reset filters</button>
           }
         </div>
@@ -223,7 +223,7 @@ export function filterAnnotationsOverview(
                     type="button"
                     class="link-btn mono page-jump"
                     (click)="jump.emit(a)"
-                    title="Jump to this highlight in the document"
+                    title="Jump to this annotation in the document"
                   >
                     {{ locLabel(a) || 'text' }}
                   </button>
@@ -235,7 +235,7 @@ export function filterAnnotationsOverview(
                     />
                   }
                 </div>
-                <div class="row hl-dots" role="group" aria-label="Highlight color">
+                <div class="row hl-dots" role="group" aria-label="Annotation color">
                   @for (c of hlColors; track c) {
                     <button
                       type="button"
@@ -259,7 +259,7 @@ export function filterAnnotationsOverview(
                     rows="3"
                     class="ann-note-ta"
                     placeholder="Comment on this passage…"
-                    aria-label="Highlight note"
+                    aria-label="Annotation note"
                     [disabled]="savingNote()"
                     (keydown)="onEditKeydown($event, annId)"
                   ></textarea>
@@ -328,7 +328,7 @@ export function filterAnnotationsOverview(
                     class="ghost sm"
                     [disabled]="approvingAnnId() !== ''"
                     (click)="approveAnnotation(annId)"
-                    title="Promote this AI highlight to human-owned"
+                    title="Promote this AI annotation to human-owned"
                   >
                     {{ approvingAnnId() === annId ? 'Approving…' : 'Approve ✓' }}
                   </button>
@@ -685,7 +685,7 @@ export class AnnotationsOverviewComponent implements OnDestroy {
       const ok = await this.annotationsSvc.approve(annId);
       if (!ok) return;
       this.changed.emit();
-      this.toast.show('Highlight promoted to yours ✓', 'success');
+      this.toast.show('Annotation promoted to yours ✓', 'success');
     } finally {
       if (this.approvingAnnId() === annId) this.approvingAnnId.set('');
     }
@@ -730,7 +730,7 @@ export class AnnotationsOverviewComponent implements OnDestroy {
         }
       }
       this.changed.emit();
-      this.toast.show('Highlight removed', 'info');
+      this.toast.show('Annotation removed', 'info');
     } finally {
       if (this.deletingAnnId() === annId) this.deletingAnnId.set('');
     }

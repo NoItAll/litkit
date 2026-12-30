@@ -1052,7 +1052,7 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
     expect((panel.effectiveChat()?.['messages'] as Record<string, unknown>[])[0]?.['content']).toBe('Optimistic in-flight');
   });
 
-  it('undoChatSession deletes undone message on success (including nothing-to-undo) and keeps it on 409 conflict', async () => {
+  it('undoChatSession deletes undone turn (user + assistant) on success (including nothing-to-undo) and keeps it on 409 conflict', async () => {
     const calls: Array<{ url: string; body: unknown }> = [];
     const updatedAfterUndo: Record<string, unknown> = {
       id: 'chat-undo-1',
@@ -1062,7 +1062,6 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
       messages: [
         { role: 'user', content: 'Q1' },
         { role: 'assistant', content: 'A1', session_id: 'ses-1', ts: '2026-12-28T12:59:00Z' },
-        { role: 'user', content: 'Q2' },
       ],
     };
     const updatedAfterNoop: Record<string, unknown> = {
@@ -1070,10 +1069,7 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
       kind: 'reader',
       source_id: 'src-1',
       updated_at: '2026-12-28T13:00:00Z',
-      messages: [
-        { role: 'user', content: 'Q1' },
-        { role: 'user', content: 'Q2' },
-      ],
+      messages: [],
     };
 
     let mode: 'ok' | 'noop' | 'conflict' = 'ok';
@@ -1087,9 +1083,21 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
           return jsonResponse({ error: 'Cannot undo: human modified item' }, 409);
         }
         if (mode === 'noop') {
-          return jsonResponse({ undone_revisions: [], reverted_deltas: 0, deleted_message: true, chat: updatedAfterNoop });
+          return jsonResponse({
+            undone_revisions: [],
+            reverted_deltas: 0,
+            deleted_message: true,
+            deleted_user_message: true,
+            chat: updatedAfterNoop,
+          });
         }
-        return jsonResponse({ undone_revisions: [42], reverted_deltas: 2, deleted_message: true, chat: updatedAfterUndo });
+        return jsonResponse({
+          undone_revisions: [42],
+          reverted_deltas: 2,
+          deleted_message: true,
+          deleted_user_message: true,
+          chat: updatedAfterUndo,
+        });
       }
       return jsonResponse({});
     }) as typeof fetch;
@@ -1117,7 +1125,7 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
       chatSig.set(c);
     });
 
-    // 1. Conflict (409): message is NOT deleted
+    // 1. Conflict (409): neither message is deleted
     mode = 'conflict';
     await panel.undoChatSession(initialMsgs[3], 3);
     expect(calls[0].url).toBe('/api/chats/chat-undo-1/messages/3/undo');
@@ -1126,20 +1134,20 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
     expect(panel.messages()).toHaveLength(4);
     expect(toastSpy).toHaveBeenLastCalledWith('Cannot undo: human modified item', 'error');
 
-    // 2. Success with revisions undone: message 3 deleted and chatUpdated emitted
+    // 2. Success with revisions undone: turn (Q2 + A2) deleted and chatUpdated emitted
     mode = 'ok';
     await panel.undoChatSession(initialMsgs[3], 3);
     expect(emitted).toHaveLength(1);
-    expect(panel.messages()).toHaveLength(3);
+    expect(panel.messages()).toHaveLength(2);
     expect(toastSpy).toHaveBeenLastCalledWith('Chat changes undone', 'success');
 
-    // 3. Nothing to undo: still succeeds and deletes message 1 even with identical updated_at
+    // 3. Nothing to undo: still succeeds and deletes turn (Q1 + A1) even with identical updated_at
     mode = 'noop';
     await panel.undoChatSession(panel.messages()[1], 1);
     expect(calls[2].url).toBe('/api/chats/chat-undo-1/messages/1/undo');
     expect(emitted).toHaveLength(2);
-    expect(panel.messages()).toHaveLength(2);
-    expect(toastSpy).toHaveBeenLastCalledWith('Message removed (no recorded changes to undo)', 'success');
+    expect(panel.messages()).toHaveLength(0);
+    expect(toastSpy).toHaveBeenLastCalledWith('Messages removed (no recorded changes to undo)', 'success');
   });
 
   it('detects permission tool errors via explicit flag and fallback titles without false positives, formats titles, and counts persisted & live errors', async () => {

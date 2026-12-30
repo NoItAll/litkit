@@ -65,7 +65,7 @@ import { OwnerBadgeComponent } from './owner-badge.component';
             type="button"
             class="ghost sm"
             (click)="primaryAction.emit()"
-            [title]="mode() === 'grading' ? 'Create a review note from this highlight (opens Review notes tab)' : 'Create a grounded claim from this highlight'"
+            [title]="mode() === 'grading' ? 'Create a review note from this annotation (opens Review notes tab)' : 'Create a grounded claim from this annotation'"
           >
             {{ mode() === 'grading' ? '+ Review note' : '+ Claim' }}
           </button>
@@ -75,7 +75,7 @@ import { OwnerBadgeComponent } from './owner-badge.component';
               class="ghost sm"
               [disabled]="saving()"
               (click)="approve.emit()"
-              title="Promote this AI highlight to human-owned so agents cannot overwrite it"
+              title="Promote this AI annotation to human-owned so agents cannot overwrite it"
             >
               Approve ✓
             </button>

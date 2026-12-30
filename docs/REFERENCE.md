@@ -64,7 +64,7 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
 - **Full workspace (`export workspace`)**: exports every artifact kind with `INDEX.md` and relative links, keeping
   manuscripts strictly segregated under `manuscripts/` (`GET /api/export/workspace?include_text=false`).
 - **Annotated PDF export**: `GET /api/sources/{ref}/pdf` (and `/api/export/{paper|manuscript|resource}/{id}?fmt=pdf`)
-  downloads the source PDF with highlights and annotation notes baked in as PDF annotations (`Cache-Control: no-store`).
+  downloads the source PDF with annotations and notes baked in as PDF annotations (`Cache-Control: no-store`).
 - **Output targets**: omit `-o` to print text exports to stdout; pass `-o file.md` (single file), `-o out.zip`
   (ZIP-slip-validated archive), or `-o dir/` (symlink-checked directory tree). Limits: 100,000 files / 200 MiB for
   scoped bundles; unlimited file count / 200 MiB for full workspace backup.
@@ -116,8 +116,8 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
   any language.
 - **Removing a source**: `GET /api/sources/{ref}/delete-plan` previews items resting solely vs partly on the source
   before `DELETE /api/sources/{ref}`.
-- **Highlights, notes & sparring**: [NOTES.md](NOTES.md).
+- **Annotations, notes & sparring**: [NOTES.md](NOTES.md).
 - **Manuscripts**: stored under `sources/manuscripts/<id>/`, blocked from evidence/search/knowledge/reviews/viz, and
-  evaluated via `/verify --manuscript` or opt-in `manuscript-chat` (Review Notes & highlights) into
+  evaluated via `/verify --manuscript` or opt-in `manuscript-chat` (Review Notes & annotations) into
   `evaluation_findings` / `annotations` with papers-only coverage.
 - **Live updates**: `litdesk` subscribes to `GET /api/events` (bounded SSE) for real-time SQLite commit invalidations.

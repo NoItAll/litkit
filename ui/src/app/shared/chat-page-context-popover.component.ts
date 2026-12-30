@@ -117,7 +117,7 @@ import { type ContextPageChip, groupContextPageChips } from '../core/chat-panel-
           />
           <span class="opt-toggle-body">
             <span class="opt-toggle-title">Include annotations ({{ annotations().length }})</span>
-            <span class="opt-toggle-hint muted">Automatically on — includes highlights &amp; margin notes in chat context</span>
+            <span class="opt-toggle-hint muted">Automatically on — includes annotations &amp; margin notes in chat context</span>
           </span>
         </label>
 
