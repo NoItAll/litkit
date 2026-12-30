@@ -30,6 +30,14 @@ _INBOX_LAUNCH_WAIT_S = 15.0
 _PROPOSE_CELLS_RE = re.compile(r"^cells(?:\s|$)")
 _VERIFY_BLIND_RE = re.compile(r"(?:^|\s)--blind(?:\s|=|\Z)")
 _READ_ONLY_RE = re.compile(r"(?:^|\s)--only(?:\s+|=)(\S+)")
+_READ_META_RE = re.compile(r"[`!$@\x00-\x09\x0b-\x1f\x7f]")
+_MAX_READ_COMMAND_CHARS = 8192
+
+
+def _sanitize_read_arg_field(val: Any) -> str:
+    collapsed = " ".join(str(val or "").split())
+    cleaned = _READ_META_RE.sub("", collapsed)
+    return " ".join(cleaned.split())
 
 
 class JobsMixin:
@@ -139,17 +147,36 @@ class JobsMixin:
             selected = valid_types
         if not selected:
             return base
+        prefix = f"{base}\n\n" if base else ""
+        header = "<custom-claim-types>\n"
+        footer = "\n</custom-claim-types>"
+        budget = _MAX_READ_COMMAND_CHARS - len(prefix) - len(header) - len(footer)
+        if budget <= 0:
+            return base[:_MAX_READ_COMMAND_CHARS]
         lines: list[str] = []
+        used = 0
         for ct in selected:
-            slug = str(ct.get("slug") or "").strip()
-            label = " ".join(str(ct.get("label") or slug).split())
-            desc = " ".join(str(ct.get("description") or "").split())
+            slug = _sanitize_read_arg_field(ct.get("slug"))
+            if not slug:
+                continue
+            label = _sanitize_read_arg_field(ct.get("label")) or slug
+            desc = _sanitize_read_arg_field(ct.get("description"))
             entry = f"- custom:{slug} ({label})"
             if desc:
                 entry += f": {desc}"
-            lines.append(entry)
-        block = "<custom-claim-types>\n" + escape_prompt_tags("\n".join(lines)) + "\n</custom-claim-types>"
-        return f"{base}\n\n{block}" if base else block
+            safe_entry = escape_prompt_tags(entry)
+            sep_len = 1 if lines else 0
+            if used + sep_len + len(safe_entry) > budget:
+                rem = budget - used - sep_len
+                if not lines and rem > 0:
+                    lines.append(safe_entry[:rem])
+                break
+            lines.append(safe_entry)
+            used += sep_len + len(safe_entry)
+        if not lines:
+            return base[:_MAX_READ_COMMAND_CHARS]
+        block = header + "\n".join(lines) + footer
+        return f"{prefix}{block}"
 
     def _effective_job_model(self, cmd: str, text: str, model: str | None) -> str:
         return self._resolve_job_models(cmd, text, model)[2]

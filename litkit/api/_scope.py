@@ -94,6 +94,20 @@ def resolve_synth_project_scope(ws: Workspace, scope: dict[str, Any], project_id
     return eff
 
 
+def manuscript_dossier_ids(ws: Workspace, ms_id: str | None) -> set[str]:
+    """Return the set of manuscript source IDs in a dossier (root manuscript + attachments)."""
+    clean = str(ms_id or "").strip()
+    if not clean:
+        return set()
+    return {
+        str(r["id"])
+        for r in ws.db.conn.execute(
+            "SELECT id FROM sources WHERE kind = 'manuscript' AND (id = ? OR parent_source_id = ?)",
+            (clean, clean),
+        ).fetchall()
+    }
+
+
 def parse_verify_manuscript_ref(args_text: str) -> str:
     """Extract the `--manuscript <ref>` or `--manuscript=<ref>` target from `/verify` job arguments."""
     try:

@@ -334,6 +334,89 @@ class TestGateHardening(unittest.TestCase):
             self.assertTrue(sem.acquire(blocking=False), "semaphore was not released")
         self.assertEqual(thread_errors, [], f"unexpected worker thread exceptions: {thread_errors!r}")
 
+    def test_read_command_allows_newlines_up_to_8192_while_blocking_metachars_and_other_cmds(self) -> None:
+        import json
+
+        gate = runpy.run_path(str(ROOT / "docker/gate.py"))
+        gate["_allow_prompt_sid"]("ses_read_cmd", False, "build", False)
+
+        # /read accepts newlines and lengths up to 8192
+        multiline_ok = "src-1 --full\n\n<custom-claim-types>\n- custom:design-rule (Design Rule): Actionable rule\n</custom-claim-types>"
+        out, _ = gate["_opencode_body"](
+            "POST",
+            "/api/session/ses_read_cmd/command",
+            json.dumps({"name": "read", "text": multiline_ok}).encode(),
+        )
+        self.assertEqual(json.loads(out)["text"], multiline_ok)
+
+        exact_max = "a" * 8192
+        gate["_opencode_body"](
+            "POST",
+            "/api/session/ses_read_cmd/command",
+            json.dumps({"name": "read", "text": exact_max}).encode(),
+        )
+
+        # /read rejects > 8192 and still blocks command metachars & non-newline control chars
+        for bad_text in (
+            "a" * 8193,
+            "src-1 `id`",
+            "src-1 !bang",
+            "src-1 $HOME",
+            "src-1 @file",
+            "src-1\r\nline2",
+            "src-1\x00null",
+            "src-1\ttab",
+            "src-1\x7fdel",
+        ):
+            with self.assertRaises(ValueError, msg=f"/read should reject {bad_text!r}"):
+                gate["_opencode_body"](
+                    "POST",
+                    "/api/session/ses_read_cmd/command",
+                    json.dumps({"name": "read", "text": bad_text}).encode(),
+                )
+
+        # Non-read commands keep strict 500-char cap and block newlines
+        gate["_opencode_body"](
+            "POST",
+            "/api/session/ses_read_cmd/command",
+            json.dumps({"name": "propose", "text": "x" * 500}).encode(),
+        )
+        for bad_other in ("line1\nline2", "x" * 501):
+            with self.assertRaises(ValueError, msg=f"/propose should reject {bad_other!r}"):
+                gate["_opencode_body"](
+                    "POST",
+                    "/api/session/ses_read_cmd/command",
+                    json.dumps({"name": "propose", "text": bad_other}).encode(),
+                )
+
+    def test_compare_set_removed_from_reader_proposal_tools_but_enforced_for_synth(self) -> None:
+        gate = runpy.run_path(str(ROOT / "docker/gate.py"))
+        self.assertNotIn("compare_set", gate["PROPOSAL_TOOLS"])
+        self.assertIn("compare_set", gate["SYNTH_PROPOSAL_TOOLS"])
+        self.assertIn("compare_set", gate["_ALL_PROPOSE_TOOLS"])
+        self.assertNotIn("compare_show", gate["_ALL_PROPOSE_TOOLS"])
+
+        # litdesk-chat cannot be granted compare_set even with all reader skills
+        reader_rules = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            *({"action": "skill", "resource": sk, "effect": "allow"} for sk in sorted(gate["READER_SKILLS"])),
+            {"action": "litkit_compare_set", "resource": "*", "effect": "allow"},
+        ]
+        self.assertFalse(gate["_session"]({"agent": "litdesk-chat", "permissions": reader_rules}))
+
+        # analyst-propose still requires full SYNTH_PROPOSE_SKILLS when granting compare_set
+        synth_base = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "skill", "resource": "lit-ask", "effect": "allow"},
+            {"action": "litkit_compare_set", "resource": "*", "effect": "allow"},
+        ]
+        self.assertFalse(gate["_session"]({"agent": "analyst-propose", "permissions": synth_base}))
+        synth_full = [
+            *synth_base,
+            *({"action": "skill", "resource": sk, "effect": "allow"} for sk in sorted(gate["SYNTH_PROPOSE_SKILLS"])),
+        ]
+        self.assertTrue(gate["_session"]({"agent": "analyst-propose", "permissions": synth_full}))
+
 
 if __name__ == "__main__":
     unittest.main()

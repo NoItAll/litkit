@@ -2874,6 +2874,145 @@ class TestContextUsagePermissionAuditAndNoAbstract(unittest.TestCase):
         gate._inspect_session_resp(_resp({"id": "ses_get_build_ok", "agent": "build", "permissions": []}), "get")
         self.assertEqual(gate._SESSION_AGENTS.get("ses_get_build_ok"), "build")
 
+    def test_read_command_args_sanitizes_metachars_bounds_length_and_passes_gate(self) -> None:
+        gate = _load_gate()
+        gate._allow_prompt_sid("ses_read_ct", False, "build", False)
+
+        # Configure custom claim types containing gate-blocked metachars/control chars and oversized descriptions
+        self.ws.update_settings({
+            "custom_claim_types": [
+                {
+                    "slug": "design-rule",
+                    "label": "Design! `Rule` $1 @ops\x00",
+                    "description": "Use $cost! Avoid `shell` & @mentions\r\nwith\ttabs\x07 and\x1fctrl.",
+                },
+                {
+                    "slug": "risk-note",
+                    "label": "Risk Note",
+                    "description": "Caveats across clinical sites",
+                },
+            ]
+        })
+        runner = AgentRunner(self.ws, EventBus(), oc=mock.MagicMock(url="http://127.0.0.1:4096", model="m1"))
+        args = runner._read_command_args("src-1 --full")
+        self.assertIn("<custom-claim-types>", args)
+        self.assertIn("</custom-claim-types>", args)
+        self.assertIn("custom:design-rule", args)
+        self.assertIn("custom:risk-note", args)
+        for forbidden in ("`", "!", "$", "@", "\r", "\x00", "\t", "\x07", "\x1f"):
+            self.assertNotIn(forbidden, args)
+        self.assertLessEqual(len(args), 8192)
+        checked, _ = gate._opencode_body(
+            "POST",
+            "/api/session/ses_read_ct/command",
+            json.dumps({"name": "read", "text": args}).encode(),
+        )
+        self.assertEqual(json.loads(checked)["text"], args)
+
+        # Many long custom claim types must remain bounded <= 8192 with closing tag intact and still pass gate
+        many_types = [
+            {"slug": f"type-{i:02d}", "label": f"Label {i}!", "description": ("detail " * 80).strip()}
+            for i in range(25)
+        ]
+        with mock.patch.object(runner, "get_settings", return_value={"custom_claim_types": many_types}):
+            bounded = runner._read_command_args("src-1 --full")
+        self.assertLessEqual(len(bounded), 8192)
+        self.assertTrue(bounded.endswith("</custom-claim-types>"))
+        gate._opencode_body(
+            "POST",
+            "/api/session/ses_read_ct/command",
+            json.dumps({"name": "read", "text": bounded}).encode(),
+        )
+
+    def test_oneshot_full_source_brief_skips_prompt_when_cancelled_during_session_creation(self) -> None:
+        src = self._paper("CancelBrief", "Body sentence with 42 percent improvement in retention.")
+        ch = notes_chats.create_chat(self.ws, kind="reader", title="CancelBriefChat", source_id=src["id"])
+
+        for mode in ("cancelled", "deleted"):
+            fake_oc = mock.MagicMock(url="http://127.0.0.1:4096", model="m1")
+            runner = AgentRunner(self.ws, EventBus(), oc=fake_oc)
+            runner.hub = mock.MagicMock()
+
+            def _create_and_cancel(title, **kw):
+                with runner._state_lock:
+                    if mode == "cancelled":
+                        runner._cancelled_chats.add(ch["id"])
+                    else:
+                        runner._deleted_chats.add(ch["id"])
+                return f"ses-sub-{mode}"
+
+            fake_oc.create_session.side_effect = _create_and_cancel
+            extracted, rec = runner._extract_full_source_with_small_llm(
+                chat_id=ch["id"],
+                src=src,
+                raw_txt="Body sentence with 42 percent improvement in retention.",
+                question="What improved?",
+                model="test/small",
+            )
+            self.assertEqual(extracted, "", mode)
+            self.assertEqual(rec["status"], "stopped", mode)
+            fake_oc.prompt.assert_not_called()
+            runner.hub.forget.assert_called_with(f"ses-sub-{mode}")
+            self.assertNotIn(ch["id"], runner._active_chat_sids)
+            self.assertEqual(len(runner._brief_cache), 0)
+
+    def test_resolve_model_entry_deduplicates_catalog_lookups_within_chat_turn(self) -> None:
+        src = self._paper("ModelCachePaper", "Body text for model cache test.")
+        ch = notes_chats.create_chat(self.ws, kind="reader", title="ModelCache", source_id=src["id"])
+        fake_oc = mock.MagicMock(url="http://127.0.0.1:4096", model=None)
+        fake_oc.models.return_value = [
+            {"id": "anthropic/claude", "variants": ["low", "high"], "context_limit": 200000},
+        ]
+        fake_oc.default_model.return_value = {"id": "anthropic/claude", "variants": [], "context_limit": None}
+        fake_oc.create_session.return_value = "ses-mc-1"
+        fake_oc.messages.return_value = [
+            {"type": "assistant", "content": [{"type": "text", "text": "Answer."}]}
+        ]
+        runner = AgentRunner(self.ws, EventBus(), oc=fake_oc)
+        runner.hub = mock.MagicMock()
+        q = mock.MagicMock()
+        q.get.return_value = {"t": "idle"}
+        runner.hub.listen.return_value = q
+        runner.hub.waiting.return_value = set()
+
+        with mock.patch("litkit.api.agent_runner.require_sandbox"):
+            res = runner.chat_turn(ch["id"], content="Check", model="anthropic/claude", thinking="high")
+        self.assertEqual(res["context_usage"]["limit"], 200000)
+        # Only ONE oc.models() roundtrip across both thinking validation and context_limit lookup in this turn
+        self.assertEqual(fake_oc.models.call_count, 1)
+
+    def test_manuscript_dossier_ids_helper_and_base_chat_policy(self) -> None:
+        from litkit.api._agent_policy import chat_scope_policy, visualizer_parent_policy
+        from litkit.api._scope import manuscript_dossier_ids
+
+        paper = self._paper("LibPaper", "Body text for library paper.")
+        dos1 = ingest.create_manuscript_dossier(self.ws, "Dossier One", doc_type="thesis", actor="human")
+        ms1 = dos1["source"]
+        att_path = self.tmp / "dossier_att.txt"
+        att_path.write_text("Speaker 1: Attached notes.\n", encoding="utf-8")
+        att1 = ingest.ingest_manuscript_attachment(
+            self.ws, ms1["id"], att_path, title="Dossier One Att", actor="human"
+        )
+        dos2 = ingest.create_manuscript_dossier(self.ws, "Dossier Two", doc_type="thesis", actor="human")
+        ms2 = dos2["source"]
+
+        self.assertEqual(manuscript_dossier_ids(self.ws, ms1["id"]), {ms1["id"], att1["id"]})
+        self.assertEqual(manuscript_dossier_ids(self.ws, None), set())
+        self.assertNotIn(paper["id"], manuscript_dossier_ids(self.ws, ms1["id"]))
+        self.assertNotIn(ms2["id"], manuscript_dossier_ids(self.ws, ms1["id"]))
+
+        ms_chat = notes_chats.create_chat(
+            self.ws, kind="manuscript", title="MS Chat", source_id=ms1["id"], session_id="ses-ms-pol"
+        )
+        _ = ms_chat
+        c_pol = chat_scope_policy(self.ws, SessionInfo(session_id="ses-ms-pol", agent="manuscript-chat", model="m/1"))
+        v_pol = visualizer_parent_policy(
+            self.ws, SessionInfo(session_id="ses-viz-pol", agent="visualizer", model="m/1", parent_id="ses-ms-pol")
+        )
+        assert c_pol is not None and v_pol is not None
+        self.assertEqual(c_pol["dossier_ids"], {ms1["id"], att1["id"]})
+        self.assertEqual(v_pol["dossier_ids"], {ms1["id"], att1["id"]})
+
 
 if __name__ == "__main__":
     unittest.main()

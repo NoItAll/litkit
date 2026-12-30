@@ -194,6 +194,11 @@ class BriefsMixin:
                 if self._active_chat_sids.get(chat_id) == sub_sid:
                     self._active_chat_sids.pop(chat_id, None)
 
+        def _is_cancelled() -> bool:
+            with self._state_lock:
+                deleted = getattr(self, "_deleted_chats", ())
+                return chat_id in self._cancelled_chats or chat_id in deleted
+
         status = "completed"
         extracted = ""
         fail_reason = ""
@@ -208,6 +213,7 @@ class BriefsMixin:
                 require_sandbox=False,
                 on_session_created=_on_created,
                 on_session_finished=_on_finished,
+                is_cancelled=_is_cancelled,
                 capture_error=True,
             )
             if err_msg:
@@ -228,14 +234,14 @@ class BriefsMixin:
             extracted = ""
             fail_reason = format_agent_error(exc) if isinstance(exc, AgentHTTPError) else str(exc)
         finally:
-            with self._state_lock:
-                cancelled = chat_id in self._cancelled_chats
+            cancelled = _is_cancelled()
             if cancelled:
                 status = "stopped"
                 extracted = ""
             elif status == "completed" and extracted:
                 with self._state_lock:
-                    if chat_id not in self._cancelled_chats:
+                    deleted = getattr(self, "_deleted_chats", ())
+                    if chat_id not in self._cancelled_chats and chat_id not in deleted:
                         self._brief_cache[cache_key] = extracted
                         self._brief_cache.move_to_end(cache_key)
                         while len(self._brief_cache) > _BRIEF_CACHE_MAX:

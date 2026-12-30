@@ -77,7 +77,7 @@ MANUSCRIPT_READ_TOOLS = frozenset("eval_read manuscript_grep".split())
 MANUSCRIPT_PROPOSE_TOOLS = frozenset("annotate eval_record".split())
 PROPOSAL_TOOLS = frozenset(
     "annotate note_write quote k_add k_link k_set work_add method_add paper_profile paper_card "
-    "paper_rq_add paper_rq_coverage paper_summary_set describe propose code_node_add code_assign compare_set".split()
+    "paper_rq_add paper_rq_coverage paper_summary_set describe propose code_node_add code_assign".split()
 )
 SYNTH_PROPOSAL_TOOLS = frozenset(
     "annotate note_write k_add k_link k_set paper_rq_coverage paper_summary_set propose compare_show compare_set".split()
@@ -87,7 +87,7 @@ SYNTH_SKILLS = frozenset({"lit-ask"}) | SYNTH_PROPOSE_SKILLS
 READER_PROPOSE_SKILLS = frozenset({"lit-read", "lit-read-rq", "lit-critique", "lit-code", "lit-propose-summary"})
 READER_SKILLS = frozenset({"lit-ask"}) | READER_PROPOSE_SKILLS
 MANUSCRIPT_SKILLS = frozenset({"lit-manuscript-chat"})
-_ALL_PROPOSE_TOOLS = PROPOSAL_TOOLS | MANUSCRIPT_PROPOSE_TOOLS
+_ALL_PROPOSE_TOOLS = PROPOSAL_TOOLS | (SYNTH_PROPOSAL_TOOLS - {"compare_show"}) | MANUSCRIPT_PROPOSE_TOOLS
 _AGENT_RULES = {
     "helper": {"allow_any": False},
     "manuscript-chat": {
@@ -374,7 +374,7 @@ def _is_ro_session(agent, rules):
     allowed = [r for r in rules if isinstance(r, dict) and r.get("effect") == "allow"]
     skills = {r.get("resource") for r in allowed if r.get("action") == "skill"}
     has_prop = any(isinstance(r.get("action"), str) and r["action"].startswith("litkit_")
-                   and r["action"][7:] in PROPOSAL_TOOLS for r in allowed)
+                   and r["action"][7:] in _ALL_PROPOSE_TOOLS for r in allowed)
     return skills <= {"lit-ask"} and not has_prop
 
 
@@ -566,8 +566,10 @@ def _opencode_body(method, path, payload):
             is_prompt, ag, is_ro_ask = sid in _PROMPT_SIDS, _SESSION_AGENTS.get(sid), sid in _RO_ASK_SIDS
         allowed_cmds = (CMD_AGENTS[ag] if ag == "analyst" and is_prompt and is_ro_ask
                         else CMD_AGENTS.get(ag, frozenset()) if not is_prompt and ag != "analyst" else frozenset())
+        max_len = 8192 if cmd == "read" else 500
+        bad_re = r"[`!$@\x00-\x09\x0b-\x1f\x7f]" if cmd == "read" else r"[`!$@\x00-\x1f\x7f]"
         ok = (set(data) == {"name", "text"} and isinstance(cmd, str) and cmd in allowed_cmds
-              and isinstance(text, str) and len(text) <= 500 and not re.search(r"[`!$@\x00-\x1f\x7f]", text))
+              and isinstance(text, str) and len(text) <= max_len and not re.search(bad_re, text))
     elif path.endswith("/prompt"):
         sid = path.split("/")[3]
         with _SID_LOCK:

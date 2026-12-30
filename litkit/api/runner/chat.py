@@ -25,7 +25,7 @@ from ...model_spec import normalize_model, parse_model_spec, parse_thinking_vari
 from ...models import canonical_digest, now_iso
 from ...services import notes_chats, reviews, search, sources
 from ...services.workspace import dump_json, safe_child
-from .._scope import resolve_library_scope, resolve_synth_project_scope
+from .._scope import manuscript_dossier_ids, resolve_library_scope, resolve_synth_project_scope
 from ..agent_app import invalidate_session_cache
 from .policy import (
     RUNNER_LOGGER,
@@ -108,36 +108,62 @@ class ChatMixin:
                     (1 if propose else 0, chat_id),
                 )
 
-    def _resolve_default_model_id(self) -> str | None:
-        try:
-            dm = self.oc.default_model()
-            return str(dm["id"]) if isinstance(dm, dict) and dm.get("id") else None
-        except Exception:  # noqa: BLE001
-            return None
-
-    def _resolve_model_context_limit(self, model_id: str | None) -> int | None:
+    def _resolve_model_entry(
+        self,
+        model_id: str | None = None,
+        *,
+        need: str | None = None,
+        cache: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Resolve an OpenCode model catalog/default entry, reusing per-turn `cache` when provided."""
         target = (model_id or "").strip()
+        dm: dict[str, Any] | None = None
         if not target:
-            try:
-                dm = self.oc.default_model()
-            except Exception:  # noqa: BLE001
-                dm = None
-            if isinstance(dm, dict):
+            if cache is not None and "default" in cache:
+                dm = cache["default"]
+            else:
+                try:
+                    raw_dm = self.oc.default_model()
+                    dm = raw_dm if isinstance(raw_dm, dict) else None
+                except Exception:  # noqa: BLE001
+                    dm = None
+                if cache is not None:
+                    cache["default"] = dm
+            target = str(dm.get("id") or "").strip() if dm is not None else ""
+            if not target:
+                return None
+            if need == "id":
+                return dm
+            if need == "context_limit":
                 lim = dm.get("context_limit")
                 if isinstance(lim, int) and not isinstance(lim, bool) and lim > 0:
-                    return lim
-                target = str(dm.get("id") or "").strip()
-        if not target:
-            return None
-        try:
-            catalog = self.oc.models()
-        except Exception:  # noqa: BLE001
-            return None
+                    return dm
+            if need == "variants" and isinstance(dm.get("variants"), list) and dm["variants"]:
+                return dm
+        if cache is not None and "catalog" in cache:
+            catalog = cache["catalog"]
+        else:
+            try:
+                catalog = self.oc.models()
+            except Exception:  # noqa: BLE001
+                catalog = None
+            if cache is not None:
+                cache["catalog"] = catalog
         for m in catalog or ():
             if isinstance(m, dict) and m.get("id") == target:
-                lim = m.get("context_limit")
-                return int(lim) if isinstance(lim, int) and not isinstance(lim, bool) and lim > 0 else None
+                return m
         return None
+
+    def _resolve_default_model_id(self, *, cache: dict[str, Any] | None = None) -> str | None:
+        entry = self._resolve_model_entry(None, need="id", cache=cache)
+        return str(entry["id"]) if entry and entry.get("id") else None
+
+    def _resolve_model_context_limit(
+        self, model_id: str | None, *, cache: dict[str, Any] | None = None
+    ) -> int | None:
+        entry = self._resolve_model_entry(model_id, need="context_limit", cache=cache)
+        lim = entry.get("context_limit") if entry else None
+        return int(lim) if isinstance(lim, int) and not isinstance(lim, bool) and lim > 0 else None
 
     def stop_chat(self, chat_id: str) -> dict[str, Any]:
         row = self.ws.db.conn.execute("SELECT id, session_id FROM chats WHERE id = ?", (chat_id,)).fetchone()
@@ -428,30 +454,17 @@ class ChatMixin:
                 extra={"compacted": True, "ts": ts},
             )
 
-    def _resolve_model_thinking(self, effective_model: str | None, requested: str) -> str:
+    def _resolve_model_thinking(
+        self, effective_model: str | None, requested: str, *, cache: dict[str, Any] | None = None
+    ) -> str:
         """Validate requested thinking variant against the effective model's advertised variants when available."""
         clean = parse_thinking_variant(requested)
         if not clean:
             return ""
-        try:
-            catalog = self.oc.models()
-        except Exception:  # noqa: BLE001
+        entry = self._resolve_model_entry(effective_model, need="variants", cache=cache)
+        if entry is None:
             return clean
-        if not catalog:
-            return clean
-        target_id = effective_model
-        if not target_id:
-            try:
-                dm = self.oc.default_model()
-                target_id = dm["id"] if isinstance(dm, dict) else None
-            except Exception:  # noqa: BLE001
-                target_id = None
-        if not target_id:
-            return clean
-        info = next((m for m in catalog if m.get("id") == target_id), None)
-        if info is None:
-            return clean
-        variants = info.get("variants") or []
+        variants = entry.get("variants") or []
         return clean if clean in variants else ""
 
     def _format_linked_context(
@@ -522,8 +535,9 @@ class ChatMixin:
             clean_model = model.strip()
             effective_model = (parse_model_spec(clean_model) if clean_model else None) or default_model
 
+        model_cache: dict[str, Any] = {}
         requested_thinking = row_thinking if thinking is None else parse_thinking_variant(thinking)
-        effective_thinking = self._resolve_model_thinking(effective_model, requested_thinking)
+        effective_thinking = self._resolve_model_thinking(effective_model, requested_thinking, cache=model_cache)
         requested_small_model = parse_model_spec(small_model) if small_model is not None else None
 
         scope = json.loads(row["scope_json"] or "{}")
@@ -564,12 +578,8 @@ class ChatMixin:
 
         eff_propose = bool(propose)
         policy = _chat_session_policy(kind, propose=eff_propose)
-        attachment_ids: list[str] = []
-        if kind == "manuscript" and row["source_id"]:
-            attachment_ids = sorted(
-                str(a["id"])
-                for a in sources.list_sources(self.ws, kind="manuscript", parent_source_id=row["source_id"])
-            )
+        dossier_ids = manuscript_dossier_ids(self.ws, row["source_id"]) if kind == "manuscript" else set()
+        attachment_ids = sorted(dossier_ids - {str(row["source_id"])}) if row["source_id"] else sorted(dossier_ids)
         if kind == "synth":
             eff_search_lib, allowed_paper_ids, extra_lib_ids, allowed_col_ids = True, None, None, None
         else:
@@ -593,7 +603,9 @@ class ChatMixin:
             "scope": scope,
             "eff_propose": eff_propose,
             "policy": policy,
+            "dossier_ids": dossier_ids,
             "attachment_ids": attachment_ids,
+            "model_cache": model_cache,
             "eff_search_lib": eff_search_lib,
             "allowed_paper_ids": allowed_paper_ids,
             "extra_lib_ids": extra_lib_ids,
@@ -678,7 +690,7 @@ class ChatMixin:
                 last_session_model = self._chat_model.get(chat_id, row_model or None)
                 last_session_thinking = self._chat_thinking.get(chat_id, row_thinking)
             if effective_model is None and last_session_model is not None:
-                resolved_target = self._resolve_default_model_id()
+                resolved_target = self._resolve_default_model_id(cache=prep.get("model_cache"))
             model_changed = (
                 (resolved_target != last_session_model)
                 if not (effective_model is None and last_session_model is None)
@@ -1053,11 +1065,7 @@ class ChatMixin:
             if lr:
                 raw_linked.append(str(lr))
         allowed_paper_set = set(allowed_paper_ids) if allowed_paper_ids is not None else None
-        dossier_id_set = (
-            {s for s in (str(row["source_id"]) if row["source_id"] else "", *prep["attachment_ids"]) if s}
-            if kind == "manuscript"
-            else None
-        )
+        dossier_id_set = prep["dossier_ids"] if kind == "manuscript" else None
         if raw_linked:
             ctx_text = self._format_linked_context(
                 raw_linked,
@@ -1334,7 +1342,9 @@ class ChatMixin:
             reply = answer_text or fallback
         if not was_cancelled and not had_error and not error_msg:
             est_chars = prev_est_chars + len(framed) + len(reply)
-            model_limit = self._resolve_model_context_limit(resolved_target or effective_model)
+            model_limit = self._resolve_model_context_limit(
+                resolved_target or effective_model, cache=prep.get("model_cache")
+            )
             if turn_usage is not None:
                 usage_rec: dict[str, Any] = {**turn_usage}
             else:

@@ -7,9 +7,10 @@ from typing import Any
 
 from ..db import AuthorityError, ManuscriptError
 from ..models import AgentProposalInput
-from ..services import Workspace, coding, knowledge, notes_chats, proposals, reviews, search, sources, synthesis
+from ..services import Workspace, coding, knowledge, notes_chats, proposals, reviews, search, synthesis
 from ._scope import (
     item_in_allowed_papers,
+    manuscript_dossier_ids,
     parse_verify_manuscript_ref,
     resolve_library_scope,
     resolve_synth_project_scope,
@@ -57,13 +58,7 @@ def require_manuscript_session(ws: Workspace, info: Any) -> set[str] | None:
             ms_id = str(srow["parent_source_id"] or srow["id"])
     if not ms_id:
         raise ManuscriptError(f"verify --manuscript target dossier not found: {ref}")
-    return {
-        str(r["id"])
-        for r in ws.db.conn.execute(
-            "SELECT id FROM sources WHERE id = ? OR parent_source_id = ?",
-            (ms_id, ms_id),
-        ).fetchall()
-    }
+    return manuscript_dossier_ids(ws, ms_id)
 
 
 _UNSET: Any = object()
@@ -96,6 +91,31 @@ def check_manuscript_dossier_access(
     return target_source_id
 
 
+def _base_chat_policy(
+    ws: Workspace,
+    kind: str,
+    own_sid: str | None,
+    scope: dict[str, Any],
+    *,
+    paper_ids_as_set: bool = False,
+) -> dict[str, Any]:
+    """Build shared base policy fields for `reader` and `manuscript` chat sessions."""
+    lib = resolve_library_scope(ws, own_sid, scope, include_own=(kind == "reader"))
+    allowed_papers: Any = (
+        (set(lib.allowed_paper_ids) if lib.allowed_paper_ids is not None else None)
+        if paper_ids_as_set
+        else lib.allowed_paper_ids
+    )
+    return {
+        "kind": kind,
+        "own_source_id": own_sid,
+        "search_library": lib.search_library,
+        "allowed_paper_ids": allowed_papers,
+        "allowed_collection_ids": lib.allowed_collection_ids,
+        "dossier_ids": manuscript_dossier_ids(ws, own_sid) if kind == "manuscript" else set(),
+    }
+
+
 def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
     expected_kind = _CHAT_AGENT_KIND.get(info.agent)
     if expected_kind is None:
@@ -111,7 +131,6 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
     scope = json.loads(row["scope_json"] or "{}")
     propose_enabled = bool(row["propose_enabled"])
     if kind == "reader":
-        lib = resolve_library_scope(ws, own_sid, scope, include_own=True)
         raw_note_refs: list[str] = []
         if row["note_id"]:
             raw_note_refs.append(str(row["note_id"]).strip())
@@ -137,26 +156,15 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
             if nrow is not None:
                 allowed_note_ids.add(str(nrow["id"]))
         return {
-            "kind": "reader",
-            "own_source_id": own_sid,
-            "search_library": lib.search_library,
+            **_base_chat_policy(ws, "reader", own_sid, scope),
             "propose_enabled": propose_enabled,
-            "allowed_paper_ids": lib.allowed_paper_ids,
             "allowed_note_ids": allowed_note_ids,
-            "dossier_ids": set(),
         }
     if kind == "manuscript":
-        att_rows = sources.list_sources(ws, kind="manuscript", parent_source_id=own_sid) if own_sid else []
-        dossier_ids = {s for s in (own_sid, *(str(a["id"]) for a in att_rows)) if s}
-        lib = resolve_library_scope(ws, own_sid, scope, include_own=False)
         return {
-            "kind": "manuscript",
-            "own_source_id": own_sid,
-            "search_library": lib.search_library,
+            **_base_chat_policy(ws, "manuscript", own_sid, scope),
             "propose_enabled": propose_enabled,
-            "allowed_paper_ids": lib.allowed_paper_ids,
             "allowed_note_ids": set(),
-            "dossier_ids": dossier_ids,
         }
     if kind == "synth":
         eff_scope = resolve_synth_project_scope(ws, scope, row["project_id"])
@@ -234,28 +242,10 @@ def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
         raise AuthorityError("visualizer subagent is not bound to an active chat")
     scope = json.loads(row["scope_json"] or "{}")
     own_sid = str(row["source_id"]) if row["source_id"] else None
-    if row["kind"] == "manuscript":
-        att_rows = sources.list_sources(ws, kind="manuscript", parent_source_id=own_sid) if own_sid else []
-        dossier_ids = {s for s in (own_sid, *(str(a["id"]) for a in att_rows)) if s}
-        lib = resolve_library_scope(ws, own_sid, scope, include_own=False)
+    if row["kind"] in ("manuscript", "reader"):
         return {
-            "kind": "manuscript",
-            "own_source_id": own_sid,
-            "project_id": None,
-            "search_library": lib.search_library,
-            "allowed_paper_ids": set(lib.allowed_paper_ids) if lib.allowed_paper_ids is not None else None,
-            "allowed_collection_ids": lib.allowed_collection_ids,
-            "dossier_ids": dossier_ids,
-        }
-    if row["kind"] == "reader":
-        lib = resolve_library_scope(ws, own_sid, scope, include_own=True)
-        return {
-            "kind": "reader",
-            "own_source_id": own_sid,
-            "project_id": str(row["project_id"]) if row["project_id"] else None,
-            "search_library": lib.search_library,
-            "allowed_paper_ids": set(lib.allowed_paper_ids) if lib.allowed_paper_ids is not None else None,
-            "allowed_collection_ids": lib.allowed_collection_ids,
+            **_base_chat_policy(ws, str(row["kind"]), own_sid, scope, paper_ids_as_set=True),
+            "project_id": None if row["kind"] == "manuscript" else (str(row["project_id"]) if row["project_id"] else None),
         }
     return {
         "kind": str(row["kind"]),
