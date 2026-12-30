@@ -273,11 +273,15 @@ def list_codebooks(ws: Workspace) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in rows:
         cb_id = r["id"]
-        nodes = ws.db.conn.execute("SELECT id, parent_id, check_state FROM code_nodes WHERE codebook_id = ?", (cb_id,)).fetchall()
+        nodes = ws.db.conn.execute(
+            "SELECT id, parent_id, owner, check_state FROM code_nodes WHERE codebook_id = ?",
+            (cb_id,),
+        ).fetchall()
         rej_ids = _rejected_subtree_ids(nodes)
         active_nodes = [n for n in nodes if n["id"] not in rej_ids]
         active_parents = {n["parent_id"] for n in active_nodes if n["parent_id"]}
         leaf_count = sum(1 for n in active_nodes if n["id"] not in active_parents)
+        pending_ai_nodes = sum(1 for n in active_nodes if n["owner"] == "agent" and n["check_state"] == "unchecked")
         params: list[Any] = [cb_id]
         rej_clause = ""
         if rej_ids:
@@ -287,11 +291,13 @@ def list_codebooks(ws: Workspace) -> list[dict[str, Any]]:
             f"""SELECT
                  COUNT(*) AS total,
                  SUM(CASE WHEN ca.owner = 'agent' AND ca.check_state = 'unchecked' THEN 1 ELSE 0 END) AS pending_ai,
-                 COUNT(DISTINCT q.source_id) AS source_count
+                 COUNT(DISTINCT q.source_id) AS source_count,
+                 COUNT(DISTINCT CASE WHEN ca.owner = 'agent' AND ca.check_state = 'unchecked' THEN q.source_id END) AS pending_source_count
                FROM code_assignments ca
                JOIN code_nodes cn ON cn.id = ca.code_id
                JOIN quotes q ON q.id = ca.quote_id
-               WHERE cn.codebook_id = ? AND ca.check_state != 'rejected' AND q.check_state != 'rejected'{rej_clause}""",
+               JOIN sources s ON s.id = q.source_id
+               WHERE cn.codebook_id = ? AND ca.check_state != 'rejected' AND q.check_state != 'rejected' AND s.kind != 'manuscript'{rej_clause}""",
             params,
         ).fetchone()
         out.append({
@@ -301,7 +307,9 @@ def list_codebooks(ws: Workspace) -> list[dict[str, Any]]:
             "leaf_count": leaf_count,
             "assignment_count": int(assign_row["total"] or 0) if assign_row else 0,
             "pending_ai_count": int(assign_row["pending_ai"] or 0) if assign_row else 0,
+            "pending_ai_nodes": pending_ai_nodes,
             "source_count": int(assign_row["source_count"] or 0) if assign_row else 0,
+            "pending_source_count": int(assign_row["pending_source_count"] or 0) if assign_row else 0,
         })
     return out
 
@@ -1321,23 +1329,37 @@ def source_quote_codes(ws: Workspace, source_ref: str) -> dict[str, Any]:
     return {"source_id": src["id"], "slug": src["slug"], "by_quote": dict(by_quote), "assignments": entries}
 
 
-def count_pending_ai_codings(ws: Workspace) -> int:
-    """Count unchecked agent code assignments excluding rejected quotes and rejected code subtrees (up to 3 tiers)."""
+def _pending_agent_assignment_rows(ws: Workspace) -> list[Any]:
+    """Unchecked agent code assignments on live non-manuscript quotes, excluding rejected code subtrees."""
     rows = ws.db.conn.execute(
-        """SELECT ca.code_id, cn.codebook_id
+        """SELECT ca.code_id, cn.codebook_id, q.source_id
            FROM code_assignments ca
            JOIN code_nodes cn ON cn.id = ca.code_id
            JOIN quotes q ON q.id = ca.quote_id
-           WHERE ca.owner = 'agent' AND ca.check_state = 'unchecked' AND q.check_state != 'rejected'"""
+           JOIN sources s ON s.id = q.source_id
+           WHERE ca.owner = 'agent' AND ca.check_state = 'unchecked'
+             AND q.check_state != 'rejected' AND s.kind != 'manuscript'"""
     ).fetchall()
     if not rows:
-        return 0
-    cb_ids = {r["codebook_id"] for r in rows}
+        return []
     rej_ids: set[str] = set()
-    for cb_id in cb_ids:
+    for cb_id in {r["codebook_id"] for r in rows}:
         nodes = ws.db.conn.execute(
             "SELECT id, parent_id, check_state FROM code_nodes WHERE codebook_id = ?",
             (cb_id,),
         ).fetchall()
         rej_ids.update(_rejected_subtree_ids(nodes))
-    return sum(1 for r in rows if r["code_id"] not in rej_ids)
+    return [r for r in rows if r["code_id"] not in rej_ids]
+
+
+def pending_source_ids_by_codebook(ws: Workspace) -> dict[str, set[str]]:
+    """Map codebook_id to non-manuscript source_ids with unchecked agent code assignments."""
+    out: dict[str, set[str]] = defaultdict(set)
+    for r in _pending_agent_assignment_rows(ws):
+        out[r["codebook_id"]].add(r["source_id"])
+    return dict(out)
+
+
+def count_pending_ai_codings(ws: Workspace) -> int:
+    """Count unchecked agent code assignments excluding rejected quotes and rejected code subtrees (up to 3 tiers)."""
+    return len(_pending_agent_assignment_rows(ws))

@@ -7,10 +7,12 @@ import { EventsService, watchEventsJobEvents, watchEventsTables } from '../../co
 import { WordSegment } from '../../core/text-diff';
 import { type NoteTodoItem, formatDeadlineBadge, localTodayIso, toggleNoteTodo } from '../../core/todo-block';
 import { ToastService } from '../../core/toast.service';
-import { extractError, kindLabel, shortModelName, truncateText } from '../../core/ui-utils';
+import { capitalize, type CustomClaimType, extractError, kindLabel, shortModelName, truncateText } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { AgentPromptsCardComponent } from '../../shared/agent-prompts-card.component';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
+import { CollapsibleCardComponent } from '../../shared/collapsible-card.component';
+import { FilterPillsComponent, type FilterPillOption } from '../../shared/filter-pills.component';
 import { JobsListComponent, formatJobLiveEvent } from '../../shared/jobs-list.component';
 import {
   DeskProposalsCardComponent,
@@ -36,6 +38,160 @@ import {
 
 export type { ProposalCategoryKey };
 
+export interface QueueCollection {
+  id: string;
+  name: string;
+  path: string;
+}
+
+const CLAIM_KIND_ORDER = [
+  'finding',
+  'cited',
+  'synthesized',
+  'model:explanation',
+  'model:process',
+  'model',
+] as const;
+
+const RECENT_EXTRA_KINDS = [
+  'aims',
+  'passages',
+  'profiles',
+  'rq_coverage',
+] as const;
+
+export function claimKindKeyLabel(
+  key: string,
+  customTypes: ReadonlyArray<CustomClaimType> = [],
+): string {
+  if (key === 'finding') return 'Finding';
+  if (key === 'cited') return 'Cited claim';
+  if (key === 'synthesized') return 'Synthesis';
+  if (key === 'model:explanation') return 'Explanation';
+  if (key === 'model:process') return 'Process';
+  if (key === 'model') return 'Explanation or process';
+  if (key.startsWith('custom:')) {
+    const slug = key.slice(7);
+    const raw = kindLabel({ claim_type: slug }, customTypes);
+    return capitalize(raw || slug);
+  }
+  return capitalize(kindLabel({ kind: key }, customTypes) || key);
+}
+
+function formatClaimKindCount(
+  key: string,
+  count: number,
+  customTypes: ReadonlyArray<CustomClaimType> = [],
+): string {
+  const plural = count !== 1;
+  switch (key) {
+    case 'finding': return `${count} ${plural ? 'findings' : 'finding'}`;
+    case 'cited': return `${count} ${plural ? 'cited claims' : 'cited claim'}`;
+    case 'synthesized': return `${count} ${plural ? 'syntheses' : 'synthesis'}`;
+    case 'model:explanation': return `${count} ${plural ? 'explanations' : 'explanation'}`;
+    case 'model:process': return `${count} ${plural ? 'processes' : 'process'}`;
+    case 'model': return `${count} ${plural ? 'explanations or processes' : 'explanation or process'}`;
+    default: {
+      if (key.startsWith('custom:')) {
+        const slug = key.slice(7);
+        const lbl = kindLabel({ claim_type: slug }, customTypes) || slug;
+        return `${count} ${lbl}`;
+      }
+      const lbl = kindLabel({ kind: key }, customTypes) || key;
+      return `${count} ${lbl}`;
+    }
+  }
+}
+
+function sortClaimKindKeys(keys: Iterable<string>): string[] {
+  const order = new Map<string, number>(CLAIM_KIND_ORDER.map((k, idx) => [k, idx]));
+  return Array.from(new Set(keys)).sort((a, b) => {
+    const ia = order.get(a);
+    const ib = order.get(b);
+    if (ia !== undefined && ib !== undefined) return ia - ib;
+    if (ia !== undefined) return -1;
+    if (ib !== undefined) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+function extractKindCounts(row: Record<string, unknown>): Record<string, number> {
+  const raw = row['kind_counts'];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const n = Number(v ?? 0);
+    if (k && Number.isFinite(n) && n > 0) out[k] = n;
+  }
+  return out;
+}
+
+function extractItemIdsByKind(row: Record<string, unknown>): Record<string, string[]> {
+  const raw = row['item_ids_by_kind'];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k || !Array.isArray(v)) continue;
+    const ids = v.map((x) => String(x ?? '').trim()).filter(Boolean);
+    if (ids.length > 0) out[k] = ids;
+  }
+  return out;
+}
+
+function extractCollectionIds(row: Record<string, unknown>): string[] {
+  const raw = row['collection_ids'];
+  if (!Array.isArray(raw)) return [];
+  return raw.map((x) => String(x ?? '').trim()).filter(Boolean);
+}
+
+export type DeskSectionKey =
+  | 'todos'
+  | 'claims'
+  | 'proposals'
+  | 'coding'
+  | 'comparisons'
+  | 'syntheses'
+  | 'recent'
+  | 'jobs';
+
+const DESK_COLLAPSED_STORAGE_KEY = 'litkit-desk-collapsed';
+const VALID_DESK_SECTION_KEYS = new Set<string>([
+  'todos',
+  'claims',
+  'proposals',
+  'coding',
+  'comparisons',
+  'syntheses',
+  'recent',
+  'jobs',
+]);
+
+function readDeskCollapsed(): Set<DeskSectionKey> {
+  try {
+    const raw = localStorage.getItem(DESK_COLLAPSED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    const out = new Set<DeskSectionKey>();
+    for (const entry of parsed) {
+      if (typeof entry === 'string' && VALID_DESK_SECTION_KEYS.has(entry)) {
+        out.add(entry as DeskSectionKey);
+      }
+    }
+    return out;
+  } catch {
+    return new Set();
+  }
+}
+
+function writeDeskCollapsed(keys: Set<DeskSectionKey>): void {
+  try {
+    localStorage.setItem(DESK_COLLAPSED_STORAGE_KEY, JSON.stringify(Array.from(keys)));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 const DESK_SSE_TABLES = new Set([
   'proposals',
   'dismissals',
@@ -44,6 +200,7 @@ const DESK_SSE_TABLES = new Set([
   'source_profile_fields',
   'source_types',
   'source_paper_rqs',
+  'source_rq_coverage',
   'item_relations',
   'item_objections',
   'notes',
@@ -55,6 +212,7 @@ const DESK_SSE_TABLES = new Set([
   'quotes',
   'collections',
   'source_collections',
+  'codebooks',
   'code_nodes',
   'code_assignments',
   'clusters',
@@ -71,6 +229,8 @@ const DESK_SSE_TABLES = new Set([
     RouterLink,
     CheckBadgeComponent,
     AgentPromptsCardComponent,
+    CollapsibleCardComponent,
+    FilterPillsComponent,
     JobsListComponent,
     DeskProposalsCardComponent,
   ],
@@ -82,6 +242,11 @@ const DESK_SSE_TABLES = new Set([
           <p class="subtitle muted">{{ summarySubtitle() }}</p>
         </div>
         <div class="row">
+          @if (visibleCollapsibleKeys().length >= 2) {
+            <button type="button" class="ghost sm" (click)="toggleAllSections()">
+              {{ allSectionsCollapsed() ? 'Expand all' : 'Collapse all' }}
+            </button>
+          }
           <a routerLink="/sources" class="btn primary">+ Add Source</a>
         </div>
       </header>
@@ -140,18 +305,32 @@ const DESK_SSE_TABLES = new Set([
             </li>
           </ol>
         </section>
-      } @else if (loaded() && !loadError() && !proposalsError() && upcomingTodos().length + checkGroups().length + proposals().length + recent().length + recentSyntheses().length === 0) {
+      } @else if (loaded() && !loadError() && !proposalsError() && upcomingTodos().length + checkGroups().length + proposals().length + codingChecks().length + comparisonChecks().length + recent().length + recentSyntheses().length === 0) {
         <div class="empty">
           Nothing is waiting for you. Open a paper in <a routerLink="/sources" class="prop-link">Sources</a> and click <strong>Extract…</strong> to have it read.
         </div>
       }
 
-      @if (upcomingTodos().length > 0) {
-      <section class="card" aria-label="Upcoming deadlines">
-        <div class="row between section-head">
-          <h2>Upcoming deadlines</h2>
-          <span class="chip mono">{{ upcomingTodos().length }}</span>
+      @if (queueCollections().length > 0) {
+        <div class="desk-col-bar">
+          <lk-filter-pills
+            label="Collections:"
+            ariaLabel="Filter Desk checks by collection"
+            [options]="collectionFilterOptions()"
+            [active]="collectionFilter()"
+            (activeChange)="collectionFilter.set($event)"
+          />
         </div>
+      }
+
+      @if (upcomingTodos().length > 0) {
+      <lk-collapsible-card
+        heading="Upcoming deadlines"
+        ariaLabel="Upcoming deadlines"
+        [badge]="upcomingTodos().length"
+        [collapsed]="isSectionCollapsed('todos')"
+        (collapsedChange)="setSectionCollapsed('todos', $event)"
+      >
         <p class="muted section-hint">
           Open note TODOs overdue or due within the next {{ upcomingTodoDays() }} {{ upcomingTodoDays() === 1 ? 'day' : 'days' }} (configurable in Settings).
         </p>
@@ -177,28 +356,55 @@ const DESK_SSE_TABLES = new Set([
             </div>
           </div>
         }
-      </section>
+      </lk-collapsible-card>
       }
 
-      @if (checkGroups().length > 0) {
-      <section class="card" aria-label="Your work rests on this">
-        <h2>Claims to check</h2>
-        <p class="muted section-hint">Unchecked, objected, or changed claims that your syntheses, reviews, or notes depend on.</p>
-        @for (g of checkGroups(); track String(g['kind']) + g['ref']) {
+      @if (collectionFilteredCheckGroups().length > 0) {
+      <lk-collapsible-card
+        heading="Claims to check"
+        ariaLabel="Your work rests on this"
+        [badge]="filteredClaimsToCheckCount()"
+        [collapsed]="isSectionCollapsed('claims')"
+        (collapsedChange)="setSectionCollapsed('claims', $event)"
+      >
+        <p class="muted section-hint">Your changed claims, open verification objections, and claims your syntheses, reviews, or notes depend on.</p>
+        @if (claimsKindOptions().length >= 3) {
+          <div class="desk-filter-bar">
+            <lk-filter-pills
+              label="Kind:"
+              ariaLabel="Filter claims to check by kind"
+              [options]="claimsKindOptions()"
+              [active]="claimsKindFilter()"
+              (activeChange)="claimsKindFilter.set($event)"
+            />
+          </div>
+        }
+        @for (g of filteredCheckGroups(); track String(g['kind']) + g['ref']) {
+          @let checkIds = filteredGroupIds(g);
           <div class="row between check-row">
             <div class="minw0">
               @switch (g['kind']) {
                 @case ('changed') { <strong>Your own claims with a new objection or change</strong> }
+                @case ('objections') { <strong>AI claims with open verification objections</strong> }
                 @case ('review') { Review <a class="prop-link" [routerLink]="['/reviews', g['ref']]">{{ g['title'] }}</a> }
                 @case ('note') { Note <a class="prop-link" [routerLink]="['/notes', g['ref']]">{{ g['title'] }}</a> }
                 @default { {{ synthesisKindLabel(g) }} <button type="button" class="link-btn" (click)="citeModal.openItem(String(g['ref']))">{{ g['title'] }}</button> }
               }
-              <div class="muted check-why">{{ groupWhy(g) }}</div>
+              <div class="muted check-why">
+                {{ groupWhy(g) }}@if (groupKindSummary(g)) {@if (groupWhy(g)) { · }{{ groupKindSummary(g) }}}
+              </div>
+              @if (collectionLabels(g).length > 0) {
+                <div class="row check-cols">
+                  @for (col of collectionLabels(g); track col) {
+                    <span class="chip muted col-chip">{{ col }}</span>
+                  }
+                </div>
+              }
             </div>
-            <button type="button" class="primary sm" (click)="check.open(groupIds(g), groupCheckTitle(g))">Check {{ groupIds(g).length }}</button>
+            <button type="button" class="primary sm" (click)="check.open(checkIds, groupCheckTitle(g))">Check {{ checkIds.length }}</button>
           </div>
         }
-      </section>
+      </lk-collapsible-card>
       }
 
       @if (proposals().length > 0) {
@@ -213,6 +419,8 @@ const DESK_SSE_TABLES = new Set([
           [proposalBusy]="proposalBusy()"
           [confirmDropId]="confirmDropId()"
           [colProposalUnchecked]="colProposalUnchecked()"
+          [collapsed]="isSectionCollapsed('proposals')"
+          (collapsedChange)="setSectionCollapsed('proposals', $event)"
           (filterChange)="proposalFilter.set($event)"
           (confirmDropChange)="confirmDropId.set($event)"
           (toggleCol)="toggleColSuggestion($event.proposal, $event.colName, $event.checked)"
@@ -223,20 +431,105 @@ const DESK_SSE_TABLES = new Set([
         />
       }
 
-      @if (recentSyntheses().length > 0) {
-      <section class="card" aria-label="New from synthesis">
-        <div class="row between section-head">
-          <h2>New from synthesis</h2>
+      @if (filteredCodingChecks().length > 0) {
+      <lk-collapsible-card
+        heading="Coding to check"
+        ariaLabel="Coding to check"
+        [badge]="filteredCodingPendingTotal()"
+        [collapsed]="isSectionCollapsed('coding')"
+        (collapsedChange)="setSectionCollapsed('coding', $event)"
+      >
+        <p class="muted section-hint">AI-proposed codes and coded passages in your codebooks awaiting your approval.</p>
+        @for (cb of filteredCodingChecks(); track String(cb['id'] || cb['slug'])) {
+          <div class="row between check-row">
+            <div class="minw0">
+              <a class="prop-link" [routerLink]="['/coding', String(cb['slug'])]">{{ cb['title'] || cb['slug'] }}</a>
+              @if (codingCheckSummary(cb); as summary) {
+                <div class="muted check-why">{{ summary }}</div>
+              }
+              @if (collectionLabels(cb).length > 0) {
+                <div class="row check-cols">
+                  @for (col of collectionLabels(cb); track col) {
+                    <span class="chip muted col-chip">{{ col }}</span>
+                  }
+                </div>
+              }
+            </div>
+            <a class="btn primary sm" [routerLink]="['/coding', String(cb['slug'])]">Review</a>
+          </div>
+        }
+      </lk-collapsible-card>
+      }
+
+      @if (filteredComparisonChecks().length > 0) {
+      <lk-collapsible-card
+        heading="Comparisons to check"
+        ariaLabel="Comparisons to check"
+        [badge]="filteredComparisonPendingTotal()"
+        [collapsed]="isSectionCollapsed('comparisons')"
+        (collapsedChange)="setSectionCollapsed('comparisons', $event)"
+      >
+        <p class="muted section-hint">Unchecked AI comparison cells or checked cells whose backing evidence changed.</p>
+        @for (c of filteredComparisonChecks(); track String(c['rq_id'])) {
+          <div class="row between check-row">
+            <div class="minw0">
+              <a
+                class="prop-link"
+                [routerLink]="['/knowledge', 'claims']"
+                [queryParams]="{ compare: String(c['rq_id']), kind: 'question' }"
+              >{{ c['question'] || c['rq_id'] }}</a>
+              @if (comparisonCheckSummary(c); as summary) {
+                <div class="muted check-why">{{ summary }}</div>
+              }
+              @if (collectionLabels(c).length > 0) {
+                <div class="row check-cols">
+                  @for (col of collectionLabels(c); track col) {
+                    <span class="chip muted col-chip">{{ col }}</span>
+                  }
+                </div>
+              }
+            </div>
+            <a
+              class="btn primary sm"
+              [routerLink]="['/knowledge', 'claims']"
+              [queryParams]="{ compare: String(c['rq_id']), kind: 'question' }"
+            >Review</a>
+          </div>
+        }
+      </lk-collapsible-card>
+      }
+
+      @if (collectionFilteredSyntheses().length > 0) {
+      <lk-collapsible-card
+        heading="New from synthesis"
+        ariaLabel="New from synthesis"
+        [badge]="collectionFilter() === 'all' && synthesisKindFilter() === 'all' ? recentSynthesesTotal() : filteredRecentSyntheses().length"
+        [collapsed]="isSectionCollapsed('syntheses')"
+        (collapsedChange)="setSectionCollapsed('syntheses', $event)"
+      >
+        @if (filteredRecentSynthesisIds().length > 0) {
           <button
+            card-actions
             type="button"
             class="primary sm"
-            (click)="check.open(recentSynthesisIds(), 'New syntheses')"
+            (click)="check.open(filteredRecentSynthesisIds(), 'New syntheses')"
           >
-            Check {{ recentSynthesisIds().length }}
+            Check {{ filteredRecentSynthesisIds().length }}
           </button>
-        </div>
+        }
         <p class="muted section-hint">Unchecked AI-generated syntheses and conceptual models not yet linked to another review or note.</p>
-        @for (s of recentSyntheses(); track String(s['id'])) {
+        @if (synthesisKindOptions().length >= 3) {
+          <div class="desk-filter-bar">
+            <lk-filter-pills
+              label="Kind:"
+              ariaLabel="Filter new syntheses by kind"
+              [options]="synthesisKindOptions()"
+              [active]="synthesisKindFilter()"
+              (activeChange)="synthesisKindFilter.set($event)"
+            />
+          </div>
+        }
+        @for (s of filteredRecentSyntheses(); track String(s['id'])) {
           <div class="row between check-row">
             <div class="minw0 synth-row-main">
               <div class="row synth-row-head">
@@ -256,13 +549,26 @@ const DESK_SSE_TABLES = new Set([
               @if (synthesisSupportText(s); as sup) {
                 <div class="muted check-why">{{ sup }}</div>
               }
+              @if (collectionLabels(s).length > 0) {
+                <div class="row check-cols">
+                  @for (col of collectionLabels(s); track col) {
+                    <span class="chip muted col-chip">{{ col }}</span>
+                  }
+                </div>
+              }
             </div>
             <button type="button" class="ghost sm" (click)="check.open([String(s['id'])], synthesisKindLabel(s))">Check</button>
           </div>
         }
-        @if (recentSynthesesTotal() > 20) {
+        @if (recentSynthesesTotal() > recentSyntheses().length) {
           <div class="row between check-row synth-overflow">
-            <span class="muted">Showing {{ recentSyntheses().length }} of {{ recentSynthesesTotal() }} {{ recentSynthesesOverflowLabel() }}</span>
+            <span class="muted">
+              @if (collectionFilter() === 'all' && synthesisKindFilter() === 'all') {
+                Showing {{ recentSyntheses().length }} of {{ recentSynthesesTotal() }} {{ recentSynthesesOverflowLabel() }}
+              } @else {
+                Showing {{ filteredRecentSyntheses().length }} matching from the latest {{ recentSyntheses().length }} of {{ recentSynthesesTotal() }} {{ recentSynthesesOverflowLabel() }}
+              }
+            </span>
             <a
               class="btn ghost sm"
               [routerLink]="['/knowledge', 'claims']"
@@ -272,44 +578,107 @@ const DESK_SSE_TABLES = new Set([
             </a>
           </div>
         }
-      </section>
+      </lk-collapsible-card>
       }
 
-      @if (recent().length > 0) {
-      <section class="card" aria-label="Recently extracted by AI">
-        <div class="row between section-head">
-          <h2>Recently extracted by AI</h2>
-          <button type="button" class="ghost sm" title="Open 5 random unchecked AI claims beside their source PDF passages for you to spot-check manually (no LLM call; automated /verify spot-checks use the Primary LLM)" (click)="checkSample()">Check five at random</button>
-        </div>
-        <p class="muted section-hint">Sources recently processed by AI with unapproved claims, aims, or passages not yet used in a review, synthesis, or note.</p>
-        @for (r of recent(); track String(r['slug'])) {
+      @if (collectionFilteredRecent().length > 0) {
+      <lk-collapsible-card
+        heading="Recently extracted by AI"
+        ariaLabel="Recently extracted by AI"
+        [badge]="collectionFilter() === 'all' && recentKindFilter() === 'all' ? effectiveRecentTotal() : filteredRecent().length"
+        [collapsed]="isSectionCollapsed('recent')"
+        (collapsedChange)="setSectionCollapsed('recent', $event)"
+      >
+        <button
+          card-actions
+          type="button"
+          class="ghost sm"
+          title="Open 5 random unchecked AI claims to spot-check manually (no LLM call; automated /verify spot-checks use the Primary LLM)"
+          (click)="checkSample()"
+        >
+          Check five at random
+        </button>
+        <p class="muted section-hint">Sources recently processed by AI with unapproved claims, aims, passages, profiles, or RQ links not yet used in a review, synthesis, or note.</p>
+        @if (recentKindOptions().length >= 3) {
+          <div class="desk-filter-bar">
+            <lk-filter-pills
+              label="Extracted:"
+              ariaLabel="Filter recently extracted sources by kind"
+              [options]="recentKindOptions()"
+              [active]="recentKindFilter()"
+              (activeChange)="recentKindFilter.set($event)"
+            />
+          </div>
+        }
+        @for (r of filteredRecent(); track String(r['slug'])) {
+          @let itemIds = filteredRecentItemIds(r);
           <div class="row between check-row">
-            <a
-              class="prop-link minw0"
-              [routerLink]="['/knowledge', 'claims']"
-              [queryParams]="{ check: 'unchecked', q: String(r['slug']) }"
-            >{{ r['title'] }}</a>
+            <div class="minw0">
+              @if (hasRecentClaims(r)) {
+                <a
+                  class="prop-link"
+                  [routerLink]="['/knowledge', 'claims']"
+                  [queryParams]="{ check: 'unchecked', q: String(r['slug']) }"
+                >{{ r['title'] }}</a>
+              } @else {
+                <a
+                  class="prop-link"
+                  [routerLink]="['/sources', String(r['slug'])]"
+                >{{ r['title'] }}</a>
+              }
+              @if (collectionLabels(r).length > 0) {
+                <div class="row check-cols">
+                  @for (col of collectionLabels(r); track col) {
+                    <span class="chip muted col-chip">{{ col }}</span>
+                  }
+                </div>
+              }
+            </div>
             <div class="row nowrap">
               <span class="muted nowrap">{{ readingCounts(r) }}</span>
+              @if (itemIds.length > 0) {
+                <button
+                  type="button"
+                  class="primary sm"
+                  (click)="check.open(itemIds, String(r['title'] || r['slug']))"
+                >
+                  Check {{ itemIds.length }}
+                </button>
+              }
               <a class="btn ghost sm" [routerLink]="['/sources', r['slug']]">Source</a>
             </div>
           </div>
         }
-      </section>
+        @if (recentTotal() > recent().length) {
+          <div class="row between check-row synth-overflow">
+            <span class="muted">
+              @if (collectionFilter() === 'all' && recentKindFilter() === 'all') {
+                Showing {{ recent().length }} of {{ recentTotal() }} sources
+              } @else {
+                Showing {{ filteredRecent().length }} matching from the latest {{ recent().length }} of {{ recentTotal() }} sources
+              }
+            </span>
+            <a class="btn ghost sm" routerLink="/sources">View all in Sources →</a>
+          </div>
+        }
+      </lk-collapsible-card>
       }
 
-      <section class="card" aria-label="Jobs">
+      <lk-collapsible-card
+        heading="Active & Recent Jobs"
+        ariaLabel="Jobs"
+        [badge]="jobsBadge()"
+        [collapsed]="isSectionCollapsed('jobs')"
+        (collapsedChange)="setSectionCollapsed('jobs', $event)"
+      >
         <div class="jobs-preview">
-          <div class="row between section-head">
-            <h2>Active &amp; Recent Jobs</h2>
-          </div>
           <lk-jobs-list
             [jobs]="previewJobs()"
             [liveMap]="jobLiveMap()"
             (changed)="onJobsChanged()"
           />
         </div>
-      </section>
+      </lk-collapsible-card>
     </div>
   `,
   styles: [`
@@ -318,11 +687,6 @@ const DESK_SSE_TABLES = new Set([
     .page-head > .row { flex-shrink: 0; margin-left: auto; }
     .page-head h1 { margin-bottom: 0.2rem; }
     .subtitle { margin: 0; font-size: 0.9rem; }
-    .section-head { margin-bottom: 0.75rem; gap: 0.5rem 0.75rem; align-items: center; }
-    .section-head h2 { margin: 0; }
-    .section-head > .chip,
-    .section-head > button { flex-shrink: 0; margin-left: auto; }
-    .section-head > .row { flex: 0 1 auto; max-width: 100%; margin-left: auto; }
 
     .alert.between { flex-wrap: nowrap; gap: 0.75rem; }
     .alert.between > span { flex: 1 1 0; min-width: 0; }
@@ -330,8 +694,17 @@ const DESK_SSE_TABLES = new Set([
     .prop-link { color: var(--text); text-decoration: none; }
     .prop-link:hover { color: var(--accent); text-decoration: underline; }
 
+    lk-collapsible-card,
+    lk-desk-proposals-card { display: block; }
     .card + .card,
-    lk-desk-proposals-card { display: block; margin-top: 1rem; }
+    .card + lk-collapsible-card,
+    .card + lk-desk-proposals-card,
+    lk-collapsible-card + .card,
+    lk-collapsible-card + lk-collapsible-card,
+    lk-collapsible-card + lk-desk-proposals-card,
+    lk-desk-proposals-card + .card,
+    lk-desk-proposals-card + lk-collapsible-card,
+    .empty + lk-collapsible-card { margin-top: 1rem; }
     .card h2 { margin: 0 0 0.6rem; }
     .section-hint { margin: -0.25rem 0 0.75rem; font-size: 0.85rem; }
     .offline-hint { font-weight: 500; }
@@ -341,6 +714,18 @@ const DESK_SSE_TABLES = new Set([
     .onboarding-step > .btn { flex-shrink: 0; }
     .onboarding-step:first-child { border-top: 0; padding-top: 0.15rem; }
     .step-desc { font-size: 0.84rem; margin-top: 0.12rem; }
+    .desk-col-bar {
+      margin-top: 1rem;
+      padding: 0.6rem 0.85rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .desk-col-bar + lk-collapsible-card,
+    .desk-col-bar + lk-desk-proposals-card { margin-top: 1rem; }
+    .desk-filter-bar { margin: -0.2rem 0 0.75rem; }
+    .check-cols { margin-top: 0.25rem; gap: 0.3rem; flex-wrap: wrap; }
+    .col-chip { font-size: 0.74rem; padding: 0.06rem 0.45rem; }
     .check-row { padding: 0.55rem 0; border-top: 1px solid var(--border); gap: 0.75rem 1rem; flex-wrap: nowrap; align-items: center; }
     .check-row > .minw0 { flex: 1 1 0; min-width: 0; overflow-wrap: break-word; }
     .check-row > :last-child { flex: 0 0 auto; flex-wrap: nowrap; margin-left: auto; }
@@ -385,13 +770,268 @@ export class DeskComponent {
 
   readonly proposals = signal<Record<string, unknown>[]>([]);
   readonly proposalFilter = signal<string>('all');
+  readonly queueCollections = signal<QueueCollection[]>([]);
+  readonly collectionFilter = signal<string>('all');
+  readonly claimsKindFilter = signal<string>('all');
+  readonly synthesisKindFilter = signal<string>('all');
+  readonly recentKindFilter = signal<string>('all');
+  readonly collapsedSections = signal<Set<DeskSectionKey>>(readDeskCollapsed());
   readonly upcomingTodos = signal<NoteTodoItem[]>([]);
   readonly upcomingTodoDays = signal(4);
   readonly togglingTodoKey = signal('');
   readonly checkGroups = signal<Record<string, unknown>[]>([]);
+  readonly toCheckCount = signal<number | null>(null);
+  readonly codingChecks = signal<Record<string, unknown>[]>([]);
+  readonly comparisonChecks = signal<Record<string, unknown>[]>([]);
   readonly recent = signal<Record<string, unknown>[]>([]);
+  readonly recentTotal = signal(0);
   readonly recentSyntheses = signal<Record<string, unknown>[]>([]);
   readonly recentSynthesesTotal = signal(0);
+  readonly effectiveRecentTotal = computed(() => Math.max(this.recentTotal(), this.recent().length));
+  readonly collectionPathById = computed(() => new Map(this.queueCollections().map((c) => [c.id, c.path || c.name])));
+  readonly collectionFilterOptions = computed<FilterPillOption[]>(() => {
+    const cols = this.queueCollections();
+    if (cols.length === 0) return [];
+    const rows: Record<string, unknown>[] = [
+      ...this.checkGroups(),
+      ...this.recentSyntheses(),
+      ...this.recent(),
+      ...this.codingChecks(),
+      ...this.comparisonChecks(),
+    ];
+    const counts = new Map<string, number>();
+    let unassigned = 0;
+    for (const r of rows) {
+      const ids = extractCollectionIds(r);
+      if (ids.length === 0) {
+        unassigned += 1;
+      } else {
+        for (const id of new Set(ids)) {
+          counts.set(id, (counts.get(id) ?? 0) + 1);
+        }
+      }
+    }
+    const opts: FilterPillOption[] = [
+      { key: 'all', label: 'All collections', count: rows.length },
+      ...cols.map((c) => ({
+        key: c.id,
+        label: c.path || c.name,
+        count: counts.get(c.id) ?? 0,
+      })),
+    ];
+    if (unassigned > 0) {
+      opts.push({ key: '__unassigned__', label: 'Unassigned', count: unassigned });
+    }
+    return opts;
+  });
+  readonly collectionFilteredCheckGroups = computed(() =>
+    this.checkGroups().filter((g) => this.matchesCollectionFilter(g['collection_ids'])),
+  );
+  readonly claimsKindOptions = computed<FilterPillOption[]>(() => {
+    const groups = this.collectionFilteredCheckGroups();
+    if (groups.length === 0) return [];
+    const idsByKind = new Map<string, Set<string>>();
+    const fallbackTotals = new Map<string, number>();
+    const allIds = new Set<string>();
+    let fallbackGrand = 0;
+    let hasPerKindIds = false;
+    for (const g of groups) {
+      for (const id of this.groupIds(g)) {
+        if (id) allIds.add(id);
+      }
+      const byKind = extractItemIdsByKind(g);
+      const byKindEntries = Object.entries(byKind);
+      if (byKindEntries.length > 0) {
+        hasPerKindIds = true;
+        for (const [k, list] of byKindEntries) {
+          let set = idsByKind.get(k);
+          if (!set) {
+            set = new Set<string>();
+            idsByKind.set(k, set);
+          }
+          for (const id of list) set.add(id);
+        }
+      } else {
+        for (const [k, n] of Object.entries(extractKindCounts(g))) {
+          fallbackTotals.set(k, (fallbackTotals.get(k) ?? 0) + n);
+          fallbackGrand += n;
+        }
+      }
+    }
+    const counts = new Map<string, number>();
+    if (hasPerKindIds) {
+      for (const [k, set] of idsByKind.entries()) counts.set(k, set.size);
+    }
+    for (const [k, n] of fallbackTotals.entries()) {
+      counts.set(k, (counts.get(k) ?? 0) + n);
+    }
+    const keys = sortClaimKindKeys(counts.keys());
+    if (keys.length === 0) return [];
+    const grandTotal = allIds.size > 0 ? allIds.size : fallbackGrand;
+    const customTypes = this.ws.customClaimTypes();
+    return [
+      { key: 'all', label: 'All', count: grandTotal },
+      ...keys.map((k) => ({
+        key: k,
+        label: claimKindKeyLabel(k, customTypes),
+        count: counts.get(k) ?? 0,
+      })),
+    ];
+  });
+  readonly filteredCheckGroups = computed(() => {
+    const byCol = this.collectionFilteredCheckGroups();
+    const kind = this.claimsKindFilter();
+    if (kind === 'all') return byCol;
+    return byCol.filter((g) => {
+      const byKind = extractItemIdsByKind(g);
+      if (Object.keys(byKind).length > 0) return (byKind[kind]?.length ?? 0) > 0;
+      return (extractKindCounts(g)[kind] ?? 0) > 0;
+    });
+  });
+  readonly claimsToCheckCount = computed(() => {
+    const fromQueue = this.toCheckCount();
+    if (fromQueue !== null && fromQueue > 0) return fromQueue;
+    const ids = new Set<string>();
+    for (const g of this.checkGroups()) {
+      for (const id of this.groupIds(g)) {
+        if (id) ids.add(id);
+      }
+    }
+    if (ids.size > 0) return ids.size;
+    return fromQueue ?? 0;
+  });
+  readonly filteredClaimsToCheckCount = computed(() => {
+    if (this.collectionFilter() === 'all' && this.claimsKindFilter() === 'all') {
+      return this.claimsToCheckCount();
+    }
+    const ids = new Set<string>();
+    for (const g of this.filteredCheckGroups()) {
+      for (const id of this.filteredGroupIds(g)) {
+        if (id) ids.add(id);
+      }
+    }
+    return ids.size;
+  });
+  readonly codingPendingTotal = computed(() =>
+    this.codingChecks().reduce(
+      (sum, cb) => sum + Number(cb['pending_codes'] ?? 0) + Number(cb['pending_assignments'] ?? 0),
+      0,
+    ),
+  );
+  readonly filteredCodingChecks = computed(() =>
+    this.codingChecks().filter((cb) => this.matchesCollectionFilter(cb['collection_ids'])),
+  );
+  readonly filteredCodingPendingTotal = computed(() =>
+    this.filteredCodingChecks().reduce(
+      (sum, cb) => sum + Number(cb['pending_codes'] ?? 0) + Number(cb['pending_assignments'] ?? 0),
+      0,
+    ),
+  );
+  readonly comparisonPendingTotal = computed(() =>
+    this.comparisonChecks().reduce((sum, c) => {
+      const total = Number(c['total']);
+      if (Number.isFinite(total) && total > 0) return sum + total;
+      return sum + Number(c['unchecked'] ?? 0) + Number(c['expired'] ?? 0);
+    }, 0),
+  );
+  readonly filteredComparisonChecks = computed(() =>
+    this.comparisonChecks().filter((c) => this.matchesCollectionFilter(c['collection_ids'])),
+  );
+  readonly filteredComparisonPendingTotal = computed(() =>
+    this.filteredComparisonChecks().reduce((sum, c) => {
+      const total = Number(c['total']);
+      if (Number.isFinite(total) && total > 0) return sum + total;
+      return sum + Number(c['unchecked'] ?? 0) + Number(c['expired'] ?? 0);
+    }, 0),
+  );
+  readonly collectionFilteredSyntheses = computed(() =>
+    this.recentSyntheses().filter((s) => this.matchesCollectionFilter(s['collection_ids'])),
+  );
+  readonly synthesisKindOptions = computed<FilterPillOption[]>(() => {
+    const list = this.collectionFilteredSyntheses();
+    if (list.length === 0) return [];
+    const counts = new Map<string, number>();
+    for (const s of list) {
+      const k = this.synthesisKindKey(s);
+      if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    const keys = sortClaimKindKeys(counts.keys());
+    const customTypes = this.ws.customClaimTypes();
+    return [
+      { key: 'all', label: 'All', count: list.length },
+      ...keys.map((k) => ({
+        key: k,
+        label: claimKindKeyLabel(k, customTypes),
+        count: counts.get(k) ?? 0,
+      })),
+    ];
+  });
+  readonly filteredRecentSyntheses = computed(() => {
+    const byCol = this.collectionFilteredSyntheses();
+    const kind = this.synthesisKindFilter();
+    if (kind === 'all') return byCol;
+    return byCol.filter((s) => this.synthesisKindKey(s) === kind);
+  });
+  readonly filteredRecentSynthesisIds = computed(() =>
+    this.filteredRecentSyntheses()
+      .map((s) => String(s['id'] ?? '').trim())
+      .filter(Boolean),
+  );
+  readonly collectionFilteredRecent = computed(() =>
+    this.recent().filter((r) => this.matchesCollectionFilter(r['collection_ids'])),
+  );
+  readonly recentKindOptions = computed<FilterPillOption[]>(() => {
+    const list = this.collectionFilteredRecent();
+    if (list.length === 0) return [];
+    const sourceCounts = new Map<string, number>();
+    for (const r of list) {
+      for (const k of Object.keys(this.recentRowKindCounts(r))) {
+        sourceCounts.set(k, (sourceCounts.get(k) ?? 0) + 1);
+      }
+    }
+    if (sourceCounts.size === 0) return [];
+    const claimKeys = sortClaimKindKeys(
+      Array.from(sourceCounts.keys()).filter(
+        (k) => k !== 'other_claim' && !(RECENT_EXTRA_KINDS as readonly string[]).includes(k),
+      ),
+    );
+    const orderedKeys = [
+      ...claimKeys,
+      ...(sourceCounts.has('other_claim') ? ['other_claim'] : []),
+      ...RECENT_EXTRA_KINDS.filter((k) => sourceCounts.has(k)),
+    ];
+    return [
+      { key: 'all', label: 'All', count: list.length },
+      ...orderedKeys.map((k) => ({
+        key: k,
+        label: this.recentKindKeyLabel(k),
+        count: sourceCounts.get(k) ?? 0,
+      })),
+    ];
+  });
+  readonly filteredRecent = computed(() => {
+    const byCol = this.collectionFilteredRecent();
+    const kind = this.recentKindFilter();
+    if (kind === 'all') return byCol;
+    return byCol.filter((r) => (this.recentRowKindCounts(r)[kind] ?? 0) > 0);
+  });
+  readonly visibleCollapsibleKeys = computed<DeskSectionKey[]>(() => {
+    const keys: DeskSectionKey[] = [];
+    if (this.upcomingTodos().length > 0) keys.push('todos');
+    if (this.collectionFilteredCheckGroups().length > 0) keys.push('claims');
+    if (this.proposals().length > 0) keys.push('proposals');
+    if (this.filteredCodingChecks().length > 0) keys.push('coding');
+    if (this.filteredComparisonChecks().length > 0) keys.push('comparisons');
+    if (this.collectionFilteredSyntheses().length > 0) keys.push('syntheses');
+    if (this.collectionFilteredRecent().length > 0) keys.push('recent');
+    keys.push('jobs');
+    return keys;
+  });
+  readonly allSectionsCollapsed = computed(() => {
+    const keys = this.visibleCollapsibleKeys();
+    const collapsed = this.collapsedSections();
+    return keys.length > 0 && keys.every((k) => collapsed.has(k));
+  });
   readonly recentSynthesisIds = computed(() =>
     this.recentSyntheses()
       .map((s) => String(s['id'] ?? '').trim())
@@ -455,12 +1095,16 @@ export class DeskComponent {
     const toCheck = Number(s['to_check'] ?? 0);
     const reviews = Number(s['reviews'] ?? 0);
     const newSyn = this.recentSynthesesTotal();
+    const codingPending = this.codingPendingTotal();
+    const comparisonPending = this.comparisonPendingTotal();
     const parts = [
       `${sourcesCnt} ${sourcesCnt === 1 ? 'source' : 'sources'}`,
       `${claims} ${claims === 1 ? 'claim' : 'claims'}`,
       `${openProps} open ${openProps === 1 ? 'proposal' : 'proposals'}`,
-      `${toCheck} to check`,
+      `${toCheck} ${toCheck === 1 ? 'claim' : 'claims'} to check`,
       ...(newSyn > 0 ? [`${newSyn} new ${newSyn === 1 ? 'synthesis' : 'syntheses'}`] : []),
+      ...(codingPending > 0 ? [`${codingPending} coding to check`] : []),
+      ...(comparisonPending > 0 ? [`${comparisonPending} ${comparisonPending === 1 ? 'comparison cell' : 'comparison cells'} to check`] : []),
       `${reviews} ${reviews === 1 ? 'review' : 'reviews'}`,
     ];
     return parts.join(' · ');
@@ -508,6 +1152,12 @@ export class DeskComponent {
   });
 
   readonly previewJobs = computed(() => this.jobs().slice(0, 6));
+  readonly jobsBadge = computed<string | number>(() => {
+    const running = this.jobs().filter((j) => j['status'] === 'running').length;
+    if (running > 0) return `${running} running`;
+    const preview = this.previewJobs().length;
+    return preview > 0 ? preview : '';
+  });
 
   constructor() {
     watchEventsTables(this.events, DESK_SSE_TABLES, () => void this.loadWorkspaceData(), {
@@ -539,6 +1189,37 @@ export class DeskComponent {
         this.proposalFilter.set('all');
       }
     });
+    effect(() => {
+      const active = this.collectionFilter();
+      if (active === 'all') return;
+      if (!this.collectionFilterOptions().some((o) => o.key === active)) {
+        this.collectionFilter.set('all');
+      }
+    });
+    effect(() => {
+      const active = this.claimsKindFilter();
+      if (active === 'all') return;
+      const opts = this.claimsKindOptions();
+      if (opts.length < 3 || !opts.some((o) => o.key === active)) {
+        this.claimsKindFilter.set('all');
+      }
+    });
+    effect(() => {
+      const active = this.synthesisKindFilter();
+      if (active === 'all') return;
+      const opts = this.synthesisKindOptions();
+      if (opts.length < 3 || !opts.some((o) => o.key === active)) {
+        this.synthesisKindFilter.set('all');
+      }
+    });
+    effect(() => {
+      const active = this.recentKindFilter();
+      if (active === 'all') return;
+      const opts = this.recentKindOptions();
+      if (opts.length < 3 || !opts.some((o) => o.key === active)) {
+        this.recentKindFilter.set('all');
+      }
+    });
   }
 
   async loadWorkspaceData(): Promise<void> {
@@ -568,7 +1249,14 @@ export class DeskComponent {
       if (queue.data) {
         const q = queue.data as Record<string, unknown>;
         this.checkGroups.set(Array.isArray(q['groups']) ? (q['groups'] as Record<string, unknown>[]) : []);
-        this.recent.set(Array.isArray(q['recent']) ? (q['recent'] as Record<string, unknown>[]) : []);
+        const rawToCheck = Number(q['to_check']);
+        this.toCheckCount.set(Number.isFinite(rawToCheck) && rawToCheck >= 0 ? rawToCheck : null);
+        const recentList = Array.isArray(q['recent']) ? (q['recent'] as Record<string, unknown>[]) : [];
+        this.recent.set(recentList);
+        const rawRecentTotal = Number(q['recent_total']);
+        this.recentTotal.set(
+          Number.isFinite(rawRecentTotal) && rawRecentTotal >= recentList.length ? rawRecentTotal : recentList.length,
+        );
         const synList = Array.isArray(q['recent_syntheses'])
           ? (q['recent_syntheses'] as Record<string, unknown>[])
           : [];
@@ -576,6 +1264,22 @@ export class DeskComponent {
         const rawTotal = Number(q['recent_syntheses_total']);
         this.recentSynthesesTotal.set(
           Number.isFinite(rawTotal) && rawTotal >= synList.length ? rawTotal : synList.length,
+        );
+        this.codingChecks.set(
+          Array.isArray(q['coding_checks']) ? (q['coding_checks'] as Record<string, unknown>[]) : [],
+        );
+        this.comparisonChecks.set(
+          Array.isArray(q['comparison_checks']) ? (q['comparison_checks'] as Record<string, unknown>[]) : [],
+        );
+        const rawCols = Array.isArray(q['collections']) ? (q['collections'] as Record<string, unknown>[]) : [];
+        this.queueCollections.set(
+          rawCols
+            .map((c) => ({
+              id: String(c['id'] ?? '').trim(),
+              name: String(c['name'] ?? '').trim(),
+              path: String(c['path'] || c['name'] || '').trim(),
+            }))
+            .filter((c) => Boolean(c.id)),
         );
       }
       if (srcs.data) this.sources.set(srcs.data as Record<string, unknown>[]);
@@ -592,12 +1296,75 @@ export class DeskComponent {
     }
   }
 
+  isSectionCollapsed(key: DeskSectionKey): boolean {
+    return this.collapsedSections().has(key);
+  }
+
+  setSectionCollapsed(key: DeskSectionKey, collapsed: boolean): void {
+    const cur = this.collapsedSections();
+    if (cur.has(key) === collapsed) return;
+    const next = new Set(cur);
+    if (collapsed) next.add(key);
+    else next.delete(key);
+    this.collapsedSections.set(next);
+    writeDeskCollapsed(next);
+  }
+
+  toggleAllSections(): void {
+    const keys = this.visibleCollapsibleKeys();
+    if (keys.length === 0) return;
+    const collapseAll = !this.allSectionsCollapsed();
+    const next = new Set(this.collapsedSections());
+    if (collapseAll) {
+      for (const k of keys) next.add(k);
+    } else {
+      next.clear();
+    }
+    this.collapsedSections.set(next);
+    writeDeskCollapsed(next);
+  }
+
+  matchesCollectionFilter(colIds: unknown): boolean {
+    const active = this.collectionFilter();
+    if (active === 'all') return true;
+    const ids = Array.isArray(colIds) ? colIds.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+    if (active === '__unassigned__') return ids.length === 0;
+    return ids.includes(active);
+  }
+
+  collectionLabels(row: Record<string, unknown>): string[] {
+    const map = this.collectionPathById();
+    const out: string[] = [];
+    for (const id of extractCollectionIds(row)) {
+      const lbl = map.get(id);
+      if (lbl && !out.includes(lbl)) out.push(lbl);
+    }
+    return out;
+  }
+
   groupIds(g: Record<string, unknown>): string[] { return (g['item_ids'] as string[] | undefined) ?? []; }
+
+  filteredGroupIds(g: Record<string, unknown>): string[] {
+    const active = this.claimsKindFilter();
+    if (active === 'all') return this.groupIds(g);
+    const byKind = extractItemIdsByKind(g);
+    if (Object.keys(byKind).length > 0) return byKind[active] ?? [];
+    return this.groupIds(g);
+  }
+
+  groupKindSummary(g: Record<string, unknown>): string {
+    const kc = extractKindCounts(g);
+    const keys = sortClaimKindKeys(Object.keys(kc));
+    if (keys.length === 0) return '';
+    const customTypes = this.ws.customClaimTypes();
+    return keys.map((k) => formatClaimKindCount(k, kc[k], customTypes)).join(' · ');
+  }
 
   groupCheckTitle(g: Record<string, unknown>): string {
     const kind = String(g['kind'] ?? '');
     const title = truncateText(String(g['title'] ?? ''), 80, { trim: true });
     if (kind === 'changed') return 'Your changed claims';
+    if (kind === 'objections') return 'Claims with open objections';
     if (kind === 'review') return title ? `Review: ${title}` : 'Review claims';
     if (kind === 'note') return title ? `Note: ${title}` : 'Note claims';
     if (kind === 'model') {
@@ -606,6 +1373,26 @@ export class DeskComponent {
       return title ? `${lbl}: ${title}` : `${lbl} claims`;
     }
     return title ? `Synthesis: ${title}` : 'Synthesis claims';
+  }
+
+  codingCheckSummary(cb: Record<string, unknown>): string {
+    const codes = Number(cb['pending_codes'] ?? 0);
+    const assignments = Number(cb['pending_assignments'] ?? 0);
+    const sources = Number(cb['source_count'] ?? 0);
+    return [
+      codes > 0 && `${codes} proposed ${codes === 1 ? 'code' : 'codes'}`,
+      assignments > 0 && `${assignments} coded ${assignments === 1 ? 'passage' : 'passages'}`,
+      sources > 0 && `${sources} ${sources === 1 ? 'source' : 'sources'}`,
+    ].filter(Boolean).join(' · ');
+  }
+
+  comparisonCheckSummary(c: Record<string, unknown>): string {
+    const unchecked = Number(c['unchecked'] ?? 0);
+    const expired = Number(c['expired'] ?? 0);
+    return [
+      unchecked > 0 && `${unchecked} unchecked`,
+      expired > 0 && `${expired} changed since the check`,
+    ].filter(Boolean).join(' · ');
   }
 
   groupWhy(g: Record<string, unknown>): string {
@@ -620,6 +1407,19 @@ export class DeskComponent {
     ].filter(Boolean).join(' · ');
   }
 
+  synthesisKindKey(s: Record<string, unknown>): string {
+    const ct = String(s['claim_type'] ?? '').trim().toLowerCase();
+    if (ct) return `custom:${ct}`;
+    const kind = String(s['kind'] ?? '').trim();
+    if (kind === 'synthesized') return 'synthesized';
+    if (kind === 'model') {
+      const mt = String(s['model_type'] ?? '').trim().toLowerCase();
+      if (mt === 'explanation' || mt === 'process') return `model:${mt}`;
+      return 'model';
+    }
+    return kind;
+  }
+
   synthesisKindLabel(s: Record<string, unknown>): string {
     const raw = kindLabel(s, this.ws.customClaimTypes());
     return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Synthesis';
@@ -631,12 +1431,86 @@ export class DeskComponent {
     return `based on ${count} ${count === 1 ? 'claim' : 'claims'}`;
   }
 
+  recentItemIds(r: Record<string, unknown>): string[] {
+    const raw = r['item_ids'];
+    return Array.isArray(raw) ? raw.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+  }
+
+  filteredRecentItemIds(r: Record<string, unknown>): string[] {
+    const active = this.recentKindFilter();
+    if (active === 'all' || (RECENT_EXTRA_KINDS as readonly string[]).includes(active)) {
+      return this.recentItemIds(r);
+    }
+    const byKind = extractItemIdsByKind(r);
+    if (Object.keys(byKind).length > 0) return byKind[active] ?? [];
+    return this.recentItemIds(r);
+  }
+
+  private recentRowKindCounts(r: Record<string, unknown>): Record<string, number> {
+    const out: Record<string, number> = {};
+    const kc = extractKindCounts(r);
+    if (Object.keys(kc).length > 0) {
+      Object.assign(out, kc);
+    } else {
+      const f = Number(r['findings'] ?? 0);
+      const c = Number(r['claims'] ?? 0);
+      if (f > 0) out['finding'] = f;
+      if (c > 0) out['other_claim'] = c;
+    }
+    for (const k of RECENT_EXTRA_KINDS) {
+      const n = Number(r[k] ?? 0);
+      if (n > 0) out[k] = n;
+    }
+    return out;
+  }
+
+  private recentKindKeyLabel(key: string): string {
+    switch (key) {
+      case 'aims': return 'Aim';
+      case 'passages': return 'Passage';
+      case 'profiles': return 'Profile field';
+      case 'rq_coverage': return 'RQ assessment';
+      case 'other_claim': return 'Other claim';
+      default: return claimKindKeyLabel(key, this.ws.customClaimTypes());
+    }
+  }
+
+  hasRecentClaims(r: Record<string, unknown>): boolean {
+    return (
+      Number(r['findings'] ?? 0) + Number(r['claims'] ?? 0) > 0 ||
+      Object.keys(extractKindCounts(r)).length > 0 ||
+      this.recentItemIds(r).length > 0
+    );
+  }
+
   readingCounts(r: Record<string, unknown>): string {
-    return ([['aims', 'aim'], ['findings', 'finding'], ['claims', 'other claim'], ['passages', 'passage']] as const)
-      .map(([key, word]) => ({ n: Number(r[key] ?? 0), word }))
-      .filter((c) => c.n > 0)
-      .map((c) => `${c.n} ${c.word}${c.n === 1 ? '' : 's'}`)
-      .join(', ');
+    const parts: string[] = [];
+    const aims = Number(r['aims'] ?? 0);
+    if (aims > 0) parts.push(`${aims} ${aims === 1 ? 'aim' : 'aims'}`);
+
+    const kc = extractKindCounts(r);
+    const kcKeys = sortClaimKindKeys(Object.keys(kc));
+    if (kcKeys.length > 0) {
+      const customTypes = this.ws.customClaimTypes();
+      for (const k of kcKeys) {
+        parts.push(formatClaimKindCount(k, kc[k], customTypes));
+      }
+    } else {
+      const findings = Number(r['findings'] ?? 0);
+      const claims = Number(r['claims'] ?? 0);
+      if (findings > 0) parts.push(`${findings} ${findings === 1 ? 'finding' : 'findings'}`);
+      if (claims > 0) parts.push(`${claims} ${claims === 1 ? 'other claim' : 'other claims'}`);
+    }
+
+    for (const [key, word] of [
+      ['passages', 'passage'],
+      ['profiles', 'profile field'],
+      ['rq_coverage', 'RQ assessment'],
+    ] as const) {
+      const n = Number(r[key] ?? 0);
+      if (n > 0) parts.push(`${n} ${word}${n === 1 ? '' : 's'}`);
+    }
+    return parts.join(', ');
   }
 
   async checkSample(): Promise<void> {

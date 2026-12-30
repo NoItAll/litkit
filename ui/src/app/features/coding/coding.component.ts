@@ -111,8 +111,8 @@ export {
               >
                 <div class="row between nowrap-row">
                   <span class="cb-item-title">{{ cb['title'] }}</span>
-                  @if (Number(cb['pending_ai_count'] || 0) > 0) {
-                    <span class="pending-pill" title="Pending AI codings to review">○ {{ cb['pending_ai_count'] }}</span>
+                  @if (pendingCodebookCount(cb) > 0) {
+                    <span class="pending-pill" title="Pending AI codes and codings to review">○ {{ pendingCodebookCount(cb) }}</span>
                   }
                 </div>
                 <span class="muted mono sub-meta">
@@ -923,6 +923,10 @@ export class CodingComponent {
 
   cbNodes(cb: Record<string, unknown>): Record<string, unknown>[] {
     return (cb['nodes'] as Record<string, unknown>[] | undefined) ?? [];
+  }
+
+  pendingCodebookCount(cb: Record<string, unknown>): number {
+    return Number(cb['pending_ai_count'] || 0) + Number(cb['pending_ai_nodes'] || 0);
   }
 
   cbStats(cb: Record<string, unknown>): Record<string, number> {

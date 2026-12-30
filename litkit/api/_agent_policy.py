@@ -483,7 +483,13 @@ def filter_codebook_list_scope(ws: Workspace, cbs: list[dict[str, Any]], allowed
     out: list[dict[str, Any]] = []
     for cb in cbs:
         if not allowed_set:
-            out.append({**cb, "assignment_count": 0, "pending_ai_count": 0, "source_count": 0})
+            out.append({
+                **cb,
+                "assignment_count": 0,
+                "pending_ai_count": 0,
+                "source_count": 0,
+                "pending_source_count": 0,
+            })
             continue
         nodes = ws.db.conn.execute(
             "SELECT id, parent_id, check_state FROM code_nodes WHERE codebook_id = ?",
@@ -499,7 +505,8 @@ def filter_codebook_list_scope(ws: Workspace, cbs: list[dict[str, Any]], allowed
             f"""SELECT
                  COUNT(*) AS total,
                  SUM(CASE WHEN ca.owner = 'agent' AND ca.check_state = 'unchecked' THEN 1 ELSE 0 END) AS pending_ai,
-                 COUNT(DISTINCT q.source_id) AS source_count
+                 COUNT(DISTINCT q.source_id) AS source_count,
+                 COUNT(DISTINCT CASE WHEN ca.owner = 'agent' AND ca.check_state = 'unchecked' THEN q.source_id END) AS pending_source_count
                FROM code_assignments ca
                JOIN code_nodes cn ON cn.id = ca.code_id
                JOIN quotes q ON q.id = ca.quote_id
@@ -511,6 +518,7 @@ def filter_codebook_list_scope(ws: Workspace, cbs: list[dict[str, Any]], allowed
             "assignment_count": int(arow["total"] or 0) if arow else 0,
             "pending_ai_count": int(arow["pending_ai"] or 0) if arow else 0,
             "source_count": int(arow["source_count"] or 0) if arow else 0,
+            "pending_source_count": int(arow["pending_source_count"] or 0) if arow else 0,
         })
     return out
 

@@ -11,9 +11,11 @@ Detail for [FEATURES.md](../FEATURES.md). Quote/number rules: [GROUNDING.md](../
 - Compact 5-tab Knowledge view (`Claims` with all claim types + RQs, `Future Work & Open Questions`, `Methods`,
   `Clusters`, `Evidence Map`).
 - Unified `proposals` (`edit|link|drop|inclusion|refinement|cluster_label`) with provenance and human accept/dismiss.
-- Desk surfaces upcoming/overdue note TODO deadlines, unchecked AI syntheses, and claims your own work rests on
-  (deduping recent readings already in check groups); `/check` groups the queue by paper beside each passage (jump
-  popover, rejected-quote warnings).
+- Desk surfaces upcoming/overdue note TODO deadlines, claims your own work rests on plus all unlinked objected claims
+  (including derived syntheses/models), claim-kind breakdowns (`kind_counts`), involved collection tags, pending AI
+  coding & comparison checks, unchecked AI syntheses/models, and recent readings (AI findings/cited claims, profiles,
+  and RQ coverage, deduping sources already in check groups); `/check` groups the queue by paper beside each passage
+  (jump popover, rejected-quote warnings).
 
 ## Checks & Ownership
 - Single check state (`○ ⚠ ✓ ✗ ↻`) + user-only `retracted`, UTC ISO-8601 timestamps, actor (`human | agent`).

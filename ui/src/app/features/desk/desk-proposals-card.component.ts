@@ -1,8 +1,10 @@
-import { Component, inject, input, output } from '@angular/core';
+import { Component, computed, inject, input, output } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { diffWords, WordSegment } from '../../core/text-diff';
 import { asRecord, asStringList, shortModelName } from '../../core/ui-utils';
+import { CollapsibleCardComponent } from '../../shared/collapsible-card.component';
+import { FilterPillsComponent, type FilterPillOption } from '../../shared/filter-pills.component';
 
 export interface DiffEntry {
   key: string;
@@ -252,58 +254,47 @@ export function proposalCurrentCols(p: Record<string, unknown>): string[] {
 @Component({
   selector: 'lk-desk-proposals-card',
   standalone: true,
-  imports: [RouterLink],
+  imports: [RouterLink, CollapsibleCardComponent, FilterPillsComponent],
   template: `
-    <section class="card" aria-label="Proposed AI changes">
-      <div class="row between section-head">
-        <h2>Proposed AI changes ({{ proposals().length }})</h2>
-        @if (filteredProposals().length > 1) {
-          <div class="row">
-            @if (filteredSafeApproveProposals().length > 0) {
-              <button
-                type="button"
-                class="primary sm"
-                [disabled]="proposalBusy()"
-                (click)="approveAllSafe.emit()"
-                title="Approve all open non-deletion suggestions in the current view (deletions always require individual confirmation)"
-              >
-                {{ bulkApproveLabel() }}
-              </button>
-            }
+    <lk-collapsible-card
+      heading="Proposed AI changes"
+      ariaLabel="Proposed AI changes"
+      [badge]="proposals().length"
+      [collapsed]="collapsed()"
+      (collapsedChange)="collapsedChange.emit($event)"
+    >
+      @if (!collapsed() && filteredProposals().length > 1) {
+        <div card-actions class="row">
+          @if (filteredSafeApproveProposals().length > 0) {
             <button
               type="button"
-              class="ghost sm"
+              class="primary sm"
               [disabled]="proposalBusy()"
-              (click)="dismissAll.emit()"
+              (click)="approveAllSafe.emit()"
+              title="Approve all open non-deletion suggestions in the current view (deletions always require individual confirmation)"
             >
-              {{ bulkDismissLabel() }}
-            </button>
-          </div>
-        }
-      </div>
-      <p class="muted section-hint">Pending AI suggestions across your entire workspace — collection assignments, review screening, claim edits, links, and deletions — awaiting your approval.</p>
-      @if (proposals().length > 1) {
-        <div class="row proposal-filters" role="group" aria-label="Filter proposed AI changes by category">
-          <button
-            type="button"
-            class="pill"
-            [class.active]="proposalFilter() === 'all'"
-            [attr.aria-pressed]="proposalFilter() === 'all'"
-            (click)="filterChange.emit('all')"
-          >
-            All ({{ proposals().length }})
-          </button>
-          @for (cat of proposalCategories(); track cat.key) {
-            <button
-              type="button"
-              class="pill"
-              [class.active]="proposalFilter() === cat.key"
-              [attr.aria-pressed]="proposalFilter() === cat.key"
-              (click)="filterChange.emit(cat.key)"
-            >
-              {{ cat.label }} ({{ cat.count }})
+              {{ bulkApproveLabel() }}
             </button>
           }
+          <button
+            type="button"
+            class="ghost sm"
+            [disabled]="proposalBusy()"
+            (click)="dismissAll.emit()"
+          >
+            {{ bulkDismissLabel() }}
+          </button>
+        </div>
+      }
+      <p class="muted section-hint">Pending AI suggestions across your entire workspace — collection assignments, review screening, claim edits, links, and deletions — awaiting your approval.</p>
+      @if (proposals().length > 1) {
+        <div class="proposal-filters">
+          <lk-filter-pills
+            [options]="proposalFilterOptions()"
+            [active]="proposalFilter()"
+            ariaLabel="Filter proposed AI changes by category"
+            (activeChange)="filterChange.emit($event)"
+          />
         </div>
       }
       <div class="proposal-list">
@@ -631,17 +622,15 @@ export function proposalCurrentCols(p: Record<string, unknown>): string[] {
           </article>
         }
       </div>
-    </section>
+    </lk-collapsible-card>
   `,
   styles: [`
-    .section-head { margin-bottom: 0.75rem; gap: 0.5rem 0.75rem; align-items: center; }
-    .section-head h2 { margin: 0; }
-    .section-head > .row { flex: 0 1 auto; max-width: 100%; margin-left: auto; }
+    :host { display: block; }
     .section-hint { margin: -0.25rem 0 0.75rem; font-size: 0.85rem; }
     .warn-chip { background: var(--warn-bg); color: var(--warn-fg); border-color: transparent; }
     .danger-chip { background: var(--danger-bg); color: var(--danger-fg); border-color: transparent; }
 
-    .proposal-filters { margin: -0.2rem 0 0.75rem; gap: 0.35rem; }
+    .proposal-filters { margin: -0.2rem 0 0.75rem; }
     .proposal-list { display: flex; flex-direction: column; }
     .proposal-item {
       padding: 0.85rem 0;
@@ -798,7 +787,9 @@ export class DeskProposalsCardComponent {
   readonly proposalBusy = input<boolean>(false);
   readonly confirmDropId = input<string>('');
   readonly colProposalUnchecked = input<Record<string, string[]>>({});
+  readonly collapsed = input<boolean>(false);
 
+  readonly collapsedChange = output<boolean>();
   readonly filterChange = output<string>();
   readonly confirmDropChange = output<string>();
   readonly toggleCol = output<{ proposal: Record<string, unknown>; colName: string; checked: boolean }>();
@@ -806,6 +797,15 @@ export class DeskProposalsCardComponent {
   readonly dismiss = output<string>();
   readonly approveAllSafe = output<void>();
   readonly dismissAll = output<void>();
+
+  readonly proposalFilterOptions = computed<FilterPillOption[]>(() => [
+    { key: 'all', label: 'All', count: this.proposals().length },
+    ...this.proposalCategories().map((cat) => ({
+      key: cat.key,
+      label: cat.label,
+      count: cat.count,
+    })),
+  ]);
 
   isColChecked(p: Record<string, unknown>, colName: string): boolean {
     const pid = String(p['id']);

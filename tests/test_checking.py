@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from litkit.services import Workspace, checking, ingest, knowledge, notes_chats, reviews
+from unittest import mock
+
+from litkit.services import Workspace, checking, coding, collections, comparisons, ingest, knowledge, notes_chats, reviews, sources as sources_svc
 from tests._pdf_helpers import make_pdf
 
 LINES = ("Spacing improved retention by 25 percent.", "Older learners dropped out more often.")
@@ -89,7 +91,11 @@ class TestCheckQueue(unittest.TestCase):
         self.assertEqual(syn_by_id[mo_unlinked["id"]]["support_count"], 1)
         self.assertEqual(
             set(syn_by_id[sf_unlinked["id"]].keys()),
-            {"id", "kind", "model_type", "claim_type", "statement", "effective_check_state", "created_at", "review_id", "project_id", "support_count"},
+            {
+                "id", "kind", "model_type", "claim_type", "statement",
+                "effective_check_state", "created_at", "review_id", "project_id",
+                "support_count", "collection_ids",
+            },
         )
 
         # Create a review with findings on p2 (page 2 created before page 1) and a review-linked synthesis
@@ -466,6 +472,510 @@ class TestCheckQueue(unittest.TestCase):
         by_rev_empty = {g["ref"]: set(g["item_ids"]) for g in q_empty_cols["groups"] if g["kind"] == "review"}
         self.assertNotIn(f_a_ok, by_rev_empty.get("rev-alpha", set()))
         self.assertNotIn(f_a_hidden_col, by_rev_empty.get("rev-alpha", set()))
+
+    def test_unlinked_objected_claims_model_type_and_include_recent_false(self) -> None:
+        # Human models with model_type propagate model_type onto their check groups
+        mo_exp = knowledge.create_item(
+            self.ws, kind="model", model_type="explanation", statement="Spacing explanation.",
+            supports=[self.main], actor="human",
+        )
+        mo_proc = knowledge.create_item(
+            self.ws, kind="model", model_type="process", statement="Spacing process.",
+            supports=[self.main], actor="human",
+        )
+        q_mod = checking.check_queue(self.ws)
+        by_ref = {g["ref"]: g for g in q_mod["groups"]}
+        self.assertEqual(by_ref[mo_exp["id"]]["model_type"], "explanation")
+        self.assertEqual(by_ref[mo_exp["id"]]["claim_type"], "")
+        self.assertEqual(by_ref[mo_proc["id"]]["model_type"], "process")
+
+        # Unlinked objected AI claims (finding, cited, synthesized, model) surface in the unified 'objections' group,
+        # while already-grouped objected claims stay in their own group (no duplication).
+        q_cited = knowledge.add_quote(self.ws, self.sid, LINES[1], page=1, **AGENT)
+        cited_id = knowledge.create_item(
+            self.ws, kind="cited", statement="Prior study noted dropout.", source_id=self.sid,
+            quote_ids=[q_cited["id"]], **AGENT,
+        )["id"]
+        ai_syn = knowledge.create_item(
+            self.ws, kind="synthesized", statement="Unlinked AI synthesis.", supports=[self.main, self.side], **AGENT
+        )["id"]
+        knowledge.add_objection(self.ws, self.main, "verifier", "Already grouped", actor="agent")
+        knowledge.add_objection(self.ws, self.side, "verifier", "Check dropout rate", actor="agent")
+        knowledge.add_objection(self.ws, cited_id, "verifier", "Wrong citation year", actor="agent")
+        knowledge.add_objection(self.ws, ai_syn, "verifier", "Overstates synthesis", actor="agent")
+
+        q_obj = checking.check_queue(self.ws)
+        # No 'changed' group yet -> 'objections' is at index 0
+        self.assertEqual(q_obj["groups"][0]["kind"], "objections")
+        self.assertCountEqual(q_obj["groups"][0]["item_ids"], [self.side, cited_id, ai_syn])
+        self.assertEqual(q_obj["groups"][0]["objections"], 3)
+        self.assertEqual(q_obj["groups"][0]["source_count"], 1)
+        self.assertEqual(q_obj["groups"][0]["kind_counts"], {"cited": 1, "finding": 1, "synthesized": 1})
+        # self.main stays in model groups only; ai_syn promoted out of recent_syntheses into objections
+        self.assertNotIn(self.main, q_obj["groups"][0]["item_ids"])
+        self.assertNotIn(ai_syn, {s["id"] for s in q_obj["recent_syntheses"]})
+        # to_check counts all queued items (self.main + self.side + cited_id + ai_syn)
+        self.assertEqual(q_obj["to_check"], 4)
+        # All findings/claims on self.sid are now queued -> deduplicated out of recent
+        self.assertNotIn("spacing", {r["slug"] for r in q_obj["recent"]})
+
+        # Add an objection to human-owned mo_exp -> 'changed' appears at index 0, 'objections' shifts to index 1
+        knowledge.add_objection(self.ws, mo_exp["id"], "verifier", "Needs mechanism", actor="agent")
+        q_both = checking.check_queue(self.ws)
+        self.assertEqual(q_both["groups"][0]["kind"], "changed")
+        self.assertEqual(q_both["groups"][0]["item_ids"], [mo_exp["id"]])
+        self.assertEqual(q_both["groups"][1]["kind"], "objections")
+        self.assertCountEqual(q_both["groups"][1]["item_ids"], [self.side, cited_id, ai_syn])
+
+        # include_recent=False keeps groups & to_check identical while returning empty recent/coding/comparison/collections
+        q_fast = checking.check_queue(self.ws, include_recent=False)
+        self.assertEqual(q_fast["groups"], q_both["groups"])
+        self.assertEqual(q_fast["to_check"], q_both["to_check"])
+        self.assertEqual(q_fast["recent"], [])
+        self.assertEqual(q_fast["recent_total"], 0)
+        self.assertEqual(q_fast["recent_syntheses"], [])
+        self.assertEqual(q_fast["recent_syntheses_total"], 0)
+        self.assertEqual(q_fast["coding_checks"], [])
+        self.assertEqual(q_fast["comparison_checks"], [])
+        self.assertEqual(q_fast["collections"], [])
+
+    def test_coding_checks_and_list_codebooks_pending_counts(self) -> None:
+        tmp_dir = Path(self.ws.root)
+        p2 = make_pdf(tmp_dir / "code_p2.pdf", "Distributed retrieval boosts long-term recall.")
+        sid2 = ingest.ingest_pdf(self.ws, p2, title="Recall", slug="recall", actor="human")["id"]
+
+        # Human-only codebook -> never appears in coding_checks
+        cb_human = coding.create_codebook(self.ws, "Human Only", slug="human-only", actor="human")
+        n_h = coding.add_code_node(self.ws, cb_human["id"], "Theme H", actor="human")
+        q_h = knowledge.add_quote(self.ws, self.sid, LINES[0], page=1, actor="human")
+        coding.assign_code(self.ws, cb_human["id"], q_h["id"], n_h["id"], actor="human")
+
+        # Codebook with pending AI code node only (0 assignments)
+        cb_nodes = coding.create_codebook(self.ws, "Pending Codes", slug="pending-codes", actor="human")
+        n_ai_only = coding.add_code_node(self.ws, cb_nodes["id"], "AI Theme", **AGENT)
+        n_ai_rej = coding.add_code_node(self.ws, cb_nodes["id"], "Rejected AI Theme", **AGENT)
+        coding.check_code_node(self.ws, n_ai_rej["id"], "reject", note="duplicate", actor="human")
+
+        # Codebook with pending AI assignments across 2 sources + 1 human-approved code + 1 AI code
+        cb_mix = coding.create_codebook(self.ws, "Mixed Coding", slug="mixed-coding", actor="human")
+        n_root = coding.add_code_node(self.ws, cb_mix["id"], "Retention", actor="human")
+        n_leaf_ai = coding.add_code_node(self.ws, cb_mix["id"], "Spacing Gain", parent_id=n_root["id"], **AGENT)
+        q1 = knowledge.add_quote(self.ws, self.sid, LINES[0], page=1, **AGENT)
+        q2 = knowledge.add_quote(self.ws, self.sid, LINES[1], page=1, **AGENT)
+        q3 = knowledge.add_quote(self.ws, sid2, "Distributed retrieval boosts long-term recall.", page=1, **AGENT)
+        coding.assign_code(self.ws, cb_mix["id"], q1["id"], n_leaf_ai["id"], **AGENT)
+        coding.assign_code(self.ws, cb_mix["id"], q2["id"], n_leaf_ai["id"], **AGENT)
+        coding.assign_code(self.ws, cb_mix["id"], q3["id"], n_leaf_ai["id"], **AGENT)
+        # Reject q2's assignment -> excluded from pending counts
+        coding.check_assignments(self.ws, [(n_leaf_ai["id"], q2["id"])], "reject", note="off-topic", actor="human")
+
+        cbs = {c["slug"]: c for c in coding.list_codebooks(self.ws)}
+        self.assertEqual(cbs["human-only"]["pending_ai_nodes"], 0)
+        self.assertEqual(cbs["human-only"]["pending_source_count"], 0)
+        self.assertEqual(cbs["pending-codes"]["pending_ai_nodes"], 1)
+        self.assertEqual(cbs["pending-codes"]["pending_source_count"], 0)
+        self.assertEqual(cbs["mixed-coding"]["pending_ai_nodes"], 1)
+        self.assertEqual(cbs["mixed-coding"]["pending_ai_count"], 2)
+        self.assertEqual(cbs["mixed-coding"]["pending_source_count"], 2)
+
+        q = checking.check_queue(self.ws)
+        by_slug = {c["slug"]: c for c in q["coding_checks"]}
+        self.assertEqual(set(by_slug), {"pending-codes", "mixed-coding"})
+        self.assertEqual(by_slug["pending-codes"], {
+            "id": cb_nodes["id"],
+            "slug": "pending-codes",
+            "title": "Pending Codes",
+            "pending_assignments": 0,
+            "pending_codes": 1,
+            "source_count": 0,
+            "collection_ids": [],
+        })
+        self.assertEqual(by_slug["mixed-coding"], {
+            "id": cb_mix["id"],
+            "slug": "mixed-coding",
+            "title": "Mixed Coding",
+            "pending_assignments": 2,
+            "pending_codes": 1,
+            "source_count": 2,
+            "collection_ids": [],
+        })
+
+        # Approving the AI code node removes pending-codes from coding_checks
+        coding.check_code_node(self.ws, n_ai_only["id"], "accept", actor="human")
+        self.assertEqual([c["slug"] for c in checking.check_queue(self.ws)["coding_checks"]], ["mixed-coding"])
+
+    def test_comparison_checks_unchecked_expired_exclusions_and_sorting(self) -> None:
+        rq_a = knowledge.create_item(self.ws, kind="question", statement="Question A?", actor="human")
+        rq_b = knowledge.create_item(self.ws, kind="question", statement="Question B?", actor="human")
+        rq_ret = knowledge.create_item(self.ws, kind="question", statement="Retracted Q?", actor="human")
+
+        mo_1 = knowledge.create_item(
+            self.ws, kind="model", model_type="explanation", statement="Explanation One",
+            source_id=self.sid, supports=[self.main], actor="human",
+        )
+        mo_2 = knowledge.create_item(
+            self.ws, kind="model", model_type="explanation", statement="Explanation Two",
+            source_id=self.sid, supports=[self.side], actor="human",
+        )
+        mo_drift = knowledge.create_item(
+            self.ws, kind="model", model_type="explanation", statement="Drifting Model",
+            source_id=self.sid, supports=[self.main], actor="human",
+        )
+
+        # RQ A: 1 unchecked AI cell, 1 checked cell that becomes expired, 1 rejected cell, 1 removed-col cell, 1 mismatched-type cell
+        c_un = comparisons.agent_set(
+            self.ws, rq_a["id"], mo_1["id"], capability="Scalability", value="yes",
+            note="Supported", evidence=[{"id": self.main}], model="m/1",
+        )
+        c_exp = comparisons.agent_set(
+            self.ws, rq_a["id"], mo_1["id"], capability="Coherence", value="yes",
+            note="Coherent", evidence=[{"id": self.side}], model="m/1",
+        )
+        comparisons.check_cell(self.ws, c_exp["row_id"], c_exp["column_id"], "accept")
+        # Withdraw backing finding self.side -> c_exp becomes expired
+        knowledge.retract_item(self.ws, self.side, reason="outdated", actor="human")
+
+        c_rej = comparisons.agent_set(
+            self.ws, rq_a["id"], mo_2["id"], capability="Scalability", value="no",
+            note="No support", evidence=[{"id": self.main}], model="m/1",
+        )
+        comparisons.check_cell(self.ws, c_rej["row_id"], c_rej["column_id"], "reject", note="wrong")
+
+        c_rem_col = comparisons.agent_set(
+            self.ws, rq_a["id"], mo_1["id"], capability="Removed Cap", value="yes",
+            note="To be removed", evidence=[{"id": self.main}], model="m/1",
+        )
+        comparisons.remove(self.ws, c_rem_col["column_id"])
+
+        c_drift = comparisons.agent_set(
+            self.ws, rq_a["id"], mo_drift["id"], capability="Scalability", value="partly",
+            note="Will change type", evidence=[{"id": self.main}], model="m/1",
+        )
+        # Change mo_drift from explanation -> process so _candidate_type != col.type
+        knowledge.update_item(self.ws, mo_drift["id"], {"model_type": "process"}, actor="human")
+
+        # RQ B: 1 unchecked AI cell with a newer updated_at than RQ A
+        c_b = comparisons.agent_set(
+            self.ws, rq_b["id"], mo_1["id"], capability="Generality", value="yes",
+            note="General", evidence=[{"id": self.main}], model="m/1",
+        )
+        # Rejected/retracted RQ: unchecked cell must be excluded
+        comparisons.agent_set(
+            self.ws, rq_ret["id"], mo_1["id"], capability="Scope", value="yes",
+            note="Retracted", evidence=[{"id": self.main}], model="m/1",
+        )
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.update_row("items", {"id": rq_ret["id"]}, {"retracted": 1})
+
+        # Pin updated_at deterministically so RQ B is newer than RQ A
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.update_row("compare_cells", {"row_id": c_un["row_id"], "column_id": c_un["column_id"]}, {"updated_at": "2026-01-01T10:00:00Z"})
+            tx.update_row("compare_cells", {"row_id": c_exp["row_id"], "column_id": c_exp["column_id"]}, {"updated_at": "2026-01-01T11:00:00Z"})
+            tx.update_row("compare_cells", {"row_id": c_b["row_id"], "column_id": c_b["column_id"]}, {"updated_at": "2026-01-02T10:00:00Z"})
+            tx.update_row("compare_cells", {"row_id": c_drift["row_id"], "column_id": c_drift["column_id"]}, {"updated_at": "2026-01-03T10:00:00Z"})
+
+        q = checking.check_queue(self.ws)
+        self.assertEqual(q["comparison_checks"], [
+            {"rq_id": rq_b["id"], "question": "Question B?", "unchecked": 1, "expired": 0, "total": 1, "collection_ids": []},
+            {"rq_id": rq_a["id"], "question": "Question A?", "unchecked": 1, "expired": 1, "total": 2, "collection_ids": []},
+        ])
+
+        # Tie-break by rq_id ASC when updated_at matches
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.update_row("compare_cells", {"row_id": c_b["row_id"], "column_id": c_b["column_id"]}, {"updated_at": "2026-01-01T11:00:00Z"})
+        tied = comparisons.pending_comparison_checks(self.ws)
+        self.assertEqual([c["rq_id"] for c in tied], sorted([rq_a["id"], rq_b["id"]]))
+
+        # Removing RQ B's row excludes RQ B completely
+        comparisons.remove(self.ws, c_b["row_id"])
+        self.assertEqual([c["rq_id"] for c in comparisons.pending_comparison_checks(self.ws)], [rq_a["id"]])
+
+    def test_recent_readings_profiles_and_rq_coverage(self) -> None:
+        tmp_dir = Path(self.ws.root)
+        p_meta = make_pdf(tmp_dir / "meta_only.pdf", "Randomized controlled trial with N=120 university students.")
+        sid_m = ingest.ingest_pdf(self.ws, p_meta, title="Meta Study", slug="meta-study", actor="human")["id"]
+        q_m = knowledge.add_quote(self.ws, sid_m, "Randomized controlled trial with N=120 university students.", page=1, **AGENT)
+
+        rq_live = knowledge.create_item(self.ws, kind="question", statement="Does spacing scale?", actor="human")
+        rq_dead = knowledge.create_item(self.ws, kind="question", statement="Rejected question?", **AGENT)
+        knowledge.check_item(self.ws, rq_dead["id"], "reject", note="not needed", actor="human")
+
+        sources_svc.set_profile_field(self.ws, sid_m, "design", "RCT", quote_id=q_m["id"], **AGENT)
+        sources_svc.set_profile_field(self.ws, sid_m, "population", "120 university students", quote_id=q_m["id"], **AGENT)
+        sources_svc.check_profile_field(self.ws, sid_m, "population", "accept", actor="human")
+        sources_svc.set_rq_coverage(self.ws, sid_m, rq_live["id"], "addressed", note="Directly tested", **AGENT)
+        sources_svc.set_rq_coverage(self.ws, sid_m, rq_dead["id"], "not_addressed", note="Ignored", **AGENT)
+
+        q1 = checking.check_queue(self.ws)
+        rec = next(r for r in q1["recent"] if r["slug"] == "meta-study")
+        self.assertEqual(rec["profiles"], 1)
+        self.assertEqual(rec["rq_coverage"], 1)
+        self.assertEqual(rec["findings"], 0)
+        self.assertEqual(rec["claims"], 0)
+
+        # Approving profile and rejecting rq_coverage removes meta-study from recent
+        sources_svc.check_profile_field(self.ws, sid_m, "design", "accept", actor="human")
+        sources_svc.check_rq_coverage(self.ws, sid_m, rq_live["id"], "reject", note="wrong", actor="human")
+        q2 = checking.check_queue(self.ws)
+        self.assertNotIn("meta-study", {r["slug"] for r in q2["recent"]})
+
+        # Verify BE-H1 HAVING clause: when a source's findings are all queued, unchecked profile/rq_coverage
+        # do NOT cause the source to bounce back into recent.
+        f_m = knowledge.create_item(
+            self.ws, kind="finding", statement="RCT finding.", source_id=sid_m, quote_ids=[q_m["id"]], **AGENT
+        )["id"]
+        knowledge.create_item(self.ws, kind="synthesized", statement="My synthesis.", supports=[f_m], actor="human")
+        rq_live2 = knowledge.create_item(self.ws, kind="question", statement="Does spacing transfer?", actor="human")
+        sources_svc.set_profile_field(self.ws, sid_m, "setting", "University lab", **AGENT)
+        sources_svc.set_rq_coverage(self.ws, sid_m, rq_live2["id"], "addressed", note="Directly tested", **AGENT)
+        q3 = checking.check_queue(self.ws)
+        self.assertNotIn("meta-study", {r["slug"] for r in q3["recent"]})
+
+    def test_filter_codebook_list_scope_scopes_pending_source_count(self) -> None:
+        from litkit.api._agent_policy import filter_codebook_list_scope
+
+        tmp_dir = Path(self.ws.root)
+        p_out = make_pdf(tmp_dir / "out_of_scope.pdf", "Out of scope coded text.")
+        sid_out = ingest.ingest_pdf(self.ws, p_out, title="Out Scope", slug="out-scope", actor="human")["id"]
+        cb = coding.create_codebook(self.ws, "Scoped CB", slug="scoped-cb", actor="human")
+        node = coding.add_code_node(self.ws, cb["id"], "Theme", actor="human")
+        q_out = knowledge.add_quote(self.ws, sid_out, "Out of scope coded text.", page=1, **AGENT)
+        coding.assign_code(self.ws, cb["id"], q_out["id"], node["id"], **AGENT)
+
+        unscoped = coding.list_codebooks(self.ws)
+        self.assertEqual(unscoped[0]["pending_source_count"], 1)
+
+        # Empty allowed_set must zero pending_source_count
+        empty_scoped = filter_codebook_list_scope(self.ws, unscoped, set())
+        self.assertEqual(empty_scoped[0]["pending_source_count"], 0)
+        self.assertEqual(empty_scoped[0]["pending_ai_count"], 0)
+
+        # Scoped to self.sid (no assignments) must not leak sid_out's pending_source_count
+        other_scoped = filter_codebook_list_scope(self.ws, unscoped, {self.sid})
+        self.assertEqual(other_scoped[0]["pending_source_count"], 0)
+        self.assertEqual(other_scoped[0]["source_count"], 0)
+
+        # Scoped to sid_out retains pending_source_count == 1
+        in_scoped = filter_codebook_list_scope(self.ws, unscoped, {sid_out})
+        self.assertEqual(in_scoped[0]["pending_source_count"], 1)
+        self.assertEqual(in_scoped[0]["pending_ai_count"], 1)
+
+    def test_single_source_ai_models_objections_and_no_recent_double_count(self) -> None:
+        tmp_dir = Path(self.ws.root)
+        p_m1 = make_pdf(tmp_dir / "model_only.pdf", "Consolidation occurs during sleep spindles.")
+        sid_m1 = ingest.ingest_pdf(self.ws, p_m1, title="Sleep Model", slug="sleep-model", actor="human")["id"]
+        q_m1 = knowledge.add_quote(self.ws, sid_m1, "Consolidation occurs during sleep spindles.", page=1, **AGENT)
+        mo_un = knowledge.create_item(
+            self.ws, kind="model", model_type="explanation", statement="Sleep spindle consolidation.",
+            source_id=sid_m1, quote_ids=[q_m1["id"]], **AGENT,
+        )["id"]
+
+        p_m2 = make_pdf(tmp_dir / "model_obj.pdf", "Stage one leads to stage two retrieval.")
+        sid_m2 = ingest.ingest_pdf(self.ws, p_m2, title="Stage Process", slug="stage-process", actor="human")["id"]
+        q_m2 = knowledge.add_quote(self.ws, sid_m2, "Stage one leads to stage two retrieval.", page=1, **AGENT)
+        mo_obj = knowledge.create_item(
+            self.ws, kind="model", model_type="process", statement="Two-stage retrieval process.",
+            source_id=sid_m2, quote_ids=[q_m2["id"]], **AGENT,
+        )["id"]
+        knowledge.add_objection(self.ws, mo_obj, "verifier", "Stage order unclear", actor="agent")
+
+        q = checking.check_queue(self.ws)
+        # Single-source objected AI model goes into 'objections', never 'recent' or 'recent_syntheses'
+        obj_grp = next(g for g in q["groups"] if g["kind"] == "objections")
+        self.assertEqual(obj_grp["item_ids"], [mo_obj])
+        self.assertEqual(obj_grp["kind_counts"], {"model:process": 1})
+        self.assertNotIn(mo_obj, {s["id"] for s in q["recent_syntheses"]})
+        self.assertNotIn("stage-process", {r["slug"] for r in q["recent"]})
+
+        # Single-source unchecked AI model appears in 'recent_syntheses' and never double-counts in 'recent'
+        self.assertIn(mo_un, {s["id"] for s in q["recent_syntheses"]})
+        self.assertNotIn("sleep-model", {r["slug"] for r in q["recent"]})
+
+    def test_kind_counts_and_recent_item_ids(self) -> None:
+        self.ws.update_settings({
+            "custom_claim_types": [
+                {"slug": "design-pattern", "label": "Design Pattern", "description": "Reusable design"},
+            ]
+        })
+        tmp_dir = Path(self.ws.root)
+        p_k = make_pdf(
+            tmp_dir / "kinds.pdf",
+            [
+                "Page one finding and cited claim.",
+                "Page two custom design pattern claim.",
+            ],
+        )
+        sid_k = ingest.ingest_pdf(self.ws, p_k, title="Kinds Paper", slug="kinds-paper", actor="human")["id"]
+        qk_p2 = knowledge.add_quote(self.ws, sid_k, "Page two custom design pattern claim.", page=2, **AGENT)
+        qk_p1 = knowledge.add_quote(self.ws, sid_k, "Page one finding and cited claim.", page=1, **AGENT)
+        # Create page-2 custom claim before page-1 finding/cited to verify _hit_sort_key ordering on recent.item_ids
+        c_custom = knowledge.create_item(
+            self.ws, kind="finding", claim_type="design-pattern", statement="Use spaced cues.",
+            source_id=sid_k, quote_ids=[qk_p2["id"]], **AGENT,
+        )["id"]
+        c_find = knowledge.create_item(
+            self.ws, kind="finding", statement="Page one empirical finding.",
+            source_id=sid_k, quote_ids=[qk_p1["id"]], **AGENT,
+        )["id"]
+        c_cited = knowledge.create_item(
+            self.ws, kind="cited", statement="Page one cited claim.",
+            source_id=sid_k, quote_ids=[qk_p1["id"]], **AGENT,
+        )["id"]
+
+        q_rec = checking.check_queue(self.ws)
+        rec_k = next(r for r in q_rec["recent"] if r["slug"] == "kinds-paper")
+        self.assertEqual(rec_k["findings"], 2)
+        self.assertEqual(rec_k["claims"], 1)
+        self.assertEqual(rec_k["kind_counts"], {"cited": 1, "custom:design-pattern": 1, "finding": 1})
+        self.assertEqual(len(rec_k["item_ids"]), 3)
+        # Page 1 items precede page 2 custom claim
+        self.assertEqual(rec_k["item_ids"][-1], c_custom)
+        self.assertEqual(set(rec_k["item_ids"][:2]), {c_find, c_cited})
+
+        # Group kind_counts across finding, cited, custom, model:explanation, model:process, synthesized
+        mo_e = knowledge.create_item(
+            self.ws, kind="model", model_type="explanation", statement="Exp model.", supports=[c_find], **AGENT
+        )["id"]
+        mo_p = knowledge.create_item(
+            self.ws, kind="model", model_type="process", statement="Proc model.", supports=[c_custom], **AGENT
+        )["id"]
+        sf = knowledge.create_item(
+            self.ws, kind="synthesized", statement="Combined syn.", supports=[c_find, c_cited], **AGENT
+        )["id"]
+        notes_chats.upsert_note(
+            self.ws,
+            "kinds-note",
+            title="Kinds Note",
+            body_md=f"Refs [[{mo_e}]], [[{mo_p}]], [[{sf}]].",
+            actor="human",
+        )
+        q_grp = checking.check_queue(self.ws)
+        n_grp = next(g for g in q_grp["groups"] if g["kind"] == "note" and g["ref"] == "kinds-note")
+        self.assertEqual(
+            n_grp["kind_counts"],
+            {
+                "cited": 1,
+                "custom:design-pattern": 1,
+                "finding": 1,
+                "model:explanation": 1,
+                "model:process": 1,
+                "synthesized": 1,
+            },
+        )
+
+    def test_collection_ids_and_collections_lookup_across_all_sections(self) -> None:
+        tmp_dir = Path(self.ws.root)
+        p2 = make_pdf(tmp_dir / "col_p2.pdf", "Clinical cohort achieved higher adherence.")
+        sid2 = ingest.ingest_pdf(self.ws, p2, title="Clinical Cohort", slug="clinical-cohort", actor="human")["id"]
+        p3 = make_pdf(tmp_dir / "col_p3.pdf", "Coding passage from qualitative interview.")
+        sid3 = ingest.ingest_pdf(self.ws, p3, title="Coding Source", slug="coding-source", actor="human")["id"]
+
+        col_parent = collections.upsert_collection(self.ws, "Learning", actor="human")
+        col_child = collections.upsert_collection(self.ws, "Spacing Effects", parent_id=col_parent["id"], actor="human")
+        col_clin = collections.upsert_collection(self.ws, "Clinical", actor="human")
+        col_qual = collections.upsert_collection(self.ws, "Qualitative", actor="human")
+        col_unused = collections.upsert_collection(self.ws, "Unused Bucket", actor="human")
+
+        collections.add_to_collection(self.ws, self.sid, col_child["id"], actor="human")
+        collections.add_to_collection(self.ws, sid2, col_clin["id"], actor="human")
+        collections.add_to_collection(self.ws, sid3, col_qual["id"], actor="human")
+
+        q2 = knowledge.add_quote(self.ws, sid2, "Clinical cohort achieved higher adherence.", page=1, **AGENT)
+        f2 = knowledge.create_item(
+            self.ws, kind="finding", statement="Clinical adherence rose.", source_id=sid2, quote_ids=[q2["id"]], **AGENT
+        )["id"]
+
+        # 1. group (human synthesis resting on self.main -> col_child)
+        h_syn = knowledge.create_item(
+            self.ws, kind="synthesized", statement="Human syn.", supports=[self.main], actor="human"
+        )["id"]
+        # 2. recent_syntheses (unlinked AI synthesis resting on self.side + f2 -> col_child + col_clin)
+        ai_syn = knowledge.create_item(
+            self.ws, kind="synthesized", statement="Cross-collection syn.", supports=[self.side, f2], **AGENT
+        )["id"]
+        # 3. coding_checks (pending AI assignment on sid3 -> col_qual)
+        cb = coding.create_codebook(self.ws, "Qual CB", slug="qual-cb", actor="human")
+        node = coding.add_code_node(self.ws, cb["id"], "Adherence", actor="human")
+        q3 = knowledge.add_quote(self.ws, sid3, "Coding passage from qualitative interview.", page=1, **AGENT)
+        coding.assign_code(self.ws, cb["id"], q3["id"], node["id"], **AGENT)
+        # 4. comparison_checks (candidate on self.sid with evidence on sid2 -> col_child + col_clin)
+        rq = knowledge.create_item(self.ws, kind="question", statement="Which explanation works?", actor="human")
+        mo = knowledge.create_item(
+            self.ws, kind="model", model_type="explanation", statement="Spacing mechanism.",
+            source_id=self.sid, supports=[self.main], actor="human",
+        )
+        comparisons.agent_set(
+            self.ws, rq["id"], mo["id"], capability="Transfer", value="yes",
+            note="Clinical evidence", evidence=[{"id": f2}], model="m/1",
+        )
+
+        q = checking.check_queue(self.ws)
+        grp = next(g for g in q["groups"] if g["ref"] == h_syn)
+        self.assertEqual(grp["collection_ids"], [col_child["id"]])
+
+        syn_entry = next(s for s in q["recent_syntheses"] if s["id"] == ai_syn)
+        self.assertEqual(syn_entry["collection_ids"], sorted([col_child["id"], col_clin["id"]]))
+
+        rec_clin = next(r for r in q["recent"] if r["slug"] == "clinical-cohort")
+        self.assertEqual(rec_clin["collection_ids"], [col_clin["id"]])
+
+        cb_entry = next(c for c in q["coding_checks"] if c["slug"] == "qual-cb")
+        self.assertEqual(cb_entry["collection_ids"], [col_qual["id"]])
+
+        cmp_entry = next(c for c in q["comparison_checks"] if c["rq_id"] == rq["id"])
+        self.assertEqual(cmp_entry["collection_ids"], sorted([col_child["id"], col_clin["id"]]))
+
+        # Method without source_id (introduced=False) with not_addressed (empty evidence) still maps via method_quotes
+        from litkit.services import methods as methods_svc
+        m_no_src = methods_svc.add_method(self.ws, sid3, q3["id"], "Interview Thematic Analysis", actor="human")
+        rq_m = knowledge.create_item(self.ws, kind="question", statement="Which method fits?", actor="human")
+        comparisons.agent_set(
+            self.ws, rq_m["id"], m_no_src["id"], capability="Scale", value="not_addressed",
+            note="Not stated", evidence=[], model="m/1",
+        )
+        q_m = checking.check_queue(self.ws)
+        cmp_m = next(c for c in q_m["comparison_checks"] if c["rq_id"] == rq_m["id"])
+        self.assertEqual(cmp_m["collection_ids"], [col_qual["id"]])
+
+        # item_ids_by_kind matches kind_counts on both groups and recent
+        grp_m = next(g for g in q_m["groups"] if g["ref"] == h_syn)
+        self.assertEqual(grp_m["item_ids_by_kind"], {"finding": [self.main]})
+        rec_clin_m = next(r for r in q_m["recent"] if r["slug"] == "clinical-cohort")
+        self.assertEqual(rec_clin_m["item_ids_by_kind"], {"finding": [f2]})
+
+        # Top-level collections lookup includes ONLY involved collections with full hierarchy paths, in list_collections order
+        col_by_id = {c["id"]: c for c in q["collections"]}
+        self.assertEqual(set(col_by_id), {col_child["id"], col_clin["id"], col_qual["id"]})
+        self.assertNotIn(col_unused["id"], col_by_id)
+        self.assertNotIn(col_parent["id"], col_by_id)
+        self.assertEqual(col_by_id[col_child["id"]], {
+            "id": col_child["id"],
+            "name": "Spacing Effects",
+            "path": "Learning / Spacing Effects",
+        })
+        expected_order = [
+            c["id"] for c in collections.list_collections(self.ws) if c["id"] in col_by_id
+        ]
+        self.assertEqual([c["id"] for c in q["collections"]], expected_order)
+
+    def test_recent_total_counts_sources_beyond_limit(self) -> None:
+        tmp_dir = Path(self.ws.root)
+        for idx in range(3):
+            p = make_pdf(tmp_dir / f"extra_{idx}.pdf", f"Extra finding number {idx} for spacing.")
+            sid = ingest.ingest_pdf(self.ws, p, title=f"Extra {idx}", slug=f"extra-{idx}", actor="human")["id"]
+            qt = knowledge.add_quote(self.ws, sid, f"Extra finding number {idx} for spacing.", page=1, **AGENT)
+            knowledge.create_item(
+                self.ws, kind="finding", statement=f"Extra finding {idx}.", source_id=sid, quote_ids=[qt["id"]], **AGENT
+            )
+        self.assertEqual(checking._RECENT_LIMIT, 50)
+        q_all = checking.check_queue(self.ws)
+        self.assertEqual(len(q_all["recent"]), 4)
+        self.assertEqual(q_all["recent_total"], 4)
+
+        with mock.patch.object(checking, "_RECENT_LIMIT", 2):
+            q_lim = checking.check_queue(self.ws)
+        self.assertEqual(len(q_lim["recent"]), 2)
+        self.assertEqual(q_lim["recent_total"], 4)
 
 
 if __name__ == "__main__":

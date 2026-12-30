@@ -4,7 +4,7 @@ import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BehaviorSubject, of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CheckComponent } from '../features/check/check.component';
-import { DeskComponent } from '../features/desk/desk.component';
+import { DeskComponent, claimKindKeyLabel } from '../features/desk/desk.component';
 import { PapersComponent } from '../features/papers/papers.component';
 import { AgentPromptsCardComponent } from '../shared/agent-prompts-card.component';
 import { ChatPanelComponent, groupContextPageChips, isPermissionToolError, isSubagentTool, parsePageSelectionInput, toolDetailTitle } from '../shared/chat-panel.component';
@@ -2464,7 +2464,7 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
 
     // Subtitle surfaces both to_check and new syntheses counts
     desk.ws.summary.set({ sources: 1, items: 5, open_proposals: 0, to_check: 0, reviews: 1 });
-    expect(desk.summarySubtitle()).toContain('0 to check · 24 new syntheses');
+    expect(desk.summarySubtitle()).toContain('0 claims to check · 24 new syntheses');
 
     // checkSample opens Check with 'Random spot-check' title
     await desk.checkSample();
@@ -2525,8 +2525,8 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
       desk.checkGroups().length + desk.proposals().length + desk.recent().length + desk.recentSyntheses().length === 0;
     expect(isNothingWaiting).toBe(false);
 
-    // Subtitle uses singular '1 new synthesis' alongside '0 to check'
-    expect(desk.summarySubtitle()).toBe('1 source · 1 claim · 0 open proposals · 0 to check · 1 new synthesis · 0 reviews');
+    // Subtitle uses singular '1 new synthesis' alongside '0 claims to check'
+    expect(desk.summarySubtitle()).toBe('1 source · 1 claim · 0 open proposals · 0 claims to check · 1 new synthesis · 0 reviews');
 
     // UX-3: overflow queryParams & label adapt dynamically to kinds and check states
     expect(desk.recentSynthesesOverflowQuery()).toEqual({ check: 'unchecked', kind: 'synthesized' });
@@ -2717,7 +2717,7 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
     expect(desk.filteredProposals()).toHaveLength(8);
   });
 
-  it('Desk & JobsList templates use clear headings, subtitles, category pills, h2 jobs title, and UI sans-serif job rows', async () => {
+  it('Desk & JobsList templates use collapsible cards, clear headings, subtitles, category pills, and UI sans-serif job rows', async () => {
     const { readFileSync } = await import('node:fs');
     const { fileURLToPath } = await import('node:url');
     const deskSrc =
@@ -2730,37 +2730,85 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
         fileURLToPath(new URL('../features/desk/desk-proposals-card.component.ts', import.meta.url)),
         'utf-8',
       );
+    const collapsibleSrc = readFileSync(
+      fileURLToPath(new URL('../shared/collapsible-card.component.ts', import.meta.url)),
+      'utf-8',
+    );
     const jobsSrc = readFileSync(
       fileURLToPath(new URL('../shared/jobs-list.component.ts', import.meta.url)),
       'utf-8',
     );
 
-    // Proposed AI changes heading, aria-label, explanatory subtitle, error fallback, and filter pills
-    expect(deskSrc).toContain('aria-label="Proposed AI changes"');
-    expect(deskSrc).toContain('<h2>Proposed AI changes ({{ proposals().length }})</h2>');
+    const filterPillsSrc = readFileSync(
+      fileURLToPath(new URL('../shared/filter-pills.component.ts', import.meta.url)),
+      'utf-8',
+    );
+    const codingSrc = readFileSync(
+      fileURLToPath(new URL('../features/coding/coding.component.ts', import.meta.url)),
+      'utf-8',
+    );
+
+    // FilterPillsComponent provides reusable WAI-ARIA pill bar
+    expect(filterPillsSrc).toContain("selector: 'lk-filter-pills'");
+    expect(filterPillsSrc).toContain('role="group"');
+    expect(filterPillsSrc).toContain('[attr.aria-pressed]="active() === opt.key"');
+
+    // Coding sidebar pill includes both pending_ai_count and pending_ai_nodes
+    expect(codingSrc).toContain('pendingCodebookCount(cb)');
+    expect(codingSrc).toContain("Number(cb['pending_ai_count'] || 0) + Number(cb['pending_ai_nodes'] || 0)");
+
+    // CollapsibleCardComponent uses semantic h2 + WAI-ARIA disclosure button
+    expect(collapsibleSrc).toContain('<h2 class="section-title">');
+    expect(collapsibleSrc).toContain('[attr.aria-expanded]="!collapsed()"');
+    expect(collapsibleSrc).toContain('[attr.aria-controls]="resolvedBodyId()"');
+    expect(collapsibleSrc).toContain('[attr.aria-label]="ariaLabel() || heading()"');
+
+    // Proposed AI changes collapsible card, heading, aria-label, explanatory subtitle, error fallback, and lk-filter-pills reuse
+    expect(deskSrc).toContain('heading="Proposed AI changes"');
+    expect(deskSrc).toContain('ariaLabel="Proposed AI changes"');
     expect(deskSrc).toContain(
       'Pending AI suggestions across your entire workspace — collection assignments, review screening, claim edits, links, and deletions — awaiting your approval.',
     );
     expect(deskSrc).toContain('Could not load proposed AI changes');
-    expect(deskSrc).toContain('class="row proposal-filters"');
-    expect(deskSrc).toContain('All ({{ proposals().length }})');
+    expect(deskSrc).toContain('class="proposal-filters"');
+    expect(deskSrc).toContain('<lk-filter-pills');
+    expect(deskSrc).toContain('ariaLabel="Filter proposed AI changes by category"');
+    expect(deskSrc).toContain('ariaLabel="Filter Desk checks by collection"');
+    expect(deskSrc).toContain('ariaLabel="Filter claims to check by kind"');
+    expect(deskSrc).toContain('ariaLabel="Filter new syntheses by kind"');
+    expect(deskSrc).toContain('ariaLabel="Filter recently extracted sources by kind"');
+    expect(deskSrc).toContain('@if (!collapsed() && filteredProposals().length > 1)');
     expect(deskSrc).not.toContain('Suggested changes');
 
-    // Recently extracted by AI heading, aria-label, and explanatory subtitle
-    expect(deskSrc).toContain('aria-label="Recently extracted by AI"');
-    expect(deskSrc).toContain('<h2>Recently extracted by AI</h2>');
+    // Claims to check, Coding to check, and Comparisons to check collapsible cards
+    expect(deskSrc).toContain('heading="Claims to check"');
+    expect(deskSrc).toContain('ariaLabel="Your work rests on this"');
     expect(deskSrc).toContain(
-      'Sources recently processed by AI with unapproved claims, aims, or passages not yet used in a review, synthesis, or note.',
+      'Your changed claims, open verification objections, and claims your syntheses, reviews, or notes depend on.',
+    );
+    expect(deskSrc).toContain("@case ('objections')");
+    expect(deskSrc).toContain('heading="Coding to check"');
+    expect(deskSrc).toContain('AI-proposed codes and coded passages in your codebooks awaiting your approval.');
+    expect(deskSrc).toContain('heading="Comparisons to check"');
+    expect(deskSrc).toContain('Unchecked AI comparison cells or checked cells whose backing evidence changed.');
+
+    // Recently extracted by AI heading, aria-label, and explanatory subtitle
+    expect(deskSrc).toContain('heading="Recently extracted by AI"');
+    expect(deskSrc).toContain('ariaLabel="Recently extracted by AI"');
+    expect(deskSrc).toContain(
+      'Sources recently processed by AI with unapproved claims, aims, passages, profiles, or RQ links not yet used in a review, synthesis, or note.',
     );
     expect(deskSrc).not.toContain('New from reading');
 
     // New from synthesis explanatory subtitle
+    expect(deskSrc).toContain('heading="New from synthesis"');
     expect(deskSrc).toContain(
       'Unchecked AI-generated syntheses and conceptual models not yet linked to another review or note.',
     );
 
-    // Active & Recent Jobs uses <h2> inside .section-head (not <h3>)
-    expect(deskSrc).toContain('<h2>Active &amp; Recent Jobs</h2>');
+    // Active & Recent Jobs uses CollapsibleCardComponent (which renders <h2>, not <h3>)
+    expect(deskSrc).toContain('heading="Active & Recent Jobs"');
+    expect(deskSrc).toContain('ariaLabel="Jobs"');
     expect(deskSrc).not.toContain('<h3>Active &amp; Recent Jobs</h3>');
 
     // JobsList does not apply .mono to .job-cmd or .job-args
@@ -2768,6 +2816,465 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
     expect(jobsSrc).toContain('<span class="muted job-args">{{ j[\'args_text\'] }}</span>');
     expect(jobsSrc).not.toMatch(/class="[^"]*\bmono\b[^"]*\bjob-cmd\b/);
     expect(jobsSrc).not.toMatch(/class="[^"]*\bmono\b[^"]*\bjob-args\b/);
+  });
+
+  it('DeskComponent persists collapsible section state to localStorage, recovers from corrupt JSON, and toggles all visible sections', () => {
+    const store = new Map<string, string>();
+    const prevLS = (globalThis as Record<string, unknown>)['localStorage'];
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+      },
+    });
+    globalThis.fetch = vi.fn(async () => jsonResponse([])) as typeof fetch;
+
+    const makeDesk = () => {
+      const injector = Injector.create({
+        providers: [
+          ...baseAngularProviders(destroyRef),
+          ApiService,
+          EventsService,
+          ToastService,
+          CiteModalService,
+          WorkspaceStateService,
+          { provide: Router, useValue: { url: '/desk', navigate: vi.fn(async () => true) } },
+          CheckService,
+        ],
+      });
+      return runInInjectionContext(injector, () => new DeskComponent());
+    };
+
+    try {
+      // Malformed JSON recovers cleanly to all-expanded
+      store.set('litkit-desk-collapsed', '{bad-json');
+      const d1 = makeDesk();
+      expect(d1.isSectionCollapsed('jobs')).toBe(false);
+      expect(d1.isSectionCollapsed('claims')).toBe(false);
+
+      // Non-array JSON also recovers cleanly
+      store.set('litkit-desk-collapsed', '{"jobs":true}');
+      const d2 = makeDesk();
+      expect(d2.isSectionCollapsed('jobs')).toBe(false);
+
+      // Valid keys persist and unknown keys are ignored on reload
+      store.set('litkit-desk-collapsed', JSON.stringify(['jobs', 'not-a-real-key', 42]));
+      const d3 = makeDesk();
+      expect(d3.isSectionCollapsed('jobs')).toBe(true);
+      expect(d3.isSectionCollapsed('claims')).toBe(false);
+
+      d3.setSectionCollapsed('claims', true);
+      expect(d3.isSectionCollapsed('claims')).toBe(true);
+      expect(JSON.parse(store.get('litkit-desk-collapsed') || '[]')).toEqual(['jobs', 'claims']);
+
+      // Reload picks up persisted keys
+      const d4 = makeDesk();
+      expect(d4.isSectionCollapsed('jobs')).toBe(true);
+      expect(d4.isSectionCollapsed('claims')).toBe(true);
+
+      // toggleAllSections collapses and expands all visible sections
+      d4.checkGroups.set([{ kind: 'objections', ref: '', title: '', item_ids: ['fn-1'] }]);
+      d4.codingChecks.set([{ id: 'cb1', slug: 'themes', title: 'Themes', pending_codes: 1, pending_assignments: 0, source_count: 1 }]);
+      expect(d4.visibleCollapsibleKeys()).toEqual(['claims', 'coding', 'jobs']);
+      expect(d4.allSectionsCollapsed()).toBe(false);
+
+      d4.toggleAllSections();
+      expect(d4.allSectionsCollapsed()).toBe(true);
+      expect(d4.isSectionCollapsed('coding')).toBe(true);
+      expect(new Set(JSON.parse(store.get('litkit-desk-collapsed') || '[]'))).toEqual(new Set(['jobs', 'claims', 'coding']));
+
+      // Hide coding while collapsed, then click Expand all -> hidden collapsed key is also cleared
+      d4.codingChecks.set([]);
+      expect(d4.visibleCollapsibleKeys()).toEqual(['claims', 'jobs']);
+      expect(d4.allSectionsCollapsed()).toBe(true);
+
+      d4.toggleAllSections();
+      expect(d4.allSectionsCollapsed()).toBe(false);
+      expect(d4.isSectionCollapsed('jobs')).toBe(false);
+      expect(d4.isSectionCollapsed('claims')).toBe(false);
+      expect(d4.isSectionCollapsed('coding')).toBe(false);
+      expect(JSON.parse(store.get('litkit-desk-collapsed') || '[]')).toEqual([]);
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevLS });
+    }
+  });
+
+  it('DeskComponent loads coding_checks, comparison_checks, objections, profiles/rq_coverage counts, and suppresses empty state', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/proposals')) return jsonResponse([]);
+      if (url.includes('/api/sources')) return jsonResponse([{ id: 's1', slug: 'alpha-2024', title: 'Alpha' }]);
+      if (url.includes('/api/check/queue')) {
+        return jsonResponse({
+          to_check: 4,
+          groups: [
+            {
+              kind: 'objections',
+              ref: '',
+              title: '',
+              item_ids: ['fn-1', 'fn-2'],
+              objections: 2,
+              expired: 0,
+              source_count: 2,
+            },
+          ],
+          coding_checks: [
+            {
+              id: 'cb-1',
+              slug: 'qual-themes',
+              title: 'Qualitative Themes',
+              pending_codes: 2,
+              pending_assignments: 5,
+              source_count: 2,
+            },
+            {
+              id: 'cb-2',
+              slug: 'methods',
+              title: 'Methods',
+              pending_codes: 1,
+              pending_assignments: 0,
+              source_count: 1,
+            },
+          ],
+          comparison_checks: [
+            {
+              rq_id: 'rq-1',
+              question: 'How do methods compare on latency?',
+              unchecked: 3,
+              expired: 1,
+              total: 4,
+            },
+          ],
+          recent: [
+            {
+              slug: 'alpha-2024',
+              title: 'Alpha Paper',
+              aims: 1,
+              findings: 0,
+              claims: 0,
+              passages: 0,
+              profiles: 2,
+              rq_coverage: 1,
+            },
+            {
+              slug: 'beta-2024',
+              title: 'Beta Paper',
+              aims: 0,
+              findings: 2,
+              claims: 1,
+              passages: 3,
+              profiles: 0,
+              rq_coverage: 0,
+            },
+          ],
+          recent_syntheses: [],
+          recent_syntheses_total: 0,
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        ApiService,
+        EventsService,
+        ToastService,
+        CiteModalService,
+        WorkspaceStateService,
+        { provide: Router, useValue: { url: '/desk', navigate: vi.fn(async () => true) } },
+        CheckService,
+      ],
+    });
+    const desk = runInInjectionContext(injector, () => new DeskComponent());
+
+    await desk.loadWorkspaceData();
+
+    // claimsToCheckCount prefers to_check from queue, falls back to unique IDs when null
+    expect(desk.claimsToCheckCount()).toBe(4);
+    desk.toCheckCount.set(null);
+    expect(desk.claimsToCheckCount()).toBe(2);
+
+    // objections group title
+    expect(desk.groupCheckTitle(desk.checkGroups()[0])).toBe('Claims with open objections');
+
+    // codingChecks & summaries
+    expect(desk.codingChecks()).toHaveLength(2);
+    expect(desk.codingPendingTotal()).toBe(8);
+    expect(desk.codingCheckSummary(desk.codingChecks()[0])).toBe('2 proposed codes · 5 coded passages · 2 sources');
+    expect(desk.codingCheckSummary(desk.codingChecks()[1])).toBe('1 proposed code · 1 source');
+
+    // comparisonChecks & summaries
+    expect(desk.comparisonChecks()).toHaveLength(1);
+    expect(desk.comparisonPendingTotal()).toBe(4);
+    expect(desk.comparisonCheckSummary(desk.comparisonChecks()[0])).toBe('3 unchecked · 1 changed since the check');
+
+    // summarySubtitle includes coding & comparison counts only when > 0
+    desk.ws.summary.set({ sources: 1, items: 5, open_proposals: 0, to_check: 4, reviews: 1 });
+    expect(desk.summarySubtitle()).toBe(
+      '1 source · 5 claims · 0 open proposals · 4 claims to check · 8 coding to check · 4 comparison cells to check · 1 review',
+    );
+
+    // readingCounts includes profiles & rq_coverage; hasRecentClaims distinguishes claims vs non-claim extractions
+    expect(desk.readingCounts(desk.recent()[0])).toBe('1 aim, 2 profile fields, 1 RQ assessment');
+    expect(desk.hasRecentClaims(desk.recent()[0])).toBe(false);
+    expect(desk.readingCounts(desk.recent()[1])).toBe('2 findings, 1 other claim, 3 passages');
+    expect(desk.hasRecentClaims(desk.recent()[1])).toBe(true);
+
+    // jobsBadge reports running count first, then preview count, then empty string
+    expect(desk.jobsBadge()).toBe('');
+    desk.jobs.set([{ id: 'j1', status: 'done' }, { id: 'j2', status: 'done' }]);
+    expect(desk.jobsBadge()).toBe(2);
+    desk.jobs.set([{ id: 'j1', status: 'running' }, { id: 'j2', status: 'done' }]);
+    expect(desk.jobsBadge()).toBe('1 running');
+
+    // Empty-workspace predicate is false when only codingChecks or only comparisonChecks is non-empty
+    const isNothingWaiting = () =>
+      desk.upcomingTodos().length +
+      desk.checkGroups().length +
+      desk.proposals().length +
+      desk.codingChecks().length +
+      desk.comparisonChecks().length +
+      desk.recent().length +
+      desk.recentSyntheses().length === 0;
+
+    desk.checkGroups.set([]);
+    desk.recent.set([]);
+    desk.comparisonChecks.set([]);
+    expect(isNothingWaiting()).toBe(false); // codingChecks still non-empty
+
+    desk.codingChecks.set([]);
+    expect(isNothingWaiting()).toBe(true); // everything empty
+
+    desk.comparisonChecks.set([{ rq_id: 'rq-1', question: 'Q?', unchecked: 1, expired: 0, total: 1 }]);
+    expect(isNothingWaiting()).toBe(false); // comparisonChecks non-empty
+    expect(desk.summarySubtitle()).toBe(
+      '1 source · 5 claims · 0 open proposals · 4 claims to check · 1 comparison cell to check · 1 review',
+    );
+  });
+
+  it('DeskComponent supports collection filtering across check queues, kind transparency/filtering for claims/syntheses/recent, and auto-resets', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/proposals')) return jsonResponse([]);
+      if (url.includes('/api/sources')) return jsonResponse([{ id: 's1', slug: 'alpha-2024', title: 'Alpha' }]);
+      if (url.includes('/api/check/queue')) {
+        return jsonResponse({
+          to_check: 5,
+          collections: [
+            { id: 'col-1', name: 'Methods', path: 'Methods' },
+            { id: 'col-2', name: 'Evaluation', path: 'Methods / Evaluation' },
+          ],
+          groups: [
+            {
+              kind: 'review',
+              ref: 'rev-1',
+              title: 'Methods Review',
+              item_ids: ['fn-1', 'fn-2', 'fn-3', 'fa-1'],
+              objections: 0,
+              expired: 0,
+              source_count: 2,
+              kind_counts: { finding: 3, cited: 1 },
+              item_ids_by_kind: { finding: ['fn-1', 'fn-2', 'fn-3'], cited: ['fa-1'] },
+              collection_ids: ['col-1'],
+            },
+            {
+              kind: 'note',
+              ref: 'note-1',
+              title: 'Dataset Note',
+              item_ids: ['fn-4'],
+              objections: 1,
+              expired: 0,
+              source_count: 1,
+              kind_counts: { 'custom:dataset': 1 },
+              item_ids_by_kind: { 'custom:dataset': ['fn-4'] },
+              collection_ids: [],
+            },
+          ],
+          coding_checks: [
+            { id: 'cb-1', slug: 'qual', title: 'Qual', pending_codes: 1, pending_assignments: 2, source_count: 1, collection_ids: ['col-1'] },
+            { id: 'cb-2', slug: 'other', title: 'Other', pending_codes: 1, pending_assignments: 0, source_count: 1, collection_ids: ['col-2'] },
+          ],
+          comparison_checks: [
+            { rq_id: 'rq-1', question: 'Q1?', unchecked: 2, expired: 0, total: 2, collection_ids: ['col-2'] },
+          ],
+          recent_syntheses: [
+            { id: 'sf-1', kind: 'synthesized', statement: 'Synth A', support_count: 2, effective_check_state: 'unchecked', collection_ids: ['col-1'] },
+            { id: 'mo-1', kind: 'model', model_type: 'explanation', statement: 'Expl B', support_count: 1, effective_check_state: 'unchecked', collection_ids: ['col-1', 'col-2'] },
+            { id: 'mo-2', kind: 'model', model_type: 'process', statement: 'Proc C', support_count: 1, effective_check_state: 'unchecked', collection_ids: [] },
+          ],
+          recent_syntheses_total: 3,
+          recent: [
+            {
+              slug: 'alpha-2024',
+              title: 'Alpha Paper',
+              aims: 1,
+              findings: 2,
+              claims: 2,
+              passages: 1,
+              profiles: 0,
+              rq_coverage: 0,
+              item_ids: ['fn-10', 'fn-11', 'fa-10', 'fn-12'],
+              kind_counts: { finding: 2, cited: 1, 'custom:dataset': 1 },
+              item_ids_by_kind: { finding: ['fn-10', 'fn-11'], cited: ['fa-10'], 'custom:dataset': ['fn-12'] },
+              collection_ids: ['col-1'],
+            },
+            {
+              slug: 'beta-2024',
+              title: 'Beta Paper',
+              aims: 0,
+              findings: 0,
+              claims: 0,
+              passages: 0,
+              profiles: 2,
+              rq_coverage: 1,
+              item_ids: [],
+              kind_counts: {},
+              collection_ids: [],
+            },
+          ],
+          recent_total: 25,
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const { effectScheduler, flushEffects } = createTestEffectScheduler();
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef, { effectScheduler }),
+        ApiService,
+        EventsService,
+        ToastService,
+        CiteModalService,
+        WorkspaceStateService,
+        { provide: Router, useValue: { url: '/desk', navigate: vi.fn(async () => true) } },
+        CheckService,
+      ],
+    });
+    const desk = runInInjectionContext(injector, () => new DeskComponent());
+    desk.ws.settings.set({
+      custom_claim_types: [{ slug: 'dataset', label: 'Dataset', description: '' }],
+    });
+
+    await desk.loadWorkspaceData();
+
+    // Pure claimKindKeyLabel helper
+    expect(claimKindKeyLabel('finding')).toBe('Finding');
+    expect(claimKindKeyLabel('cited')).toBe('Cited claim');
+    expect(claimKindKeyLabel('synthesized')).toBe('Synthesis');
+    expect(claimKindKeyLabel('model:explanation')).toBe('Explanation');
+    expect(claimKindKeyLabel('model:process')).toBe('Process');
+    expect(claimKindKeyLabel('model')).toBe('Explanation or process');
+    expect(claimKindKeyLabel('custom:dataset', desk.ws.customClaimTypes())).toBe('Dataset');
+
+    // Queue collections & collectionLabels
+    expect(desk.queueCollections()).toHaveLength(2);
+    expect(desk.collectionLabels(desk.recentSyntheses()[1])).toEqual(['Methods', 'Methods / Evaluation']);
+    expect(desk.collectionFilterOptions()).toEqual([
+      { key: 'all', label: 'All collections', count: 10 },
+      { key: 'col-1', label: 'Methods', count: 5 },
+      { key: 'col-2', label: 'Methods / Evaluation', count: 3 },
+      { key: '__unassigned__', label: 'Unassigned', count: 3 },
+    ]);
+
+    // Claims to check: kind options, groupKindSummary, and filtering
+    expect(desk.groupKindSummary(desk.checkGroups()[0])).toBe('3 findings · 1 cited claim');
+    expect(desk.groupKindSummary(desk.checkGroups()[1])).toBe('1 Dataset');
+    expect(desk.claimsKindOptions()).toEqual([
+      { key: 'all', label: 'All', count: 5 },
+      { key: 'finding', label: 'Finding', count: 3 },
+      { key: 'cited', label: 'Cited claim', count: 1 },
+      { key: 'custom:dataset', label: 'Dataset', count: 1 },
+    ]);
+    desk.claimsKindFilter.set('cited');
+    expect(desk.filteredCheckGroups().map((g) => g['ref'])).toEqual(['rev-1']);
+    expect(desk.filteredGroupIds(desk.checkGroups()[0])).toEqual(['fa-1']);
+    expect(desk.filteredClaimsToCheckCount()).toBe(1);
+    desk.claimsKindFilter.set('custom:dataset');
+    expect(desk.filteredCheckGroups().map((g) => g['ref'])).toEqual(['note-1']);
+    expect(desk.filteredGroupIds(desk.checkGroups()[1])).toEqual(['fn-4']);
+    expect(desk.filteredClaimsToCheckCount()).toBe(1);
+    desk.claimsKindFilter.set('all');
+
+    // New from synthesis: kind options, filtering, and filteredRecentSynthesisIds
+    expect(desk.synthesisKindOptions()).toEqual([
+      { key: 'all', label: 'All', count: 3 },
+      { key: 'synthesized', label: 'Synthesis', count: 1 },
+      { key: 'model:explanation', label: 'Explanation', count: 1 },
+      { key: 'model:process', label: 'Process', count: 1 },
+    ]);
+    desk.synthesisKindFilter.set('model:explanation');
+    expect(desk.filteredRecentSynthesisIds()).toEqual(['mo-1']);
+    desk.synthesisKindFilter.set('all');
+
+    // Recently extracted by AI: readingCounts with kind_counts, recentItemIds, recentTotal, recentKindOptions & filter
+    expect(desk.recentTotal()).toBe(25);
+    expect(desk.recentItemIds(desk.recent()[0])).toEqual(['fn-10', 'fn-11', 'fa-10', 'fn-12']);
+    expect(desk.recentItemIds(desk.recent()[1])).toEqual([]);
+    expect(desk.readingCounts(desk.recent()[0])).toBe('1 aim, 2 findings, 1 cited claim, 1 Dataset, 1 passage');
+    expect(desk.recentKindOptions()).toEqual([
+      { key: 'all', label: 'All', count: 2 },
+      { key: 'finding', label: 'Finding', count: 1 },
+      { key: 'cited', label: 'Cited claim', count: 1 },
+      { key: 'custom:dataset', label: 'Dataset', count: 1 },
+      { key: 'aims', label: 'Aim', count: 1 },
+      { key: 'passages', label: 'Passage', count: 1 },
+      { key: 'profiles', label: 'Profile field', count: 1 },
+      { key: 'rq_coverage', label: 'RQ assessment', count: 1 },
+    ]);
+    desk.recentKindFilter.set('cited');
+    expect(desk.filteredRecentItemIds(desk.recent()[0])).toEqual(['fa-10']);
+    desk.recentKindFilter.set('profiles');
+    expect(desk.filteredRecent().map((r) => r['slug'])).toEqual(['beta-2024']);
+    desk.recentKindFilter.set('all');
+    expect(desk.filteredRecentItemIds(desk.recent()[0])).toEqual(['fn-10', 'fn-11', 'fa-10', 'fn-12']);
+
+    // Collection filter applies across all 5 check queues
+    desk.collectionFilter.set('col-1');
+    expect(desk.filteredCheckGroups().map((g) => g['ref'])).toEqual(['rev-1']);
+    expect(desk.filteredCodingChecks().map((c) => c['slug'])).toEqual(['qual']);
+    expect(desk.filteredComparisonChecks()).toEqual([]);
+    expect(desk.filteredRecentSynthesisIds()).toEqual(['sf-1', 'mo-1']);
+    expect(desk.filteredRecent().map((r) => r['slug'])).toEqual(['alpha-2024']);
+
+    // Unassigned collection filter
+    desk.collectionFilter.set('__unassigned__');
+    expect(desk.filteredCheckGroups().map((g) => g['ref'])).toEqual(['note-1']);
+    expect(desk.filteredCodingChecks()).toEqual([]);
+    expect(desk.filteredComparisonChecks()).toEqual([]);
+    expect(desk.filteredRecentSynthesisIds()).toEqual(['mo-2']);
+    expect(desk.filteredRecent().map((r) => r['slug'])).toEqual(['beta-2024']);
+
+    // Effects auto-reset filters when their active option disappears OR when kind pills collapse below 2 distinct kinds
+    desk.collectionFilter.set('col-2');
+    desk.synthesisKindFilter.set('model:explanation');
+    flushEffects();
+    expect(desk.collectionFilter()).toBe('col-2');
+    // col-2 only has 1 synthesis kind (mo-1 -> explanation), so synthesisKindOptions has length 2 (< 3) and resets to 'all'
+    expect(desk.synthesisKindFilter()).toBe('all');
+
+    desk.collectionFilter.set('col-1');
+    desk.synthesisKindFilter.set('model:explanation');
+    flushEffects();
+    expect(desk.collectionFilter()).toBe('col-1');
+    expect(desk.synthesisKindFilter()).toBe('model:explanation');
+
+    desk.queueCollections.set([{ id: 'col-2', name: 'Evaluation', path: 'Evaluation' }]);
+    flushEffects();
+    expect(desk.collectionFilter()).toBe('all');
+
+    desk.recentSyntheses.set([
+      { id: 'sf-1', kind: 'synthesized', statement: 'Only synth', support_count: 1, collection_ids: ['col-1'] },
+    ]);
+    flushEffects();
+    expect(desk.synthesisKindFilter()).toBe('all');
+
+    // Singular '1 claim to check' in summarySubtitle
+    desk.ws.summary.set({ sources: 1, items: 1, open_proposals: 0, to_check: 1, reviews: 0 });
+    expect(desk.summarySubtitle()).toContain('1 claim to check');
   });
 });
 

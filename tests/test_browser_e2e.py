@@ -1991,9 +1991,14 @@ class TestBrowserE2E(unittest.TestCase):
         expect(answers.nth(1)).to_contain_text("No stated aim linked")
         expect(page.locator(".answer-row", has_text=aim_text)).to_have_count(1)
 
-        # Before checking, Desk's "Recently extracted by AI" summarizes unchecked AI aim & findings
+        # Before checking, Desk promotes the objected AI finding to "Claims to check" and summarizes remaining AI extractions
         page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
-        expect(page.get_by_role("region", name="Recently extracted by AI")).to_contain_text("1 aim, 2 findings", timeout=10000)
+        expect(page.get_by_role("region", name="Your work rests on this")).to_contain_text(
+            "AI claims with open verification objections", timeout=10000
+        )
+        recent_sec = page.get_by_role("region", name="Recently extracted by AI")
+        expect(recent_sec).to_contain_text("1 aim, 1 finding", timeout=10000)
+        expect(recent_sec).to_contain_text("1 RQ assessment", timeout=10000)
         page.goto(f"{self.base_url}/sources/spacing", wait_until="domcontentloaded")
 
         # "Check 2" walks both claims: passage on its page, objection shown, approving over it is explicit

@@ -531,6 +531,117 @@ def comparison_counts(ws: Workspace, rq_id: str) -> dict[str, int]:
     return {"candidates": candidates, "capabilities": capabilities, "cells": cells}
 
 
+def pending_comparison_checks(
+    ws: Workspace,
+    *,
+    source_collections: dict[str, set[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Count unchecked and expired comparison cells per active question, sorted by latest cell update DESC."""
+    conn = ws.db.conn
+    rows = conn.execute(
+        """SELECT cc.row_id, cc.column_id, cc.value, cc.note, cc.check_state, cc.check_sig, cc.updated_at,
+                  cr.rq_id, cr.item_id, cr.method_id,
+                  col.type AS col_type,
+                  rq.statement AS question
+           FROM compare_cells cc
+           JOIN compare_rows cr ON cr.id = cc.row_id
+           JOIN compare_columns col ON col.id = cc.column_id
+           JOIN items rq ON rq.id = cr.rq_id
+           WHERE rq.kind = 'question' AND rq.retracted = 0 AND rq.check_state != 'rejected'
+             AND cr.removed = 0 AND col.removed = 0 AND col.rq_id = cr.rq_id"""
+    ).fetchall()
+    row_meta: dict[str, tuple[str | None, set[str]]] = {}
+    by_rq: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        rid = r["row_id"]
+        if rid not in row_meta:
+            if r["method_id"]:
+                try:
+                    resolved = _resolve(conn, r["method_id"])
+                except LookupError:
+                    row_meta[rid] = (None, set())
+                else:
+                    msrcs: set[str] = set()
+                    if resolved.get("source_id"):
+                        msrcs.add(resolved["source_id"])
+                    for qr in conn.execute(
+                        "SELECT DISTINCT q.source_id FROM method_quotes mq JOIN quotes q ON q.id = mq.quote_id WHERE mq.method_id = ?",
+                        (resolved["id"],),
+                    ).fetchall():
+                        if qr["source_id"]:
+                            msrcs.add(qr["source_id"])
+                    row_meta[rid] = ("method", msrcs)
+            else:
+                it = conn.execute(
+                    "SELECT kind, model_type, claim_type, source_id FROM items WHERE id = ?",
+                    (r["item_id"],),
+                ).fetchone()
+                if it is None:
+                    row_meta[rid] = (None, set())
+                else:
+                    ctype = f"custom:{it['claim_type']}" if (it["kind"] == "finding" and it["claim_type"]) else str(it["model_type"])
+                    isrcs: set[str] = set()
+                    if it["source_id"]:
+                        isrcs.add(it["source_id"])
+                    for qr in conn.execute(
+                        "SELECT DISTINCT q.source_id FROM item_quotes iq JOIN quotes q ON q.id = iq.quote_id WHERE iq.item_id = ?",
+                        (r["item_id"],),
+                    ).fetchall():
+                        if qr["source_id"]:
+                            isrcs.add(qr["source_id"])
+                    row_meta[rid] = (ctype, isrcs)
+        ctype, cand_srcs = row_meta[rid]
+        if ctype != r["col_type"]:
+            continue
+        ev_rows = conn.execute(
+            "SELECT * FROM compare_evidence WHERE row_id = ? AND column_id = ? ORDER BY position, id",
+            (r["row_id"], r["column_id"]),
+        ).fetchall()
+        evidence = _evidence(conn, ev_rows)
+        state = compute_check_state(
+            stored_state=r["check_state"],
+            stored_sig=r["check_sig"],
+            current_sig=_signature(r["value"], r["note"], evidence),
+        )
+        if state not in ("unchecked", "expired"):
+            continue
+        rq_id = r["rq_id"]
+        entry = by_rq.setdefault(
+            rq_id,
+            {"rq_id": rq_id, "question": r["question"], "unchecked": 0, "expired": 0, "_latest": "", "_sources": set()},
+        )
+        entry[state] += 1
+        entry["_sources"].update(cand_srcs)
+        for e in evidence:
+            entry["_sources"].update(e["source_ids"])
+        updated_at = str(r["updated_at"] or "")
+        if updated_at > entry["_latest"]:
+            entry["_latest"] = updated_at
+    if source_collections is None:
+        source_collections = {}
+        if by_rq:
+            for sc in conn.execute(
+                """SELECT sc.collection_id, sc.source_id
+                   FROM source_collections sc
+                   JOIN sources s ON s.id = sc.source_id
+                   WHERE s.kind != 'manuscript'"""
+            ).fetchall():
+                source_collections.setdefault(sc["source_id"], set()).add(sc["collection_id"])
+    ordered = sorted(by_rq.values(), key=lambda e: e["rq_id"])
+    ordered.sort(key=lambda e: e["_latest"], reverse=True)
+    return [
+        {
+            "rq_id": e["rq_id"],
+            "question": e["question"],
+            "unchecked": e["unchecked"],
+            "expired": e["expired"],
+            "total": e["unchecked"] + e["expired"],
+            "collection_ids": sorted({cid for sid in e["_sources"] for cid in source_collections.get(sid, ())}),
+        }
+        for e in ordered
+    ]
+
+
 def delete_comparison_rows(tx: Any, rq_id: str) -> dict[str, int]:
     """Delete a question's comparison rows, columns, cells, evidence, and orphaned proposals (logged for Undo)."""
     row_ids = [r["id"] for r in tx.conn.execute("SELECT id FROM compare_rows WHERE rq_id = ?", (rq_id,)).fetchall()]
