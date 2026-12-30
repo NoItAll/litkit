@@ -3125,6 +3125,219 @@ class TestBrowserE2E(unittest.TestCase):
 
         self._assert_clean_browser(page, *errors)
 
+    def test_claims_subtabs_custom_types_annotations_quote_cards_and_pdf_figure_descriptions(self) -> None:
+        """Browser E2E: Claims subtabs (+ custom types), Annotations quote-on-card / text-above layout, PDF table/figure frames & LLM image descriptions."""
+        from playwright.sync_api import expect
+        from tests.test_pdf_and_vlm import _make_pdf_with_text_and_image
+
+        self.app.state.runner.update_settings({
+            "default_model": "litellm/mock-strong",
+            "small_model": "litellm/mock-fast",
+            "custom_claim_types": [
+                {"slug": "dataset", "label": "Dataset", "description": "Datasets and benchmarks introduced or evaluated"},
+            ],
+        })
+
+        pdf_path = _make_pdf_with_text_and_image(
+            self.tmp_path / "e2e-subtabs-pdf.pdf",
+            lines=[
+                (72, 60, "Structured Retrieval Benchmarks", 15),
+                (72, 95, "Hybrid indexing reduced tail latency by 42 percent across", 10),
+                (72, 109, "all evaluated scholarly corpora without recall loss.", 10),
+                (72, 136, "Prior work reported 18 percent gains on dense retrieval.", 10),
+                (72, 160, "Evaluation used the OpenScholar-2025 benchmark corpus.", 10),
+                (72, 184, "Only English abstracts were tested in this release.", 10),
+                (72, 214, "Table 1: Benchmark hyperparameters.", 10),
+                (72, 244, "Parameter value", 10),
+                (72, 258, "Learning rate 0.001", 10),
+                (72, 272, "Batch size 32", 10),
+                (72, 390, "Figure 1: Latency versus recall curve.", 10),
+            ],
+            img_rect=(72, 420, 220, 120),
+        )
+        src = ingest.ingest_pdf(self.ws, pdf_path, title="Structured Retrieval Benchmarks", year=2025, actor="human")
+
+        q_find = knowledge.add_quote(
+            self.ws, src["id"],
+            "Hybrid indexing reduced tail latency by 42 percent across all evaluated scholarly corpora without recall loss.",
+            page=1, actor="human",
+        )
+        q_cited = knowledge.add_quote(
+            self.ws, src["id"],
+            "Prior work reported 18 percent gains on dense retrieval.",
+            page=1, actor="human",
+        )
+        q_ds = knowledge.add_quote(
+            self.ws, src["id"],
+            "Evaluation used the OpenScholar-2025 benchmark corpus.",
+            page=1, actor="human",
+        )
+        knowledge.add_quote(
+            self.ws, src["id"],
+            "Only English abstracts were tested in this release.",
+            page=1, label="limitation", note="Language coverage limitation", actor="human",
+        )
+        knowledge.create_item(
+            self.ws, kind="finding", statement="Hybrid indexing cuts tail latency by 42%.",
+            source_id=src["id"], quote_ids=[q_find["id"]], actor="human",
+        )
+        knowledge.create_item(
+            self.ws, kind="cited", statement="Earlier dense retrieval gained 18%.",
+            source_id=src["id"], quote_ids=[q_cited["id"]], actor="human",
+        )
+        knowledge.create_item(
+            self.ws, kind="finding", claim_type="dataset",
+            statement="Uses the OpenScholar-2025 corpus.",
+            source_id=src["id"], quote_ids=[q_ds["id"]], actor="human",
+        )
+        sources.add_paper_rq(
+            self.ws, src["id"], "Does hybrid indexing cut tail latency?",
+            quote_id=q_find["id"], actor="human",
+        )
+        methods.add_method(self.ws, src["id"], q_find["id"], "Hybrid Indexing", description="Combines BM25 and vector search.", actor="human")
+        sources.add_annotation(
+            self.ws, src["id"], page=1, rects=[],
+            text="Prior work reported 18 percent gains on dense retrieval.",
+            color="yellow", note="Check whether this baseline tuned efSearch.", actor="human",
+        )
+
+        self.oc.answer = "Line chart showing latency decreasing steeply as recall stays above 0.95."
+        _ctx, page, *errors = self._open_authenticated_page()
+
+        # 1. Navigate to Research > Source > Claims tab and test subtabs including custom type "Dataset"
+        page.goto(f"{self.base_url}/sources/{src['slug']}", wait_until="domcontentloaded")
+        page.get_by_role("tab", name=re.compile(r"^Claims")).click()
+        subtabs = page.locator('lk-paper-claims-tab [role="tablist"][aria-label="Claim types"]')
+        expect(subtabs).to_be_visible(timeout=10000)
+
+        for lbl in ("All", "Findings", "Cited", "Dataset", "Aims", "Methods", "Limitations", "Figures & Tables"):
+            expect(subtabs.get_by_role("tab", name=re.compile(rf"^{re.escape(lbl)}"))).to_be_visible()
+
+        # Switch to custom type "Dataset" subtab -> ONLY Dataset claim visible
+        subtabs.get_by_role("tab", name=re.compile(r"^Dataset")).click()
+        claims_panel = page.locator("lk-paper-claims-tab")
+        expect(claims_panel).to_contain_text("Uses the OpenScholar-2025 corpus.")
+        expect(claims_panel).not_to_contain_text("Hybrid indexing cuts tail latency by 42%.")
+        expect(claims_panel).not_to_contain_text("Earlier dense retrieval gained 18%.")
+
+        # Switch to "Findings" -> ONLY built-in finding visible (excludes custom type)
+        subtabs.get_by_role("tab", name=re.compile(r"^Findings")).click()
+        expect(claims_panel).to_contain_text("Hybrid indexing cuts tail latency by 42%.")
+        expect(claims_panel).not_to_contain_text("Uses the OpenScholar-2025 corpus.")
+
+        # Switch to "Limitations" -> verify note sits ABOVE verbatim quote on recessed card bg
+        subtabs.get_by_role("tab", name=re.compile(r"^Limitations")).click()
+        expect(claims_panel).to_contain_text("Language coverage limitation")
+        expect(claims_panel).to_contain_text("Only English abstracts were tested in this release.")
+
+        # Switch to "Aims", click + Add aim -> input focuses under zoneless CD and saves a new aim
+        subtabs.get_by_role("tab", name=re.compile(r"^Aims")).click()
+        claims_panel.get_by_role("button", name="+ Add aim").click()
+        aim_input = claims_panel.get_by_label("Paper aim or research question")
+        expect(aim_input).to_be_visible(timeout=5000)
+        expect(aim_input).to_be_focused(timeout=5000)
+        aim_input.fill("Does recall stay flat under hybrid indexing?")
+        with page.expect_response(lambda r: "/paper-questions" in r.url and r.request.method == "POST" and r.status == 200):
+            claims_panel.get_by_role("button", name="Add", exact=True).click()
+        expect(claims_panel).to_contain_text("Does recall stay flat under hybrid indexing?", timeout=5000)
+
+        # 2. Figures & Tables subtab: cropped thumbnail loads + Describe images invokes LLM & displays lead-only description
+        subtabs.get_by_role("tab", name=re.compile(r"^Figures & Tables")).click()
+        thumb = claims_panel.locator("img.fig-thumb").first
+        expect(thumb).to_be_visible(timeout=10000)
+        self.assertGreater(thumb.evaluate("el => el.naturalWidth"), 0, "cropped figure thumbnail failed to load")
+
+        with page.expect_response(lambda r: r.url.endswith("/figures/describe") and r.request.method == "POST" and r.status == 200):
+            claims_panel.get_by_role("button", name="Describe images").click()
+        expect(claims_panel).to_contain_text("AI image description (lead only)", timeout=10000)
+        expect(claims_panel).to_contain_text("Line chart showing latency decreasing steeply", timeout=10000)
+
+        # 3. Text View: verify reflowed prose, Table/Figure start/end markers, and non-quotable inline AI description
+        page.locator("lk-source-viewer").get_by_role("button", name="Text", exact=True).click()
+        text_doc = page.locator("lk-source-text-view .text-doc")
+        expect(text_doc).to_be_visible(timeout=10000)
+        expect(text_doc).to_contain_text("Hybrid indexing reduced tail latency by 42 percent across all evaluated scholarly corpora without recall loss.")
+        expect(text_doc.locator(".block-edge-start", has_text="Table 1")).to_be_visible()
+        expect(text_doc.locator(".block-edge-end", has_text="Table 1")).to_be_visible()
+        expect(text_doc.locator(".block-edge-start", has_text="Figure 1")).to_be_visible()
+        expect(text_doc.locator(".block-edge-end", has_text="Figure 1")).to_be_visible()
+        vlm_box = text_doc.locator(".fig-vlm-block")
+        expect(vlm_box).to_be_visible(timeout=5000)
+        expect(vlm_box).to_contain_text("Line chart showing latency decreasing steeply")
+        self.assertEqual(vlm_box.evaluate("el => getComputedStyle(el).userSelect"), "none")
+
+        # 4. Annotations tab (Source Reader): verify comment is strictly ABOVE quote, quote on card bg, comment on normal bg
+        page.get_by_role("tab", name=re.compile(r"^Annotations")).click()
+        ann_card = page.locator("lk-annotations-overview .ann-card").first
+        expect(ann_card).to_be_visible(timeout=10000)
+        reader_layout = ann_card.evaluate(
+            """card => {
+              const comment = card.querySelector('.ann-comment-box');
+              const quote = card.querySelector('.ann-quote-btn');
+              const cr = comment.getBoundingClientRect();
+              const qr = quote.getBoundingClientRect();
+              return {
+                commentAbove: cr.bottom <= qr.top + 2,
+                cardBg: getComputedStyle(card).backgroundColor,
+                commentBg: getComputedStyle(comment).backgroundColor,
+                quoteBg: getComputedStyle(quote).backgroundColor,
+                hasQuoteClass: quote.classList.contains('lk-quote-box'),
+              };
+            }"""
+        )
+        self.assertTrue(reader_layout["commentAbove"], reader_layout)
+        self.assertTrue(reader_layout["hasQuoteClass"], reader_layout)
+        self.assertEqual(reader_layout["commentBg"], "rgba(0, 0, 0, 0)", reader_layout)
+        self.assertNotEqual(reader_layout["quoteBg"], reader_layout["cardBg"], reader_layout)
+        self.assertNotEqual(reader_layout["quoteBg"], "rgba(0, 0, 0, 0)", reader_layout)
+
+        # 5. Synth & Notes > Annotations (HighlightsPaneComponent): same comment-above-quote & quote-on-card check
+        page.goto(f"{self.base_url}/notes", wait_until="domcontentloaded")
+        page.locator("lk-synth-rail").get_by_role("tab", name="Annotations").click()
+        hl_card = page.locator("lk-highlights-pane .hl-card").first
+        expect(hl_card).to_be_visible(timeout=10000)
+        hl_layout = hl_card.evaluate(
+            """card => {
+              const comment = card.querySelector('.hl-note-trigger');
+              const quote = card.querySelector('.hl-quote');
+              const cr = comment.getBoundingClientRect();
+              const qr = quote.getBoundingClientRect();
+              return {
+                commentAbove: cr.bottom <= qr.top + 2,
+                cardBg: getComputedStyle(card).backgroundColor,
+                commentBg: getComputedStyle(comment).backgroundColor,
+                quoteBg: getComputedStyle(quote).backgroundColor,
+                hasQuoteClass: quote.classList.contains('lk-quote-box'),
+              };
+            }"""
+        )
+        self.assertTrue(hl_layout["commentAbove"], hl_layout)
+        self.assertTrue(hl_layout["hasQuoteClass"], hl_layout)
+        self.assertEqual(hl_layout["commentBg"], "rgba(0, 0, 0, 0)", hl_layout)
+        self.assertNotEqual(hl_layout["quoteBg"], hl_layout["cardBg"], hl_layout)
+        self.assertNotEqual(hl_layout["quoteBg"], "rgba(0, 0, 0, 0)", hl_layout)
+
+        # 6. Settings Drawer: verify Image description LLM override & Describe on upload toggle persist
+        page.locator("aside.rail").get_by_role("button", name="Settings", exact=True).click()
+        drawer = page.locator('aside.drawer[aria-label="Settings"]')
+        expect(drawer).to_be_visible(timeout=5000)
+        drawer.locator("details.adv-models summary").first.click()
+        vision_sel = drawer.locator('select[aria-label="Image description LLM"]')
+        expect(vision_sel).to_be_visible(timeout=5000)
+        self.assertIn("Use Primary LLM", vision_sel.locator("option").first.inner_text())
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "PATCH" and r.status == 200):
+            vision_sel.select_option("anthropic/claude-sonnet")
+
+        upload_cb = drawer.get_by_label("Describe PDF figure images automatically on upload")
+        with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "PATCH" and r.status == 200):
+            upload_cb.check()
+
+        saved_cfg = self.ws.get_settings()
+        self.assertEqual(saved_cfg.get("vision_model"), "anthropic/claude-sonnet")
+        self.assertTrue(saved_cfg.get("describe_figures_on_upload"))
+
+        self._assert_clean_browser(page, *errors)
+
 
 if __name__ == "__main__":
     unittest.main()

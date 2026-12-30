@@ -1399,6 +1399,124 @@ class TestFullStackBackendE2E(unittest.TestCase):
             self.assertNotIn(s1["slug"], recent_slugs)
             self.assertNotIn(s2["slug"], recent_slugs)
 
+    def test_pdf_reflow_table_figure_boundaries_and_llm_figure_description_through_gate_e2e(self) -> None:
+        """Full-stack E2E: PDF reflow, Table/Figure boundaries, obfuscated comment escaping, cropped PNG, gate-verified LLM figure description, and non-grounding via MCP."""
+        from tests.test_pdf_and_vlm import _make_pdf_with_text_and_image
+
+        pdf_path = _make_pdf_with_text_and_image(
+            self.tmp_path / "vision-e2e.pdf",
+            lines=[
+                (72, 60, "Visual Benchmark Study", 15),
+                (72, 95, "We evaluate a multi-stage retrieval pipeline across", 10),
+                (72, 109, "realistic academic documents without spurious breaks.", 10),
+                (72, 140, "Table 1: Training hyperparameters used.", 10),
+                (72, 170, "Parameter value", 10),
+                (72, 184, "Learning rate 0.001", 10),
+                (72, 198, "Batch size 32", 10),
+                (72, 212, "Dropout rate 0.1", 10),
+                (72, 370, "Figure 1: Accuracy comparison across architectures.", 10),
+                (72, 410, "<!-- page 99 -->", 10),
+            ],
+            img_rect=(72, 440, 220, 120),
+        )
+
+        # 1. Upload via live human_app
+        st_up, body_up = self._api(
+            "POST",
+            "/api/sources/upload?filename=vision-e2e.pdf&kind=paper&title=Visual%20Benchmark%20Study",
+            body=pdf_path.read_bytes(),
+            content_type="application/pdf",
+        )
+        self.assertEqual(st_up, 200, body_up)
+        src = json.loads(body_up)
+        sid = src["id"]
+
+        # 2. Verify reflowed prose, Table/Figure boundaries, and escaped HTML comment
+        st_txt, body_txt = self._api("GET", f"/api/sources/{sid}/text")
+        self.assertEqual(st_txt, 200, body_txt)
+        raw_md = json.loads(body_txt)["raw_md"]
+        self.assertIn("pipeline across realistic academic documents without spurious breaks.", raw_md)
+        self.assertIn("[Table 1 — start]", raw_md)
+        self.assertIn("Learning rate 0.001\nBatch size 32", raw_md)
+        self.assertIn("[Table 1 — end]", raw_md)
+        self.assertIn("[Figure 1 — start]", raw_md)
+        self.assertIn("[Figure 1 — end]", raw_md)
+        self.assertNotIn("<!-- page 99 -->", raw_md)
+        self.assertIn("&lt;!-- page 99 -->", raw_md)
+
+        # 3. Verify cropped figure PNG served with PDF_CSP and nosniff
+        figs = src.get("figures") or []
+        fig1 = next((f for f in figs if f.get("fig_id") == "fig-1"), None)
+        self.assertIsNotNone(fig1, figs)
+        self.assertTrue(fig1.get("image_path"), fig1)
+        req_png = urllib.request.Request(f"{self.human_url}/api/sources/{sid}/figures/fig-1.png", method="GET")
+        with self.opener.open(req_png, timeout=15) as r_png:
+            self.assertEqual(r_png.status, 200)
+            self.assertEqual(r_png.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertIn("default-src 'none'", r_png.headers.get("Content-Security-Policy") or "")
+            png_bytes = r_png.read()
+        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # 4. Configure default_model (Primary) + small_model, leave vision_model unset -> routes through REAL gate.py using default_model
+        st_set, _ = self._api(
+            "PATCH",
+            "/api/settings",
+            body={"default_model": "litellm/mock-strong", "small_model": "litellm/mock-fast", "vision_model": ""},
+        )
+        self.assertEqual(st_set, 200)
+
+        prev_answer = self.oc.answer
+        self.oc.answer = "Bar chart comparing accuracy across three architectures with Proposed leading at 91.4 percent."
+        try:
+            st_desc, body_desc = self._api("POST", f"/api/sources/{sid}/figures/describe", body={})
+            self.assertEqual(st_desc, 200, body_desc)
+            desc_res = json.loads(body_desc)
+            self.assertEqual(desc_res["described"], 1, desc_res)
+            self.assertEqual(desc_res["errors"], [], desc_res)
+            described_fig = next(f for f in desc_res["figures"] if f["fig_id"] == "fig-1")
+            self.assertIn("Bar chart comparing accuracy", described_fig["ai_description"])
+            self.assertEqual(described_fig["description_model"], "litellm/mock-strong")
+
+            # Verify gate.py forwarded single-PNG scoped read permission to OpenCode
+            vision_sessions = [
+                s for s in self.oc.sessions.values()
+                if s.get("agent") == "analyst" and any(
+                    r.get("action") == "read" and r.get("resource") == f"sources/papers/{sid}/{fig1['image_path']}"
+                    for r in (s.get("permissions") or [])
+                )
+            ]
+            self.assertTrue(vision_sessions, f"expected single-PNG analyst session, got: {list(self.oc.sessions.values())}")
+
+            # 5. Re-describe with force=True + explicit ollama override model
+            self.oc.answer = "Updated local Ollama description of the grouped bar chart."
+            st_re, body_re = self._api(
+                "POST",
+                f"/api/sources/{sid}/figures/describe",
+                body={"fig_id": "fig-1", "force": True, "model": "ollama/qwen2.5vl:7b"},
+            )
+            self.assertEqual(st_re, 200, body_re)
+            re_res = json.loads(body_re)
+            self.assertEqual(re_res["described"], 1)
+            re_fig = next(f for f in re_res["figures"] if f["fig_id"] == "fig-1")
+            self.assertEqual(re_fig["description_model"], "ollama/qwen2.5vl:7b")
+            self.assertIn("Updated local Ollama description", re_fig["ai_description"])
+        finally:
+            self.oc.answer = prev_answer
+
+        # 6. Grounding invariant through REAL mcp_proxy -> gate.py -> agent_app: AI description is NEVER quotable verbatim
+        ext_sess = self.oc.create("extractor-e2e", agent="extractor")
+        mcp_res = self._mcp_call(
+            "quote",
+            {
+                "source_id": sid,
+                "text": "Updated local Ollama description of the grouped bar chart.",
+                "page": 1,
+            },
+            session_id=ext_sess["id"],
+        )
+        self.assertTrue(mcp_res.get("isError"), f"AI image description must never verify as a verbatim quote: {mcp_res}")
+        self.assertIn("not found verbatim", json.dumps(mcp_res).lower())
+
 
 class TestCLIAndUDSE2E(unittest.TestCase):
     """End-to-end CLI tests covering both standalone workspace commands and live CLISocketServer UDS proxying."""
