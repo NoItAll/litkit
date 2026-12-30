@@ -1,10 +1,14 @@
 import '@angular/compiler';
 import { Injector, runInInjectionContext, signal } from '@angular/core';
 import { describe, expect, it, vi } from 'vitest';
+import { ChatVizCardComponent } from '../shared/chat-viz-card.component';
 import { VizViewComponent } from '../shared/viz-view.component';
+import { ApiService } from './api.service';
 import { CiteModalService } from './cite-modal.service';
+import { EventsService } from './events.service';
 import { baseAngularProviders } from './test-harness';
 import { ThemeService } from './theme.service';
+import { ToastService } from './toast.service';
 import { boundsOf, chartScene, citationTarget, edgePath, fittingLabels, isRecordId, placeNodes, relationLabel, toPanels, type ChartModel, type VizPanel } from './viz-model';
 
 const chart = (over: Record<string, unknown>) => toPanels({ kind: 'chart', ...over })[0].chart as ChartModel;
@@ -489,6 +493,52 @@ describe('citations', () => {
     } finally {
       (globalThis as Record<string, unknown>)['document'] = origDoc;
     }
+  });
+
+  it('opens VizView fullscreen from ChatVizCardComponent header both when expanded and when collapsed', () => {
+    const panels = toPanels({ kind: 'graph', title: 'Cohort Map', nodes: [{ id: 'a' }], edges: [] });
+    const openSpy = vi.fn();
+    const viewSig = signal<Partial<VizViewComponent> | undefined>({ openFullscreen: openSpy });
+    const apiMock = { client: { GET: vi.fn(), POST: vi.fn() } };
+    const eventsMock = { revision: signal(0), lastTables: signal<string[]>([]) };
+    const toastMock = { show: vi.fn(), copy: vi.fn() };
+    const citeMock = { openVizRecord: vi.fn() };
+
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(),
+        { provide: ApiService, useValue: apiMock },
+        { provide: EventsService, useValue: eventsMock },
+        { provide: ToastService, useValue: toastMock },
+        { provide: CiteModalService, useValue: citeMock },
+      ],
+    });
+
+    const card = runInInjectionContext(injector, () => new ChatVizCardComponent());
+    Object.defineProperty(card, 'event', { value: signal({ slug: 'cohort-map', action: 'created' as const }) });
+    Object.defineProperty(card, 'vizView', { value: viewSig });
+
+    // Disabled while loading or on error
+    expect(card.canOpenFullscreen()).toBe(false);
+    card.openFullscreen();
+    expect(openSpy).not.toHaveBeenCalled();
+
+    // Enabled when panels are loaded
+    card.panels.set(panels);
+    expect(card.canOpenFullscreen()).toBe(true);
+    card.openFullscreen();
+    expect(openSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking Full screen while collapsed expands the card and defers opening until VizView mounts
+    card.expanded.set(false);
+    viewSig.set(undefined);
+    card.openFullscreen();
+    expect(card.expanded()).toBe(true);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+
+    // Error hides header Full screen control
+    card.error.set('Failed to load');
+    expect(card.canOpenFullscreen()).toBe(false);
   });
 
   it('routes grading viz evidence chips through openVizRecord so dossier src- refs open directly instead of /api/references/resolve', () => {

@@ -61,7 +61,7 @@ const UNFILLED_MATRIX_LABELS = new Set(['not read for this', 'not addressed', 'â
   standalone: true,
   imports: [FocusTrapDirective, GraphCanvasComponent, ChartCanvasComponent],
   template: `
-    @if (allowFullscreen() && panels().length > 0) {
+    @if (allowFullscreen() && showFullscreenButton() && panels().length > 0) {
       <div class="viz-toolbar">
         <button
           type="button"
@@ -346,8 +346,10 @@ export class VizViewComponent implements OnDestroy {
   readonly panels = input.required<VizPanel[]>();
   /** Optional title shown in the full-screen header (named vizTitle to avoid colliding with HTML title tooltip). */
   readonly vizTitle = input<string>('');
-  /** Whether to show the full-screen expand control. */
+  /** Whether to allow full-screen mode. */
   readonly allowFullscreen = input<boolean>(true);
+  /** Whether to render the built-in inline Full screen toolbar button (set false when hosted in a card header). */
+  readonly showFullscreenButton = input<boolean>(true);
   /** True for manuscript/grading visualizations so bare dossier source refs open directly instead of research reference resolution. */
   readonly grading = input<boolean>(false);
   /** Source slugs and ids that can be opened, next to knowledge items and quotes. */

@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, input, linkedSignal, output, signal, untracked } from '@angular/core';
+import { Component, computed, effect, inject, input, linkedSignal, output, signal, untracked, viewChild } from '@angular/core';
 import { ApiService } from '../core/api.service';
 import type { ChatVizEvent } from '../core/chat-panel-helpers';
 import { CiteModalService } from '../core/cite-modal.service';
@@ -47,6 +47,17 @@ export type { ChatVizEvent } from '../core/chat-panel-helpers';
         </div>
 
         <div class="viz-card-actions">
+          @if (canOpenFullscreen()) {
+            <button
+              type="button"
+              class="ghost sm"
+              (click)="openFullscreen()"
+              title="Open visualization in full screen"
+              aria-label="Open visualization in full screen"
+            >
+              Full screen
+            </button>
+          }
           @if (isProposed() && proposalStatus() === 'open') {
             @if (!error()) {
               <button
@@ -135,7 +146,7 @@ export type { ChatVizEvent } from '../core/chat-panel-helpers';
           @if (error()) {
             <p class="muted mb-0">{{ error() }}</p>
           } @else if (panels(); as p) {
-            <lk-viz-view [panels]="p" [vizTitle]="displayTitle()" [grading]="vizScope() === 'grading'" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
+            <lk-viz-view [panels]="p" [vizTitle]="displayTitle()" [showFullscreenButton]="false" [grading]="vizScope() === 'grading'" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
           } @else {
             <p class="muted mb-0">Loading figure…</p>
           }
@@ -248,7 +259,11 @@ export class ChatVizCardComponent {
   readonly proposalStatus = signal<'open' | 'accepted' | 'dismissed'>('open');
   readonly proposalSummary = signal('');
   readonly savedCopySlug = signal('');
+  private readonly vizView = viewChild(VizViewComponent);
+  private readonly pendingFullscreen = signal(false);
   private seq = 0;
+
+  readonly canOpenFullscreen = computed(() => !this.error() && (this.panels()?.length ?? 0) > 0);
 
   readonly isProposed = computed(() => this.event().action === 'proposed' && Boolean(this.event().proposal_id));
 
@@ -284,6 +299,7 @@ export class ChatVizCardComponent {
       untracked(() => {
         this.error.set('');
         this.panels.set(null);
+        this.pendingFullscreen.set(false);
         this.savedCopySlug.set('');
         this.loadedTitle.set('');
         this.vizId.set('');
@@ -294,6 +310,21 @@ export class ChatVizCardComponent {
         this.proposalSummary.set('');
         void this.load(ev);
       });
+    });
+
+    effect(() => {
+      if (!this.pendingFullscreen()) return;
+      if (!this.expanded() || !this.canOpenFullscreen()) {
+        untracked(() => this.pendingFullscreen.set(false));
+        return;
+      }
+      const view = this.vizView();
+      if (view) {
+        untracked(() => {
+          this.pendingFullscreen.set(false);
+          view.openFullscreen();
+        });
+      }
     });
 
     watchEventsTables(this.events, new Set(['visualizations', 'proposals']), () => {
@@ -456,6 +487,18 @@ export class ChatVizCardComponent {
         },
       };
     });
+  }
+
+  openFullscreen(): void {
+    if (!this.canOpenFullscreen()) return;
+    const view = this.vizView();
+    if (view) {
+      this.pendingFullscreen.set(false);
+      view.openFullscreen();
+      return;
+    }
+    this.expanded.set(true);
+    this.pendingFullscreen.set(true);
   }
 
   copyEmbed(): void {
