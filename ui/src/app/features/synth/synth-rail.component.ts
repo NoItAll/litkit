@@ -2,12 +2,13 @@ import { Component, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { FocusTrapDirective } from '../../core/focus-trap';
 import { NoteTreeSectionComponent } from '../../shared/note-tree-section.component';
+import { WorkspaceChatListComponent } from '../../shared/workspace-chat-list.component';
 import { SynthStore } from './synth.store';
 
 @Component({
   selector: 'lk-synth-rail',
   standalone: true,
-  imports: [FormsModule, FocusTrapDirective, NoteTreeSectionComponent],
+  imports: [FormsModule, FocusTrapDirective, NoteTreeSectionComponent, WorkspaceChatListComponent],
   template: `
     <aside class="synth-rail" aria-label="Synth, notes, and annotations">
       <div class="rail-head-bar">
@@ -152,112 +153,33 @@ import { SynthStore } from './synth.store';
             (showAllNotes)="store.selectProject('')"
           />
 
-          <section class="rail-group">
-            <div class="row between group-head">
-              <button type="button" class="group-toggle" (click)="store.chatsCollapsed.set(!store.chatsCollapsed())">
-                <span class="chev">{{ store.chatsCollapsed() ? '▸' : '▾' }}</span>
-                <span class="sec-lbl">Chats ({{ store.filteredChats().length }})</span>
-              </button>
-              <button type="button" class="ghost sm tiny-btn" [disabled]="store.creatingChat()" (click)="store.createBlankChat()">
-                + Chat
-              </button>
-            </div>
-
-            @if (!store.chatsCollapsed()) {
-              @if (store.filteredChats().length === 0) {
-                <div class="rail-empty muted">
-                  @if (store.railFilter().trim()) {
-                    No matching chats.
-                  } @else if (store.activeProjectId()) {
-                    <div>No chats in this project yet.</div>
-                    <div class="rail-empty-actions">
-                      <button type="button" class="ghost sm tiny-btn" (click)="store.selectProject('')">Show all chats</button>
-                    </div>
-                  } @else {
-                    No Synth chats yet.
-                  }
-                </div>
-              } @else {
-                <div class="group-list" role="list" aria-label="Saved Synth chats">
-                  @for (ch of store.filteredChats(); track ch['id']) {
-                    <div
-                      class="chat-item"
-                      role="listitem"
-                      [class.active]="store.activeChatId() === String(ch['id']) && stageView() !== 'note'"
-                    >
-                      @if (store.renamingChatId() === String(ch['id'])) {
-                        <form
-                          class="chat-rename-form"
-                          lkFocusTrap
-                          [trapEscape]="true"
-                          (escapeClose)="store.cancelRenameChat()"
-                          (ngSubmit)="store.submitRenameChat(String(ch['id']))"
-                        >
-                          <input
-                            type="text"
-                            [(ngModel)]="store.renameChatTitle"
-                            name="renameChatTitle"
-                            class="filter-input"
-                            placeholder="Chat title…"
-                            aria-label="Chat title"
-                            data-autofocus
-                          />
-                          <div class="row between">
-                            <button type="button" class="ghost sm tiny-btn" (click)="store.cancelRenameChat()">Cancel</button>
-                            <button
-                              type="submit"
-                              class="primary sm tiny-btn"
-                              [disabled]="!store.renameChatTitle.trim() || store.renamingChatBusy()"
-                            >
-                              Save
-                            </button>
-                          </div>
-                        </form>
-                      } @else {
-                        <button
-                          type="button"
-                          class="chat-select"
-                          [attr.aria-current]="store.activeChatId() === String(ch['id']) ? 'true' : null"
-                          (click)="store.selectChat(String(ch['id']))"
-                          (dblclick)="store.startRenameChat(ch, $event)"
-                          title="Double-click to rename chat"
-                        >
-                          <span class="chat-title">{{ ch['title'] || 'Synth session' }}</span>
-                          <span class="chat-meta muted">{{ store.chatMetaSummary(ch) }}</span>
-                        </button>
-
-                        @if (store.confirmDeleteChatId() === String(ch['id'])) {
-                          <div class="delete-confirm">
-                            <button type="button" class="danger sm tiny-btn" (click)="store.deleteChat(String(ch['id']))">Del</button>
-                            <button type="button" class="ghost sm tiny-btn" (click)="store.confirmDeleteChatId.set('')">✕</button>
-                          </div>
-                        } @else {
-                          <button
-                            type="button"
-                            class="ghost sm chat-act-btn"
-                            (click)="store.startRenameChat(ch, $event)"
-                            aria-label="Rename chat"
-                            title="Rename chat"
-                          >
-                            ✎
-                          </button>
-                          <button
-                            type="button"
-                            class="ghost sm chat-del"
-                            (click)="store.confirmDeleteChatId.set(String(ch['id']))"
-                            aria-label="Delete chat"
-                            title="Delete chat"
-                          >
-                            ×
-                          </button>
-                        }
-                      }
-                    </div>
-                  }
-                </div>
-              }
-            }
-          </section>
+          <lk-workspace-chat-list
+            [chats]="store.filteredChats()"
+            [activeChatId]="store.activeChatId()"
+            [chatVisible]="stageView() !== 'note'"
+            [collapsed]="store.chatsCollapsed()"
+            [creatingChat]="store.creatingChat()"
+            [renamingChatId]="store.renamingChatId()"
+            [renamingChatBusy]="store.renamingChatBusy()"
+            [renameChatTitle]="store.renameChatTitle"
+            [confirmDeleteChatId]="store.confirmDeleteChatId()"
+            [emptyLabel]="store.activeProjectId() ? 'No chats in this project yet.' : 'No Synth chats yet.'"
+            [filterActive]="!!store.railFilter().trim()"
+            [showAllActionLabel]="store.activeProjectId() ? 'Show all chats' : ''"
+            [metaSummary]="chatMetaSummaryBound"
+            defaultTitle="Synth session"
+            listAriaLabel="Saved Synth chats"
+            (collapsedChange)="store.chatsCollapsed.set($event)"
+            (createChat)="store.createBlankChat()"
+            (selectChat)="store.selectChat($event)"
+            (startRename)="store.startRenameChat($event.chat, $event.event)"
+            (cancelRename)="store.cancelRenameChat()"
+            (submitRename)="store.submitRenameChat($event)"
+            (renameTitleChange)="store.renameChatTitle = $event"
+            (confirmDeleteChange)="store.confirmDeleteChatId.set($event)"
+            (deleteChat)="store.deleteChat($event)"
+            (showAll)="store.selectProject('')"
+          />
 
           <section class="rail-group">
             <div class="row between group-head">
@@ -691,4 +613,5 @@ export class SynthRailComponent {
   readonly stageView = this.store.stageView;
   readonly noteMarksListBound = (n: Record<string, unknown>) => this.store.noteMarksList(n);
   readonly noteMarkToneBound = (n: Record<string, unknown>) => this.store.noteMarkTone(n);
+  readonly chatMetaSummaryBound = (ch: Record<string, unknown>) => this.store.chatMetaSummary(ch);
 }

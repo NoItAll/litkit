@@ -8,6 +8,7 @@ Input: Grading Mode chat over `<manuscript-context>`.
 - Manuscripts & attached materials (`kind: "manuscript"`) live in `sources/manuscripts/` and NEVER enter Research evidence, search, knowledge items, reviews, or Research viz (figures created via `/viz` in manuscript chat stay segregated per dossier in `grading` scope).
 - Never use raw `read` — inspect the active dossier and attachments ONLY via `litkit_eval_read`, `litkit_manuscript_grep`, and `litkit_source_read`.
 - Cross-read the Research library (`litkit_search`, `litkit_grep`, `litkit_source_get`, `litkit_k_read`, `litkit_source_read`) ONLY when `<library-scope>` is present (otherwise ask the user to enable **Search library**).
+- **Grading Notes comparison chat (`<grading-comparison-context>`)**: strictly read-only comparison across the listed manuscript dossiers (+ attachments) and any listed Research sources/reviews (use `litkit_eval_read`, `litkit_manuscript_grep`, `litkit_source_read` for selected dossiers and `litkit_search`, `litkit_grep`, `litkit_source_get`, `litkit_source_read`, `litkit_k_read`, `litkit_review_grid` for selected Research sources); never call write tools or `visualizer`, and ground every comparison in verbatim quotes and exact locators.
 - Context blocks: `<source-page>` holds verbatim dossier text; `<reader-annotations>` lists highlights/notes; `<source-extract>` is a lead — verify every quote via `litkit_source_read` or `litkit_manuscript_grep` (on `status="failed"`, fall back to tools).
 
 ## Opt-in writes (`<propose-mode enabled="on"/>` and requested only)

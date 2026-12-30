@@ -285,7 +285,7 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
         """Return all root and subagent session IDs belonging to Grading Mode chats or `/verify --manuscript` jobs."""
         conn = self.ws.db.conn
         roots: set[str] = set()
-        for r in conn.execute("SELECT session_id FROM chats WHERE kind = 'manuscript' AND session_id IS NOT NULL").fetchall():
+        for r in conn.execute("SELECT session_id FROM chats WHERE kind IN ('manuscript', 'grading') AND session_id IS NOT NULL").fetchall():
             if r["session_id"]:
                 roots.add(str(r["session_id"]))
         for r in conn.execute("SELECT session_id, args_text FROM jobs WHERE cmd = 'verify' AND session_id IS NOT NULL").fetchall():

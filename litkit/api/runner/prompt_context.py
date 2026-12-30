@@ -212,7 +212,7 @@ def _build_recent_chat_block(
     return ("<recent-chat>\n" + "\n".join(kept) + "\n</recent-chat>") if kept else ""
 
 
-def _numbered_note(body: str, limit: int) -> str:
+def _numbered_note(body: str, limit: int, *, can_read_note: bool = True) -> str:
     full = body or ""
     clipped = full[:limit]
     if not clipped:
@@ -220,7 +220,8 @@ def _numbered_note(body: str, limit: int) -> str:
     out = "\n".join(f"{i}: {ln}" for i, ln in enumerate(clipped.splitlines(), 1))
     if len(full) > limit:
         omitted = len(full) - limit
-        out += f"\n[cut: {omitted:,} of {len(full):,} characters not shown; read the rest with note_read]"
+        tail = "; read the rest with note_read" if can_read_note else ""
+        out += f"\n[cut: {omitted:,} of {len(full):,} characters not shown{tail}]"
     return out
 
 
@@ -236,11 +237,13 @@ def _linked_ref_allowed(
 ) -> bool:
     """Enforce chat-scope isolation on resolved <attached-context> refs (matching agent_app.py)."""
     if rk == "note":
-        if chat_kind == "manuscript":
+        if chat_kind in ("manuscript", "grading"):
             return False
         if allowed_paper_ids is not None:
             return bool(allowed_note_ids and str(data.get("id") or "") in allowed_note_ids)
         return True
+    if rk == "viz" and chat_kind == "grading":
+        return False
     if allowed_paper_ids is None:
         return True
     if rk == "source":

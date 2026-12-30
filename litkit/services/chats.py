@@ -202,7 +202,7 @@ def delete_synth_project(ws: Workspace, ref: str, *, actor: Actor = "human") -> 
 
 
 def _clean_chat_scope(raw_scope: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Validate and normalize chat scope fields (such as per-chat small_model)."""
+    """Validate and normalize chat scope fields (such as per-chat small_model and manuscripts)."""
     if raw_scope is None:
         return None
     cleaned = dict(raw_scope)
@@ -212,10 +212,22 @@ def _clean_chat_scope(raw_scope: dict[str, Any] | None) -> dict[str, Any] | None
             cleaned["small_model"] = parsed_sm
         else:
             cleaned.pop("small_model", None)
+    if "manuscripts" in cleaned:
+        raw_ms = cleaned.get("manuscripts")
+        if raw_ms is None:
+            cleaned.pop("manuscripts", None)
+        elif isinstance(raw_ms, list):
+            cleaned["manuscripts"] = list(dict.fromkeys(str(m).strip() for m in raw_ms if str(m or "").strip()))
+        else:
+            raise ValueError("scope.manuscripts must be a list of strings")
     return cleaned
 
 
 def _resolve_chat_source(ws: Workspace, kind: str, source_id: str | None) -> str | None:
+    if kind == "grading":
+        if source_id is not None and str(source_id).strip():
+            raise ValueError("grading chat cannot have a single source_id; select manuscripts in scope")
+        return None
     if not source_id or not str(source_id).strip():
         if kind in ("reader", "manuscript"):
             raise ValueError(f"{kind} chat requires source_id")
@@ -246,13 +258,13 @@ def create_chat(
 ) -> dict[str, Any]:
     from .notes_chats import get_note
 
-    if kind not in ("reader", "synth", "manuscript"):
-        raise ValueError("chat kind must be reader, synth, or manuscript")
+    if kind not in ("reader", "synth", "manuscript", "grading"):
+        raise ValueError("chat kind must be reader, synth, manuscript, or grading")
     resolved_source_id = _resolve_chat_source(ws, kind, source_id)
     resolved_project_id: str | None = None
     eff_scope = dict(_clean_chat_scope(scope) or {})
     if project_id is not None and str(project_id).strip():
-        if kind in ("manuscript", "reader"):
+        if kind in ("manuscript", "reader", "grading"):
             raise ValueError(f"{kind} chat cannot be attached to a synthesis project")
         resolved_project_id = _resolve_project_id(ws, str(project_id).strip())
         if not eff_scope:
@@ -261,7 +273,8 @@ def create_chat(
                 eff_scope = json.loads(prow["scope_json"] or "{}")
     resolved_note_id: str | None = None
     if note_id is not None and str(note_id).strip():
-        resolved_note_id = get_note(ws, str(note_id).strip(), scope="research")["id"]
+        note_scope = "grading" if kind == "grading" else "research"
+        resolved_note_id = get_note(ws, str(note_id).strip(), scope=note_scope)["id"]
     clean_thinking = parse_thinking_variant(thinking)
     ts = now_iso()
     cid = short_id(
@@ -353,7 +366,7 @@ def update_chat(
         updates["project_id"] = None
     elif project_id is not None:
         if project_id.strip():
-            if row["kind"] in ("manuscript", "reader"):
+            if row["kind"] in ("manuscript", "reader", "grading"):
                 raise ValueError(f"{row['kind']} chat cannot be attached to a synthesis project")
             updates["project_id"] = _resolve_project_id(ws, project_id.strip())
         else:
@@ -366,7 +379,8 @@ def update_chat(
         if not note_id.strip():
             updates["note_id"] = None
         else:
-            note = get_note(ws, note_id.strip(), scope="research")
+            note_scope = "grading" if row["kind"] == "grading" else "research"
+            note = get_note(ws, note_id.strip(), scope=note_scope)
             updates["note_id"] = note["id"]
     with ws.db.transaction(actor="human", record_revision=False) as tx:
         updated = tx.update_row("chats", {"id": chat_id}, updates)

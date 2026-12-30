@@ -11,7 +11,14 @@ import {
 import { ActivatedRoute, Router } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../core/api.service';
-import { mergeChatMetadata } from '../../core/chat-scope';
+import {
+  DRAFT_CHAT_ID,
+  type ScopeState,
+  hasResearchScope,
+  mergeChatMetadata,
+  parseScope,
+  serializeScope,
+} from '../../core/chat-scope';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { formatWhen } from '../../core/date-format';
 import { EventsService, watchEventsTables } from '../../core/events.service';
@@ -32,18 +39,7 @@ import { NoteDevilEvent, NotePaneComponent } from './note-pane.component';
 
 export type SidebarMode = 'workspace' | 'highlights';
 export type StageView = 'note' | 'split' | 'chat';
-export const DRAFT_CHAT_ID = '__draft__';
-
-export interface ScopeState {
-  collections: string[];
-  sources: string[];
-  clusters: string[];
-  codebooks: string[];
-  studies: string[];
-  review: string;
-  note_ids: string[];
-  linked_refs: string[];
-}
+export { DRAFT_CHAT_ID, type ScopeState, parseScope, serializeScope };
 
 export interface ActiveVizState {
   id: string;
@@ -52,35 +48,6 @@ export interface ActiveVizState {
   kind: string;
   owner: string;
   panels: VizPanel[];
-}
-
-export function parseScope(raw: unknown): ScopeState {
-  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const strArr = (v: unknown): string[] =>
-    Array.isArray(v) ? v.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
-  return {
-    collections: strArr(obj['collections']),
-    sources: strArr(obj['sources']),
-    clusters: strArr(obj['clusters']),
-    codebooks: strArr(obj['codebooks']),
-    studies: strArr(obj['studies']),
-    review: typeof obj['review'] === 'string' ? obj['review'].trim() : '',
-    note_ids: strArr(obj['note_ids']),
-    linked_refs: strArr(obj['linked_refs']),
-  };
-}
-
-export function serializeScope(s: ScopeState): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  if (s.collections.length > 0) out['collections'] = s.collections;
-  if (s.sources.length > 0) out['sources'] = s.sources;
-  if (s.clusters.length > 0) out['clusters'] = s.clusters;
-  if (s.codebooks.length > 0) out['codebooks'] = s.codebooks;
-  if (s.studies.length > 0) out['studies'] = s.studies;
-  if (s.review) out['review'] = s.review;
-  if (s.note_ids.length > 0) out['note_ids'] = s.note_ids;
-  if (s.linked_refs.length > 0) out['linked_refs'] = s.linked_refs;
-  return out;
 }
 
 @Injectable()
@@ -330,17 +297,7 @@ export class SynthStore implements OnDestroy {
     return buildReviewRqOptions(revQs, this.researchQuestions());
   });
 
-  readonly hasPaperScope = computed(() => {
-    const s = this.activeScope();
-    return (
-      s.collections.length > 0 ||
-      s.sources.length > 0 ||
-      s.clusters.length > 0 ||
-      s.codebooks.length > 0 ||
-      s.studies.length > 0 ||
-      Boolean(s.review)
-    );
-  });
+  readonly hasPaperScope = computed(() => hasResearchScope(this.activeScope()));
 
   readonly primaryNote = computed<Record<string, unknown> | null>(() => {
     const ref = String(this.activeChat()?.['note_id'] ?? '').trim();
@@ -2056,7 +2013,17 @@ export class SynthStore implements OnDestroy {
   async clearAllPaperScope(): Promise<void> {
     const s = this.activeScope();
     await this.patchActiveChat({
-      scope: serializeScope({ collections: [], sources: [], clusters: [], codebooks: [], studies: [], review: '', note_ids: s.note_ids, linked_refs: s.linked_refs }),
+      scope: serializeScope({
+        ...s,
+        manuscripts: [],
+        search_library: false,
+        collections: [],
+        sources: [],
+        clusters: [],
+        codebooks: [],
+        studies: [],
+        review: '',
+      }),
     });
   }
 

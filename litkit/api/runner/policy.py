@@ -9,7 +9,7 @@ from typing import Any
 from ...agent import _tool_error_suffix, is_permission_error
 from ...models import canonical_digest
 from ...services.workspace import Workspace
-from .._scope import resolve_library_scope
+from .._scope import resolve_grading_research_scope, resolve_library_scope
 from ..agent_app import AGENT_TOOL_ALLOWLIST
 
 RUNNER_LOGGER = logging.getLogger("litkit.api.agent_runner")
@@ -131,7 +131,7 @@ def _chat_session_policy(kind: str, *, propose: bool) -> _ChatSessionPolicy:
     and bump the policy_sig version (`"v"`).
     """
     _ = propose
-    agent = "manuscript-chat" if kind == "manuscript" else ("analyst-propose" if kind == "synth" else "litdesk-chat")
+    agent = "manuscript-chat" if kind in ("manuscript", "grading") else ("analyst-propose" if kind == "synth" else "litdesk-chat")
     session_propose = True
     use_agent_permissions = True
     return _ChatSessionPolicy(
@@ -163,14 +163,14 @@ def _chat_permissions(
     _ = (source_id, attachment_ids, search_library, allowed_paper_ids)
     _allow_mcp = lambda tools: [{"action": f"litkit_{t}", "resource": "*", "effect": "allow"} for t in tools]
     _allow_skills = lambda skills: [{"action": "skill", "resource": s, "effect": "allow"} for s in skills]
-    if kind == "manuscript":
+    if kind in ("manuscript", "grading"):
         rules: list[dict[str, str]] = [
             {"action": "*", "resource": "*", "effect": "deny"},
             *_allow_skills(_MANUSCRIPT_SKILLS),
             {"action": "subagent", "resource": "visualizer", "effect": "allow"},
             *_allow_mcp(_MANUSCRIPT_CHAT_MCP),
         ]
-        if propose:
+        if propose and kind == "manuscript":
             rules.extend(_allow_mcp(_MANUSCRIPT_PROPOSE_MCP))
         return rules
     if kind == "reader":
@@ -217,5 +217,8 @@ def _resolve_chat_library_scope(
     """
     if kind == "synth":
         return True, None, None
+    if kind == "grading":
+        lib = resolve_grading_research_scope(ws, scope)
+        return lib.search_library, lib.allowed_paper_ids, lib.extra_paper_ids
     lib = resolve_library_scope(ws, source_id, scope, include_own=(kind == "reader"))
     return lib.search_library, lib.allowed_paper_ids, lib.extra_paper_ids

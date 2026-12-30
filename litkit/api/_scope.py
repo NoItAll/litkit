@@ -108,6 +108,81 @@ def manuscript_dossier_ids(ws: Workspace, ms_id: str | None) -> set[str]:
     }
 
 
+def resolve_grading_manuscripts(ws: Workspace, scope: dict[str, Any]) -> tuple[list[dict[str, Any]], set[str]]:
+    """Resolve selected root manuscript dossiers and their full dossier IDs (roots + attachments)."""
+    raw = scope.get("manuscripts")
+    if not isinstance(raw, (list, tuple)):
+        return [], set()
+    selected: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    dossier_ids: set[str] = set()
+    for entry in raw:
+        ref = str(entry or "").strip()
+        if not ref:
+            continue
+        row = ws.db.conn.execute(
+            "SELECT * FROM sources WHERE kind = 'manuscript' AND parent_source_id IS NULL AND (id = ? OR slug = ?)",
+            (ref, ref),
+        ).fetchone()
+        if row is None:
+            continue
+        ms_id = str(row["id"])
+        if ms_id in seen_ids:
+            continue
+        seen_ids.add(ms_id)
+        selected.append(dict(row))
+        dossier_ids.update(manuscript_dossier_ids(ws, ms_id))
+    return selected, dossier_ids
+
+
+def resolve_scoped_review_rows(ws: Workspace, scope: dict[str, Any]) -> list[dict[str, Any]]:
+    """Resolve research review rows referenced by scope.review / scope.reviews (never manuscript evaluations)."""
+    raw_refs: list[str] = []
+    rv_single = scope.get("review")
+    if isinstance(rv_single, str) and rv_single.strip():
+        raw_refs.append(rv_single.strip())
+    rv_many = scope.get("reviews")
+    if isinstance(rv_many, list):
+        for rv in rv_many:
+            if isinstance(rv, str) and rv.strip():
+                raw_refs.append(rv.strip())
+    elif isinstance(rv_many, str) and rv_many.strip():
+        raw_refs.append(rv_many.strip())
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for ref in raw_refs:
+        rrow = ws.db.conn.execute(
+            "SELECT id, slug, title FROM reviews WHERE kind = 'review' AND manuscript_source_id IS NULL AND (id = ? OR slug = ?)",
+            (ref, ref),
+        ).fetchone()
+        if rrow is not None and str(rrow["id"]) not in seen:
+            seen.add(str(rrow["id"]))
+            out.append(dict(rrow))
+    return out
+
+
+def resolve_grading_research_scope(ws: Workspace, scope: dict[str, Any]) -> LibraryScope:
+    """Resolve optional Research library scope for Grading Notes comparison chat."""
+    research_scope: dict[str, Any] = {}
+    for k in _SYNTH_SCOPE_KEYS:
+        val = scope.get(k)
+        if isinstance(val, list):
+            cleaned = [str(v).strip() for v in val if str(v or "").strip()]
+            if cleaned:
+                research_scope[k] = cleaned
+        elif isinstance(val, str) and val.strip():
+            clean = val.strip()
+            research_scope[k] = clean if k == "review" else [clean]
+    if research_scope:
+        resolved_ids = search.resolve_scope(ws, research_scope) or []
+        lib_cols = research_scope.get("collections") or []
+        allowed_cols = set(sources.descendant_collection_ids(ws, lib_cols)) if lib_cols else set()
+        return LibraryScope(True, resolved_ids, resolved_ids, allowed_cols)
+    if bool(scope.get("search_library", False)):
+        return LibraryScope(True, None, None, None)
+    return LibraryScope(False, [], [], set())
+
+
 def parse_verify_manuscript_ref(args_text: str) -> str:
     """Extract the `--manuscript <ref>` or `--manuscript=<ref>` target from `/verify` job arguments."""
     try:

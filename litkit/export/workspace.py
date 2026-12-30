@@ -288,7 +288,7 @@ def export_synth_project(
     if chats:
         lines += ["## Chats", ""]
         lines += [
-            f"- [{_esc_md_label(ch['title'] or ch['id'])}](../{'manuscripts/chats' if ch['kind'] == 'manuscript' else 'chats'}/{ch['id']}.md) (`{ch['kind']}`)"
+            f"- [{_esc_md_label(ch['title'] or ch['id'])}](../{'manuscripts/chats' if ch['kind'] in ('manuscript', 'grading') else 'chats'}/{ch['id']}.md) (`{ch['kind']}`)"
             for ch in chats
         ]
         lines.append("")

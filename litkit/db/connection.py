@@ -460,7 +460,7 @@ class Database:
             ("sources", ("ON DELETE CASCADE", "'data'", "'other'")),
             ("reviews", ("'expose'", "doc_type")),
             ("evaluation_findings", ("'materials'", "'quality'")),
-            ("chats", ("'manuscript'",)),
+            ("chats", ("'manuscript'", "'grading'")),
             ("search_units", ("'source'",)),
             ("compare_columns", ("custom:%",)),
         )

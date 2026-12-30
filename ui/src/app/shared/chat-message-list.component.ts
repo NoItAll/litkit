@@ -25,7 +25,9 @@ export interface MessageVizSlot {
             ? 'Discuss this source. Type / for modes, /viz subagent, or /compact.'
             : mode() === 'manuscript'
               ? 'Ask about this manuscript, attached materials, or citations. Type / for modes, /viz subagent, or /compact.'
-              : 'Discuss across your sources. Type / for modes, /viz subagent, or /compact.') }}
+              : mode() === 'grading'
+                ? 'Discuss across your selected manuscripts, research sources, and grading notes. Type / for discussion modes or /compact.'
+                : 'Discuss across your sources. Type / for modes, /viz subagent, or /compact.') }}
         </p>
       </div>
     }
@@ -73,14 +75,14 @@ export interface MessageVizSlot {
                   [event]="ve"
                   [collapsedByDefault]="vizSlot.olderSlugs.has(ve.slug) && ve.action !== 'proposed'"
                   [showInsertInNote]="showInsertVizInNote()"
-                  [showCopyLink]="mode() !== 'manuscript'"
+                  [showCopyLink]="mode() !== 'manuscript' && mode() !== 'grading'"
                   (openViz)="openChatViz.emit($event)"
                   (insertInNote)="insertVizInNote.emit($event)"
                   (linkToChat)="linkVizToChat.emit($event)"
                 />
               }
             }
-            @let cited = mode() === 'manuscript' ? [] : citedItems(String(m['content'] || ''));
+            @let cited = mode() === 'manuscript' || mode() === 'grading' ? [] : citedItems(String(m['content'] || ''));
             @if (mapped() === m) {
               @defer {
                 <lk-evidence-map
@@ -100,7 +102,7 @@ export interface MessageVizSlot {
               @if (mode() !== 'manuscript') {
                 <button type="button" class="ghost sm" (click)="sendToNote.emit(String(m['content'] || ''))">→ Note</button>
               }
-              @if (mode() === 'synth') {
+              @if (mode() === 'synth' || mode() === 'grading') {
                 <button type="button" class="ghost sm" (click)="createNote.emit(String(m['content'] || ''))">+ New Note</button>
               }
               @if (mode() === 'reader') {
@@ -279,7 +281,7 @@ export class ChatMessageListComponent {
   readonly stripVizCommandText = stripVizCommandText;
 
   readonly chatId = input<string>('');
-  readonly mode = input<'reader' | 'synth' | 'manuscript'>('synth');
+  readonly mode = input<'reader' | 'synth' | 'manuscript' | 'grading'>('synth');
   readonly emptyHint = input<string>('');
   readonly messages = input<Record<string, unknown>[]>([]);
   readonly messageVizByIndex = input<MessageVizSlot[]>([]);

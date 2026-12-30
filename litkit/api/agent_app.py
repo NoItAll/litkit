@@ -608,8 +608,8 @@ def _build_tool_handlers(
                 "passages": [dict(q) for q in labelled],
                 "methods": [{"id": m["id"], "name": m["name"]} for m in methods.list_methods(ws, source_id=src["id"])],
             }
-        if ctx.policy is not None and ctx.policy["kind"] == "manuscript" and not ctx.policy["search_library"]:
-            raise AuthorityError("library search is disabled for this manuscript chat")
+        if ctx.policy is not None and ctx.policy["kind"] in ("manuscript", "grading") and not ctx.policy["search_library"]:
+            raise AuthorityError("library search is disabled for this chat")
         all_srcs = sources.list_sources(ws, include_manuscripts=False)
         eff_src_set = ctx.allowed_set if ctx.allowed_set is not None else ctx.synth_set
         filtered = [s for s in all_srcs if s["id"] in eff_src_set] if eff_src_set is not None else all_srcs
@@ -670,16 +670,27 @@ def _build_tool_handlers(
         resolved_sid = resolve_source_id(ws, dto.source_id) if dto.source_id else None
         resolved_rev_id: str | None = None
         if dto.review_id is not None:
-            if allowed_set is not None:
-                raise AuthorityError("review_id is disabled when library scope is restricted")
             clean_rev = dto.review_id.strip()
             rrow = ws.db.conn.execute(
                 "SELECT id, kind, manuscript_source_id FROM reviews WHERE id = ? OR slug = ?",
                 (clean_rev, clean_rev),
             ).fetchone()
-            if rrow is None or rrow["kind"] != "review" or rrow["manuscript_source_id"] is not None:
-                return _paginate_list([], offset=dto.offset, limit=dto.limit)
-            resolved_rev_id = str(rrow["id"])
+            if allowed_set is not None:
+                if (
+                    ctx.policy is not None
+                    and ctx.policy["kind"] == "grading"
+                    and rrow is not None
+                    and rrow["kind"] == "review"
+                    and rrow["manuscript_source_id"] is None
+                    and str(rrow["id"]) in (ctx.policy.get("scoped_review_ids") or set())
+                ):
+                    resolved_rev_id = str(rrow["id"])
+                else:
+                    raise AuthorityError("review_id is disabled when library scope is restricted")
+            else:
+                if rrow is None or rrow["kind"] != "review" or rrow["manuscript_source_id"] is not None:
+                    return _paginate_list([], offset=dto.offset, limit=dto.limit)
+                resolved_rev_id = str(rrow["id"])
         if allowed_set is not None and resolved_sid and resolved_sid not in allowed_set:
             raise AuthorityError("source is outside the allowed scope for this chat")
         items = knowledge.list_items(
@@ -912,10 +923,26 @@ def _build_tool_handlers(
         )
 
     # --- Reviews & Blind Audit ---
-    def _h_review_grid(dto: AgentReviewGridInput, _ctx: _DispatchCtx) -> Any:
+    def _h_review_grid(dto: AgentReviewGridInput, ctx: _DispatchCtx) -> Any:
+        if ctx.policy is not None and ctx.policy["kind"] == "grading" and ctx.allowed_set is not None:
+            clean_ref = dto.review_ref.strip()
+            rrow = ws.db.conn.execute(
+                "SELECT id, kind, manuscript_source_id FROM reviews WHERE id = ? OR slug = ?",
+                (clean_ref, clean_ref),
+            ).fetchone()
+            if (
+                rrow is None
+                or rrow["kind"] != "review"
+                or rrow["manuscript_source_id"] is not None
+                or str(rrow["id"]) not in (ctx.policy.get("scoped_review_ids") or set())
+            ):
+                raise AuthorityError("review is outside the allowed scope for this Grading Notes chat")
+        rev = reviews.get_review(ws, dto.review_ref)
+        if rev["kind"] != "review" or rev.get("manuscript_source_id") is not None:
+            raise ValueError(f"{rev['slug']} is a manuscript evaluation, not a literature review")
         want_critiques = (
             False if dto.view == "summary"
-            else (bool(dto.include_critiques) if dto.include_critiques is not None else bool(reviews.get_review(ws, dto.review_ref).get("appraisal")))
+            else (bool(dto.include_critiques) if dto.include_critiques is not None else bool(rev.get("appraisal")))
         )
         grid = reviews.review_grid(ws, dto.review_ref, include_critiques=want_critiques)
         if dto.view == "summary":
@@ -1422,6 +1449,13 @@ def create_agent_app(
     def _dispatch(name: str, args: dict[str, Any], info: SessionInfo) -> Any:
         policy = chat_scope_policy(ws, info)
         viz_parent = visualizer_parent_policy(ws, info)
+        if policy is not None and policy["kind"] == "grading":
+            if name in MUTATING_TOOLS:
+                raise AuthorityError("Grading Notes comparison chat is read-only")
+            if name == "viz_read":
+                raise AuthorityError("visualizations are not available in Grading Notes comparison chat")
+            if not policy["search_library"] and name in ("search", "grep", "glob", "k_read", "review_grid", "workspace_list"):
+                raise AuthorityError("research library scope is not selected for this Grading Notes chat")
         if policy is not None and name in MUTATING_TOOLS and not policy["propose_enabled"]:
             if policy["kind"] == "manuscript":
                 raise AuthorityError("AI annotations and review notes are disabled for this chat — ask the user to enable Allow annotations & review notes in chat options")
@@ -1441,7 +1475,8 @@ def create_agent_app(
         )
         synth_set: set[str] | None = set(synth_papers) if synth_papers is not None else None
         if policy is not None and allowed_set is not None and name in _WORKSPACE_WIDE_TOOLS and not (
-            policy["kind"] == "manuscript" and name == "viz_read"
+            (policy["kind"] == "manuscript" and name == "viz_read")
+            or (policy["kind"] == "grading" and name == "review_grid" and bool(policy.get("scoped_review_ids")))
         ):
             raise AuthorityError(f"tool {name!r} is disabled when library scope is restricted")
         can_read_notes = "note_read" in AGENT_TOOL_ALLOWLIST.get(info.agent, frozenset())

@@ -393,7 +393,7 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
     chat_links: list[str] = []
     ms_chat_links: list[str] = []
     for r in ws.db.conn.execute("SELECT id, kind, title FROM chats ORDER BY created_at").fetchall():
-        is_ms = r["kind"] == "manuscript"
+        is_ms = r["kind"] in ("manuscript", "grading")
         folder = "manuscripts/chats" if is_ms else "chats"
         if entry := _merge_index_entry(
             bundle,

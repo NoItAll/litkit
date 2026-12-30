@@ -2808,7 +2808,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "reader" | "synth" | "manuscript";
+            kind: "reader" | "synth" | "manuscript" | "grading";
             /**
              * Title
              * @default

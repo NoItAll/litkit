@@ -344,9 +344,9 @@ interface PendingSend {
           />
         }
 
-        @if (optionsMenuOpen()) {
+        @if (optionsMenuOpen() && mode() !== 'grading') {
           <lk-chat-options-popover
-            [mode]="mode()"
+            [mode]="optionsPopoverMode()"
             [isRunning]="isRunning()"
             [searchLibrary]="searchLibrary()"
             [libraryRestricted]="libraryRestricted()"
@@ -573,9 +573,11 @@ interface PendingSend {
               [attr.aria-expanded]="slashMenuVisible()"
               [disabled]="!chat()"
               (click)="toggleSlashMenu($event)"
-              [title]="mode() === 'manuscript'
-                ? 'Discussion modes & chat commands — or type / in chat'
-                : 'Discussion modes, subagents (/viz) & commands (/compact) — or type / in chat'"
+              [title]="mode() === 'grading'
+                ? 'Discussion modes & commands — or type / in chat'
+                : mode() === 'manuscript'
+                  ? 'Discussion modes & chat commands — or type / in chat'
+                  : 'Discussion modes, subagents (/viz) & commands (/compact) — or type / in chat'"
             >
               <span class="mono">/</span> {{ activeModeLabel() }} <span class="caret">▾</span>
             </button>
@@ -594,26 +596,28 @@ interface PendingSend {
               </button>
             }
 
-            <button
-              type="button"
-              class="pill options-trigger"
-              [class.active]="optionsMenuOpen() || activeOptionsCount() > 0"
-              [class.options-warn]="hasSlowOption()"
-              [attr.aria-expanded]="optionsMenuOpen()"
-              [disabled]="isRunning() || !chat()"
-              (click)="toggleOptionsMenu($event)"
-              [title]="mode() === 'synth'
-                ? 'Chat options (proposals)'
-                : mode() === 'manuscript'
-                  ? 'Chat options (library search, full source brief, annotations & review notes)'
-                  : 'Chat options (library search, full source brief, proposals)'"
-            >
-              <span>Options</span>
-              @if (activeOptionsCount() > 0) {
-                <span class="opt-count-badge">{{ activeOptionsCount() }}</span>
-              }
-              <span class="caret">▾</span>
-            </button>
+            @if (mode() !== 'grading') {
+              <button
+                type="button"
+                class="pill options-trigger"
+                [class.active]="optionsMenuOpen() || activeOptionsCount() > 0"
+                [class.options-warn]="hasSlowOption()"
+                [attr.aria-expanded]="optionsMenuOpen()"
+                [disabled]="isRunning() || !chat()"
+                (click)="toggleOptionsMenu($event)"
+                [title]="mode() === 'synth'
+                  ? 'Chat options (proposals)'
+                  : mode() === 'manuscript'
+                    ? 'Chat options (library search, full source brief, annotations & review notes)'
+                    : 'Chat options (library search, full source brief, proposals)'"
+              >
+                <span>Options</span>
+                @if (activeOptionsCount() > 0) {
+                  <span class="opt-count-badge">{{ activeOptionsCount() }}</span>
+                }
+                <span class="caret">▾</span>
+              </button>
+            }
           </div>
 
           <div class="toolbar-right">
@@ -1098,7 +1102,11 @@ export class ChatPanelComponent implements OnDestroy {
   readonly Math = Math;
 
   readonly chat = input<Record<string, unknown> | null>(null);
-  readonly mode = input<'reader' | 'synth' | 'manuscript'>('synth');
+  readonly mode = input<'reader' | 'synth' | 'manuscript' | 'grading'>('synth');
+  readonly optionsPopoverMode = computed<'reader' | 'synth' | 'manuscript'>(() => {
+    const m = this.mode();
+    return m === 'grading' ? 'synth' : m;
+  });
   readonly selectedModel = input<string>('');
   readonly smallModel = input<string>('');
   readonly thinking = input<string>('');
@@ -1407,7 +1415,9 @@ export class ChatPanelComponent implements OnDestroy {
           hint: map[k]?.hint || '',
           kind: 'mode' as const,
         }));
-    return [...base, VIZ_SLASH_OPT, COMPACT_SLASH_OPT];
+    return this.mode() === 'grading'
+      ? [...base, COMPACT_SLASH_OPT]
+      : [...base, VIZ_SLASH_OPT, COMPACT_SLASH_OPT];
   });
 
   readonly activeModeLabel = computed(() => {
@@ -1454,7 +1464,7 @@ export class ChatPanelComponent implements OnDestroy {
 
   readonly groupedSlashModes = computed<SlashOptionGroup[]>(() => groupSlashModes(this.filteredSlashModes()));
 
-  readonly showLinkButton = computed(() => this.mode() === 'synth' || this.searchLibrary());
+  readonly showLinkButton = computed(() => this.mode() === 'synth' || (this.isDocChat() && this.searchLibrary()));
 
   readonly visibleLinkedRefs = computed<string[]>(() => {
     if (this.showLinkButton()) return this.linkedRefs();
@@ -1498,6 +1508,7 @@ export class ChatPanelComponent implements OnDestroy {
   });
 
   readonly activeOptionsCount = computed<number>(() => {
+    if (this.mode() === 'grading') return 0;
     let count = 0;
     if (this.propose()) count += 1;
     if (this.mode() === 'reader' || this.mode() === 'manuscript') {
@@ -1635,6 +1646,9 @@ export class ChatPanelComponent implements OnDestroy {
     const cur = this.normalizedStance();
     if (cur !== 'discuss') {
       return `${this.activeModeLabel()} mode… (Enter to send, /discuss to reset)`;
+    }
+    if (this.mode() === 'grading') {
+      return 'Discuss across your manuscripts, research sources, and notes… (type / for modes & commands, Enter to send)';
     }
     if (this.mode() === 'manuscript') {
       return 'Ask about this manuscript, attached interviews, or citations… (type / for modes & commands, Enter to send)';

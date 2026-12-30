@@ -25,7 +25,14 @@ from ...model_spec import normalize_model, parse_model_spec, parse_thinking_vari
 from ...models import canonical_digest, now_iso
 from ...services import notes_chats, reviews, search, sources
 from ...services.workspace import dump_json, safe_child
-from .._scope import manuscript_dossier_ids, resolve_library_scope, resolve_synth_project_scope
+from .._scope import (
+    manuscript_dossier_ids,
+    resolve_grading_manuscripts,
+    resolve_grading_research_scope,
+    resolve_library_scope,
+    resolve_scoped_review_rows,
+    resolve_synth_project_scope,
+)
 from ..agent_app import invalidate_session_cache
 from .policy import (
     RUNNER_LOGGER,
@@ -576,18 +583,29 @@ class ChatMixin:
         elif kind == "synth":
             scope = resolve_synth_project_scope(self.ws, scope, row["project_id"])
 
-        eff_propose = bool(propose)
+        eff_propose = False if kind == "grading" else bool(propose)
         policy = _chat_session_policy(kind, propose=eff_propose)
-        dossier_ids = manuscript_dossier_ids(self.ws, row["source_id"]) if kind == "manuscript" else set()
-        attachment_ids = sorted(dossier_ids - {str(row["source_id"])}) if row["source_id"] else sorted(dossier_ids)
-        if kind == "synth":
-            eff_search_lib, allowed_paper_ids, extra_lib_ids, allowed_col_ids = True, None, None, None
-        else:
-            lib = resolve_library_scope(self.ws, row["source_id"], scope, include_own=(kind == "reader"))
+        selected_manuscripts: list[dict[str, Any]] = []
+        if kind == "grading":
+            selected_manuscripts, dossier_ids = resolve_grading_manuscripts(self.ws, scope)
+            root_ms_ids = {str(m["id"]) for m in selected_manuscripts}
+            attachment_ids = sorted(dossier_ids - root_ms_ids)
+            lib = resolve_grading_research_scope(self.ws, scope)
             eff_search_lib = lib.search_library
             allowed_paper_ids = lib.allowed_paper_ids
             extra_lib_ids = lib.extra_paper_ids
             allowed_col_ids = lib.allowed_collection_ids
+        else:
+            dossier_ids = manuscript_dossier_ids(self.ws, row["source_id"]) if kind == "manuscript" else set()
+            attachment_ids = sorted(dossier_ids - {str(row["source_id"])}) if row["source_id"] else sorted(dossier_ids)
+            if kind == "synth":
+                eff_search_lib, allowed_paper_ids, extra_lib_ids, allowed_col_ids = True, None, None, None
+            else:
+                lib = resolve_library_scope(self.ws, row["source_id"], scope, include_own=(kind == "reader"))
+                eff_search_lib = lib.search_library
+                allowed_paper_ids = lib.allowed_paper_ids
+                extra_lib_ids = lib.extra_paper_ids
+                allowed_col_ids = lib.allowed_collection_ids
 
         raw_ctx_state = (row["context_state_json"] or "{}") if "context_state_json" in row.keys() else "{}"
         saved_ctx_root = _parse_context_state(raw_ctx_state)
@@ -605,6 +623,7 @@ class ChatMixin:
             "policy": policy,
             "dossier_ids": dossier_ids,
             "attachment_ids": attachment_ids,
+            "selected_manuscripts": selected_manuscripts,
             "model_cache": model_cache,
             "eff_search_lib": eff_search_lib,
             "allowed_paper_ids": allowed_paper_ids,
@@ -977,6 +996,61 @@ class ChatMixin:
             if scope_hash != prev_hashes.get("ask_scope"):
                 blocks.append(f"<ask-scope>\n{scope_block}\n</ask-scope>")
                 next_hashes["ask_scope"] = scope_hash
+        elif kind == "grading":
+            selected_manuscripts = prep.get("selected_manuscripts") or []
+            cmp_lines = ["mode=read-only cross-manuscript & research comparison chat"]
+            if selected_manuscripts:
+                cmp_lines.append("manuscripts:")
+                for ms in selected_manuscripts:
+                    ms_id = str(ms["id"])
+                    ms_src = sources.get_source(self.ws, ms_id)
+                    ev: dict[str, Any] = {}
+                    with contextlib.suppress(LookupError):
+                        ev = reviews.get_evaluation(self.ws, ms_id).get("evaluation") or {}
+                    bits = [
+                        f"source_id={_xml_attr(ms_src['id'])}",
+                        f"slug={_xml_attr(ms_src['slug'])}",
+                        f"title={_xml_attr(ms_src['title'])}",
+                        f"doc_type={_xml_attr(str(ev.get('doc_type') or 'manuscript'))}",
+                    ]
+                    if ev.get("draft_label"):
+                        bits.append(f"draft_label={_xml_attr(str(ev['draft_label']))}")
+                    if ev.get("id"):
+                        bits.append(f"evaluation_id={_xml_attr(str(ev['id']))}")
+                    bits.append(f"has_body={ms_src['has_body']}")
+                    if ev.get("overall_grade"):
+                        bits.append(f"overall_grade={_xml_attr(str(ev['overall_grade']))}")
+                    cmp_lines.append("- " + " ".join(bits))
+                    att_rows = sorted(
+                        sources.list_sources(self.ws, kind="manuscript", parent_source_id=ms_id),
+                        key=lambda a: str(a["id"]),
+                    )
+                    for att in att_rows:
+                        cmp_lines.append(
+                            f"  - attachment source_id={_xml_attr(att['id'])} slug={_xml_attr(att['slug'])} "
+                            f"kind={_xml_attr(att.get('resource_kind') or 'transcript')} title={_xml_attr(att['title'])}"
+                        )
+            else:
+                cmp_lines.append("manuscripts=(none selected — ask the user to select manuscripts in + Scope)")
+            if not eff_search_lib:
+                cmp_lines.append("research_sources=(none selected — ask the user to select research sources in + Scope)")
+            elif allowed_paper_ids is None:
+                cmp_lines.append("research_sources=all non-manuscript research sources")
+            elif not allowed_paper_ids:
+                cmp_lines.append("research_sources=(empty research scope — 0 matching sources)")
+            else:
+                cmp_lines.append(f"research_sources={format_source_id_list(self.ws, allowed_paper_ids)}")
+            for rrow in resolve_scoped_review_rows(self.ws, scope if isinstance(scope, dict) else {}):
+                rslug = str(rrow["slug"] or "")
+                cmp_lines.append(
+                    f'review={_xml_attr(rslug)} (id={_xml_attr(str(rrow["id"] or ""))}, title="{_xml_attr(str(rrow["title"] or ""))}")'
+                )
+                cmp_lines.append(_format_review_grid_hint(rslug, include_write_hint=False))
+            cmp_block = "\n".join(cmp_lines)
+            cmp_hash = canonical_digest(cmp_block)
+            if cmp_hash != prev_hashes.get("grading_cmp_ctx"):
+                blocks.append(f"<grading-comparison-context>\n{cmp_block}\n</grading-comparison-context>")
+                next_hashes["grading_cmp_ctx"] = cmp_hash
 
         note_refs: list[str] = []
         if kind != "manuscript":
@@ -991,32 +1065,35 @@ class ChatMixin:
                 for nid in scope.get("note_ids") or []:
                     if nid:
                         note_refs.append(str(nid))
+        note_scope = "grading" if kind == "grading" else "research"
+        can_read_note = kind != "grading"
         resolved_notes: list[dict[str, Any]] = []
         seen_nids: set[str] = set()
         for nref in note_refs:
             try:
-                note = notes_chats.get_note(self.ws, nref, scope="research")
+                note = notes_chats.get_note(self.ws, nref, scope=note_scope)
             except LookupError:
                 continue
             if note["id"] not in seen_nids:
                 seen_nids.add(note["id"])
                 resolved_notes.append(note)
         next_note_slugs: dict[str, str] = {}
+        scope_attr = ' scope="grading"' if kind == "grading" else ""
         if resolved_notes:
             primary = resolved_notes[0]
             extras = sorted(resolved_notes[1:], key=lambda n: str(n["id"]))
             p_key = f"note:{primary['id']}"
             p_owner = str(primary.get("owner") or "human")
-            p_ev = bool(primary.get("include_in_evidence"))
+            p_ev = bool(primary.get("include_in_evidence")) if kind != "grading" else False
             p_hash = canonical_digest({
                 "role": "primary", "slug": primary["slug"], "title": primary["title"],
-                "body_md": primary["body_md"], "owner": p_owner, "include_in_evidence": p_ev,
+                "body_md": primary["body_md"], "owner": p_owner, "include_in_evidence": p_ev, "scope": note_scope,
             })
             next_note_slugs[primary["id"]] = primary["slug"]
             if p_hash != prev_hashes.get(p_key):
                 blocks.append(
-                    f'<current-note slug="{_xml_attr(primary["slug"])}" owner="{_xml_attr(p_owner)}" evidence="{"true" if p_ev else "false"}">\n'
-                    f'{_escape_chat_tags(_numbered_note(primary["body_md"], 8000))}\n'
+                    f'<current-note slug="{_xml_attr(primary["slug"])}"{scope_attr} owner="{_xml_attr(p_owner)}" evidence="{"true" if p_ev else "false"}">\n'
+                    f'{_escape_chat_tags(_numbered_note(primary["body_md"], 8000, can_read_note=can_read_note))}\n'
                     "</current-note>"
                 )
                 next_hashes[p_key] = p_hash
@@ -1027,19 +1104,19 @@ class ChatMixin:
                 for n in extras:
                     n_key = f"note:{n['id']}"
                     n_owner = str(n.get("owner") or "human")
-                    n_ev = bool(n.get("include_in_evidence"))
+                    n_ev = bool(n.get("include_in_evidence")) if kind != "grading" else False
                     n_hash = canonical_digest({
                         "role": "extra", "slug": n["slug"], "title": n["title"],
-                        "body_md": n["body_md"], "owner": n_owner, "include_in_evidence": n_ev,
+                        "body_md": n["body_md"], "owner": n_owner, "include_in_evidence": n_ev, "scope": note_scope,
                     })
                     next_note_slugs[n["id"]] = n["slug"]
                     if n_hash != prev_hashes.get(n_key):
                         if remaining_budget > 0:
                             cap = min(4000, remaining_budget)
-                            numbered = _numbered_note(n["body_md"], cap)
+                            numbered = _numbered_note(n["body_md"], cap, can_read_note=can_read_note)
                             remaining_budget -= len(numbered)
                             extra_parts.append(
-                                f'<note slug="{_xml_attr(n["slug"])}" title="{_xml_attr(n["title"])}" owner="{_xml_attr(n_owner)}" evidence="{"true" if n_ev else "false"}">\n'
+                                f'<note slug="{_xml_attr(n["slug"])}" title="{_xml_attr(n["title"])}"{scope_attr} owner="{_xml_attr(n_owner)}" evidence="{"true" if n_ev else "false"}">\n'
                                 f"{_escape_chat_tags(numbered)}\n"
                                 "</note>"
                             )
@@ -1047,8 +1124,9 @@ class ChatMixin:
                         else:
                             omitted_extras += 1
                 if omitted_extras:
+                    omit_tail = "; read them with note_read" if can_read_note else ""
                     extra_parts.append(
-                        f"[cut: {omitted_extras} additional attached note(s) omitted due to size budget; read them with note_read]"
+                        f"[cut: {omitted_extras} additional attached note(s) omitted due to size budget{omit_tail}]"
                     )
                 if extra_parts:
                     blocks.append("<attached-notes>\n" + "\n\n".join(extra_parts) + "\n</attached-notes>")
@@ -1065,14 +1143,14 @@ class ChatMixin:
             if lr:
                 raw_linked.append(str(lr))
         allowed_paper_set = set(allowed_paper_ids) if allowed_paper_ids is not None else None
-        dossier_id_set = prep["dossier_ids"] if kind == "manuscript" else None
+        dossier_id_set = prep["dossier_ids"] if kind in ("manuscript", "grading") else None
         if raw_linked:
             ctx_text = self._format_linked_context(
                 raw_linked,
                 skip_note_ids=seen_nids,
                 chat_kind=kind,
                 allowed_paper_ids=allowed_paper_set,
-                allowed_note_ids=set() if kind == "manuscript" else seen_nids,
+                allowed_note_ids=set() if kind in ("manuscript", "grading") else seen_nids,
                 allowed_collection_ids=allowed_col_ids if allowed_paper_set is not None else None,
                 dossier_ids=dossier_id_set,
             )
@@ -1089,16 +1167,21 @@ class ChatMixin:
             next_hashes.pop("linked_ctx", None)
 
         if prev_propose is None or eff_propose != prev_propose:
-            opt_name = "Allow annotations & review notes" if kind == "manuscript" else "Allow proposals"
-            if eff_propose:
+            if kind == "grading":
                 blocks.append(
-                    f'<propose-mode enabled="on">{opt_name} is ON: you may record grounded writes when explicitly requested by the user.</propose-mode>'
+                    '<propose-mode enabled="off">Read-only comparison mode: do not call write tools; present grounded comparisons with verbatim quotes and exact locators so the user can save insights to their grading notes.</propose-mode>'
                 )
             else:
-                viz_note = " (Invoking the `visualizer` subagent to create or refine figures is still allowed.)"
-                blocks.append(
-                    f'<propose-mode enabled="off">Read-only mode ({opt_name} is OFF): do not call knowledge/note/annotation write tools; if the user asks to save/annotate/propose, tell them to enable {opt_name} in chat options.{viz_note}</propose-mode>'
-                )
+                opt_name = "Allow annotations & review notes" if kind == "manuscript" else "Allow proposals"
+                if eff_propose:
+                    blocks.append(
+                        f'<propose-mode enabled="on">{opt_name} is ON: you may record grounded writes when explicitly requested by the user.</propose-mode>'
+                    )
+                else:
+                    viz_note = " (Invoking the `visualizer` subagent to create or refine figures is still allowed.)"
+                    blocks.append(
+                        f'<propose-mode enabled="off">Read-only mode ({opt_name} is OFF): do not call knowledge/note/annotation write tools; if the user asks to save/annotate/propose, tell them to enable {opt_name} in chat options.{viz_note}</propose-mode>'
+                    )
 
         prompt_content = content
         viz_cmd_match = re.match(r"^/viz(?:\s+(.*))?$", content.strip(), re.I | re.S) if kind in ("synth", "reader", "manuscript") else None

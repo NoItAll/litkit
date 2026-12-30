@@ -24,7 +24,7 @@ _QUESTION_KEY_RE = re.compile(r"^q[0-9]{1,2}\Z")
 
 
 class ChatCreateBody(StrictModel):
-    kind: Literal["reader", "synth", "manuscript"]
+    kind: Literal["reader", "synth", "manuscript", "grading"]
     title: str = ""
     source_id: str | None = None
     project_id: str | None = None

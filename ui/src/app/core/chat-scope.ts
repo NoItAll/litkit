@@ -5,6 +5,68 @@ import { asRecord, extractError } from './ui-utils';
 export type ChatRecord = Record<string, unknown>;
 
 export const DRAFT_CHAT_PREFIX = '__draft__';
+export const DRAFT_CHAT_ID = DRAFT_CHAT_PREFIX;
+
+export interface ScopeState {
+  manuscripts: string[];
+  search_library: boolean;
+  collections: string[];
+  sources: string[];
+  clusters: string[];
+  codebooks: string[];
+  studies: string[];
+  review: string;
+  note_ids: string[];
+  linked_refs: string[];
+}
+
+export function parseScope(raw: unknown): ScopeState {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const strArr = (v: unknown): string[] =>
+    Array.isArray(v) ? v.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+  return {
+    manuscripts: strArr(obj['manuscripts']),
+    search_library: Boolean(obj['search_library']),
+    collections: strArr(obj['collections']),
+    sources: strArr(obj['sources']),
+    clusters: strArr(obj['clusters']),
+    codebooks: strArr(obj['codebooks']),
+    studies: strArr(obj['studies']),
+    review: typeof obj['review'] === 'string' ? obj['review'].trim() : '',
+    note_ids: strArr(obj['note_ids']),
+    linked_refs: strArr(obj['linked_refs']),
+  };
+}
+
+export function serializeScope(s: ScopeState): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (s.manuscripts.length > 0) out['manuscripts'] = s.manuscripts;
+  if (s.search_library) out['search_library'] = true;
+  if (s.collections.length > 0) out['collections'] = s.collections;
+  if (s.sources.length > 0) out['sources'] = s.sources;
+  if (s.clusters.length > 0) out['clusters'] = s.clusters;
+  if (s.codebooks.length > 0) out['codebooks'] = s.codebooks;
+  if (s.studies.length > 0) out['studies'] = s.studies;
+  if (s.review) out['review'] = s.review;
+  if (s.note_ids.length > 0) out['note_ids'] = s.note_ids;
+  if (s.linked_refs.length > 0) out['linked_refs'] = s.linked_refs;
+  return out;
+}
+
+export function hasResearchScope(s: ScopeState): boolean {
+  return (
+    s.collections.length > 0 ||
+    s.sources.length > 0 ||
+    s.clusters.length > 0 ||
+    s.codebooks.length > 0 ||
+    s.studies.length > 0 ||
+    Boolean(s.review)
+  );
+}
+
+export function hasAnyGradingScope(s: ScopeState): boolean {
+  return s.manuscripts.length > 0 || s.search_library || hasResearchScope(s);
+}
 
 export function isDraftChatId(id: string | null | undefined): boolean {
   const clean = String(id ?? '').trim();

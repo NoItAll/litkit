@@ -1,7 +1,7 @@
 """Versioned SQLite DDL for litkit (.litkit/litkit.db)."""
 from __future__ import annotations
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 _ACTOR_CHK = "IN ('human', 'agent')"
 _STATE_CHK = "IN ('unchecked', 'objection', 'checked', 'rejected', 'expired')"
@@ -541,7 +541,7 @@ CREATE TABLE IF NOT EXISTS manuscript_citations (
 
 CREATE TABLE IF NOT EXISTS chats (
   id                 TEXT PRIMARY KEY,
-  kind               TEXT NOT NULL CHECK (kind IN ('reader', 'synth', 'manuscript')),
+  kind               TEXT NOT NULL CHECK (kind IN ('reader', 'synth', 'manuscript', 'grading')),
   source_id          TEXT REFERENCES sources(id) ON DELETE CASCADE,
   project_id         TEXT REFERENCES synth_projects(id) ON DELETE SET NULL,
   title              TEXT NOT NULL DEFAULT '',

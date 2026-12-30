@@ -12,15 +12,18 @@ from ._scope import (
     item_in_allowed_papers,
     manuscript_dossier_ids,
     parse_verify_manuscript_ref,
+    resolve_grading_manuscripts,
+    resolve_grading_research_scope,
     resolve_library_scope,
+    resolve_scoped_review_rows,
     resolve_synth_project_scope,
     viz_in_reader_scope,
 )
 
-_CHAT_AGENT_KIND = {
-    "litdesk-chat": "reader",
-    "manuscript-chat": "manuscript",
-    "analyst-propose": "synth",
+_CHAT_AGENT_KIND: dict[str, frozenset[str]] = {
+    "litdesk-chat": frozenset({"reader"}),
+    "manuscript-chat": frozenset({"manuscript", "grading"}),
+    "analyst-propose": frozenset({"synth"}),
 }
 
 
@@ -80,7 +83,7 @@ def check_manuscript_dossier_access(
     target_source_id = resolve_target()
     if eff_verify_ids is not None and (not target_source_id or target_source_id not in eff_verify_ids):
         raise ManuscriptError(verify_msg)
-    if policy is not None and policy["kind"] == "manuscript":
+    if policy is not None and policy["kind"] in ("manuscript", "grading"):
         allowed = (
             policy["dossier_ids"]
             if allow_attachments
@@ -117,14 +120,14 @@ def _base_chat_policy(
 
 
 def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
-    expected_kind = _CHAT_AGENT_KIND.get(info.agent)
-    if expected_kind is None:
+    expected_kinds = _CHAT_AGENT_KIND.get(info.agent)
+    if expected_kinds is None:
         return None
     row = ws.db.conn.execute(
         "SELECT kind, source_id, note_id, project_id, scope_json, context_state_json, propose_enabled FROM chats WHERE session_id = ? LIMIT 1",
         (info.session_id,),
     ).fetchone()
-    if row is None or row["kind"] != expected_kind:
+    if row is None or row["kind"] not in expected_kinds:
         raise AuthorityError("chat session is no longer registered")
     kind = row["kind"]
     own_sid = row["source_id"]
@@ -164,6 +167,21 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
         return {
             **_base_chat_policy(ws, "manuscript", own_sid, scope),
             "propose_enabled": propose_enabled,
+            "allowed_note_ids": set(),
+        }
+    if kind == "grading":
+        _, dossier_ids = resolve_grading_manuscripts(ws, scope)
+        lib = resolve_grading_research_scope(ws, scope)
+        scoped_review_ids = {str(r["id"]) for r in resolve_scoped_review_rows(ws, scope)}
+        return {
+            "kind": "grading",
+            "own_source_id": None,
+            "search_library": lib.search_library,
+            "allowed_paper_ids": lib.allowed_paper_ids,
+            "allowed_collection_ids": lib.allowed_collection_ids,
+            "scoped_review_ids": scoped_review_ids,
+            "dossier_ids": dossier_ids,
+            "propose_enabled": False,
             "allowed_note_ids": set(),
         }
     if kind == "synth":
@@ -240,6 +258,8 @@ def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
         cur_sid = str(prow["parent_id"]) if prow is not None and prow["parent_id"] else None
     if row is None:
         raise AuthorityError("visualizer subagent is not bound to an active chat")
+    if row["kind"] == "grading":
+        raise AuthorityError("visualizer subagent is not available in Grading Notes comparison chat")
     scope = json.loads(row["scope_json"] or "{}")
     own_sid = str(row["source_id"]) if row["source_id"] else None
     if row["kind"] in ("manuscript", "reader"):
@@ -625,12 +645,14 @@ def check_source_read_policy(
             raise ManuscriptError(f"verify --manuscript can only {verb} its target dossier and attachments")
     if policy is None:
         return
-    if policy["kind"] == "manuscript":
+    if policy["kind"] in ("manuscript", "grading"):
         if src["kind"] == "manuscript":
             if src["id"] not in policy["dossier_ids"]:
+                if policy["kind"] == "grading":
+                    raise AuthorityError(f"Grading Notes chat can only {verb} selected manuscript dossiers and attachments")
                 raise AuthorityError(f"manuscript chat can only {verb} its active dossier and attachments")
         elif not policy["search_library"] or (allowed_set is not None and src["id"] not in allowed_set):
-            raise AuthorityError("source is outside the allowed library scope for this manuscript chat")
+            raise AuthorityError("source is outside the allowed library scope for this chat")
     elif policy["kind"] == "reader" and allowed_set is not None and src["id"] not in allowed_set:
         raise AuthorityError("source is outside the allowed scope for this Reader chat")
 

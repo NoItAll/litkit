@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { gradingNotesMatcher } from '../app.routes';
 import { GradingNotesComponent } from '../features/grading/grading-notes.component';
 import { NotePaneComponent } from '../features/synth/note-pane.component';
+import { ChatPanelComponent } from '../shared/chat-panel.component';
 import { CiteModalComponent } from '../shared/cite-modal.component';
 import { SourcePageStageComponent } from '../shared/source-page-stage.component';
 import { TodoContainerComponent } from '../shared/todo-container.component';
@@ -19,6 +20,13 @@ import {
   parsePageAspectRatio,
 } from '../shared/source-viewer.component';
 import { ApiService } from './api.service';
+import {
+  DRAFT_CHAT_ID,
+  hasAnyGradingScope,
+  hasResearchScope,
+  parseScope,
+  serializeScope,
+} from './chat-scope';
 import { CiteModalService } from './cite-modal.service';
 import { EventsService } from './events.service';
 import { GlobalSearchService } from './global-search.service';
@@ -296,6 +304,309 @@ describe('Grading Notes UI & scoped references', () => {
     expect(slugMatch?.posParams?.['slug']?.path).toBe('cohort-1');
     expect(gradingNotesMatcher(segs('grading', 'rubrics'))).toBeNull();
     expect(gradingNotesMatcher(segs('grading', 'notes', 'a', 'b'))).toBeNull();
+  });
+
+  it('parseScope and serializeScope handle manuscripts and search_library while preserving Synth compatibility', () => {
+    const empty = parseScope({});
+    expect(empty.manuscripts).toEqual([]);
+    expect(empty.search_library).toBe(false);
+    expect(serializeScope(empty)).toEqual({});
+    expect(hasResearchScope(empty)).toBe(false);
+    expect(hasAnyGradingScope(empty)).toBe(false);
+
+    const synthScope = parseScope({ collections: ['Methods'], sources: ['src-1'] });
+    expect(serializeScope(synthScope)).toEqual({ collections: ['Methods'], sources: ['src-1'] });
+    expect('manuscripts' in serializeScope(synthScope)).toBe(false);
+    expect('search_library' in serializeScope(synthScope)).toBe(false);
+    expect(hasResearchScope(synthScope)).toBe(true);
+    expect(hasAnyGradingScope(synthScope)).toBe(true);
+
+    const gradingScope = parseScope({
+      manuscripts: ['ms-1', 'ms-2'],
+      search_library: true,
+      note_ids: ['note-g2'],
+    });
+    expect(gradingScope.manuscripts).toEqual(['ms-1', 'ms-2']);
+    expect(gradingScope.search_library).toBe(true);
+    expect(hasResearchScope(gradingScope)).toBe(false);
+    expect(hasAnyGradingScope(gradingScope)).toBe(true);
+    expect(serializeScope(gradingScope)).toEqual({
+      manuscripts: ['ms-1', 'ms-2'],
+      search_library: true,
+      note_ids: ['note-g2'],
+    });
+  });
+
+  it('GradingNotesStore supports comparison chat across manuscripts and research sources, plus grading note actions', async () => {
+    const { effectScheduler, flushEffects } = createTestEffectScheduler();
+    installRelativeRequest();
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+
+    const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    const notesStore: Array<Record<string, unknown>> = [
+      { id: 'note-g1', slug: 'cohort-a', title: 'Cohort A', body_md: 'Initial', scope: 'grading', body_hash: 'h1' },
+      { id: 'note-g2', slug: 'cohort-b', title: 'Cohort B', body_md: 'Second', scope: 'grading', body_hash: 'h2' },
+    ];
+    const chatsStore: Array<Record<string, unknown>> = [
+      {
+        id: 'chat-g-old',
+        kind: 'grading',
+        title: 'Previous comparison',
+        scope: { manuscripts: ['ms-1'] },
+        note_id: 'note-g2',
+        messages: [],
+      },
+    ];
+    const dossiersFixture = [
+      { source_id: 'ms-1', slug: 'thesis-v1', title: 'Thesis Draft 1', doc_type: 'thesis', draft_label: 'v1' },
+      { source_id: 'ms-2', slug: 'thesis-v2', title: 'Thesis Draft 2', doc_type: 'thesis', draft_label: 'v2' },
+    ];
+    const collectionsFixture = [{ id: 'col-1', name: 'Methods', path: 'Methods' }];
+    const sourcesFixture = [{ id: 'src-1', slug: 'smith-2024', title: 'Smith 2024', kind: 'paper' }];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const parsed = new URL(req.url, 'http://localhost');
+      const fullUrl = parsed.pathname + parsed.search;
+      const bodyText = req.method === 'GET' || req.method === 'DELETE' ? '' : await req.clone().text();
+      const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : undefined;
+      calls.push({ method: req.method, url: fullUrl, body });
+
+      if (req.method === 'GET' && parsed.pathname === '/api/notes') return jsonResponse(notesStore);
+      if (req.method === 'GET' && parsed.pathname === '/api/note-folders') return jsonResponse([]);
+      if (req.method === 'GET' && parsed.pathname === '/api/chats') {
+        expect(parsed.searchParams.get('kind')).toBe('grading');
+        return jsonResponse(chatsStore);
+      }
+      if (req.method === 'GET' && parsed.pathname === '/api/dossiers') return jsonResponse(dossiersFixture);
+      if (req.method === 'GET' && parsed.pathname === '/api/collections') return jsonResponse(collectionsFixture);
+      if (req.method === 'GET' && parsed.pathname === '/api/sources') return jsonResponse(sourcesFixture);
+      if (req.method === 'GET' && parsed.pathname === '/api/reviews') return jsonResponse([]);
+      if (req.method === 'GET' && parsed.pathname === '/api/synthesis/clusters') return jsonResponse([]);
+      if (req.method === 'GET' && parsed.pathname === '/api/studies') return jsonResponse([]);
+
+      if (req.method === 'POST' && parsed.pathname === '/api/chats') {
+        const created = {
+          id: 'chat-g-new',
+          kind: body?.['kind'],
+          title: body?.['title'],
+          scope: body?.['scope'] ?? {},
+          note_id: body?.['note_id'] ?? null,
+          model: body?.['model'] ?? '',
+          thinking: body?.['thinking'] ?? '',
+          messages: [],
+        };
+        chatsStore.unshift(created);
+        return jsonResponse(created);
+      }
+      if (req.method === 'POST' && parsed.pathname === '/api/chats/chat-g-new/turn') {
+        const updated = {
+          ...chatsStore[0],
+          messages: [
+            { role: 'user', content: body?.['content'] },
+            { role: 'assistant', content: 'Comparison table between Thesis Draft 1, Thesis Draft 2, and Smith 2024.' },
+          ],
+        };
+        chatsStore[0] = updated;
+        return jsonResponse(updated);
+      }
+      if (req.method === 'PATCH' && parsed.pathname.startsWith('/api/chats/')) {
+        const id = parsed.pathname.slice('/api/chats/'.length);
+        const existing = chatsStore.find((c) => c['id'] === id) ?? { id };
+        const updated = { ...existing, ...body };
+        return jsonResponse(updated);
+      }
+      if (req.method === 'POST' && parsed.pathname.endsWith('/append')) {
+        const ref = parsed.pathname.slice('/api/notes/'.length, -'/append'.length);
+        const updated = { id: 'note-g1', slug: ref, title: 'Cohort A', body_md: `Initial\n\n${body?.['text']}`, scope: body?.['scope'] };
+        return jsonResponse(updated);
+      }
+      if (req.method === 'PUT' && parsed.pathname.startsWith('/api/notes/')) {
+        const slug = parsed.pathname.slice('/api/notes/'.length);
+        const created = {
+          id: `note-${slug}`,
+          slug,
+          title: body?.['title'],
+          body_md: body?.['body_md'],
+          scope: body?.['scope'],
+          body_hash: `h-${slug}`,
+        };
+        notesStore.unshift(created);
+        return jsonResponse(created);
+      }
+      return jsonResponse([]);
+    }) as unknown as typeof fetch;
+
+    const paramMap$ = new BehaviorSubject(convertToParamMap({}));
+    const navigate = vi.fn().mockResolvedValue(true);
+    const destroyRef = new FakeDestroyRef();
+
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef, { effectScheduler }),
+        { provide: ActivatedRoute, useValue: { paramMap: paramMap$.asObservable() } },
+        { provide: Router, useValue: { navigate } },
+        { provide: EventsService, useFactory: () => new EventsService() },
+        { provide: ApiService, useFactory: () => new ApiService() },
+        { provide: ToastService, useFactory: () => new ToastService() },
+        { provide: UnsavedNotesService, useFactory: () => new UnsavedNotesService() },
+      ],
+    });
+
+    const comp = runInInjectionContext(injector, () => new GradingNotesComponent());
+    const store = comp.store;
+    flushEffects();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Initial load fetches grading notes, grading chats, dossiers, and research scope lists
+    expect(store.notes()).toHaveLength(2);
+    expect(store.chats()).toHaveLength(1);
+    expect(store.dossiers()).toHaveLength(2);
+    expect(store.collections()).toHaveLength(1);
+    expect(store.sources()).toHaveLength(1);
+    expect(store.stageView()).toBe('note');
+
+    // Starting a blank comparison chat auto-attaches active grading note and opens Split view
+    await store.createBlankChat();
+    expect(store.activeChatId()).toBe(DRAFT_CHAT_ID);
+    expect(store.stageView()).toBe('split');
+    expect(store.primaryNoteSlug()).toBe('cohort-a');
+
+    // Toggle manuscripts + All research + specific research collections/sources + extra grading note
+    await store.toggleScopeManuscript(dossiersFixture[0]);
+    await store.toggleScopeManuscript(dossiersFixture[1]);
+    expect(store.activeScope().manuscripts).toEqual(['ms-1', 'ms-2']);
+
+    await store.toggleAllResearch();
+    expect(store.activeScope().search_library).toBe(true);
+
+    // Selecting a specific collection/source replaces search_library with explicit filters
+    await store.toggleScopeCollection('Methods');
+    await store.toggleScopeSource(sourcesFixture[0]);
+    expect(store.activeScope().search_library).toBe(false);
+    expect(store.activeScope().collections).toEqual(['Methods']);
+    expect(store.activeScope().sources).toEqual(['src-1']);
+
+    await store.toggleAttachedNote(notesStore[1]);
+    expect(store.allAttachedNoteSlugs()).toEqual(['cohort-a', 'cohort-b']);
+
+    // Sending first turn creates a kind='grading' chat with combined scope and runs turn with propose=false
+    await store.onSendTurn({
+      content: 'Compare methods across drafts against Smith 2024',
+      model: 'openai/gpt-5',
+      thinking: 'medium',
+      stance: 'discuss',
+      propose: true, // ignored — grading comparison chat forces propose: false
+      fullSource: false,
+      searchLibrary: false,
+      libraryCollections: [],
+      librarySources: [],
+      linkedRefs: [],
+      includeCurrentPage: false,
+      contextPages: [],
+      includeAnnotations: false,
+      selectedAnnotationIds: null,
+    });
+
+    const createCall = calls.find((c) => c.method === 'POST' && c.url === '/api/chats');
+    expect(createCall?.body).toMatchObject({
+      kind: 'grading',
+      note_id: 'note-g1',
+      scope: {
+        manuscripts: ['ms-1', 'ms-2'],
+        collections: ['Methods'],
+        sources: ['src-1'],
+        note_ids: ['note-g2'],
+      },
+    });
+
+    const turnCall = calls.find((c) => c.method === 'POST' && c.url === '/api/chats/chat-g-new/turn');
+    expect(turnCall?.body).toMatchObject({
+      content: 'Compare methods across drafts against Smith 2024',
+      propose: false,
+      note_slug: 'cohort-a',
+      note_slugs: ['cohort-a', 'cohort-b'],
+    });
+    expect(store.activeChatId()).toBe('chat-g-new');
+
+    // → Note appends strictly in scope='grading'
+    await store.onSendToNote('Key comparison takeaway');
+    const appendCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/append'));
+    expect(appendCall?.body).toMatchObject({ text: 'Key comparison takeaway', scope: 'grading' });
+    expect(store.stageView()).toBe('split');
+
+    // + New Note creates a grading-scoped note and attaches it
+    store.openCreateNoteFromReply('Summary comparison table');
+    store.newNoteFromReplyTitle = 'Draft Comparison Summary';
+    await store.submitCreateNoteFromReply();
+    const putCall = calls.find((c) => c.method === 'PUT' && c.url === '/api/notes/draft-comparison-summary');
+    expect(putCall?.body).toMatchObject({
+      title: 'Draft Comparison Summary',
+      body_md: 'Summary comparison table',
+      scope: 'grading',
+      create_only: true,
+    });
+    expect(store.activeNoteSlug()).toBe('draft-comparison-summary');
+    expect(store.stageView()).toBe('split');
+    expect(navigate).toHaveBeenCalledWith(['/grading/notes', 'draft-comparison-summary'], { replaceUrl: true });
+
+    // Selecting a saved chat with a different primary note syncs route navigation and clears missingNoteSlug
+    store.missingNoteSlug.set('old-missing');
+    await store.selectChat('chat-g-old');
+    expect(store.activeNoteSlug()).toBe('cohort-b');
+    expect(store.missingNoteSlug()).toBe('');
+    expect(navigate).toHaveBeenCalledWith(['/grading/notes', 'cohort-b'], { replaceUrl: true });
+  });
+
+  it('ChatPanelComponent in grading mode hides +Link, disables options badge, and omits /viz slash command', () => {
+    installRelativeRequest();
+    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
+    globalThis.fetch = vi.fn(async () => jsonResponse({})) as unknown as typeof fetch;
+
+    const destroyRef = new FakeDestroyRef();
+    const api = new ApiService();
+    const toast = new ToastService();
+    const citeModal = new CiteModalService();
+    const events = runInInjectionContext(
+      Injector.create({ providers: [{ provide: ApiService, useValue: api }] }),
+      () => new EventsService(),
+    );
+    const ws = runInInjectionContext(
+      Injector.create({
+        providers: [
+          ...baseAngularProviders(destroyRef),
+          { provide: ApiService, useValue: api },
+          { provide: EventsService, useValue: events },
+          { provide: ToastService, useValue: toast },
+        ],
+      }),
+      () => new WorkspaceStateService(),
+    );
+    const panel = runInInjectionContext(
+      Injector.create({
+        providers: [
+          ...baseAngularProviders(destroyRef),
+          { provide: ApiService, useValue: api },
+          { provide: CiteModalService, useValue: citeModal },
+          { provide: EventsService, useValue: events },
+          { provide: WorkspaceStateService, useValue: ws },
+          { provide: ToastService, useValue: toast },
+        ],
+      }),
+      () => new ChatPanelComponent(),
+    );
+
+    Object.defineProperty(panel, 'mode', { value: signal<'reader' | 'synth' | 'manuscript' | 'grading'>('grading') });
+    Object.defineProperty(panel, 'searchLibrary', { value: signal(true) });
+    Object.defineProperty(panel, 'propose', { value: signal(true) });
+
+    expect(panel.showLinkButton()).toBe(false);
+    expect(panel.activeOptionsCount()).toBe(0);
+    expect(panel.slashModes().some((m) => m.key === 'viz')).toBe(false);
+    expect(panel.slashModes().some((m) => m.key === 'compact')).toBe(true);
+    expect(panel.composerPlaceholder()).toContain('Discuss across your manuscripts, research sources, and notes');
+
+    destroyRef.destroy();
   });
 });
 

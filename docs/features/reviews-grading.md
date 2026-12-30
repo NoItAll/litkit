@@ -21,4 +21,5 @@ Detail for [FEATURES.md](../FEATURES.md). Slash commands & export formats: [REFE
   `Follows` draft comparison.
 - Desk-isolated Grading review notes (`+ Review note` with auto-filled PDF line numbers, and opt-in
   **Allow annotations & review notes** in `manuscript-chat`), isolated Grading Markdown notes (`/grading/notes`,
-  folders, versions, TODOs, Grading-only `[[` links), reports, and annotated PDF export.
+  folders, versions, TODOs, Grading-only `[[` links) with read-only comparison chat (`kind = "grading"`, selectable
+  manuscript dossiers & Research sources, attachable grading notes), reports, and annotated PDF export.

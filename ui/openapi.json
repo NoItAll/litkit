@@ -9930,7 +9930,8 @@
             "enum": [
               "reader",
               "synth",
-              "manuscript"
+              "manuscript",
+              "grading"
             ],
             "title": "Kind"
           },
