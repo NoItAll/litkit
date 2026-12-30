@@ -91,12 +91,12 @@ class TestSchemaV16Migration(unittest.TestCase):
             finally:
                 conn.close()
 
-            # Re-opening Workspace runs migrations up to SCHEMA_VERSION == 16
+            # Re-opening Workspace runs migrations up to current SCHEMA_VERSION (>= 16)
             ws2 = Workspace(tmp)
             try:
-                self.assertEqual(SCHEMA_VERSION, 16)
+                self.assertGreaterEqual(SCHEMA_VERSION, 16)
                 ver = ws2.db.conn.execute("SELECT MAX(version) FROM meta_schema").fetchone()[0]
-                self.assertEqual(ver, 16)
+                self.assertEqual(ver, SCHEMA_VERSION)
                 pm_tbl = ws2.db.conn.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'paper_maps'"
                 ).fetchone()

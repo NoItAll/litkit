@@ -140,7 +140,7 @@ const FILTER_PREFIXES: ReadonlyArray<{ prefix: string; label: string }> = [
             class="ghost sm"
             (mousedown)="$event.preventDefault()"
             (click)="triggerLinkPicker()"
-            title="Insert reference to source, note, RQ, finding, claim, collection, review, or viz (Cmd/Ctrl+K or type [[)"
+            [title]="scope() === 'grading' ? 'Insert reference to a grading note (Cmd/Ctrl+K or type [[)' : 'Insert reference to source, note, RQ, finding, claim, collection, review, or viz (Cmd/Ctrl+K or type [[)'"
           >
             [[ Link
           </button>
@@ -213,20 +213,22 @@ const FILTER_PREFIXES: ReadonlyArray<{ prefix: string; label: string }> = [
           <div #refPopup class="ref-popup" role="listbox" aria-label="Insert reference" (mousedown)="$event.preventDefault()">
             <div class="ref-hint">
               <div class="ref-hint-top">
-                <span class="ref-hint-title">Filter by type</span>
+                <span class="ref-hint-title">{{ scope() === 'grading' ? 'Link grading note' : 'Filter by type' }}</span>
               </div>
-              <div class="ref-prefix-chips">
-                @for (p of filterPrefixes; track p.prefix) {
-                  <button
-                    type="button"
-                    class="prefix-chip mono"
-                    [class.active]="activeRefFilter() === p.prefix.slice(0, -1) || (p.prefix === 'source:' && activeRefFilter() === 'paper')"
-                    (click)="applyFilterPrefix(p.prefix)"
-                  >
-                    {{ p.label }}
-                  </button>
-                }
-              </div>
+              @if (scope() !== 'grading') {
+                <div class="ref-prefix-chips">
+                  @for (p of filterPrefixes; track p.prefix) {
+                    <button
+                      type="button"
+                      class="prefix-chip mono"
+                      [class.active]="activeRefFilter() === p.prefix.slice(0, -1) || (p.prefix === 'source:' && activeRefFilter() === 'paper')"
+                      (click)="applyFilterPrefix(p.prefix)"
+                    >
+                      {{ p.label }}
+                    </button>
+                  }
+                </div>
+              }
             </div>
 
             <div class="ref-results">
@@ -765,12 +767,15 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
   readonly value = input<string>('');
   readonly docKey = input<string>('');
   readonly mode = input<'live' | 'source'>('live');
+  readonly scope = input<'research' | 'grading'>('research');
   readonly notes = input<Record<string, unknown>[]>([]);
   readonly folders = input<Array<{ id: string; path: string }>>([]);
   readonly beforeTodoToggle = input<((slug: string) => Promise<void>) | null>(null);
   readonly afterTodoToggle = input<((slug: string) => Promise<void>) | null>(null);
-  private readonly placeholderText =
+  private readonly researchPlaceholderText =
     'Write in Markdown… Type [[ to link sources, notes, RQs, claims, collections, reviews, or viz (filter with e.g. collection:). Use $…$ for math, ```mermaid for diagrams, or ```todo for TODO containers.';
+  private readonly gradingPlaceholderText =
+    'Write in Markdown… Type [[ to link other grading notes. Use $…$ for math, ```mermaid for diagrams, or ```todo for grading TODO containers.';
 
   readonly valueChange = output<string>();
   readonly blurSave = output<void>();
@@ -888,7 +893,7 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
       isLive: () => this.mode() === 'live',
       getTheme: () => this.effectiveTheme(),
       getNonce: () => this.injectedNonce || getCspNonce(),
-      onOpenTarget: (target) => this.citeModal.openTarget(target),
+      onOpenTarget: (target) => this.citeModal.openTarget(target, { scope: this.scope() }),
       registerTodoRefresher: (fn) => {
         this.todoRefreshers.add(fn);
         return () => this.todoRefreshers.delete(fn);
@@ -905,7 +910,8 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
         folders: this.folders(),
       }),
       onOpenNote: (slug) => {
-        void this.router.navigate(['/notes', slug]);
+        const base = this.scope() === 'grading' ? '/grading/notes' : '/notes';
+        void this.router.navigate([base, slug]);
       },
     };
 
@@ -1011,7 +1017,7 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
       EditorView.lineWrapping,
       markdown({ base: markdownLanguage, extensions: [GFM] }),
       autocompletion({ override: [latexCompletionSource], icons: false }),
-      cmPlaceholder(this.placeholderText),
+      cmPlaceholder(this.scope() === 'grading' ? this.gradingPlaceholderText : this.researchPlaceholderText),
       liveDecoField,
       refPickerKeymap,
       shortcutKeymap,
@@ -1171,6 +1177,7 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
         deadline: cfg.deadline,
         include_done: cfg.done,
         today: localTodayIso(),
+        scope: this.scope(),
       };
       if (cfg.deadline === 'upcoming' && cfg.days !== null) query['days'] = cfg.days;
       if (cfg.deadline === 'range') {
@@ -1471,7 +1478,7 @@ export class NoteEditorComponent implements AfterViewInit, OnDestroy {
     const seq = ++this.refReqSeq;
     this.refLoading.set(true);
     try {
-      const res = await fetchReferenceSuggestions(this.api, { q: query, limit: 25 });
+      const res = await fetchReferenceSuggestions(this.api, { q: query, limit: 25, scope: this.scope() });
       if (seq !== this.refReqSeq) return;
       if (res) {
         this.activeRefFilter.set(res.activeFilter);

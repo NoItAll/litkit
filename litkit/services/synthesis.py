@@ -701,7 +701,7 @@ def resolve_viz_citation_labels(ws: Workspace, layout: dict[str, Any]) -> dict[s
 
     labels.update(_batch_lookup_labels(
         conn, note_entries,
-        f"SELECT id, slug, title FROM notes WHERE id IN ({JSON_EACH_SQL}) OR slug IN ({JSON_EACH_SQL})",
+        f"SELECT id, slug, title FROM notes WHERE scope = 'research' AND (id IN ({JSON_EACH_SQL}) OR slug IN ({JSON_EACH_SQL}))",
         "Note",
     ))
     labels.update(_batch_lookup_labels(

@@ -12,6 +12,16 @@ function optionalParamMatcher(prefix: string, paramName: string): UrlMatcher {
   };
 }
 
+export function gradingNotesMatcher(segments: UrlSegment[]): UrlMatchResult | null {
+  if (segments.length === 2 && segments[0].path === 'grading' && segments[1].path === 'notes') {
+    return { consumed: segments, posParams: {} };
+  }
+  if (segments.length === 3 && segments[0].path === 'grading' && segments[1].path === 'notes') {
+    return { consumed: segments, posParams: { slug: segments[2] } };
+  }
+  return null;
+}
+
 const canDeactivateGrading = (c: { canDeactivate?: () => boolean }) => c?.canDeactivate?.() ?? true;
 
 export const routes: Routes = [
@@ -41,6 +51,11 @@ export const routes: Routes = [
   {
     path: 'grading/rubrics',
     loadComponent: () => import('./features/grading/grading.component').then((m) => m.GradingComponent),
+    canDeactivate: [canDeactivateGrading],
+  },
+  {
+    matcher: gradingNotesMatcher,
+    loadComponent: () => import('./features/grading/grading-notes.component').then((m) => m.GradingNotesComponent),
     canDeactivate: [canDeactivateGrading],
   },
   {

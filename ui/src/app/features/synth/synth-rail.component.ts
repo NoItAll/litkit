@@ -1,12 +1,13 @@
 import { Component, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { FocusTrapDirective } from '../../core/focus-trap';
+import { NoteTreeSectionComponent } from '../../shared/note-tree-section.component';
 import { SynthStore } from './synth.store';
 
 @Component({
   selector: 'lk-synth-rail',
   standalone: true,
-  imports: [FormsModule, FocusTrapDirective],
+  imports: [FormsModule, FocusTrapDirective, NoteTreeSectionComponent],
   template: `
     <aside class="synth-rail" aria-label="Synth, notes, and annotations">
       <div class="rail-head-bar">
@@ -137,339 +138,19 @@ import { SynthStore } from './synth.store';
         </div>
 
         <div class="rail-scroll">
-          <section class="rail-group">
-            <div class="row between group-head">
-              <button type="button" class="group-toggle" (click)="store.notesCollapsed.set(!store.notesCollapsed())">
-                <span class="chev">{{ store.notesCollapsed() ? '▸' : '▾' }}</span>
-                <span class="sec-lbl">Notes ({{ store.filteredNotes().length }})</span>
-              </button>
-              <div class="row group-head-actions">
-                <button
-                  type="button"
-                  class="ghost sm tiny-btn"
-                  title="New folder"
-                  (click)="store.toggleCreateFolder(null)"
-                >
-                  {{ store.creatingFolderOpen() ? '✕' : '+ Folder' }}
-                </button>
-                <button type="button" class="ghost sm tiny-btn" (click)="store.toggleSidebarCreateNote(null)">
-                  {{ store.creatingNoteOpen() ? '✕' : '+ Note' }}
-                </button>
-              </div>
-            </div>
-
-            @if (store.creatingFolderOpen()) {
-              <form
-                class="inline-create"
-                lkFocusTrap
-                [trapEscape]="true"
-                (escapeClose)="store.creatingFolderOpen.set(false)"
-                (ngSubmit)="store.createNoteFolder()"
-              >
-                <input
-                  type="text"
-                  [(ngModel)]="store.newFolderName"
-                  name="newFolderName"
-                  placeholder="Folder name…"
-                  class="filter-input"
-                  data-autofocus
-                />
-                @if (store.noteFolders().length > 0) {
-                  <select
-                    [(ngModel)]="store.newFolderParentId"
-                    name="newFolderParent"
-                    class="filter-input"
-                    aria-label="Parent folder"
-                  >
-                    <option value="">Top-level folder</option>
-                    @for (f of store.noteFolders(); track f.id) {
-                      <option [value]="f.id">Inside: {{ f.path }}</option>
-                    }
-                  </select>
-                }
-                <div class="row between">
-                  <button type="button" class="ghost sm tiny-btn" (click)="store.creatingFolderOpen.set(false)">Cancel</button>
-                  <button type="submit" class="primary sm tiny-btn" [disabled]="!store.newFolderName.trim() || store.creatingFolderBusy()">
-                    {{ store.creatingFolderBusy() ? 'Creating…' : 'Create' }}
-                  </button>
-                </div>
-              </form>
-            }
-
-            @if (store.creatingNoteOpen()) {
-              <form
-                class="inline-create"
-                lkFocusTrap
-                [trapEscape]="true"
-                (escapeClose)="store.creatingNoteOpen.set(false)"
-                (ngSubmit)="store.createSidebarNote()"
-              >
-                <input
-                  type="text"
-                  [(ngModel)]="store.newSidebarNoteTitle"
-                  name="newNoteTitle"
-                  placeholder="Note title…"
-                  class="filter-input"
-                  data-autofocus
-                />
-                @if (store.noteFolders().length > 0) {
-                  <select
-                    [(ngModel)]="store.newSidebarNoteFolderId"
-                    name="newNoteFolder"
-                    class="filter-input"
-                    aria-label="Note folder"
-                  >
-                    <option value="">No folder (root)</option>
-                    @for (f of store.noteFolders(); track f.id) {
-                      <option [value]="f.id">{{ f.path }}</option>
-                    }
-                  </select>
-                }
-                <div class="row between">
-                  <button type="button" class="ghost sm tiny-btn" (click)="store.creatingNoteOpen.set(false)">Cancel</button>
-                  <button type="submit" class="primary sm tiny-btn" [disabled]="!store.newSidebarNoteTitle.trim() || store.creatingNoteBusy()">
-                    {{ store.creatingNoteBusy() ? 'Creating…' : 'Create' }}
-                  </button>
-                </div>
-              </form>
-            }
-
-            @if (!store.notesCollapsed()) {
-              @if (store.isTreeDragging()) {
-                <div
-                  class="root-drop-zone"
-                  [class.drag-over]="store.dragOverFolderId() === '__root__'"
-                  (dragover)="store.onFolderDragOver($event, '__root__')"
-                  (dragleave)="store.onFolderDragLeave($event, '__root__')"
-                  (drop)="store.onDropToFolder($event, null)"
-                >
-                  @if (store.draggingItemCount() > 1) {
-                    Drop here to move {{ store.draggingItemCount() }} items to root (no folder)
-                  } @else {
-                    Drop here to move to root (no folder)
-                  }
-                </div>
-              }
-
-              @if (store.notesLoadError() && store.noteTreeRows().length === 0) {
-                <div class="rail-empty rail-error" role="alert">
-                  <div>Could not load notes</div>
-                  <button type="button" class="sm tiny-btn" (click)="store.reloadNotesOnly()">Retry</button>
-                </div>
-              } @else if (store.noteTreeRows().length === 0) {
-                <div class="rail-empty muted">
-                  @if (store.railFilter().trim()) {
-                    No matching notes.
-                  } @else if (store.activeProjectId()) {
-                    <div>No notes in this project yet.</div>
-                    <div class="rail-empty-actions">
-                      <button type="button" class="ghost sm tiny-btn" (click)="store.selectProject('')">Show all notes</button>
-                      <button type="button" class="ghost sm tiny-btn" (click)="store.toggleSidebarCreateNote(null)">+ Note</button>
-                    </div>
-                  } @else {
-                    No notes yet.
-                  }
-                </div>
-              } @else {
-                <div class="group-list note-tree" role="tree" aria-multiselectable="true" aria-label="Notes and folders">
-                  @for (row of store.noteTreeRows(); track row.key) {
-                    @if (row.kind === 'folder') {
-                      @let f = row.folder;
-                      <div
-                        class="folder-item"
-                        role="treeitem"
-                        [attr.aria-level]="row.depth + 1"
-                        [attr.aria-expanded]="!store.collapsedFolderIds().has(f.id)"
-                        [attr.aria-selected]="store.isTreeRowSelected(row.key)"
-                        [class.selected]="store.isTreeRowSelected(row.key)"
-                        [class.drag-over]="store.dragOverFolderId() === f.id"
-                        [style.padding-left.px]="4 + row.depth * 14"
-                        draggable="true"
-                        (dragstart)="store.onFolderDragStart($event, f.id, row.key)"
-                        (dragend)="store.clearNoteDrag()"
-                        (dragover)="store.onFolderDragOver($event, f.id)"
-                        (dragleave)="store.onFolderDragLeave($event, f.id)"
-                        (drop)="store.onDropToFolder($event, f.id)"
-                      >
-                        @if (store.renamingFolderId() === f.id) {
-                          <form
-                            class="folder-rename-form"
-                            lkFocusTrap
-                            [trapEscape]="true"
-                            (escapeClose)="store.cancelRenameFolder()"
-                            (ngSubmit)="store.submitRenameFolder(f.id)"
-                          >
-                            <input
-                              type="text"
-                              [(ngModel)]="store.renameFolderName"
-                              name="renameFolderName"
-                              class="filter-input"
-                              placeholder="Folder name…"
-                              aria-label="Rename folder"
-                              data-autofocus
-                            />
-                            <div class="row between">
-                              <button type="button" class="ghost sm tiny-btn" (click)="store.cancelRenameFolder()">Cancel</button>
-                              <button type="submit" class="primary sm tiny-btn" [disabled]="!store.renameFolderName.trim() || store.renamingFolderBusy()">Save</button>
-                            </div>
-                          </form>
-                        } @else {
-                          <button
-                            type="button"
-                            class="folder-row-btn"
-                            (click)="store.onFolderRowClick($event, row)"
-                            (dblclick)="store.startRenameFolder(f, $event)"
-                            [title]="f.path + ' (double-click to rename; drag to move)'"
-                          >
-                            <span class="folder-caret">{{ store.collapsedFolderIds().has(f.id) ? '▸' : '▾' }}</span>
-                            <span class="folder-glyph" aria-hidden="true">📁</span>
-                            <span class="folder-name">{{ f.name }}</span>
-                            <span class="muted mono folder-cnt">{{ row.visibleNoteCount }}</span>
-                          </button>
-
-                          @if (store.confirmDeleteFolderId() === f.id) {
-                            <div class="delete-confirm">
-                              <button
-                                type="button"
-                                class="danger sm tiny-btn"
-                                [disabled]="store.deletingFolderId() === f.id"
-                                (click)="store.deleteNoteFolder(f.id)"
-                                title="Delete folder (notes move up to parent)"
-                              >
-                                {{ store.deletingFolderId() === f.id ? '…' : 'Del' }}
-                              </button>
-                              <button
-                                type="button"
-                                class="ghost sm tiny-btn"
-                                [disabled]="store.deletingFolderId() === f.id"
-                                (click)="store.confirmDeleteFolderId.set('')"
-                              >
-                                ✕
-                              </button>
-                            </div>
-                          } @else {
-                            <div class="folder-actions">
-                              <button
-                                type="button"
-                                class="ghost sm folder-act-btn"
-                                (click)="store.toggleSidebarCreateNote(f.id)"
-                                title="New note in this folder"
-                                aria-label="New note in folder"
-                              >
-                                +
-                              </button>
-                              <button
-                                type="button"
-                                class="ghost sm folder-act-btn"
-                                (click)="store.toggleCreateFolder(f.id)"
-                                title="New subfolder"
-                                aria-label="New subfolder"
-                              >
-                                ⊞
-                              </button>
-                              <button
-                                type="button"
-                                class="ghost sm folder-act-btn"
-                                (click)="store.startRenameFolder(f, $event)"
-                                title="Rename folder"
-                                aria-label="Rename folder"
-                              >
-                                ✎
-                              </button>
-                              <button
-                                type="button"
-                                class="ghost sm chat-del"
-                                (click)="store.confirmDeleteFolderId.set(f.id)"
-                                title="Delete folder (keeps notes)"
-                                aria-label="Delete folder"
-                              >
-                                ×
-                              </button>
-                            </div>
-                          }
-                        }
-                      </div>
-                    } @else {
-                      @let n = row.note;
-                      <div
-                        class="note-item"
-                        role="treeitem"
-                        [attr.aria-level]="row.depth + 1"
-                        [attr.aria-selected]="store.isTreeRowSelected(row.key)"
-                        [style.padding-left.px]="4 + row.depth * 14"
-                        [class.active]="rightPaneMode() === 'note' && activeNoteSlug() === String(n['slug']) && stageView() !== 'chat'"
-                        [class.selected]="store.isTreeRowSelected(row.key)"
-                        draggable="true"
-                        (dragstart)="store.onNoteDragStart($event, String(n['slug']), row.key)"
-                        (dragend)="store.clearNoteDrag()"
-                      >
-                        <button
-                          type="button"
-                          class="note-row"
-                          [attr.aria-current]="rightPaneMode() === 'note' && activeNoteSlug() === String(n['slug']) && stageView() !== 'chat' ? 'true' : null"
-                          [class.active]="rightPaneMode() === 'note' && activeNoteSlug() === String(n['slug']) && stageView() !== 'chat'"
-                          (click)="store.onNoteRowClick($event, row)"
-                        >
-                          <div class="note-row-title">{{ n['title'] || n['slug'] }}</div>
-                          <div class="note-row-meta">
-                            <span class="muted">{{ store.formatShortDate(String(n['updated_at'] || '')) }}</span>
-                            @if (store.railFilter().trim() && n['folder_path']) {
-                              <span class="folder-pill" [title]="String(n['folder_path'])">{{ n['folder_path'] }}</span>
-                            }
-                            @if (n['owner'] === 'agent') {
-                              <span class="mark-pill" data-tone="ai" title="AI-drafted note (edit or approve to promote to yours)">AI</span>
-                            }
-                            @if (store.unsaved.has(String(n['slug']))) {
-                              <span class="mark-pill" data-tone="warn" title="Unsaved local changes pending retry">Unsaved</span>
-                            }
-                            @if (!store.activeProjectId() && n['project_title']) {
-                              <span class="project-pill" title="Synthesis project">{{ n['project_title'] }}</span>
-                            }
-                            @if (store.noteMarksList(n).length > 0) {
-                              <span class="mark-pill" [attr.data-tone]="store.noteMarkTone(n)">
-                                {{ store.noteMarksList(n).length }} {{ store.noteMarksList(n).length === 1 ? 'mark' : 'marks' }}
-                              </span>
-                            }
-                          </div>
-                        </button>
-
-                        @if (store.confirmDeleteNoteSlug() === String(n['slug'])) {
-                          <div class="delete-confirm">
-                            <button
-                              type="button"
-                              class="danger sm tiny-btn"
-                              [disabled]="store.deletingNoteSlug() === String(n['slug'])"
-                              (click)="store.deleteNoteFromSidebar(String(n['slug']))"
-                            >
-                              {{ store.deletingNoteSlug() === String(n['slug']) ? '…' : 'Del' }}
-                            </button>
-                            <button
-                              type="button"
-                              class="ghost sm tiny-btn"
-                              [disabled]="store.deletingNoteSlug() === String(n['slug'])"
-                              (click)="store.confirmDeleteNoteSlug.set('')"
-                            >
-                              ✕
-                            </button>
-                          </div>
-                        } @else {
-                          <button
-                            type="button"
-                            class="ghost sm chat-del"
-                            (click)="store.confirmDeleteNoteSlug.set(String(n['slug']))"
-                            aria-label="Delete note"
-                            title="Delete note"
-                          >
-                            ×
-                          </button>
-                        }
-                      </div>
-                    }
-                  }
-                </div>
-              }
-            }
-          </section>
+          <lk-note-tree-section
+            [ctrl]="store.noteTree"
+            [collapsible]="true"
+            [collapsed]="store.notesCollapsed()"
+            [notesLoadError]="store.notesLoadError()"
+            [activeProjectId]="store.activeProjectId()"
+            [showResearchBadges]="true"
+            [noteMarksList]="noteMarksListBound"
+            [noteMarkTone]="noteMarkToneBound"
+            (collapsedChange)="store.notesCollapsed.set($event)"
+            (retryLoad)="store.reloadNotesOnly()"
+            (showAllNotes)="store.selectProject('')"
+          />
 
           <section class="rail-group">
             <div class="row between group-head">
@@ -869,11 +550,6 @@ import { SynthStore } from './synth.store';
     }
     .note-item:hover { background: var(--hover); }
     .note-item.active { background: var(--accent-soft); border-color: var(--border); }
-    .note-item.selected, .folder-item.selected {
-      background: var(--accent-soft);
-      border-color: var(--accent);
-    }
-    .note-item:hover .chat-del, .note-item:focus-within .chat-del { opacity: 1; }
     .note-row {
       flex: 1 1 auto;
       min-width: 0;
@@ -909,103 +585,6 @@ import { SynthStore } from './synth.store';
       gap: 0.3rem;
       font-size: 0.71rem;
     }
-    .project-pill {
-      padding: 0.03rem 0.36rem;
-      border-radius: 999px;
-      font-size: 0.67rem;
-      font-weight: 550;
-      background: var(--accent-soft);
-      color: var(--accent);
-      max-width: 95px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .folder-pill {
-      padding: 0.03rem 0.34rem;
-      border-radius: 4px;
-      font-size: 0.66rem;
-      background: var(--surface-2);
-      color: var(--muted);
-      max-width: 110px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .group-head-actions { gap: 0.15rem; }
-    .root-drop-zone {
-      margin-bottom: 0.3rem;
-      padding: 0.32rem 0.45rem;
-      border: 1px dashed var(--border);
-      border-radius: var(--radius-sm);
-      font-size: 0.72rem;
-      color: var(--muted);
-      text-align: center;
-    }
-    .root-drop-zone.drag-over {
-      border-color: var(--accent);
-      background: var(--accent-soft);
-      color: var(--accent);
-    }
-    .folder-item {
-      display: flex;
-      align-items: center;
-      gap: 0.15rem;
-      border-radius: var(--radius-sm);
-      border: 1px solid transparent;
-      min-height: 28px;
-      padding-right: 0.14rem;
-    }
-    .folder-item:hover { background: var(--hover); }
-    .folder-item.drag-over {
-      background: var(--accent-soft);
-      border-color: var(--accent);
-    }
-    .folder-row-btn {
-      flex: 1 1 auto;
-      min-width: 0;
-      min-height: 26px;
-      display: flex;
-      align-items: center;
-      gap: 0.25rem;
-      padding: 0.18rem 0.2rem;
-      border: 0;
-      background: transparent;
-      text-align: left;
-      font-size: 0.8rem;
-      font-weight: 600;
-      color: var(--text);
-    }
-    .folder-row-btn:hover { background: transparent; }
-    .folder-caret { width: 11px; flex: 0 0 11px; color: var(--muted); font-size: 0.72rem; }
-    .folder-glyph { font-size: 0.78rem; flex: 0 0 auto; }
-    .folder-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
-    .folder-cnt { font-size: 0.68rem; flex: 0 0 auto; }
-    .folder-actions {
-      display: none;
-      align-items: center;
-      gap: 1px;
-      flex: 0 0 auto;
-    }
-    .folder-item:hover .folder-actions,
-    .folder-item:focus-within .folder-actions { display: flex; }
-    .folder-item:hover .chat-del,
-    .folder-item:focus-within .chat-del { opacity: 1; }
-    .folder-act-btn {
-      min-width: 20px;
-      min-height: 20px;
-      padding: 0;
-      font-size: 0.78rem;
-      color: var(--muted);
-    }
-    .folder-act-btn:hover { color: var(--accent); background: var(--accent-soft); }
-    .folder-rename-form {
-      flex: 1 1 auto;
-      display: flex;
-      flex-direction: column;
-      gap: 0.25rem;
-      padding: 0.25rem;
-    }
     .mark-pill {
       padding: 0.03rem 0.38rem;
       border-radius: 999px;
@@ -1014,9 +593,6 @@ import { SynthStore } from './synth.store';
       background: var(--surface-2);
       color: var(--muted);
     }
-    .mark-pill[data-tone='ok'] { background: var(--ok-bg); color: var(--ok-fg); }
-    .mark-pill[data-tone='warn'] { background: var(--warn-bg); color: var(--warn-fg); }
-    .mark-pill[data-tone='danger'] { background: var(--danger-bg); color: var(--danger-fg); }
     .mark-pill[data-tone='ai'] { background: var(--ai-bg); color: var(--ai-fg); }
 
     .chat-item {
@@ -1113,4 +689,6 @@ export class SynthRailComponent {
   readonly rightPaneMode = this.store.rightPaneMode;
   readonly activeNoteSlug = this.store.activeNoteSlug;
   readonly stageView = this.store.stageView;
+  readonly noteMarksListBound = (n: Record<string, unknown>) => this.store.noteMarksList(n);
+  readonly noteMarkToneBound = (n: Record<string, unknown>) => this.store.noteMarkTone(n);
 }

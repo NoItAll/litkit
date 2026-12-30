@@ -437,7 +437,7 @@ def _propagate_source_rename(tx: Any, src: dict[str, Any], new: str) -> None:
             return [_rewrite_viz_citations(x) for x in obj]
         return obj
 
-    for r in tx.conn.execute("SELECT * FROM notes WHERE body_md LIKE ? OR marks_json LIKE ?", (like, like)).fetchall():
+    for r in tx.conn.execute("SELECT * FROM notes WHERE scope = 'research' AND (body_md LIKE ? OR marks_json LIKE ?)", (like, like)).fetchall():
         upd: dict[str, Any] = {}
         if (body := link.sub(rf"\g<1>{new}", r["body_md"])) != r["body_md"]:
             upd["body_md"] = body
@@ -446,7 +446,10 @@ def _propagate_source_rename(tx: Any, src: dict[str, Any], new: str) -> None:
         if upd:
             note = tx.update_row("notes", {"id": r["id"]}, upd)
             index_note(tx, note)
-    for r in tx.conn.execute("SELECT id, body_md FROM note_versions WHERE body_md LIKE ?", (like,)).fetchall():
+    for r in tx.conn.execute(
+        "SELECT nv.id, nv.body_md FROM note_versions nv JOIN notes n ON n.id = nv.note_id WHERE n.scope = 'research' AND nv.body_md LIKE ?",
+        (like,),
+    ).fetchall():
         if (body := link.sub(rf"\g<1>{new}", r["body_md"])) != r["body_md"]:
             tx.update_row("note_versions", {"id": r["id"]}, {"body_md": body})
     for r in tx.conn.execute("SELECT id, spec_json FROM visualizations WHERE spec_json LIKE ?", (like,)).fetchall():

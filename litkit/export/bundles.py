@@ -290,8 +290,27 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
             continue
 
     section_links: dict[str, list[str]] = {}
+    note_links: list[str] = []
+    grading_note_links: list[str] = []
+    for r in ws.db.conn.execute("SELECT id, title, slug, scope FROM notes ORDER BY slug").fetchall():
+        is_grading = (r["scope"] or "research") == "grading"
+        folder = "manuscripts/notes" if is_grading else "notes"
+        ver_prefix = f"{folder}/versions/"
+        try:
+            added = _merge(bundle, folder, export_note(ws, r["id"]))
+        except LookupError:
+            continue
+        md_path = next((p for p in added if p.endswith(".md") and not p.startswith(ver_prefix)), None)
+        if md_path:
+            entry = f"- [{_esc_md_label(str(r['title'] or r['slug'] or r['id']))}]({md_path})"
+            if is_grading:
+                grading_note_links.append(entry)
+            else:
+                note_links.append(entry)
+    if note_links:
+        section_links["Notes"] = note_links
+
     section_specs = (
-        ("notes", "notes", "Notes", "title", "slug", export_note),
         ("synth_projects", "projects", "Projects", "title", "slug", lambda w, i: export_synth_project(w, i, claim_type_labels=claim_type_labels)),
         ("codebooks", "codebooks", "Codebooks", "title", "slug", lambda w, i: export_codebook(w, i, labels_by_src=labels_by_src)),
         ("clusters", "clusters", "Clusters", "title", "slug", lambda w, i: export_cluster(w, i, claim_type_labels=claim_type_labels)),
@@ -385,6 +404,8 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
         index += ["## Manuscript Annotations (Segregated)", "", *ms_ann_links, ""]
     if eval_links:
         index += ["## Grading Evaluations (Segregated)", "", *eval_links, ""]
+    if grading_note_links:
+        index += ["## Grading Notes (Segregated)", "", *grading_note_links, ""]
     if ms_chat_links:
         index += ["## Manuscript Chats (Segregated)", "", *ms_chat_links, ""]
 

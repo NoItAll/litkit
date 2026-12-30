@@ -81,6 +81,7 @@ export interface NoteDevilEvent {
       @if (activeNote() || noteDeletedElsewhere()) {
         <lk-note-header-bar
           [compact]="compact()"
+          [scope]="scope()"
           [activeNote]="activeNote()"
           [noteSlug]="noteSlug()"
           [editTitle]="editTitle()"
@@ -172,7 +173,7 @@ export interface NoteDevilEvent {
                   <button
                     type="button"
                     class="paper-chip ref-link-chip"
-                    (click)="citeModal.openTarget(lnk.target)"
+                    (click)="citeModal.openTarget(lnk.target, { scope: scope() })"
                     [title]="lnk.kind + ': ' + lnk.label"
                   >
                     <span class="chip-kind-dot" [attr.data-kind]="lnk.kind"></span>
@@ -188,7 +189,7 @@ export interface NoteDevilEvent {
                   <button
                     type="button"
                     class="paper-chip ref-link-chip"
-                    (click)="citeModal.openNote(bl.slug)"
+                    (click)="citeModal.openNote(bl.slug, { scope: scope() })"
                     [title]="'Referenced by note: ' + bl.title"
                   >
                     <span class="chip-kind-dot" data-kind="note"></span>
@@ -211,6 +212,7 @@ export interface NoteDevilEvent {
                 [docKey]="noteSlug()"
                 [value]="editBody()"
                 [mode]="resolveEditorMode(editorView())"
+                [scope]="scope()"
                 [notes]="notes()"
                 [folders]="folders()"
                 [beforeTodoToggle]="beforeTodoToggleBound"
@@ -228,6 +230,7 @@ export interface NoteDevilEvent {
                     <lk-safe-markdown
                       [markdown]="editBody()"
                       [drawings]="true"
+                      [noteScope]="scope()"
                       [beforeTodoToggle]="beforeTodoToggleBound"
                       [afterTodoToggle]="afterTodoToggleBound"
                       (todoBlockChange)="onTodoBlockChange($event)"
@@ -297,6 +300,18 @@ export interface NoteDevilEvent {
                     <button type="button" (click)="showAllNotes.emit()">Show all notes</button>
                   </div>
                 }
+              } @else if (scope() === 'grading') {
+                <h1>Your grading notes</h1>
+                <p class="prose muted">
+                  Write Markdown notes for grading, rubrics, and cohort feedback, link other grading notes with
+                  <code class="mono">[[notes/slug]]</code>, track TODOs, and save named versions. Grading notes stay
+                  strictly isolated from your Research library.
+                </p>
+                @if (!creatingNote()) {
+                  <button type="button" class="primary" (click)="creatingNote.set(true)">
+                    + Create your first note
+                  </button>
+                }
               } @else {
                 <h1>Your research notes</h1>
                 <p class="prose muted">
@@ -343,6 +358,7 @@ export interface NoteDevilEvent {
         [noteSlug]="noteSlug()"
         [noteTitle]="editTitle()"
         [currentBody]="editBody()"
+        [scope]="scope()"
         (closed)="versionsOpen.set(false)"
         (versionsChanged)="activeVersionCountOverride.set($event)"
         (restored)="onVersionRestored($event)"
@@ -464,6 +480,7 @@ export class NotePaneComponent implements OnDestroy {
   private readonly el = inject(ElementRef<HTMLElement>);
 
   readonly noteSlug = input<string>('');
+  readonly scope = input<'research' | 'grading'>('research');
   readonly notes = input<Record<string, unknown>[]>([]);
   readonly folders = input<NoteFolderNode[]>([]);
   readonly projects = input<Record<string, unknown>[]>([]);
@@ -862,7 +879,9 @@ export class NotePaneComponent implements OnDestroy {
     if (!slug) return null;
     const seq = ++this.reloadSeq;
     try {
-      const res = await this.api.client.GET('/api/notes/{ref}', { params: { path: { ref: slug } } });
+      const res = await this.api.client.GET('/api/notes/{ref}', {
+        params: { path: { ref: slug }, query: { scope: this.scope() } },
+      });
       if (seq !== this.reloadSeq) return null;
       if (this.noteSlug() !== slug) return null;
       if (!opts?.force && (this.dirty() || this.saving() || this.saveConflict() || this.queuedSaves.has(slug) || this.unsaved.isSaving(slug))) {
@@ -925,10 +944,13 @@ export class NotePaneComponent implements OnDestroy {
       return;
     }
     try {
+      const isGrading = this.scope() === 'grading';
       const [srcRes, lnkRes] = await Promise.all([
-        this.api.client.GET('/api/notes/{ref}/linked-sources', {
-          params: { path: { ref: slug } },
-        }),
+        isGrading
+          ? Promise.resolve({ data: [] as Record<string, unknown>[] })
+          : this.api.client.GET('/api/notes/{ref}/linked-sources', {
+              params: { path: { ref: slug } },
+            }),
         this.api.client.GET('/api/notes/{ref}/links', {
           params: { path: { ref: slug } },
         }),
@@ -951,10 +973,10 @@ export class NotePaneComponent implements OnDestroy {
     this.creatingBusy.set(true);
     try {
       const slug = slugify(title, 48) || `note-${Date.now()}`;
-      const pid = this.activeProjectId() || null;
+      const pid = this.scope() === 'grading' ? null : (this.activeProjectId() || null);
       const res = await this.api.client.PUT('/api/notes/{slug}', {
         params: { path: { slug } },
-        body: { title, body_md: '', create_only: true, ...(pid ? { project_id: pid } : {}) },
+        body: { title, body_md: '', scope: this.scope(), create_only: true, ...(pid ? { project_id: pid } : {}) },
       });
       if (res.error || !res.data) {
         this.toast.show(extractError(res.error, 'Could not create note'), 'error');
@@ -1383,7 +1405,8 @@ export class NotePaneComponent implements OnDestroy {
       body_md: snapshotBody,
       expectedHash,
       force: opts?.force,
-      includeInEvidence: opts?.includeInEvidence,
+      scope: this.scope(),
+      includeInEvidence: this.scope() === 'grading' ? undefined : opts?.includeInEvidence,
     });
     if (this.deletingSlugs.has(slug)) return;
     if (!res.ok) {
@@ -1477,12 +1500,13 @@ export class NotePaneComponent implements OnDestroy {
       const baseTitle = this.editTitle().trim() || this.lastKnownServerTitle || slug;
       const copyTitle = `${baseTitle} (copy)`;
       const copySlug = slugify(copyTitle, 48) || `${slug}-copy`;
-      const pid = String(this.activeNote()?.['project_id'] ?? '') || this.activeProjectId() || null;
+      const pid = this.scope() === 'grading' ? null : (String(this.activeNote()?.['project_id'] ?? '') || this.activeProjectId() || null);
       const res = await this.api.client.PUT('/api/notes/{slug}', {
         params: { path: { slug: copySlug } },
         body: {
           title: copyTitle,
           body_md: this.editBody(),
+          scope: this.scope(),
           create_only: true,
           ...(pid ? { project_id: pid } : {}),
         },

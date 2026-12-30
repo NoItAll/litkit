@@ -57,9 +57,9 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
                     <span class="mono muted">{{ quoteId() }}@if (quoteSourceSlug()) { · {{ quoteSourceSlug() }}}</span>
                   }
                   @case ('note') {
-                    <h2 id="cite-modal-title">{{ noteTitle() || 'Research Note' }}</h2>
+                    <h2 id="cite-modal-title">{{ noteTitle() || (noteScope() === 'grading' ? 'Grading Note' : 'Research Note') }}</h2>
                     <span class="mono muted">
-                      Note@if (noteSlug()) { · {{ noteSlug() }}}@if (noteIncludedInEvidence()) { · Included in evidence}
+                      {{ noteScope() === 'grading' ? 'Grading Note' : 'Note' }}@if (noteSlug()) { · {{ noteSlug() }}}@if (noteIncludedInEvidence()) { · Included in evidence}
                     </span>
                   }
                   @case ('collection') {
@@ -87,9 +87,9 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
             </div>
 
             <div class="row">
-              @if (activeKind() === 'source' || (activeKind() === 'quote' && quote())) {
+              @if ((activeKind() === 'source' && source()) || (activeKind() === 'quote' && quote())) {
                 <button type="button" class="primary sm" (click)="openInReader()">Open in Reader →</button>
-              } @else if (activeKind() === 'item') {
+              } @else if (activeKind() === 'item' && item()) {
                 <button type="button" class="primary sm" (click)="openInKnowledge()">Open in Knowledge →</button>
               } @else if (activeKind() === 'note' && note()) {
                 <button type="button" class="primary sm" (click)="openInNotes()">Open Note →</button>
@@ -186,7 +186,7 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
             } @else if (activeKind() === 'note' && note(); as n) {
               <div class="note-preview-body prose">
                 @if (String(n['body_md'] || '').trim()) {
-                  <lk-safe-markdown [markdown]="String(n['body_md'] || '')" [drawings]="true" />
+                  <lk-safe-markdown [markdown]="String(n['body_md'] || '')" [drawings]="true" [noteScope]="noteScope()" />
                 } @else {
                   <p class="muted">This note is currently empty.</p>
                 }
@@ -500,9 +500,10 @@ export class CiteModalComponent {
   private async resolveTargetViaApi(
     target: string,
     seq: number,
+    scope?: 'research' | 'grading',
   ): Promise<void> {
     const res = await this.api.client.GET('/api/references/resolve', {
-      params: { query: { target } },
+      params: { query: { target, ...(scope ? { scope } : {}) } },
     });
     if (seq !== this.loadSeq) return;
     if (res.error || !res.data) {
@@ -573,7 +574,7 @@ export class CiteModalComponent {
       } else if (st.kind === 'note') {
         this.activeKind.set('note');
         const res = await this.api.client.GET('/api/notes/{ref}', {
-          params: { path: { ref: st.noteRef } },
+          params: { path: { ref: st.noteRef }, query: { scope: st.scope ?? 'research' } },
         });
         if (seq !== this.loadSeq) return;
         if (res.error || !res.data) {
@@ -594,7 +595,8 @@ export class CiteModalComponent {
         this.figure.set(st.target.toLowerCase());
         this.activeKind.set('figure');
       } else if (st.kind === 'resolve') {
-        await this.resolveTargetViaApi(st.target, seq);
+        if (st.scope === 'grading') this.activeKind.set('note');
+        await this.resolveTargetViaApi(st.target, seq, st.scope);
       } else {
         this.activeKind.set('item');
         await this.resolveTargetViaApi(st.itemId, seq);
@@ -635,6 +637,15 @@ export class CiteModalComponent {
 
   noteTitle(): string { return String(this.note()?.['title'] ?? this.note()?.['slug'] ?? ''); }
   noteSlug(): string { return String(this.note()?.['slug'] ?? ''); }
+  noteScope(): 'research' | 'grading' {
+    const n = this.note();
+    if (n) return String(n['scope'] ?? '') === 'grading' ? 'grading' : 'research';
+    const st = this.cite.state();
+    if (st && (st.kind === 'note' || st.kind === 'resolve') && st.scope === 'grading') {
+      return 'grading';
+    }
+    return 'research';
+  }
   noteIncludedInEvidence(): boolean { return Boolean(this.note()?.['include_in_evidence']); }
   collectionName(): string { return String(this.collection()?.['name'] ?? ''); }
   collectionSources(): Record<string, unknown>[] {
@@ -774,8 +785,9 @@ export class CiteModalComponent {
 
   openInNotes(): void {
     const slug = String(this.note()?.['slug'] ?? '');
+    const base = this.noteScope() === 'grading' ? '/grading/notes' : '/notes';
     this.close();
-    void this.router.navigate(slug ? ['/notes', slug] : ['/notes']);
+    void this.router.navigate(slug ? [base, slug] : [base]);
   }
 
   openInCollection(): void {

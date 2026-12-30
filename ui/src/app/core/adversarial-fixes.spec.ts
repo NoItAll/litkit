@@ -4,7 +4,7 @@ import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BehaviorSubject, Subject, of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppComponent } from '../app.component';
-import { routes } from '../app.routes';
+import { gradingNotesMatcher, routes } from '../app.routes';
 import { CodingComponent } from '../features/coding/coding.component';
 import { CollectionsComponent } from '../features/collections/collections.component';
 import { DeskComponent } from '../features/desk/desk.component';
@@ -185,8 +185,8 @@ describe('Adversarial UI Fixes', () => {
   });
 
   it('grading routes all register canDeactivate guards', () => {
-    const gradingRoutes = routes.filter((r) => r.path?.startsWith('grading'));
-    expect(gradingRoutes.length).toBe(3);
+    const gradingRoutes = routes.filter((r) => r.path?.startsWith('grading') || r.matcher === gradingNotesMatcher);
+    expect(gradingRoutes.length).toBe(4);
     for (const r of gradingRoutes) {
       expect(r.canDeactivate?.length).toBeGreaterThan(0);
     }

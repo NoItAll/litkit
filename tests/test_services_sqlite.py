@@ -2851,7 +2851,7 @@ class TestPhase2Services(unittest.TestCase):
         from litkit.db import SCHEMA_VERSION
         from litkit.services import screening
 
-        self.assertEqual(SCHEMA_VERSION, 16)
+        self.assertGreaterEqual(SCHEMA_VERSION, 16)
 
         # 1. slice_abstract_by_anchors handles PDF line-wrap hyphens, soft hyphens, curly quotes, ligatures, and boilerplate
         messy_raw = (

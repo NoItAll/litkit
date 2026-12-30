@@ -308,6 +308,7 @@ export class TodoContainerComponent {
   private readonly ws = inject(WorkspaceStateService);
 
   readonly rawConfig = input<string>('');
+  readonly scope = input<'research' | 'grading'>('research');
   readonly beforeToggle = input<((slug: string) => Promise<void>) | null>(null);
   readonly afterToggle = input<((slug: string) => Promise<void>) | null>(null);
   readonly configChange = output<string>();
@@ -334,6 +335,7 @@ export class TodoContainerComponent {
   });
 
   private loadSeq = 0;
+  private metaSeq = 0;
 
   constructor() {
     effect(() => {
@@ -341,26 +343,35 @@ export class TodoContainerComponent {
       untracked(() => this.localOverride.set(null));
     });
     effect(() => {
+      const scope = this.scope();
+      untracked(() => {
+        void this.loadMeta(scope);
+      });
+    });
+    effect(() => {
       const cfg = this.config();
+      const scope = this.scope();
       const wsDays = this.ws.settings()?.['todo_upcoming_days'];
       void wsDays;
       untracked(() => {
-        void this.loadTodos(cfg);
+        void this.loadTodos(cfg, scope);
       });
     });
     watchEventsTables(this.events, TODO_SSE_TABLES, () => {
-      void this.loadMeta();
-      void this.loadTodos(this.config());
+      const scope = this.scope();
+      void this.loadMeta(scope);
+      void this.loadTodos(this.config(), scope);
     }, { loadImmediately: false });
-    void this.loadMeta();
   }
 
-  private async loadMeta(): Promise<void> {
+  private async loadMeta(scope: 'research' | 'grading' = this.scope()): Promise<void> {
+    const seq = ++this.metaSeq;
     try {
       const [nRes, fRes] = await Promise.all([
-        this.api.client.GET('/api/notes'),
-        this.api.client.GET('/api/note-folders'),
+        this.api.client.GET('/api/notes', { params: { query: { scope } } }),
+        this.api.client.GET('/api/note-folders', { params: { query: { scope } } }),
       ]);
+      if (seq !== this.metaSeq) return;
       if (Array.isArray(nRes.data)) {
         this.allNotes.set(
           (nRes.data as Record<string, unknown>[]).map((n) => ({
@@ -382,7 +393,7 @@ export class TodoContainerComponent {
     }
   }
 
-  private async loadTodos(cfg: TodoBlockConfig): Promise<void> {
+  private async loadTodos(cfg: TodoBlockConfig, scope: 'research' | 'grading' = this.scope()): Promise<void> {
     const seq = ++this.loadSeq;
     this.loading.set(true);
     try {
@@ -390,6 +401,7 @@ export class TodoContainerComponent {
         deadline: cfg.deadline,
         include_done: cfg.done,
         today: localTodayIso(),
+        scope,
       };
       if (cfg.deadline === 'upcoming' && cfg.days !== null) {
         query['days'] = cfg.days;
@@ -508,6 +520,7 @@ export class TodoContainerComponent {
   }
 
   openNote(slug: string): void {
-    void this.router.navigate(['/notes', slug]);
+    const base = this.scope() === 'grading' ? '/grading/notes' : '/notes';
+    void this.router.navigate([base, slug]);
   }
 }

@@ -149,10 +149,12 @@ def export_note(ws: Workspace, ref: str) -> ExportBundle:
     if r is None:
         raise LookupError(f"note not found: {ref}")
     n = notes_chats._hydrate_note(ws, r)
+    note_scope = str(n.get("scope") or "research")
     relpath = _note_export_relpath(ws, n)
     depth = relpath.count("/")
-    rel_prefix = "../" * (depth + 1)
+    rel_prefix = ("../" * depth) if note_scope == "grading" else ("../" * (depth + 1))
     ver_link_prefix = "../" * depth if depth > 0 else "./"
+    ver_body_prefix = "../../" if note_scope == "grading" else "../../../"
     marks = n["marks"]
     versions = [
         dict(v)
@@ -162,13 +164,20 @@ def export_note(ws: Workspace, ref: str) -> ExportBundle:
         ).fetchall()
     ]
     inc_ev = bool(n.get("include_in_evidence"))
-    if inc_ev:
+    if note_scope == "grading":
+        note_label = "*Grading note.*"
+    elif inc_ev:
         note_label = "*User note (included in evidence).*"
     elif n.get("owner") == "agent":
         note_label = "*AI-drafted note.*"
     else:
         note_label = "*User note.*"
-    fm: dict[str, Any] = {"project_id": n.get("project_id"), "owner": n.get("owner"), "include_in_evidence": inc_ev}
+    fm: dict[str, Any] = {"owner": n.get("owner")}
+    if note_scope == "grading":
+        fm["scope"] = "grading"
+    else:
+        fm["project_id"] = n.get("project_id")
+        fm["include_in_evidence"] = inc_ev
     if n.get("folder_path"):
         fm["folder"] = n["folder_path"]
     lines = [
@@ -177,7 +186,7 @@ def export_note(ws: Workspace, ref: str) -> ExportBundle:
         "",
         note_label,
         "",
-        _resolve_wikilinks(ws, n["body_md"] or "", rel_prefix=rel_prefix),
+        _resolve_wikilinks(ws, n["body_md"] or "", rel_prefix=rel_prefix, scope=note_scope),
         "",
     ]
     if marks:
@@ -191,22 +200,26 @@ def export_note(ws: Workspace, ref: str) -> ExportBundle:
     b = ExportBundle()
     b.add_text(relpath, "\n".join(lines))
     for v in versions:
+        v_fm: dict[str, Any] = {
+            "note_id": n["id"],
+            "version_id": v["id"],
+            "version_no": v["version_no"],
+            "name": v["name"],
+            "created_at": v["created_at"],
+            **({"folder": n["folder_path"]} if n.get("folder_path") else {}),
+        }
+        if note_scope == "grading":
+            v_fm["scope"] = "grading"
+        else:
+            v_fm["project_id"] = n.get("project_id")
         v_lines = [
-            *_frontmatter({
-                "note_id": n["id"],
-                "version_id": v["id"],
-                "version_no": v["version_no"],
-                "name": v["name"],
-                "created_at": v["created_at"],
-                "project_id": n.get("project_id"),
-                **({"folder": n["folder_path"]} if n.get("folder_path") else {}),
-            }),
+            *_frontmatter(v_fm),
             f"# {v['title']}",
             "",
         ]
         if v.get("description"):
             v_lines += [f"*{v['description']}*", ""]
-        v_lines += [_resolve_wikilinks(ws, v["body_md"] or "", rel_prefix="../../../"), ""]
+        v_lines += [_resolve_wikilinks(ws, v["body_md"] or "", rel_prefix=ver_body_prefix, scope=note_scope), ""]
         b.add_text(f"versions/{n['slug']}/v{v['version_no']}.md", "\n".join(v_lines))
     return b
 

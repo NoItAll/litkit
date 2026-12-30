@@ -1,7 +1,7 @@
 """Versioned SQLite DDL for litkit (.litkit/litkit.db)."""
 from __future__ import annotations
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 _ACTOR_CHK = "IN ('human', 'agent')"
 _STATE_CHK = "IN ('unchecked', 'objection', 'checked', 'rejected', 'expired')"
@@ -238,6 +238,7 @@ CREATE TABLE IF NOT EXISTS note_folders (
   id         TEXT PRIMARY KEY,
   parent_id  TEXT REFERENCES note_folders(id) ON DELETE SET NULL,
   name       TEXT NOT NULL,
+  scope      TEXT NOT NULL DEFAULT 'research' CHECK (scope IN ('research', 'grading')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -250,6 +251,7 @@ CREATE TABLE IF NOT EXISTS notes (
   marks_json          TEXT NOT NULL DEFAULT '[]',
   project_id          TEXT REFERENCES synth_projects(id) ON DELETE SET NULL,
   folder_id           TEXT REFERENCES note_folders(id) ON DELETE SET NULL,
+  scope               TEXT NOT NULL DEFAULT 'research' CHECK (scope IN ('research', 'grading')),
   include_in_evidence INTEGER NOT NULL DEFAULT 0 CHECK (include_in_evidence IN (0, 1)),
   owner               TEXT NOT NULL DEFAULT 'human' CHECK (owner {_ACTOR_CHK}),
   origin_actor        TEXT NOT NULL DEFAULT 'human' CHECK (origin_actor {_ACTOR_CHK}),
@@ -668,8 +670,10 @@ INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_code_assign_quote ON code_assignments(quote_id)",
     "CREATE INDEX IF NOT EXISTS idx_code_assign_code_state ON code_assignments(code_id, check_state)",
     "CREATE INDEX IF NOT EXISTS idx_note_folders_parent ON note_folders(parent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_note_folders_scope ON note_folders(scope)",
     "CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(folder_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notes_scope ON notes(scope)",
     "CREATE INDEX IF NOT EXISTS idx_note_versions_note ON note_versions(note_id, version_no DESC)",
     "CREATE INDEX IF NOT EXISTS idx_chats_project ON chats(project_id)",
 )

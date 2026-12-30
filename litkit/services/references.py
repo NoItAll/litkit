@@ -78,22 +78,72 @@ def _score_match(query: str, label: str, target: str, extra: str = "") -> int:
     return 0
 
 
+def _collect_note_suggestions(
+    ws: Workspace,
+    search_q: str,
+    *,
+    scope: str,
+) -> list[tuple[int, dict[str, Any]]]:
+    out: list[tuple[int, dict[str, Any]]] = []
+    for r in ws.db.conn.execute(
+        "SELECT id, slug, title, body_md, updated_at FROM notes WHERE scope = ? ORDER BY updated_at DESC",
+        (scope,),
+    ).fetchall():
+        label = r["title"] or r["slug"]
+        snippet = truncate_label(r["body_md"] or "", 90)
+        sc = _score_match(search_q, label, r["slug"], snippet)
+        if sc > 0:
+            out.append((sc, {
+                "kind": "note",
+                "id": r["id"],
+                "target": f"notes/{r['slug']}",
+                "label": label,
+                "subtitle": snippet or r["slug"],
+                "badge": "Note",
+            }))
+    return out
+
+
 def suggest_references(
     ws: Workspace,
     q: str = "",
     *,
     kind: str | None = None,
     limit: int = 30,
+    scope: str = "research",
 ) -> dict[str, Any]:
-    """Suggest linkable workspace entities across papers, notes, RQs, findings, claims, quotes, collections, reviews, and viz.
+    """Suggest linkable workspace entities.
 
+    In 'research' scope (default): papers, research notes, RQs, findings, claims, quotes, collections, reviews, and viz.
+    In 'grading' scope: ONLY grading notes (strictly isolated from Research).
     Supports leading `prefix:` filtering in `q` (e.g. `collection:core`, `rq:model`, `review:`).
     Returned `label` values NEVER include the filter prefix. Strictly excludes manuscripts and grading evaluations.
     """
+    eff_scope = (scope or "research").strip().lower()
+    if eff_scope not in ("research", "grading"):
+        raise ValueError(f"invalid reference scope: {scope!r}; expected 'research' or 'grading'")
+
     raw_q = (q or "").strip()
     active_filter: str | None = None
     allowed_kinds: set[str] | None = None
     search_q = raw_q
+
+    if eff_scope == "grading":
+        if ":" in raw_q:
+            pfx, rest = raw_q.split(":", 1)
+            if pfx.strip().lower() in ("note", "notes"):
+                active_filter = pfx.strip().lower()
+                search_q = rest.strip()
+        if kind and kind.strip() and kind.strip().lower() not in ("note", "notes"):
+            return {"query": search_q, "active_filter": kind.strip().lower(), "items": []}
+        scored_grading = _collect_note_suggestions(ws, search_q, scope="grading")
+        scored_grading.sort(key=lambda pair: (-pair[0], pair[1]["label"].lower()))
+        cap = max(1, min(limit, 100))
+        return {
+            "query": search_q,
+            "active_filter": active_filter,
+            "items": [item for _, item in scored_grading[:cap]],
+        }
 
     if kind and kind.strip():
         kkey = kind.strip().lower()
@@ -136,19 +186,7 @@ def suggest_references(
                 }))
 
     if _want("note"):
-        for r in ws.db.conn.execute("SELECT id, slug, title, body_md, updated_at FROM notes ORDER BY updated_at DESC").fetchall():
-            label = r["title"] or r["slug"]
-            snippet = truncate_label(r["body_md"] or "", 90)
-            sc = _score_match(search_q, label, r["slug"], snippet)
-            if sc > 0:
-                scored.append((sc, {
-                    "kind": "note",
-                    "id": r["id"],
-                    "target": f"notes/{r['slug']}",
-                    "label": label,
-                    "subtitle": snippet or r["slug"],
-                    "badge": "Note",
-                }))
+        scored.extend(_collect_note_suggestions(ws, search_q, scope="research"))
 
     item_kinds_wanted = [
         (db_k, ref_k, badge)
@@ -269,18 +307,40 @@ def suggest_references(
     }
 
 
-def resolve_reference(ws: Workspace, target: str, *, _allow_figure: bool = True) -> dict[str, Any]:
-    """Resolve any wikilink target into its entity kind, clean label, and hydrated pop-up payload."""
+def resolve_reference(
+    ws: Workspace,
+    target: str,
+    *,
+    _allow_figure: bool = True,
+    scope: str = "research",
+) -> dict[str, Any]:
+    """Resolve a wikilink target into its entity kind, clean label, and hydrated pop-up payload.
+
+    In 'research' scope (default): strictly excludes grading notes.
+    In 'grading' scope: resolves ONLY grading notes (strictly excludes all Research entities).
+    """
     from .notes_chats import _hydrate_note, get_note
+
+    eff_scope = (scope or "research").strip().lower()
+    if eff_scope not in ("research", "grading"):
+        raise ValueError(f"invalid reference scope: {scope!r}; expected 'research' or 'grading'")
 
     clean = (target or "").strip()
     if not clean:
         raise ValueError("target cannot be empty")
 
+    if eff_scope == "grading":
+        m_note = re.match(r"^(?:notes/|note:)(.+)$", clean, re.I)
+        slug = (m_note.group(1) if m_note else clean).split("#", 1)[0].strip()
+        if not slug:
+            raise LookupError(f"reference not found: {clean}")
+        note = get_note(ws, slug, scope="grading")
+        return {"kind": "note", "id": note["id"], "ref": note["slug"], "label": note["title"], "data": note}
+
     m_note = re.match(r"^notes/(.+)$", clean, re.I)
     if m_note:
         slug = m_note.group(1).split("#", 1)[0].strip()
-        note = get_note(ws, slug)
+        note = get_note(ws, slug, scope="research")
         return {"kind": "note", "id": note["id"], "ref": note["slug"], "label": note["title"], "data": note}
 
     m_col = re.match(r"^(?:col|collection):(.+)$", clean, re.I)
@@ -411,7 +471,10 @@ def resolve_reference(ws: Workspace, target: str, *, _allow_figure: bool = True)
             "data": src,
         }
 
-    nrow = ws.db.conn.execute("SELECT * FROM notes WHERE slug = ? OR id = ?", (ref_part, ref_part)).fetchone()
+    nrow = ws.db.conn.execute(
+        "SELECT * FROM notes WHERE (slug = ? OR id = ?) AND scope = 'research'",
+        (ref_part, ref_part),
+    ).fetchone()
     if nrow is not None:
         note = _hydrate_note(ws, nrow)
         return {"kind": "note", "id": note["id"], "ref": note["slug"], "label": note["title"], "data": note}
@@ -420,10 +483,11 @@ def resolve_reference(ws: Workspace, target: str, *, _allow_figure: bool = True)
 
 
 def get_note_links(ws: Workspace, ref: str) -> dict[str, Any]:
-    """Return categorized outgoing wikilink references from a note plus incoming note backlinks."""
+    """Return categorized outgoing wikilink references from a note plus incoming note backlinks (within same scope)."""
     from .notes_chats import get_note
 
     note = get_note(ws, ref)
+    note_scope = note.get("scope") or "research"
     body = note.get("body_md") or ""
     outgoing: list[dict[str, Any]] = []
     seen_targets: set[str] = set()
@@ -433,7 +497,7 @@ def get_note_links(ws: Workspace, ref: str) -> dict[str, Any]:
             continue
         seen_targets.add(tok)
         try:
-            resolved = resolve_reference(ws, tok)
+            resolved = resolve_reference(ws, tok, scope=note_scope)
             outgoing.append({
                 "target": tok,
                 "kind": resolved["kind"],
@@ -445,14 +509,23 @@ def get_note_links(ws: Workspace, ref: str) -> dict[str, Any]:
             continue
 
     backlinks: list[dict[str, Any]] = []
-    source_owns_slug = ws.db.conn.execute(
-        "SELECT 1 FROM sources WHERE (slug = ? OR id = ?) AND kind != 'manuscript' LIMIT 1",
-        (note["slug"], note["slug"]),
-    ).fetchone() is not None
+    source_owns_slug = (
+        note_scope == "research"
+        and ws.db.conn.execute(
+            "SELECT 1 FROM sources WHERE (slug = ? OR id = ?) AND kind != 'manuscript' LIMIT 1",
+            (note["slug"], note["slug"]),
+        ).fetchone() is not None
+    )
     my_tokens = {note["id"].lower(), f"notes/{note['slug']}".lower(), f"notes/{note['id']}".lower()}
+    if note_scope == "grading":
+        my_tokens.add(f"note:{note['slug']}".lower())
+        my_tokens.add(f"note:{note['id']}".lower())
     if not source_owns_slug:
         my_tokens.add(note["slug"].lower())
-    for other in ws.db.conn.execute("SELECT id, slug, title, body_md, updated_at FROM notes WHERE id != ? ORDER BY updated_at DESC", (note["id"],)).fetchall():
+    for other in ws.db.conn.execute(
+        "SELECT id, slug, title, body_md, updated_at FROM notes WHERE id != ? AND scope = ? ORDER BY updated_at DESC",
+        (note["id"], note_scope),
+    ).fetchall():
         refs_in_other = {m.strip().lower() for m in _WIKILINK_RE.findall(other["body_md"] or "")}
         if refs_in_other & my_tokens:
             backlinks.append({

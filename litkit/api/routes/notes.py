@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query
 from pydantic import field_validator
@@ -13,11 +13,13 @@ from ...services import ingest, notes_chats, todos
 from ._shared import HumanAppContext, ScopeSpec, dump_scope
 
 _SCOPE_IN_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$")
+NoteScope = Literal["research", "grading"]
 
 
 class NoteFolderCreateBody(StrictModel):
     name: str
     parent_id: str | None = None
+    scope: NoteScope = "research"
 
 
 class NoteFolderUpdateBody(StrictModel):
@@ -42,6 +44,7 @@ class NoteSaveBody(StrictModel):
     clear_project: bool = False
     folder_id: str | None = None
     clear_folder: bool = False
+    scope: NoteScope = "research"
     include_in_evidence: bool | None = None
     create_only: bool = False
     expected_hash: str | None = None
@@ -52,6 +55,7 @@ class NoteAppendBody(StrictModel):
     create_title: str | None = None
     project_id: str | None = None
     folder_id: str | None = None
+    scope: NoteScope = "research"
 
 
 class NoteTodoToggleBody(StrictModel):
@@ -114,21 +118,26 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         q: str = "",
         kind: str | None = None,
         limit: int = Query(30, ge=1, le=100),
+        scope: NoteScope = "research",
     ) -> dict[str, Any]:
-        return notes_chats.suggest_references(ws, q=q, kind=kind, limit=limit)
+        return notes_chats.suggest_references(ws, q=q, kind=kind, limit=limit, scope=scope)
 
     @router.get("/api/references/resolve")
-    def api_resolve_reference(target: str = Query(...)) -> dict[str, Any]:
-        ingest.ensure_workspace_pdf_page_labels(ws)
-        return notes_chats.resolve_reference(ws, target)
+    def api_resolve_reference(
+        target: str = Query(...),
+        scope: NoteScope = "research",
+    ) -> dict[str, Any]:
+        if scope == "research":
+            ingest.ensure_workspace_pdf_page_labels(ws)
+        return notes_chats.resolve_reference(ws, target, scope=scope)
 
     @router.get("/api/note-folders")
-    def api_list_note_folders() -> list[dict[str, Any]]:
-        return notes_chats.list_note_folders(ws)
+    def api_list_note_folders(scope: NoteScope = "research") -> list[dict[str, Any]]:
+        return notes_chats.list_note_folders(ws, scope=scope)
 
     @router.post("/api/note-folders")
     def api_create_note_folder(body: NoteFolderCreateBody) -> dict[str, Any]:
-        return notes_chats.create_note_folder(ws, body.name, parent_id=body.parent_id, actor="human")
+        return notes_chats.create_note_folder(ws, body.name, parent_id=body.parent_id, scope=body.scope, actor="human")
 
     @router.patch("/api/note-folders/{ref}")
     def api_update_note_folder(ref: str, body: NoteFolderUpdateBody) -> dict[str, Any]:
@@ -150,8 +159,15 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         project_id: str | None = None,
         folder_id: str | None = None,
         include_subfolders: bool = True,
+        scope: NoteScope = "research",
     ) -> list[dict[str, Any]]:
-        return notes_chats.list_notes(ws, project_id=project_id, folder_id=folder_id, include_subfolders=include_subfolders)
+        return notes_chats.list_notes(
+            ws,
+            project_id=project_id,
+            folder_id=folder_id,
+            include_subfolders=include_subfolders,
+            scope=scope,
+        )
 
     @router.get("/api/note-todos")
     def api_list_note_todos(
@@ -163,6 +179,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         date_to: str | None = None,
         include_done: bool = True,
         today: str | None = None,
+        scope: NoteScope = "research",
     ) -> dict[str, Any]:
         return todos.list_note_todos(
             ws,
@@ -174,11 +191,12 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             date_to=date_to,
             include_done=include_done,
             today=today,
+            scope=scope,
         )
 
     @router.get("/api/notes/{ref}")
-    def api_get_note(ref: str) -> dict[str, Any]:
-        return notes_chats.get_note(ws, ref)
+    def api_get_note(ref: str, scope: NoteScope | None = None) -> dict[str, Any]:
+        return notes_chats.get_note(ws, ref, scope=scope)
 
     @router.put("/api/notes/{slug}")
     def api_save_note(slug: str, body: NoteSaveBody) -> dict[str, Any]:
@@ -191,6 +209,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             clear_project=body.clear_project,
             folder_id=body.folder_id,
             clear_folder=body.clear_folder,
+            scope=body.scope,
             include_in_evidence=body.include_in_evidence,
             create_only=body.create_only,
             expected_hash=body.expected_hash,
@@ -225,6 +244,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             create_title=body.create_title,
             project_id=body.project_id,
             folder_id=body.folder_id,
+            scope=body.scope,
             actor="human",
         )
 
@@ -296,6 +316,8 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
     async def api_note_point_check(ref: str, body: NotePointCheckBody | None = None) -> dict[str, Any]:
         b = body or NotePointCheckBody()
         note = notes_chats.get_note(ws, ref)
+        if note.get("scope") == "grading":
+            raise ValueError("point-check is only available for research notes")
         args = f"--note {note['slug']}"
         if b.scope_in and b.scope_in.strip():
             args += f" --in {b.scope_in.strip()}"

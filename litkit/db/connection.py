@@ -424,6 +424,8 @@ class Database:
             ("collections", "parent_id", "TEXT REFERENCES collections(id) ON DELETE SET NULL"),
             ("notes", "project_id", "TEXT REFERENCES synth_projects(id) ON DELETE SET NULL"),
             ("notes", "folder_id", "TEXT REFERENCES note_folders(id) ON DELETE SET NULL"),
+            ("note_folders", "scope", "TEXT NOT NULL DEFAULT 'research' CHECK (scope IN ('research', 'grading'))"),
+            ("notes", "scope", "TEXT NOT NULL DEFAULT 'research' CHECK (scope IN ('research', 'grading'))"),
             ("items", "project_id", "TEXT REFERENCES synth_projects(id) ON DELETE SET NULL"),
             ("chats", "project_id", "TEXT REFERENCES synth_projects(id) ON DELETE SET NULL"),
             ("chats", "thinking", "TEXT NOT NULL DEFAULT ''"),

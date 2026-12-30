@@ -15,10 +15,11 @@ Annotations hold working thoughts; notes default to working thoughts and opt int
   **+ Review note** (Grading) adds a report note.
 
 ## Notes
-- Stored in `notes` + `note_versions` + `note_folders` (`/api/note-folders`, `PATCH /api/notes/{ref}`,
-  drag-and-drop-only moves with `Shift+Click`/`Ctrl+Click` multi-select, nested GFM export under `notes/`), edited in
-  **Synth & Notes** (`/synth`, `/notes`; *Note | Split | Chat* with Note on the left in Split, projects, *Annotations*).
-  Reader attaches notes to chat context and supports **→ Note**.
+- Stored in `notes` + `note_versions` + `note_folders` (`scope`: `research` | `grading`, `/api/note-folders`,
+  `PATCH /api/notes/{ref}`, drag-and-drop moves with `Shift+Click`/`Ctrl+Click` multi-select, nested GFM export).
+  Research notes live in **Synth & Notes** (`/synth`, `/notes`); Grading notes live in `/grading/notes` and are
+  strictly isolated (human-only, excluded from Research search/evidence/agents/Desk TODOs, and referenceable via `[[`
+  only within Grading). Reader attaches Research notes to chat context and supports **→ Note**.
 - **TODO containers & deadlines**: GFM tasks (`- [ ] … @due(YYYY-MM-DD)` or `due:YYYY-MM-DD`, toolbar `📅 Due`) are
   collected by interactive ```` ```todo ```` blocks (deadline & note/folder filters, in-place toggle via
   `/api/note-todos`, `/api/notes/{ref}/todos/toggle`). Overdue & upcoming deadlines (default 4 days,

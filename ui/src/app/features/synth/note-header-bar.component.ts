@@ -67,24 +67,26 @@ import type { EditorView } from './note-pane.component';
             {{ approvingNote() ? 'Approving…' : 'Approve ✓' }}
           </button>
         }
-        <label
-          class="evidence-toggle"
-          [class.active]="includeInEvidence()"
-          [class.disabled]="noteDeletedElsewhere() || saveConflict() || togglingEvidence()"
-          title="Allow agents to use and cite this note as evidence (off by default)"
-        >
-          <input
-            type="checkbox"
-            [checked]="includeInEvidence()"
-            [disabled]="noteDeletedElsewhere() || saveConflict() || togglingEvidence()"
-            (change)="toggleEvidence.emit($event)"
-          />
-          <span>Include in evidence</span>
-        </label>
+        @if (scope() !== 'grading') {
+          <label
+            class="evidence-toggle"
+            [class.active]="includeInEvidence()"
+            [class.disabled]="noteDeletedElsewhere() || saveConflict() || togglingEvidence()"
+            title="Allow agents to use and cite this note as evidence (off by default)"
+          >
+            <input
+              type="checkbox"
+              [checked]="includeInEvidence()"
+              [disabled]="noteDeletedElsewhere() || saveConflict() || togglingEvidence()"
+              (change)="toggleEvidence.emit($event)"
+            />
+            <span>Include in evidence</span>
+          </label>
+        }
       </div>
 
       <div class="topbar-actions">
-        @if (projects().length > 0 && activeNote(); as note) {
+        @if (scope() !== 'grading' && projects().length > 0 && activeNote(); as note) {
           <select
             class="note-project-select"
             aria-label="Assign note to synthesis project"
@@ -177,15 +179,17 @@ import type { EditorView } from './note-pane.component';
           Versions ({{ versionCount() }})
         </button>
 
-        <button
-          type="button"
-          class="sm"
-          [disabled]="pointChecking() || !online() || noteDeletedElsewhere()"
-          (click)="runPointCheck.emit()"
-          [title]="online() ? 'Check statements in this note against your library' : 'Agent offline'"
-        >
-          {{ pointChecking() ? 'Checking…' : 'Point-check' }}
-        </button>
+        @if (scope() !== 'grading') {
+          <button
+            type="button"
+            class="sm"
+            [disabled]="pointChecking() || !online() || noteDeletedElsewhere()"
+            (click)="runPointCheck.emit()"
+            [title]="online() ? 'Check statements in this note against your library' : 'Agent offline'"
+          >
+            {{ pointChecking() ? 'Checking…' : 'Point-check' }}
+          </button>
+        }
 
         <div class="overflow-wrap">
           <button
@@ -390,6 +394,7 @@ export class NoteHeaderBarComponent {
   readonly String = String;
 
   readonly compact = input<boolean>(false);
+  readonly scope = input<'research' | 'grading'>('research');
   readonly activeNote = input<Record<string, unknown> | null>(null);
   readonly noteSlug = input<string>('');
   readonly editTitle = input<string>('');

@@ -3702,6 +3702,12 @@ export interface components {
             project_id?: string | null;
             /** Folder Id */
             folder_id?: string | null;
+            /**
+             * Scope
+             * @default research
+             * @enum {string}
+             */
+            scope: "research" | "grading";
         };
         /** NoteFolderCreateBody */
         NoteFolderCreateBody: {
@@ -3709,6 +3715,12 @@ export interface components {
             name: string;
             /** Parent Id */
             parent_id?: string | null;
+            /**
+             * Scope
+             * @default research
+             * @enum {string}
+             */
+            scope: "research" | "grading";
         };
         /** NoteFolderUpdateBody */
         NoteFolderUpdateBody: {
@@ -3776,6 +3788,12 @@ export interface components {
              * @default false
              */
             clear_folder: boolean;
+            /**
+             * Scope
+             * @default research
+             * @enum {string}
+             */
+            scope: "research" | "grading";
             /** Include In Evidence */
             include_in_evidence?: boolean | null;
             /**
@@ -9493,6 +9511,7 @@ export interface operations {
                 q?: string;
                 kind?: string | null;
                 limit?: number;
+                scope?: "research" | "grading";
             };
             header?: never;
             path?: never;
@@ -9526,6 +9545,7 @@ export interface operations {
         parameters: {
             query: {
                 target: string;
+                scope?: "research" | "grading";
             };
             header?: never;
             path?: never;
@@ -9557,7 +9577,9 @@ export interface operations {
     };
     api_list_note_folders_api_note_folders_get: {
         parameters: {
-            query?: never;
+            query?: {
+                scope?: "research" | "grading";
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -9573,6 +9595,15 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     }[];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -9688,6 +9719,7 @@ export interface operations {
                 project_id?: string | null;
                 folder_id?: string | null;
                 include_subfolders?: boolean;
+                scope?: "research" | "grading";
             };
             header?: never;
             path?: never;
@@ -9728,6 +9760,7 @@ export interface operations {
                 date_to?: string | null;
                 include_done?: boolean;
                 today?: string | null;
+                scope?: "research" | "grading";
             };
             header?: never;
             path?: never;
@@ -9759,7 +9792,9 @@ export interface operations {
     };
     api_get_note_api_notes__ref__get: {
         parameters: {
-            query?: never;
+            query?: {
+                scope?: ("research" | "grading") | null;
+            };
             header?: never;
             path: {
                 ref: string;

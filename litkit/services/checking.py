@@ -206,7 +206,7 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
                 hits.sort(key=_hit_sort_key)
                 groups.append(_make_group(it["kind"], it["id"], it["statement"], hits))
     groups.extend(_review_queue_groups(ws, items, below))
-    for note in ws.db.conn.execute("SELECT slug, title, body_md FROM notes WHERE owner = 'human' ORDER BY updated_at DESC").fetchall():
+    for note in ws.db.conn.execute("SELECT slug, title, body_md FROM notes WHERE owner = 'human' AND scope = 'research' ORDER BY updated_at DESC").fetchall():
         roots = [ref for ref in note_links(note["body_md"]) if ref in items]
         if hits := _collect_to_check(items, below, roots):
             hits.sort(key=_hit_sort_key)

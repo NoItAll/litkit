@@ -886,12 +886,17 @@ describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent
   it('SynthComponent.onDropToFolder catches network rejections on note/folder PATCH and aligns sidebar aria-current with stageView', async () => {
     const { readFileSync } = await import('node:fs');
     const { fileURLToPath } = await import('node:url');
-    const synthRailSrc = readFileSync(
-      fileURLToPath(new URL('../features/synth/synth-rail.component.ts', import.meta.url)),
+    const noteTreeSectionSrc = readFileSync(
+      fileURLToPath(new URL('../shared/note-tree-section.component.ts', import.meta.url)),
       'utf-8',
     );
-    expect(synthRailSrc).toContain(
-      `[attr.aria-current]="rightPaneMode() === 'note' && activeNoteSlug() === String(n['slug']) && stageView() !== 'chat' ? 'true' : null"`,
+    expect(noteTreeSectionSrc).toContain(`[attr.aria-current]="isActive ? 'true' : null"`);
+    const synthStoreSrc = readFileSync(
+      fileURLToPath(new URL('../features/synth/synth.store.ts', import.meta.url)),
+      'utf-8',
+    );
+    expect(synthStoreSrc).toContain(
+      `this.rightPaneMode() === 'note' && this.activeNoteSlug() === slug && this.stageView() !== 'chat'`,
     );
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -981,7 +981,7 @@ class ChatMixin:
         seen_nids: set[str] = set()
         for nref in note_refs:
             try:
-                note = notes_chats.get_note(self.ws, nref)
+                note = notes_chats.get_note(self.ws, nref, scope="research")
             except LookupError:
                 continue
             if note["id"] not in seen_nids:

@@ -133,7 +133,7 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
                     raw_note_refs.append(s)
         allowed_note_ids: set[str] = set()
         for nref in raw_note_refs:
-            nrow = ws.db.conn.execute("SELECT id FROM notes WHERE id = ? OR slug = ?", (nref, nref)).fetchone()
+            nrow = ws.db.conn.execute("SELECT id FROM notes WHERE scope = 'research' AND (id = ? OR slug = ?)", (nref, nref)).fetchone()
             if nrow is not None:
                 allowed_note_ids.add(str(nrow["id"]))
         return {

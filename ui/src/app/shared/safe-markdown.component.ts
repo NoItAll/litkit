@@ -139,6 +139,7 @@ import { TodoContainerComponent } from './todo-container.component';
             @if (drawings()) {
               <lk-todo-container
                 [rawConfig]="b.text"
+                [scope]="noteScope()"
                 [beforeToggle]="beforeTodoToggle()"
                 [afterToggle]="afterTodoToggle()"
                 (configChange)="todoBlockChange.emit({ index: b.todoIndex, config: $event })"
@@ -366,6 +367,7 @@ export class SafeMarkdownComponent {
   readonly markdown = input<string>('');
   /** Draw Mermaid diagrams, maps, comparisons and visualizations in place; notes do, chats show links. */
   readonly drawings = input<boolean>(false);
+  readonly noteScope = input<'research' | 'grading'>('research');
   readonly beforeTodoToggle = input<((slug: string) => Promise<void>) | null>(null);
   readonly afterTodoToggle = input<((slug: string) => Promise<void>) | null>(null);
   readonly todoBlockChange = output<{ index: number; config: string }>();
@@ -377,11 +379,11 @@ export class SafeMarkdownComponent {
   }
 
   figures(tokens: InlineToken[]): string[] {
-    return this.drawings() ? figureTargets(tokens) : [];
+    return this.drawings() && this.noteScope() !== 'grading' ? figureTargets(tokens) : [];
   }
 
   openCite(target: string): void {
-    this.citeModal.openTarget(target);
+    this.citeModal.openTarget(target, { scope: this.noteScope() });
   }
 
   async copyCode(idx: number, text: string): Promise<void> {

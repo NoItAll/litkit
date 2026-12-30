@@ -16,15 +16,10 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { formatWhen } from '../../core/date-format';
 import { EventsService, watchEventsTables } from '../../core/events.service';
 import {
-  applyTreeSelectionClick,
-  buildNoteTreeRows,
-  canDropTreeBatchOnTarget,
-  folderDescendantIds,
   NoteFolderNode,
   NoteTreeRow,
-  resolveTreeDragBatch,
-  type TreeDragBatch,
 } from '../../core/note-tree';
+import { NoteTreeController } from '../../core/note-tree-controller';
 import { buildReviewRqOptions, reconcileReviewRqSelection, saveSynthesizedFinding } from '../../core/synthesis';
 import { ToastService } from '../../core/toast.service';
 import { extractError, kindLabel, slugify, truncateText } from '../../core/ui-utils';
@@ -136,32 +131,6 @@ export class SynthStore implements OnDestroy {
   readonly activeChatId = signal('');
   readonly notes = signal<Record<string, unknown>[]>([]);
   readonly noteFolders = signal<NoteFolderNode[]>([]);
-  readonly collapsedFolderIds = signal<Set<string>>(new Set());
-  readonly creatingFolderOpen = signal(false);
-  readonly creatingFolderBusy = signal(false);
-  newFolderName = '';
-  newFolderParentId = '';
-  readonly renamingFolderId = signal('');
-  readonly renamingFolderBusy = signal(false);
-  renameFolderName = '';
-  renameFolderParentId = '';
-  readonly confirmDeleteFolderId = signal('');
-  readonly deletingFolderId = signal('');
-  readonly draggingNoteRef = signal('');
-  readonly draggingFolderId = signal('');
-  readonly dragOverFolderId = signal('');
-  readonly selectedTreeKeys = signal<Set<string>>(new Set());
-  readonly treeSelectionAnchor = signal<string | null>(null);
-  readonly draggingTreeKeys = signal<string[]>([]);
-  readonly isTreeDragging = computed(
-    () => this.draggingTreeKeys().length > 0 || Boolean(this.draggingNoteRef()) || Boolean(this.draggingFolderId()),
-  );
-  readonly draggingItemCount = computed(() => {
-    if (!this.isTreeDragging()) return 0;
-    const batch = this.resolveActiveDragBatch();
-    return batch.folderIds.length + batch.noteSlugs.length;
-  });
-  newSidebarNoteFolderId = '';
   readonly activeNoteSlug = signal('');
   readonly annotations = signal<Record<string, unknown>[]>([]);
   readonly sources = signal<Record<string, unknown>[]>([]);
@@ -186,15 +155,93 @@ export class SynthStore implements OnDestroy {
   editProjectDesc = '';
   readonly editProjectCols = signal<Set<string>>(new Set());
 
-  // Sidebar quick note create / delete
-  readonly creatingNoteOpen = signal(false);
-  readonly creatingNoteBusy = signal(false);
-  readonly confirmDeleteNoteSlug = signal('');
-  readonly deletingNoteSlug = signal('');
-  newSidebarNoteTitle = '';
-
   // Filters
   readonly railFilter = signal('');
+
+  // Shared Notes & Folders tree controller (reused by GradingNotesComponent)
+  readonly noteTree = new NoteTreeController({
+    scope: 'research',
+    api: this.api,
+    toast: this.toast,
+    unsaved: this.unsaved,
+    getNotes: () => this.projectScopedNotes(),
+    getNoteFolders: () => this.noteFolders(),
+    getFilter: () => this.railFilter(),
+    getActiveNoteSlug: () => this.activeNoteSlug(),
+    getActiveProjectId: () => this.activeProjectId(),
+    isNoteActive: (slug) =>
+      this.rightPaneMode() === 'note' && this.activeNoteSlug() === slug && this.stageView() !== 'chat',
+    reloadNotes: () => this.reloadNotesOnly(),
+    selectNote: (slug) => this.selectNoteFromSidebar(slug),
+    getNotePane: () => this.notePaneRef(),
+    onNoteCreated: (created, finalSlug, fallbackTitle) => {
+      ++this.notesLoadSeq;
+      this.lastSelfNoteSaveAt = Date.now();
+      this.notesLoadError.set('');
+      this.missingNoteSlug.set('');
+      this.upsertNote({
+        ...created,
+        slug: finalSlug,
+        title: created['title'] ?? fallbackTitle,
+        body_md: created['body_md'] ?? '',
+      });
+      this.rightPaneMode.set('note');
+      this.activeNoteSlug.set(finalSlug);
+      if (this.stageView() === 'chat') this.stageView.set('note');
+      this.syncStageUrl(this.stageView());
+      void this.loadAll();
+      this.toast.show(`Created "${fallbackTitle}"`, 'success');
+    },
+    onNoteDeleted: async (clean) => {
+      if (this.activeNoteSlug() === clean) {
+        await this.onNotePaneDeleted(clean);
+      } else {
+        ++this.notesLoadSeq;
+        this.selfDeletedNoteSlugs.add(clean);
+        this.notes.update((list) => list.filter((n) => String(n['slug']) !== clean));
+        try {
+          await this.loadAll();
+        } finally {
+          this.selfDeletedNoteSlugs.delete(clean);
+        }
+      }
+    },
+  });
+
+  readonly collapsedFolderIds = this.noteTree.collapsedFolderIds;
+  readonly creatingFolderOpen = this.noteTree.creatingFolderOpen;
+  readonly creatingFolderBusy = this.noteTree.creatingFolderBusy;
+  readonly renamingFolderId = this.noteTree.renamingFolderId;
+  readonly renamingFolderBusy = this.noteTree.renamingFolderBusy;
+  readonly confirmDeleteFolderId = this.noteTree.confirmDeleteFolderId;
+  readonly deletingFolderId = this.noteTree.deletingFolderId;
+  readonly draggingNoteRef = this.noteTree.draggingNoteRef;
+  readonly draggingFolderId = this.noteTree.draggingFolderId;
+  readonly dragOverFolderId = this.noteTree.dragOverFolderId;
+  readonly selectedTreeKeys = this.noteTree.selectedTreeKeys;
+  readonly treeSelectionAnchor = this.noteTree.treeSelectionAnchor;
+  readonly draggingTreeKeys = this.noteTree.draggingTreeKeys;
+  readonly isTreeDragging = this.noteTree.isTreeDragging;
+  readonly draggingItemCount = this.noteTree.draggingItemCount;
+  readonly creatingNoteOpen = this.noteTree.creatingNoteOpen;
+  readonly creatingNoteBusy = this.noteTree.creatingNoteBusy;
+  readonly confirmDeleteNoteSlug = this.noteTree.confirmDeleteNoteSlug;
+  readonly deletingNoteSlug = this.noteTree.deletingNoteSlug;
+  readonly filteredNotes = this.noteTree.filteredNotes;
+  readonly noteTreeRows = this.noteTree.noteTreeRows;
+
+  get newFolderName(): string { return this.noteTree.newFolderName; }
+  set newFolderName(v: string) { this.noteTree.newFolderName = v; }
+  get newFolderParentId(): string { return this.noteTree.newFolderParentId; }
+  set newFolderParentId(v: string) { this.noteTree.newFolderParentId = v; }
+  get renameFolderName(): string { return this.noteTree.renameFolderName; }
+  set renameFolderName(v: string) { this.noteTree.renameFolderName = v; }
+  get renameFolderParentId(): string { return this.noteTree.renameFolderParentId; }
+  set renameFolderParentId(v: string) { this.noteTree.renameFolderParentId = v; }
+  get newSidebarNoteFolderId(): string { return this.noteTree.newNoteFolderId; }
+  set newSidebarNoteFolderId(v: string) { this.noteTree.newNoteFolderId = v; }
+  get newSidebarNoteTitle(): string { return this.noteTree.newNoteTitle; }
+  set newSidebarNoteTitle(v: string) { this.noteTree.newNoteTitle = v; }
   readonly scopeSearch = signal('');
   readonly attachNoteSearch = signal('');
 
@@ -349,21 +396,6 @@ export class SynthStore implements OnDestroy {
     const pid = this.activeProjectId();
     return pid ? this.notes().filter((n) => String(n['project_id'] ?? '') === pid) : this.notes();
   });
-
-  readonly filteredNotes = computed<Record<string, unknown>[]>(() => {
-    const q = this.railFilter().trim().toLowerCase();
-    const list = this.projectScopedNotes();
-    if (!q) return list;
-    return list.filter((n) => `${n['title'] ?? ''} ${n['slug'] ?? ''} ${n['folder_path'] ?? ''} ${n['body_md'] ?? ''}`.toLowerCase().includes(q));
-  });
-
-  readonly noteTreeRows = computed<NoteTreeRow[]>(() =>
-    buildNoteTreeRows(this.noteFolders(), this.projectScopedNotes(), {
-      collapsedIds: this.collapsedFolderIds(),
-      filter: this.railFilter(),
-      hideEmptyFolders: false,
-    }),
-  );
 
   readonly filteredChats = computed<Record<string, unknown>[]>(() => {
     const q = this.railFilter().trim().toLowerCase();
@@ -1043,376 +1075,26 @@ export class SynthStore implements OnDestroy {
     this.selectedThinking.set(String(ch['thinking'] ?? '').trim());
   }
 
-  // --- Note Folders & Sidebar Note Actions ---
-  toggleFolderCollapse(folderId: string): void {
-    this.collapsedFolderIds.update((prev) => {
-      const next = new Set(prev);
-      if (next.has(folderId)) next.delete(folderId);
-      else next.add(folderId);
-      return next;
-    });
-  }
-
-  toggleCreateFolder(parentId: string | null = null): void {
-    if (this.creatingFolderOpen() && (parentId ?? '') === this.newFolderParentId) {
-      this.creatingFolderOpen.set(false);
-      this.newFolderName = '';
-      this.newFolderParentId = '';
-      return;
-    }
-    this.creatingNoteOpen.set(false);
-    this.newFolderName = '';
-    this.newFolderParentId = parentId ?? '';
-    this.creatingFolderOpen.set(true);
-  }
-
-  async createNoteFolder(): Promise<void> {
-    const name = this.newFolderName.trim();
-    if (!name || this.creatingFolderBusy()) return;
-    this.creatingFolderBusy.set(true);
-    try {
-      const parentId = this.newFolderParentId.trim() || null;
-      const res = await this.api.client.POST('/api/note-folders', {
-        body: { name, ...(parentId ? { parent_id: parentId } : {}) },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not create folder'), 'error');
-        return;
-      }
-      if (parentId) {
-        this.collapsedFolderIds.update((prev) => {
-          const next = new Set(prev);
-          next.delete(parentId);
-          return next;
-        });
-      }
-      this.newFolderName = '';
-      this.newFolderParentId = '';
-      this.creatingFolderOpen.set(false);
-      await this.reloadNotesOnly();
-      this.toast.show(`Created folder "${name}"`, 'success');
-    } catch {
-      this.toast.show('Could not create folder', 'error');
-    } finally {
-      this.creatingFolderBusy.set(false);
-    }
-  }
-
-  eligibleFolderParents(folderId: string): NoteFolderNode[] {
-    const blocked = folderDescendantIds(this.noteFolders(), folderId);
-    return this.noteFolders().filter((f) => !blocked.has(f.id));
-  }
-
-  startRenameFolder(folder: NoteFolderNode, ev?: Event): void {
-    ev?.stopPropagation();
-    this.confirmDeleteFolderId.set('');
-    this.renamingFolderId.set(folder.id);
-    this.renameFolderName = folder.name;
-    this.renameFolderParentId = folder.parent_id ?? '';
-  }
-
-  cancelRenameFolder(): void {
-    this.renamingFolderId.set('');
-    this.renameFolderName = '';
-    this.renameFolderParentId = '';
-  }
-
-  async submitRenameFolder(folderId: string): Promise<void> {
-    const name = this.renameFolderName.trim();
-    if (!name || this.renamingFolderBusy()) return;
-    this.renamingFolderBusy.set(true);
-    try {
-      const res = await this.api.client.PATCH('/api/note-folders/{ref}', {
-        params: { path: { ref: folderId } },
-        body: { name },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not rename folder'), 'error');
-        return;
-      }
-      this.cancelRenameFolder();
-      await this.reloadNotesOnly();
-    } catch {
-      this.toast.show('Could not rename folder', 'error');
-    } finally {
-      this.renamingFolderBusy.set(false);
-    }
-  }
-
-  async deleteNoteFolder(folderId: string): Promise<void> {
-    if (this.deletingFolderId()) return;
-    this.deletingFolderId.set(folderId);
-    try {
-      const res = await this.api.client.DELETE('/api/note-folders/{ref}', {
-        params: { path: { ref: folderId } },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not delete folder'), 'error');
-        return;
-      }
-      this.confirmDeleteFolderId.set('');
-      if (this.newFolderParentId === folderId) this.newFolderParentId = '';
-      if (this.newSidebarNoteFolderId === folderId) this.newSidebarNoteFolderId = '';
-      if (this.renamingFolderId() === folderId) this.cancelRenameFolder();
-      await this.reloadNotesOnly();
-      this.toast.show('Folder removed (notes kept)', 'info');
-    } catch {
-      this.toast.show('Could not delete folder', 'error');
-    } finally {
-      this.deletingFolderId.set('');
-    }
-  }
-
-  private activeNoteRowKey(): string | null {
-    const slug = this.activeNoteSlug();
-    if (!slug) return null;
-    const row = this.noteTreeRows().find((r) => r.kind === 'note' && String(r.note['slug'] ?? '') === slug);
-    return row ? row.key : null;
-  }
-
-  isTreeRowSelected(key: string): boolean {
-    return this.selectedTreeKeys().has(key);
-  }
-
-  onFolderRowClick(ev: MouseEvent, row: Extract<NoteTreeRow, { kind: 'folder' }>): void {
-    const next = applyTreeSelectionClick(this.noteTreeRows(), row.key, {
-      shiftKey: ev.shiftKey,
-      ctrlKey: ev.ctrlKey,
-      metaKey: ev.metaKey,
-      selected: this.selectedTreeKeys(),
-      anchor: this.treeSelectionAnchor(),
-      activeNoteKey: this.activeNoteRowKey(),
-    });
-    this.selectedTreeKeys.set(next.selected);
-    this.treeSelectionAnchor.set(next.anchor);
-    if (ev.shiftKey || ev.ctrlKey || ev.metaKey) {
-      ev.preventDefault();
-      return;
-    }
-    this.toggleFolderCollapse(row.folder.id);
-  }
-
-  async onNoteRowClick(ev: MouseEvent, row: Extract<NoteTreeRow, { kind: 'note' }>): Promise<void> {
-    const next = applyTreeSelectionClick(this.noteTreeRows(), row.key, {
-      shiftKey: ev.shiftKey,
-      ctrlKey: ev.ctrlKey,
-      metaKey: ev.metaKey,
-      selected: this.selectedTreeKeys(),
-      anchor: this.treeSelectionAnchor(),
-      activeNoteKey: this.activeNoteRowKey(),
-    });
-    this.selectedTreeKeys.set(next.selected);
-    this.treeSelectionAnchor.set(next.anchor);
-    if (ev.shiftKey || ev.ctrlKey || ev.metaKey) {
-      ev.preventDefault();
-      return;
-    }
-    await this.selectNoteFromSidebar(String(row.note['slug']));
-  }
-
-  private resolveActiveDragBatch(): TreeDragBatch {
-    const dragKeys = this.draggingTreeKeys();
-    if (dragKeys.length > 0) {
-      return resolveTreeDragBatch(dragKeys[0], new Set(dragKeys), this.noteTreeRows(), this.noteFolders());
-    }
-    const noteSlug = this.draggingNoteRef();
-    const folderId = this.draggingFolderId();
-    return {
-      folderIds: folderId ? [folderId] : [],
-      noteSlugs: noteSlug ? [noteSlug] : [],
-    };
-  }
-
-  onNoteDragStart(ev: DragEvent, slug: string, rowKey?: string): void {
-    const key =
-      rowKey ||
-      this.noteTreeRows().find((r) => r.kind === 'note' && String(r.note['slug'] ?? '') === slug)?.key ||
-      `note:${slug}`;
-    const sel = this.selectedTreeKeys();
-    const keys = sel.has(key) && sel.size > 1 ? Array.from(sel) : [key];
-    this.draggingTreeKeys.set(keys);
-    this.draggingFolderId.set('');
-    this.draggingNoteRef.set(keys.length === 1 ? slug : '');
-    ev.dataTransfer?.setData('text/plain', keys.join(','));
-    if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move';
-  }
-
-  onFolderDragStart(ev: DragEvent, folderId: string, rowKey?: string): void {
-    const key = rowKey || `folder:${folderId}`;
-    const sel = this.selectedTreeKeys();
-    const keys = sel.has(key) && sel.size > 1 ? Array.from(sel) : [key];
-    this.draggingTreeKeys.set(keys);
-    this.draggingNoteRef.set('');
-    this.draggingFolderId.set(keys.length === 1 ? folderId : '');
-    ev.dataTransfer?.setData('text/plain', keys.join(','));
-    if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move';
-  }
-
-  onFolderDragOver(ev: DragEvent, targetKey: string): void {
-    if (!this.isTreeDragging()) return;
-    const batch = this.resolveActiveDragBatch();
-    const targetFolderId = targetKey === '__root__' ? null : targetKey;
-    if (!canDropTreeBatchOnTarget(batch, targetFolderId, this.noteFolders())) return;
-    ev.preventDefault();
-    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-    this.dragOverFolderId.set(targetKey);
-  }
-
-  onFolderDragLeave(ev: DragEvent, targetKey: string): void {
-    const el = ev.currentTarget as HTMLElement | null;
-    const rel = ev.relatedTarget as Node | null;
-    if (el && rel && el.contains(rel)) return;
-    if (this.dragOverFolderId() === targetKey) this.dragOverFolderId.set('');
-  }
-
-  clearNoteDrag(): void {
-    this.draggingTreeKeys.set([]);
-    this.draggingNoteRef.set('');
-    this.draggingFolderId.set('');
-    this.dragOverFolderId.set('');
-  }
-
-  async onDropToFolder(ev: DragEvent, targetFolderId: string | null): Promise<void> {
-    ev.preventDefault();
-    const batch = this.resolveActiveDragBatch();
-    this.clearNoteDrag();
-    if (!canDropTreeBatchOnTarget(batch, targetFolderId, this.noteFolders())) return;
-
-    const total = batch.folderIds.length + batch.noteSlugs.length;
-    if (total === 0) return;
-
-    let moved = 0;
-    let firstErr = '';
-    const failedKeys = new Set<string>();
-    const rowKeyForNote = (slug: string): string =>
-      this.noteTreeRows().find((r) => r.kind === 'note' && String(r.note['slug'] ?? '') === slug)?.key ?? `note:${slug}`;
-    for (const fid of batch.folderIds) {
-      try {
-        const res = await this.api.client.PATCH('/api/note-folders/{ref}', {
-          params: { path: { ref: fid } },
-          body: targetFolderId ? { parent_id: targetFolderId } : { clear_parent: true },
-        });
-        if (res.error) {
-          failedKeys.add(`folder:${fid}`);
-          if (!firstErr) firstErr = extractError(res.error, 'Could not move folder');
-        } else {
-          moved += 1;
-        }
-      } catch (err) {
-        failedKeys.add(`folder:${fid}`);
-        if (!firstErr) firstErr = extractError(err, 'Could not move folder');
-      }
-    }
-    for (const slug of batch.noteSlugs) {
-      try {
-        const res = await this.api.client.PATCH('/api/notes/{ref}', {
-          params: { path: { ref: slug } },
-          body: targetFolderId ? { folder_id: targetFolderId } : { clear_folder: true },
-        });
-        if (res.error) {
-          failedKeys.add(rowKeyForNote(slug));
-          if (!firstErr) firstErr = extractError(res.error, 'Could not move note');
-        } else {
-          moved += 1;
-        }
-      } catch (err) {
-        failedKeys.add(rowKeyForNote(slug));
-        if (!firstErr) firstErr = extractError(err, 'Could not move note');
-      }
-    }
-
-    if (moved > 0) {
-      if (targetFolderId) {
-        this.collapsedFolderIds.update((prev) => {
-          const next = new Set(prev);
-          next.delete(targetFolderId);
-          return next;
-        });
-      }
-      if (total > 1) {
-        this.selectedTreeKeys.set(failedKeys);
-      }
-      await this.reloadNotesOnly();
-    }
-
-    if (firstErr && moved === 0) {
-      this.toast.show(firstErr, 'error');
-    } else if (firstErr) {
-      this.toast.show(`Moved ${moved} of ${total} items (${firstErr})`, 'error');
-    } else if (total > 1) {
-      this.toast.show(targetFolderId ? `Moved ${moved} items to folder` : `Moved ${moved} items to root`, 'success');
-    } else if (batch.folderIds.length === 1) {
-      this.toast.show(targetFolderId ? 'Moved folder' : 'Moved folder to root', 'success');
-    } else {
-      this.toast.show(targetFolderId ? 'Moved note to folder' : 'Moved note to root', 'success');
-    }
-  }
-
-  toggleSidebarCreateNote(folderId: string | null = null): void {
-    if (this.creatingNoteOpen() && (folderId ?? '') === this.newSidebarNoteFolderId) {
-      this.creatingNoteOpen.set(false);
-      this.newSidebarNoteTitle = '';
-      this.newSidebarNoteFolderId = '';
-      return;
-    }
-    this.creatingFolderOpen.set(false);
-    this.newSidebarNoteTitle = '';
-    this.newSidebarNoteFolderId = folderId ?? '';
-    this.creatingNoteOpen.set(true);
-  }
-
-  async createSidebarNote(): Promise<void> {
-    const title = this.newSidebarNoteTitle.trim();
-    if (!title || this.creatingNoteBusy()) return;
-    await this.notePaneRef()?.flushAutoSave();
-    this.creatingNoteBusy.set(true);
-    try {
-      const slug = slugify(title, 48) || `note-${Date.now()}`;
-      const pid = this.activeProjectId() || null;
-      const fid = this.newSidebarNoteFolderId.trim() || null;
-      const res = await this.api.client.PUT('/api/notes/{slug}', {
-        params: { path: { slug } },
-        body: {
-          title,
-          body_md: '',
-          create_only: true,
-          ...(pid ? { project_id: pid } : {}),
-          ...(fid ? { folder_id: fid } : {}),
-        },
-      });
-      if (res.error || !res.data) {
-        this.toast.show(extractError(res.error, 'Could not create note'), 'error');
-        return;
-      }
-      const created = res.data as Record<string, unknown>;
-      const finalSlug = String(created['slug'] || slug);
-      ++this.notesLoadSeq;
-      this.lastSelfNoteSaveAt = Date.now();
-      this.notesLoadError.set('');
-      this.missingNoteSlug.set('');
-      this.upsertNote({ ...created, slug: finalSlug, title: created['title'] ?? title, body_md: created['body_md'] ?? '' });
-      if (fid) {
-        this.collapsedFolderIds.update((prev) => {
-          const next = new Set(prev);
-          next.delete(fid);
-          return next;
-        });
-      }
-      this.newSidebarNoteTitle = '';
-      this.newSidebarNoteFolderId = '';
-      this.creatingNoteOpen.set(false);
-      this.rightPaneMode.set('note');
-      this.activeNoteSlug.set(finalSlug);
-      if (this.stageView() === 'chat') this.stageView.set('note');
-      this.syncStageUrl(this.stageView());
-      void this.loadAll();
-      this.toast.show(`Created "${title}"`, 'success');
-    } catch {
-      this.toast.show('Could not create note', 'error');
-    } finally {
-      this.creatingNoteBusy.set(false);
-    }
-  }
+  // --- Note Folders & Sidebar Note Actions (delegated to shared NoteTreeController) ---
+  toggleFolderCollapse(folderId: string): void { this.noteTree.toggleFolderCollapse(folderId); }
+  toggleCreateFolder(parentId: string | null = null): void { this.noteTree.toggleCreateFolder(parentId); }
+  createNoteFolder(): Promise<void> { return this.noteTree.createNoteFolder(); }
+  eligibleFolderParents(folderId: string): NoteFolderNode[] { return this.noteTree.eligibleFolderParents(folderId); }
+  startRenameFolder(folder: NoteFolderNode, ev?: Event): void { this.noteTree.startRenameFolder(folder, ev); }
+  cancelRenameFolder(): void { this.noteTree.cancelRenameFolder(); }
+  submitRenameFolder(folderId: string): Promise<void> { return this.noteTree.submitRenameFolder(folderId); }
+  deleteNoteFolder(folderId: string): Promise<void> { return this.noteTree.deleteNoteFolder(folderId); }
+  isTreeRowSelected(key: string): boolean { return this.noteTree.isTreeRowSelected(key); }
+  onFolderRowClick(ev: MouseEvent, row: Extract<NoteTreeRow, { kind: 'folder' }>): void { this.noteTree.onFolderRowClick(ev, row); }
+  onNoteRowClick(ev: MouseEvent, row: Extract<NoteTreeRow, { kind: 'note' }>): Promise<void> { return this.noteTree.onNoteRowClick(ev, row); }
+  onNoteDragStart(ev: DragEvent, slug: string, rowKey?: string): void { this.noteTree.onNoteDragStart(ev, slug, rowKey); }
+  onFolderDragStart(ev: DragEvent, folderId: string, rowKey?: string): void { this.noteTree.onFolderDragStart(ev, folderId, rowKey); }
+  onFolderDragOver(ev: DragEvent, targetKey: string): void { this.noteTree.onFolderDragOver(ev, targetKey); }
+  onFolderDragLeave(ev: DragEvent, targetKey: string): void { this.noteTree.onFolderDragLeave(ev, targetKey); }
+  clearNoteDrag(): void { this.noteTree.clearNoteDrag(); }
+  onDropToFolder(ev: DragEvent, targetFolderId: string | null): Promise<void> { return this.noteTree.onDropToFolder(ev, targetFolderId); }
+  toggleSidebarCreateNote(folderId: string | null = null): void { this.noteTree.toggleCreateNote(folderId); }
+  createSidebarNote(): Promise<void> { return this.noteTree.createSidebarNote(); }
 
   async selectNoteFromSidebar(slug: string): Promise<void> {
     this.confirmDeleteNoteSlug.set('');
@@ -1774,54 +1456,8 @@ export class SynthStore implements OnDestroy {
     }
   }
 
-  async deleteNoteFromSidebar(slug: string): Promise<void> {
-    const clean = slug.trim();
-    if (!clean || this.deletingNoteSlug()) return;
-    if (this.activeNoteSlug() === clean && this.notePaneRef()) {
-      this.deletingNoteSlug.set(clean);
-      try {
-        await this.notePaneRef()!.deleteActiveNote();
-      } catch {
-        this.toast.show('Could not delete note', 'error');
-      } finally {
-        this.confirmDeleteNoteSlug.set('');
-        this.deletingNoteSlug.set('');
-      }
-      return;
-    }
-    this.deletingNoteSlug.set(clean);
-    try {
-      this.unsaved.cancelPendingFollowUp(clean);
-      if (this.unsaved.isSaving(clean)) {
-        await this.unsaved.waitForSave(clean);
-      }
-      const res = await this.api.client.DELETE('/api/notes/{ref}', {
-        params: { path: { ref: clean } },
-      });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Could not delete note'), 'error');
-        return;
-      }
-      this.confirmDeleteNoteSlug.set('');
-      this.unsaved.clearDraft(clean);
-      this.toast.show('Note deleted', 'info');
-      if (this.activeNoteSlug() === clean) {
-        await this.onNotePaneDeleted(clean);
-      } else {
-        ++this.notesLoadSeq;
-        this.selfDeletedNoteSlugs.add(clean);
-        this.notes.update((list) => list.filter((n) => String(n['slug']) !== clean));
-        try {
-          await this.loadAll();
-        } finally {
-          this.selfDeletedNoteSlugs.delete(clean);
-        }
-      }
-    } catch {
-      this.toast.show('Could not delete note', 'error');
-    } finally {
-      this.deletingNoteSlug.set('');
-    }
+  deleteNoteFromSidebar(slug: string): Promise<void> {
+    return this.noteTree.deleteNoteFromSidebar(slug);
   }
 
   // --- Synthesis Projects & Outputs ---

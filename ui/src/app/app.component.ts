@@ -212,6 +212,16 @@ function readRailCollapsed(): boolean {
                 <span class="nav-label">Rubrics</span>
               }
             </a>
+
+            <a routerLink="/grading/notes" [class.active]="isGradingNotesRoute()" title="Notes" [attr.aria-label]="collapsed() ? 'Notes' : null">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z" />
+                <path d="M5.5 6h5M5.5 8.5h5M5.5 11h3" />
+              </svg>
+              @if (!collapsed()) {
+                <span class="nav-label">Notes</span>
+              }
+            </a>
           }
         </nav>
 
@@ -631,6 +641,10 @@ export class AppComponent {
   readonly isSynthRoute = computed(() => {
     const u = this.currentUrl();
     return u === '/synth' || u.startsWith('/synth/') || u.startsWith('/synth?') || u === '/notes' || u.startsWith('/notes/') || u.startsWith('/notes?');
+  });
+  readonly isGradingNotesRoute = computed(() => {
+    const u = this.currentUrl();
+    return u === '/grading/notes' || u.startsWith('/grading/notes/') || u.startsWith('/grading/notes?');
   });
 
   readonly openProposalsCount = computed(() => Number(this.ws.summary()?.['open_proposals'] ?? 0));

@@ -63,7 +63,10 @@ def fts_query(raw: str) -> str:
 
 
 def index_note(tx: Tx, note: dict[str, Any]) -> None:
-    """Make a note's current title and text searchable."""
+    """Make a research note's current title and text searchable (grading notes are never indexed)."""
+    if note.get("scope") == "grading":
+        delete_search_unit(tx, f"note:{note['id']}")
+        return
     text = f"{note['title']}\n{note['body_md']}".strip()
     upsert_search_unit(tx, {"unit_id": f"note:{note['id']}", "unit_type": "note", "unit_kind": "note", "ref_id": note["id"], "text": text, "embed_text": text})
 

@@ -11,6 +11,7 @@ export interface UnsavedNoteDraft {
   error: string;
   updatedAt: number;
   retryCount: number;
+  scope?: 'research' | 'grading';
   conflict?: boolean;
   deletedElsewhere?: boolean;
 }
@@ -20,6 +21,7 @@ export interface NoteSaveOptions {
   body_md: string;
   expectedHash?: string;
   force?: boolean;
+  scope?: 'research' | 'grading';
   includeInEvidence?: boolean;
   scheduleRetry?: boolean;
   fromRetry?: boolean;
@@ -131,6 +133,7 @@ export class UnsavedNotesService {
       body_md: string;
       baseHash: string;
       error: string;
+      scope?: 'research' | 'grading';
       conflict?: boolean;
       deletedElsewhere?: boolean;
     },
@@ -151,6 +154,7 @@ export class UnsavedNotesService {
       error: draft.error,
       updatedAt: Date.now(),
       retryCount,
+      scope: draft.scope ?? prev?.scope,
       conflict: Boolean(draft.conflict),
       deletedElsewhere: Boolean(draft.deletedElsewhere),
     };
@@ -211,6 +215,7 @@ export class UnsavedNotesService {
     return (
       a.title === b.title &&
       a.body_md === b.body_md &&
+      a.scope === b.scope &&
       a.includeInEvidence === b.includeInEvidence &&
       (!b.force || Boolean(a.force))
     );
@@ -251,6 +256,7 @@ export class UnsavedNotesService {
               body_md: nextOpts.body_md,
               baseHash: nextOpts.expectedHash ?? this.knownHashes.get(slug) ?? '',
               error: prev.error ?? 'Note conflict',
+              scope: nextOpts.scope,
               conflict: prev.conflict,
               deletedElsewhere: prev.deletedElsewhere,
             },
@@ -309,6 +315,7 @@ export class UnsavedNotesService {
           body_md: cur.body_md,
           baseHash: cur.baseHash,
           error,
+          scope: cur.scope ?? opts.scope,
           conflict: failure.conflict,
           deletedElsewhere: failure.deletedElsewhere,
         },
@@ -326,6 +333,7 @@ export class UnsavedNotesService {
         body_md: opts.body_md,
         baseHash: expectedHash ?? '',
         error,
+        scope: opts.scope,
         conflict: failure.conflict,
         deletedElsewhere: failure.deletedElsewhere,
       },
@@ -341,6 +349,7 @@ export class UnsavedNotesService {
         body: {
           title: opts.title.trim(),
           body_md: opts.body_md,
+          ...(opts.scope ? { scope: opts.scope } : {}),
           ...(opts.includeInEvidence !== undefined ? { include_in_evidence: opts.includeInEvidence } : {}),
           ...(expectedHash ? { expected_hash: expectedHash } : {}),
         },
@@ -411,6 +420,7 @@ export class UnsavedNotesService {
       title: snap.title,
       body_md: snap.body_md,
       expectedHash: snap.baseHash || undefined,
+      scope: snap.scope,
       scheduleRetry: true,
       fromRetry: true,
     });

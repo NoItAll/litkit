@@ -1,16 +1,18 @@
 import { Injectable, signal } from '@angular/core';
 
+export type NoteScope = 'research' | 'grading';
+
 export type CiteModalState =
   | { kind: 'source'; sourceRef: string; page?: number; quote?: string; blockId?: string }
   | { kind: 'item'; itemId: string }
   | { kind: 'quote'; quoteId: string }
-  | { kind: 'note'; noteRef: string }
+  | { kind: 'note'; noteRef: string; scope?: NoteScope }
   | { kind: 'collection'; collectionRef: string }
   | { kind: 'review'; reviewRef: string }
   | { kind: 'viz'; vizRef: string }
   /** `map:<item or source>` or `compare:<rq>`. */
   | { kind: 'figure'; target: string }
-  | { kind: 'resolve'; target: string };
+  | { kind: 'resolve'; target: string; scope?: NoteScope };
 
 @Injectable({ providedIn: 'root' })
 export class CiteModalService {
@@ -51,10 +53,10 @@ export class CiteModalService {
     this.push({ kind: 'quote', quoteId: clean });
   }
 
-  openNote(noteRef: string): void {
+  openNote(noteRef: string, opts?: { scope?: NoteScope }): void {
     const clean = noteRef.trim();
     if (!clean) return;
-    this.push({ kind: 'note', noteRef: clean });
+    this.push({ kind: 'note', noteRef: clean, ...(opts?.scope ? { scope: opts.scope } : {}) });
   }
 
   openCollection(collectionRef: string): void {
@@ -75,14 +77,20 @@ export class CiteModalService {
     this.push({ kind: 'viz', vizRef: clean });
   }
 
-  openTarget(target: string): void {
+  openTarget(target: string, opts?: { scope?: NoteScope }): void {
     const clean = target.trim();
     if (!clean) return;
+    const scope = opts?.scope;
 
     const noteMatch = clean.match(/^(?:notes\/|note:)(.+)$/i);
     if (noteMatch) {
       const slug = noteMatch[1].split('#', 1)[0].trim();
-      if (slug) this.openNote(slug);
+      if (slug) this.openNote(slug, scope ? { scope } : undefined);
+      return;
+    }
+
+    if (scope === 'grading') {
+      this.push({ kind: 'resolve', target: clean, scope: 'grading' });
       return;
     }
 

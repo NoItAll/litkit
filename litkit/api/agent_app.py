@@ -726,7 +726,7 @@ def _build_tool_handlers(
         if dto.from_note_id and dto.from_note_id.strip() and is_reader_note_restricted(policy, allowed_set):
             assert policy is not None
             fref = dto.from_note_id.strip()
-            nrow = ws.db.conn.execute("SELECT id FROM notes WHERE id = ? OR slug = ?", (fref, fref)).fetchone()
+            nrow = ws.db.conn.execute("SELECT id FROM notes WHERE scope = 'research' AND (id = ? OR slug = ?)", (fref, fref)).fetchone()
             require_reader_note_access(ws, policy, ctx.sid, str(nrow["id"]) if nrow is not None else None)
         resolved_sid = resolve_source_id(ws, dto.source_id) if dto.source_id else None
         resolved_about_sid = resolve_source_id(ws, dto.about_source_id) if dto.about_source_id else None
@@ -1202,11 +1202,11 @@ def _build_tool_handlers(
         if dto.note_ref is not None:
             if is_reader_note_restricted(ctx.policy, ctx.allowed_set):
                 assert ctx.policy is not None
-                nrow = ws.db.conn.execute("SELECT id FROM notes WHERE id = ? OR slug = ?", (dto.note_ref, dto.note_ref)).fetchone()
+                nrow = ws.db.conn.execute("SELECT id FROM notes WHERE scope = 'research' AND (id = ? OR slug = ?)", (dto.note_ref, dto.note_ref)).fetchone()
                 nid = require_reader_note_access(ws, ctx.policy, ctx.sid, str(nrow["id"]) if nrow is not None else None)
-                return notes_chats.get_note(ws, nid)
-            return notes_chats.get_note(ws, dto.note_ref)
-        all_notes = notes_chats.list_notes(ws)
+                return notes_chats.get_note(ws, nid, scope="research")
+            return notes_chats.get_note(ws, dto.note_ref, scope="research")
+        all_notes = notes_chats.list_notes(ws, scope="research")
         if is_reader_note_restricted(ctx.policy, ctx.allowed_set):
             assert ctx.policy is not None
             allowed_nids = ctx.policy["allowed_note_ids"] | session_created_note_ids(ws, ctx.sid)
@@ -1251,7 +1251,7 @@ def _build_tool_handlers(
                 model=ctx.model,
                 session_id=ctx.sid,
             )
-        existing = ws.db.conn.execute("SELECT * FROM notes WHERE id = ? OR slug = ?", (dto.slug, dto.slug)).fetchone()
+        existing = ws.db.conn.execute("SELECT * FROM notes WHERE scope = 'research' AND (id = ? OR slug = ?)", (dto.slug, dto.slug)).fetchone()
         if is_reader_note_restricted(ctx.policy, ctx.allowed_set):
             assert ctx.policy is not None
             require_reader_note_access(ws, ctx.policy, ctx.sid, str(existing["id"]) if existing is not None else None)

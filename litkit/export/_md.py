@@ -177,7 +177,8 @@ def _note_export_relpath(ws: Workspace, note: dict[str, Any]) -> str:
     fid = note.get("folder_id")
     if not fid:
         return f"{slug}.md"
-    by_id, _, _ = notes_chats._note_folder_tree_meta(ws)
+    note_scope = str(note.get("scope") or "research")
+    by_id, _, _ = notes_chats._note_folder_tree_meta(ws, scope=note_scope)
     if str(fid) not in by_id:
         return f"{slug}.md"
     _, _, ancestors = notes_chats._note_folder_path(str(fid), by_id)
@@ -187,7 +188,13 @@ def _note_export_relpath(ws: Workspace, note: dict[str, Any]) -> str:
     return f"{'/'.join(segs)}/{slug}.md" if segs else f"{slug}.md"
 
 
-def _resolve_wikilinks(ws: Workspace, text: str, *, rel_prefix: str = "../") -> str:
+def _resolve_wikilinks(
+    ws: Workspace,
+    text: str,
+    *,
+    rel_prefix: str = "../",
+    scope: str = "research",
+) -> str:
     """Resolve `[[target]]` / `[[target|alias]]` wikilinks in note prose into clean Markdown links or readable titles."""
     if not text or "[[" not in text:
         return text
@@ -198,7 +205,7 @@ def _resolve_wikilinks(ws: Workspace, text: str, *, rel_prefix: str = "../") -> 
         if not raw_target:
             return alias
         try:
-            resolved = notes_chats.resolve_reference(ws, raw_target)
+            resolved = notes_chats.resolve_reference(ws, raw_target, scope=scope)
         except (LookupError, ValueError):
             return _esc_md_label(alias or raw_target)
         kind = str(resolved.get("kind") or "")
@@ -218,6 +225,8 @@ def _resolve_wikilinks(ws: Workspace, text: str, *, rel_prefix: str = "../") -> 
         if kind == "note":
             ndata = resolved.get("data") if isinstance(resolved.get("data"), dict) else None
             rel_note = _note_export_relpath(ws, ndata) if ndata else f"{ref_val}.md"
+            if scope == "grading":
+                return f"[{label}]({rel_prefix}{rel_note})"
             return f"[{label}]({rel_prefix}notes/{rel_note})"
         if kind == "collection":
             return f"[{label}]({rel_prefix}collections/collection-{ent_id}.md)"

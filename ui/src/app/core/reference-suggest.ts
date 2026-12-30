@@ -16,7 +16,7 @@ export interface ReferenceSuggestResult {
 
 export async function fetchReferenceSuggestions(
   api: ApiService,
-  opts: { q?: string; kind?: string; limit?: number } = {},
+  opts: { q?: string; kind?: string; limit?: number; scope?: 'research' | 'grading' } = {},
 ): Promise<ReferenceSuggestResult | null> {
   const res = await api.client.GET('/api/references/suggest', {
     params: {
@@ -24,6 +24,7 @@ export async function fetchReferenceSuggestions(
         q: (opts.q ?? '').trim(),
         kind: opts.kind || undefined,
         limit: opts.limit ?? 25,
+        scope: opts.scope || undefined,
       },
     },
   });

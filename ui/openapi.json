@@ -7352,6 +7352,20 @@
               "default": 30,
               "title": "Limit"
             }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "research",
+                "grading"
+              ],
+              "type": "string",
+              "default": "research",
+              "title": "Scope"
+            }
           }
         ],
         "responses": {
@@ -7393,6 +7407,20 @@
               "type": "string",
               "title": "Target"
             }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "research",
+                "grading"
+              ],
+              "type": "string",
+              "default": "research",
+              "title": "Scope"
+            }
           }
         ],
         "responses": {
@@ -7425,18 +7453,44 @@
       "get": {
         "summary": "Api List Note Folders",
         "operationId": "api_list_note_folders_api_note_folders_get",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "research",
+                "grading"
+              ],
+              "type": "string",
+              "default": "research",
+              "title": "Scope"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "additionalProperties": true,
-                    "type": "object"
-                  },
                   "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
                   "title": "Response Api List Note Folders Api Note Folders Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -7447,14 +7501,14 @@
         "summary": "Api Create Note Folder",
         "operationId": "api_create_note_folder_api_note_folders_post",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/NoteFolderCreateBody"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -7462,8 +7516,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Api Create Note Folder Api Note Folders Post"
                 }
               }
@@ -7617,6 +7671,20 @@
               "type": "boolean",
               "default": true,
               "title": "Include Subfolders"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "research",
+                "grading"
+              ],
+              "type": "string",
+              "default": "research",
+              "title": "Scope"
             }
           }
         ],
@@ -7777,6 +7845,20 @@
               ],
               "title": "Today"
             }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "research",
+                "grading"
+              ],
+              "type": "string",
+              "default": "research",
+              "title": "Scope"
+            }
           }
         ],
         "responses": {
@@ -7817,6 +7899,26 @@
             "schema": {
               "type": "string",
               "title": "Ref"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "research",
+                    "grading"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scope"
             }
           }
         ],
@@ -12208,6 +12310,15 @@
               }
             ],
             "title": "Folder Id"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "research",
+              "grading"
+            ],
+            "title": "Scope",
+            "default": "research"
           }
         },
         "additionalProperties": false,
@@ -12233,6 +12344,15 @@
               }
             ],
             "title": "Parent Id"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "research",
+              "grading"
+            ],
+            "title": "Scope",
+            "default": "research"
           }
         },
         "additionalProperties": false,
@@ -12409,6 +12529,15 @@
             "type": "boolean",
             "title": "Clear Folder",
             "default": false
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "research",
+              "grading"
+            ],
+            "title": "Scope",
+            "default": "research"
           },
           "include_in_evidence": {
             "anyOf": [

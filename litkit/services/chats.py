@@ -256,7 +256,7 @@ def create_chat(
                 eff_scope = json.loads(prow["scope_json"] or "{}")
     resolved_note_id: str | None = None
     if note_id is not None and str(note_id).strip():
-        resolved_note_id = get_note(ws, str(note_id).strip())["id"]
+        resolved_note_id = get_note(ws, str(note_id).strip(), scope="research")["id"]
     clean_thinking = parse_thinking_variant(thinking)
     ts = now_iso()
     cid = short_id(
@@ -361,7 +361,7 @@ def update_chat(
         if not note_id.strip():
             updates["note_id"] = None
         else:
-            note = get_note(ws, note_id.strip())
+            note = get_note(ws, note_id.strip(), scope="research")
             updates["note_id"] = note["id"]
     with ws.db.transaction(actor="human", record_revision=False) as tx:
         updated = tx.update_row("chats", {"id": chat_id}, updates)

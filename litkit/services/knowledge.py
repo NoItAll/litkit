@@ -1020,10 +1020,13 @@ def _validate_item_refs_and_enums(
         (about_work_id, "works", "work"),
         (study_id, "studies", "study"),
         (project_id, "synth_projects", "project"),
-        (from_note_id, "notes", "note"),
     ):
         if val is not None and conn.execute(f'SELECT 1 FROM "{tbl}" WHERE id = ?', (val,)).fetchone() is None:
             raise LookupError(f"{label} not found: {val}")
+    if from_note_id is not None and conn.execute(
+        "SELECT 1 FROM notes WHERE id = ? AND scope = 'research'", (from_note_id,)
+    ).fetchone() is None:
+        raise LookupError(f"note not found: {from_note_id}")
 
 
 def _normalize_grade(grade: Any, *, kind: str) -> dict[str, Any] | None:
@@ -1655,7 +1658,7 @@ def drop_item(
             ).fetchone() is not None
             cited_in_note = any(
                 item_id in {_NOTE_FIGURE_PREFIX_RE.sub("", m.strip()) for m in _NOTE_WIKILINK_RE.findall(r["body_md"] or "")}
-                for r in tx.conn.execute("SELECT body_md FROM notes WHERE body_md LIKE ?", (f"%{item_id}%",)).fetchall()
+                for r in tx.conn.execute("SELECT body_md FROM notes WHERE scope = 'research' AND body_md LIKE ?", (f"%{item_id}%",)).fetchall()
             )
             if (
                 it["owner"] == "human"

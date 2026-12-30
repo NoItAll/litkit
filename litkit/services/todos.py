@@ -128,8 +128,10 @@ def list_note_todos(
     date_to: str | None = None,
     include_done: bool = True,
     today: str | None = None,
+    scope: str = "research",
 ) -> dict[str, Any]:
-    """Collect and filter Markdown TODO items across notes with optional file, folder, and deadline filters."""
+    """Collect and filter Markdown TODO items across notes in one scope with optional file, folder, and deadline filters."""
+    eff_scope = notes_chats._norm_note_scope(scope)
     dl_filter = (deadline or "all").strip().lower()
     if dl_filter not in VALID_DEADLINE_FILTERS:
         raise ValueError(f"invalid deadline filter: {deadline!r}")
@@ -149,7 +151,7 @@ def list_note_todos(
     note_tokens = _split_filter_tokens(notes)
     folder_tokens = _split_filter_tokens(folders)
 
-    by_id, children, _ = notes_chats._note_folder_tree_meta(ws)
+    by_id, children, _ = notes_chats._note_folder_tree_meta(ws, scope=eff_scope)
     folder_paths: dict[str, str] = {}
     for fid in by_id:
         fp, _, _ = notes_chats._note_folder_path(fid, by_id)
@@ -172,7 +174,8 @@ def list_note_todos(
     has_scope_filter = bool(note_tokens or folder_tokens)
 
     note_rows = ws.db.conn.execute(
-        "SELECT id, slug, title, body_md, folder_id FROM notes ORDER BY title COLLATE NOCASE ASC, slug ASC"
+        "SELECT id, slug, title, body_md, folder_id FROM notes WHERE scope = ? ORDER BY title COLLATE NOCASE ASC, slug ASC",
+        (eff_scope,),
     ).fetchall()
 
     results: list[dict[str, Any]] = []
@@ -316,6 +319,7 @@ def toggle_note_todo(
         note["slug"],
         title=note["title"],
         body_md=new_body,
+        scope=note.get("scope") or "research",
         expected_hash=note["body_hash"],
         actor="human",
     )

@@ -62,11 +62,49 @@ export const MIN_PDF_ZOOM = 50;
 export const MAX_PDF_ZOOM = 300;
 export const DEFAULT_PDF_ZOOM = 100;
 export const PDF_ZOOM_STEP = 10;
+export const PDF_BASE_WIDTH_PX = 720;
+export const MIN_PDF_FIT_WIDTH_PX = 200;
 export const PDF_ZOOM_STORAGE_KEY = 'litkit-pdf-zoom';
+export const PDF_AUTOFIT_STORAGE_KEY = 'litkit-pdf-autofit';
 
 export function clampPdfZoom(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_PDF_ZOOM;
   return Math.max(MIN_PDF_ZOOM, Math.min(MAX_PDF_ZOOM, Math.round(raw)));
+}
+
+export function parsePageAspectRatio(css: string): number {
+  const parts = String(css ?? '').split('/');
+  if (parts.length === 2) {
+    const w = Number(parts[0].trim());
+    const h = Number(parts[1].trim());
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return w / h;
+    }
+  }
+  return 8.5 / 11;
+}
+
+export function computeAutoFitWidthPx(opts: {
+  containerWidth: number;
+  containerHeight: number;
+  layout: PdfLayout;
+  aspectRatio: number;
+  padX?: number;
+  padY?: number;
+}): number | null {
+  const padX = Number.isFinite(opts.padX) ? Math.max(0, opts.padX!) : 32;
+  const padY = Number.isFinite(opts.padY) ? Math.max(0, opts.padY!) : 32;
+  const availW = opts.containerWidth - padX - 4;
+  if (!Number.isFinite(availW) || availW <= 0) return null;
+  if (opts.layout === 'page' && Number.isFinite(opts.containerHeight) && opts.containerHeight > 0) {
+    const availH = opts.containerHeight - padY - 4;
+    if (availH > 0) {
+      const ratio = Number.isFinite(opts.aspectRatio) && opts.aspectRatio > 0 ? opts.aspectRatio : 8.5 / 11;
+      const byHeight = availH * ratio;
+      return Math.max(MIN_PDF_FIT_WIDTH_PX, Math.floor(Math.min(availW, byHeight)));
+    }
+  }
+  return Math.max(MIN_PDF_FIT_WIDTH_PX, Math.floor(availW));
 }
 
 function readZoomDefault(): number {
@@ -77,6 +115,14 @@ function readZoomDefault(): number {
     return Number.isFinite(parsed) ? clampPdfZoom(parsed) : DEFAULT_PDF_ZOOM;
   } catch {
     return DEFAULT_PDF_ZOOM;
+  }
+}
+
+function readAutoFitDefault(): boolean {
+  try {
+    return localStorage.getItem(PDF_AUTOFIT_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
   }
 }
 
@@ -223,11 +269,11 @@ function readAutoModeDefault(): AutoSelectMode {
               </div>
 
               <div class="tb-group">
-                <button type="button" class="ghost sm" [disabled]="zoom() <= minZoom" (click)="stepZoom(-1)" aria-label="Zoom out" title="Zoom out (−10%)">−</button>
+                <button type="button" class="ghost sm" [disabled]="displayZoom() <= minZoom" (click)="stepZoom(-1)" aria-label="Zoom out" title="Zoom out (−10%)">−</button>
                 <input
                   type="number"
                   class="zoom-in mono"
-                  [value]="zoom()"
+                  [value]="displayZoom()"
                   [min]="minZoom"
                   [max]="maxZoom"
                   step="5"
@@ -238,7 +284,17 @@ function readAutoModeDefault(): AutoSelectMode {
                   title="Zoom percentage (50–300%; Ctrl/Cmd+scroll also zooms)"
                 />
                 <span class="muted mono zoom-unit">%</span>
-                <button type="button" class="ghost sm" [disabled]="zoom() >= maxZoom" (click)="stepZoom(1)" aria-label="Zoom in" title="Zoom in (+10%)">+</button>
+                <button type="button" class="ghost sm" [disabled]="displayZoom() >= maxZoom" (click)="stepZoom(1)" aria-label="Zoom in" title="Zoom in (+10%)">+</button>
+                <button
+                  type="button"
+                  class="ghost sm fit-btn"
+                  [class.active-btn]="autoFit()"
+                  [attr.aria-pressed]="autoFit()"
+                  (click)="toggleAutoFit()"
+                  [title]="autoFit() ? 'Auto-scale PDF to available space is on (click to turn off)' : 'Auto-scale PDF to available space (off)'"
+                >
+                  Fit
+                </button>
               </div>
             }
           </div>
@@ -472,6 +528,7 @@ function readAutoModeDefault(): AutoSelectMode {
                     [attr.data-page]="pg"
                     [pageNum]="pg"
                     [zoom]="zoom()"
+                    [fitWidthPx]="fitWidthPx()"
                     [imageUrl]="pageImageUrl(String(sel['id']), pg)"
                     [imageAlt]="'Page ' + pg + ' of ' + sel['title']"
                     [aspectRatioCss]="pageAspectRatioCss()"
@@ -502,6 +559,7 @@ function readAutoModeDefault(): AutoSelectMode {
                 [attr.data-page]="page()"
                 [pageNum]="page()"
                 [zoom]="zoom()"
+                [fitWidthPx]="fitWidthPx()"
                 [imageUrl]="pageImageUrl(String(sel['id']), page())"
                 [imageAlt]="'Page ' + page() + ' of ' + sel['title']"
                 [aspectRatioCss]="pageAspectRatioCss()"
@@ -588,6 +646,7 @@ function readAutoModeDefault(): AutoSelectMode {
     .page-total { font-size: 0.78rem; }
     .zoom-in { width: 50px; min-height: 26px; padding: 0 0.25rem; text-align: right; font-size: 0.78rem; }
     .zoom-unit { font-size: 0.76rem; margin-right: 0.1rem; }
+    .fit-btn { margin-left: 0.15rem; font-size: 0.76rem; }
     .active-btn { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 
     .hl-dots { gap: 0.28rem; transition: opacity 120ms ease; }
@@ -651,6 +710,7 @@ function readAutoModeDefault(): AutoSelectMode {
       min-height: 0;
       min-width: 0;
       overflow: auto;
+      scrollbar-gutter: stable;
       padding: 1rem;
       display: flex;
       flex-direction: column;
@@ -709,11 +769,40 @@ export class SourceViewerComponent implements OnDestroy {
   readonly pdfLayout = signal<PdfLayout>('scroll');
   readonly page = signal(1);
   readonly zoom = signal<number>(readZoomDefault());
+  readonly autoFit = signal<boolean>(readAutoFitDefault());
+  readonly pdfContainerSize = signal<{ width: number; height: number; padX: number; padY: number } | null>(null);
   readonly loadedPages = signal<Set<number>>(new Set([1, 2, 3]));
   readonly decodedPages = signal<Set<number>>(new Set());
   readonly failedPageImages = signal<Set<number>>(new Set());
   readonly pageImageRetry = signal<Record<number, number>>({});
   readonly pageAspectRatioCss = signal<string>('8.5 / 11');
+  readonly pageAspectRatios = signal<Record<number, number>>({});
+  readonly fitWidthPx = computed<number | null>(() => {
+    if (!this.autoFit()) return null;
+    const sz = this.pdfContainerSize();
+    if (!sz) return null;
+    const layout = this.pdfLayout();
+    const pageRatio = layout === 'page' ? this.pageAspectRatios()[this.page()] : undefined;
+    return computeAutoFitWidthPx({
+      containerWidth: sz.width,
+      containerHeight: sz.height,
+      layout,
+      aspectRatio: pageRatio ?? parsePageAspectRatio(this.pageAspectRatioCss()),
+      padX: sz.padX,
+      padY: sz.padY,
+    });
+  });
+  readonly displayZoom = computed<number>(() => {
+    const fit = this.fitWidthPx();
+    if (fit !== null) {
+      return Math.max(10, Math.round((fit / PDF_BASE_WIDTH_PX) * 100));
+    }
+    return this.zoom();
+  });
+  private pdfResizeObserver: ResizeObserver | null = null;
+  private anchorRafId: number | null = null;
+  private resizeAnchor: { page: number; ratio: number } | null = null;
+  private resizeAnchorTimer: ReturnType<typeof setTimeout> | null = null;
   readonly pageWordsMap = signal<Record<number, WordBox[]>>({});
   readonly pageWordLinesMap = signal<Record<number, number[]>>({});
   readonly rawText = signal('');
@@ -1151,6 +1240,7 @@ export class SourceViewerComponent implements OnDestroy {
         this.pageWordsMap.set({});
         this.pageWordLinesMap.set({});
         this.pageAspectRatioCss.set('8.5 / 11');
+        this.pageAspectRatios.set({});
         this.clearWordSelection();
         this.searchOpen.set(false);
         this.searchOrigin = null;
@@ -1182,6 +1272,7 @@ export class SourceViewerComponent implements OnDestroy {
         this.failedPageImages.set(new Set());
         this.pageImageRetry.set({});
         this.pageAspectRatioCss.set('8.5 / 11');
+        this.pageAspectRatios.set({});
         this.clearWordSelection();
         const hasPdf = this.hasPdfPages(sel!);
         const maxPg = Math.max(1, Number(sel!['pages'] ?? 1));
@@ -1210,6 +1301,7 @@ export class SourceViewerComponent implements OnDestroy {
         this.failedPageImages.set(new Set());
         this.pageImageRetry.set({});
         this.pageAspectRatioCss.set('8.5 / 11');
+        this.pageAspectRatios.set({});
         this.mediaVersionBump.update((n) => n + 1);
         void this.loadSourceContent(sid);
       }
@@ -1344,6 +1436,11 @@ export class SourceViewerComponent implements OnDestroy {
         }, 0);
       }
     });
+
+    effect(() => {
+      const container = this.pdfScrollContainer()?.nativeElement ?? null;
+      untracked(() => this.bindPdfResizeObserver(container));
+    });
   }
 
   ngOnDestroy(): void {
@@ -1351,9 +1448,92 @@ export class SourceViewerComponent implements OnDestroy {
     this.releaseViewerReg = null;
     this.flushPendingAnnNote();
     this.disconnectScrollObserver();
+    this.disconnectPdfResizeObserver();
+    if (this.anchorRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.anchorRafId);
+      this.anchorRafId = null;
+    }
+    if (this.resizeAnchorTimer) clearTimeout(this.resizeAnchorTimer);
     if (this.scrollSyncTimer) clearTimeout(this.scrollSyncTimer);
     if (this.searchTimer) clearTimeout(this.searchTimer);
     if (this.jumpTimer) clearTimeout(this.jumpTimer);
+  }
+
+  private disconnectPdfResizeObserver(): void {
+    if (this.pdfResizeObserver) {
+      this.pdfResizeObserver.disconnect();
+      this.pdfResizeObserver = null;
+    }
+  }
+
+  private readPdfContainerMetrics(el: HTMLElement): { width: number; height: number; padX: number; padY: number } | null {
+    const width = el.clientWidth;
+    const height = el.clientHeight;
+    if (!(width > 0)) return null;
+    let padX = 32;
+    let padY = 32;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const cs = window.getComputedStyle(el);
+      const pl = Number.parseFloat(cs.paddingLeft);
+      const pr = Number.parseFloat(cs.paddingRight);
+      const pt = Number.parseFloat(cs.paddingTop);
+      const pb = Number.parseFloat(cs.paddingBottom);
+      if (Number.isFinite(pl) && Number.isFinite(pr)) padX = pl + pr;
+      if (Number.isFinite(pt) && Number.isFinite(pb)) padY = pt + pb;
+    }
+    return { width, height, padX, padY };
+  }
+
+  private bindPdfResizeObserver(el: HTMLElement | null): void {
+    this.disconnectPdfResizeObserver();
+    if (!el) {
+      this.pdfContainerSize.set(null);
+      this.resizeAnchor = null;
+      return;
+    }
+    const updateSize = (preserveScroll: boolean): void => {
+      const next = this.readPdfContainerMetrics(el);
+      if (!next) return;
+      const prev = this.pdfContainerSize();
+      if (
+        prev &&
+        Math.abs(prev.width - next.width) <= 1 &&
+        Math.abs(prev.height - next.height) <= 1 &&
+        Math.abs(prev.padX - next.padX) <= 1 &&
+        Math.abs(prev.padY - next.padY) <= 1
+      ) {
+        return;
+      }
+      const shouldKeepScroll =
+        preserveScroll &&
+        prev !== null &&
+        Math.abs(prev.width - next.width) > 1 &&
+        this.autoFit() &&
+        this.pdfLayout() === 'scroll' &&
+        this.jumpTimer === null &&
+        this.pendingScrollTarget === null;
+      let anchor: { page: number; ratio: number } | null = null;
+      if (shouldKeepScroll) {
+        if (!this.resizeAnchor) {
+          this.resizeAnchor = this.captureScrollPageAnchor();
+        }
+        anchor = this.resizeAnchor;
+        if (this.resizeAnchorTimer) clearTimeout(this.resizeAnchorTimer);
+        this.resizeAnchorTimer = setTimeout(() => {
+          this.resizeAnchorTimer = null;
+          this.resizeAnchor = null;
+        }, 180);
+      }
+      this.pdfContainerSize.set(next);
+      if (anchor) {
+        this.restoreScrollPageAnchor(anchor.page, anchor.ratio, 180);
+      }
+    };
+    updateSize(false);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.pdfResizeObserver = new ResizeObserver(() => updateSize(true));
+      this.pdfResizeObserver.observe(el);
+    }
   }
 
   private flushPendingAnnNote(): void {
@@ -1660,7 +1840,7 @@ export class SourceViewerComponent implements OnDestroy {
         this.setZoom(raw);
       }
     }
-    el.value = String(this.zoom());
+    el.value = String(this.displayZoom());
   }
 
   onZoomInputChange(ev: Event): void {
@@ -1685,25 +1865,103 @@ export class SourceViewerComponent implements OnDestroy {
     ev.stopPropagation();
     this.skipNextZoomChange = true;
     const el = ev.target as HTMLInputElement;
-    el.value = String(this.zoom());
+    el.value = String(this.displayZoom());
     el.blur();
     queueMicrotask(() => { this.skipNextZoomChange = false; });
   }
 
+  private captureScrollPageAnchor(): { page: number; ratio: number } | null {
+    const container = this.pdfScrollContainer()?.nativeElement;
+    if (this.pdfLayout() !== 'scroll' || !container) return null;
+    const curPage = this.page();
+    const stage = container.querySelector<HTMLElement>(`.page-stage[data-page="${curPage}"]`);
+    let ratio = 0;
+    if (stage && stage.offsetHeight > 0) {
+      const cRect = container.getBoundingClientRect();
+      const sRect = stage.getBoundingClientRect();
+      ratio = Math.max(0, Math.min(1, (cRect.top - sRect.top) / stage.offsetHeight));
+    }
+    return { page: curPage, ratio };
+  }
+
+  private restoreScrollPageAnchor(curPage: number, pageOffsetRatio: number, suppressMs = 300): void {
+    if (this.pdfLayout() !== 'scroll') return;
+    this.suppressScrollSync(suppressMs);
+    if (this.anchorRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.anchorRafId);
+      this.anchorRafId = null;
+    }
+    if (typeof requestAnimationFrame !== 'function') return;
+    this.anchorRafId = requestAnimationFrame(() => {
+      this.anchorRafId = null;
+      const c = this.pdfScrollContainer()?.nativeElement;
+      if (!c) return;
+      if (curPage <= 1 && pageOffsetRatio <= 0) {
+        c.scrollTop = 0;
+        return;
+      }
+      const stage = c.querySelector<HTMLElement>(`.page-stage[data-page="${curPage}"]`);
+      if (!stage) return;
+      const cRect = c.getBoundingClientRect();
+      const sRect = stage.getBoundingClientRect();
+      const targetTop = c.scrollTop + (sRect.top - cRect.top) + pageOffsetRatio * stage.offsetHeight;
+      c.scrollTop = Math.max(0, targetTop);
+    });
+  }
+
+  private persistAutoFit(enabled: boolean): void {
+    try {
+      localStorage.setItem(PDF_AUTOFIT_STORAGE_KEY, enabled ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  setAutoFit(enabled: boolean): void {
+    if (enabled === this.autoFit()) return;
+    const anchor = this.captureScrollPageAnchor();
+    if (!enabled) {
+      const prevFit = this.fitWidthPx();
+      const locked = clampPdfZoom(this.displayZoom());
+      this.zoom.set(locked);
+      try {
+        localStorage.setItem(PDF_ZOOM_STORAGE_KEY, String(locked));
+      } catch {
+        // ignore storage errors
+      }
+      this.autoFit.set(false);
+      this.persistAutoFit(false);
+      const lockedPx = Math.round((PDF_BASE_WIDTH_PX * locked) / 100);
+      if (anchor && prevFit !== null && Math.abs(lockedPx - prevFit) > 1) {
+        this.restoreScrollPageAnchor(anchor.page, anchor.ratio);
+      }
+      return;
+    }
+    this.autoFit.set(true);
+    this.persistAutoFit(true);
+    const el = this.pdfScrollContainer()?.nativeElement;
+    if (el) {
+      const metrics = this.readPdfContainerMetrics(el);
+      if (metrics) this.pdfContainerSize.set(metrics);
+    }
+    if (anchor) {
+      this.restoreScrollPageAnchor(anchor.page, anchor.ratio);
+    }
+  }
+
+  toggleAutoFit(): void {
+    this.setAutoFit(!this.autoFit());
+  }
+
   setZoom(nextRaw: number): void {
     const next = clampPdfZoom(nextRaw);
-    if (next === this.zoom()) return;
+    const wasAutoFit = this.autoFit();
+    if (!wasAutoFit && next === this.zoom()) return;
     if (this.searchOpen()) this.searchCommitted = true;
-    const curPage = this.page();
-    let pageOffsetRatio = 0;
-    const container = this.pdfScrollContainer()?.nativeElement;
-    if (this.pdfLayout() === 'scroll' && container) {
-      const stage = container.querySelector<HTMLElement>(`.page-stage[data-page="${curPage}"]`);
-      if (stage && stage.offsetHeight > 0) {
-        const cRect = container.getBoundingClientRect();
-        const sRect = stage.getBoundingClientRect();
-        pageOffsetRatio = Math.max(0, Math.min(1, (cRect.top - sRect.top) / stage.offsetHeight));
-      }
+    const anchor = this.captureScrollPageAnchor();
+    if (wasAutoFit) {
+      this.autoFit.set(false);
+      this.persistAutoFit(false);
     }
     this.zoom.set(next);
     try {
@@ -1711,28 +1969,16 @@ export class SourceViewerComponent implements OnDestroy {
     } catch {
       // ignore storage errors
     }
-    if (this.pdfLayout() === 'scroll') {
-      this.suppressScrollSync(300);
-      this.scheduleJump(() => {
-        requestAnimationFrame(() => {
-          const c = this.pdfScrollContainer()?.nativeElement;
-          const stage = c?.querySelector<HTMLElement>(`.page-stage[data-page="${curPage}"]`);
-          if (!c || !stage) return;
-          if (pageOffsetRatio > 0) {
-            const cRect = c.getBoundingClientRect();
-            const sRect = stage.getBoundingClientRect();
-            const targetTop = c.scrollTop + (sRect.top - cRect.top) + pageOffsetRatio * stage.offsetHeight;
-            c.scrollTop = Math.max(0, targetTop);
-          } else {
-            stage.scrollIntoView({ behavior: 'auto', block: 'start' });
-          }
-        });
-      }, 0);
+    if (anchor) {
+      this.restoreScrollPageAnchor(anchor.page, anchor.ratio);
     }
   }
 
   stepZoom(delta: number, step = PDF_ZOOM_STEP): void {
-    this.setZoom(this.zoom() + delta * step);
+    const cur = this.displayZoom();
+    if (delta < 0 && cur <= this.minZoom) return;
+    if (delta > 0 && cur >= this.maxZoom) return;
+    this.setZoom(cur + delta * step);
   }
 
   private suppressScrollSync(durationMs: number): void {
@@ -1806,8 +2052,11 @@ export class SourceViewerComponent implements OnDestroy {
         : computeWordLinesFallback(words);
       const w = Number(d['width'] ?? 0);
       const h = Number(d['height'] ?? 0);
-      if (w > 0 && h > 0 && this.pageAspectRatioCss() === '8.5 / 11') {
-        this.pageAspectRatioCss.set(`${Math.round(w)} / ${Math.round(h)}`);
+      if (w > 0 && h > 0) {
+        this.pageAspectRatios.update((m) => (m[pageNum] === w / h ? m : { ...m, [pageNum]: w / h }));
+        if (this.pageAspectRatioCss() === '8.5 / 11') {
+          this.pageAspectRatioCss.set(`${Math.round(w)} / ${Math.round(h)}`);
+        }
       }
       this.pageWordsMap.update((m) => ({ ...m, [pageNum]: words }));
       this.pageWordLinesMap.update((m) => ({ ...m, [pageNum]: wordLines }));

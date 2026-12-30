@@ -138,7 +138,12 @@ export class SourcePageStageComponent {
 
   readonly pageNum = input.required<number>();
   readonly zoom = input<number>(100);
+  readonly fitWidthPx = input<number | null>(null);
   readonly stageWidthPx = computed(() => {
+    const fit = this.fitWidthPx();
+    if (fit !== null && Number.isFinite(fit) && fit > 0) {
+      return Math.max(200, Math.round(fit));
+    }
     const z = Number(this.zoom());
     const clamped = Number.isFinite(z) ? Math.max(50, Math.min(300, Math.round(z))) : 100;
     return Math.round((720 * clamped) / 100);

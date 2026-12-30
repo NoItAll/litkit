@@ -29,4 +29,5 @@ Detail for [FEATURES.md](../FEATURES.md). CLI/API arguments and export catalog: 
   findings; verbatim quotes store PDF `rects` and labels (`limitation`, `assumption`, `future-work`, `definition`,
   `critique`); shared `methods` (`mt-`, mergeable names).
 - AI figure/table descriptions and focus summaries stored as leads only (never evidence); server-side PDF page PNGs
-  (`GET /api/sources/{ref}/page/{page}.png?q=…`) with quote highlights.
+  (`GET /api/sources/{ref}/page/{page}.png?q=…`) with quote highlights and toggleable **Fit** auto-scaling (on by default
+  in Sources & Grading).

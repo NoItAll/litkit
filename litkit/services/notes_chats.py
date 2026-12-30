@@ -80,6 +80,15 @@ _LINK_TOKENS = re.compile(r"\[\[[^\]]*\]\]|\[@[^\]]*\]")
 _LINE_MARKERS = re.compile(r"^\s*(?:#{1,6}\s|>|[-*+]\s(?:\[[ xX]\]\s)?|\d+[.)]\s)+")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
+VALID_NOTE_SCOPES = frozenset({"research", "grading"})
+
+
+def _norm_note_scope(scope: str | None) -> str:
+    clean = (scope or "research").strip().lower()
+    if clean not in VALID_NOTE_SCOPES:
+        raise ValueError(f"invalid note scope: {scope!r}; expected 'research' or 'grading'")
+    return clean
+
 
 def _statement_context(body_md: str, text: str) -> str | None:
     """The whole sentence(s) of a note holding `text`, normalised without links and list marks; None if it is gone."""
@@ -178,11 +187,16 @@ def live_marks(ws: Workspace, note: Any) -> list[dict[str, Any]]:
     return marks
 
 
-def _note_folder_tree_meta(ws: Workspace) -> tuple[dict[str, dict[str, Any]], dict[str | None, list[str]], dict[str, int]]:
-    """Load note folders, children-by-parent map, and direct note counts per folder."""
+def _note_folder_tree_meta(
+    ws: Workspace,
+    *,
+    scope: str = "research",
+) -> tuple[dict[str, dict[str, Any]], dict[str | None, list[str]], dict[str, int]]:
+    """Load note folders, children-by-parent map, and direct note counts per folder for one scope."""
+    eff_scope = _norm_note_scope(scope)
     by_id: dict[str, dict[str, Any]] = {}
     children: dict[str | None, list[str]] = {}
-    for r in ws.db.conn.execute("SELECT * FROM note_folders ORDER BY name").fetchall():
+    for r in ws.db.conn.execute("SELECT * FROM note_folders WHERE scope = ? ORDER BY name", (eff_scope,)).fetchall():
         d = dict(r)
         by_id[d["id"]] = d
     for fid, row in by_id.items():
@@ -192,7 +206,8 @@ def _note_folder_tree_meta(ws: Workspace) -> tuple[dict[str, dict[str, Any]], di
     direct_counts = {
         str(r["folder_id"]): int(r["cnt"])
         for r in ws.db.conn.execute(
-            "SELECT folder_id, COUNT(*) AS cnt FROM notes WHERE folder_id IS NOT NULL GROUP BY folder_id"
+            "SELECT folder_id, COUNT(*) AS cnt FROM notes WHERE scope = ? AND folder_id IS NOT NULL GROUP BY folder_id",
+            (eff_scope,),
         ).fetchall()
     }
     return by_id, children, direct_counts
@@ -206,13 +221,15 @@ def _descendant_folder_ids(fid: str, children: dict[str | None, list[str]]) -> l
     return tree_descendants(fid, children)
 
 
-def _resolve_folder_id(ws: Workspace, ref: str) -> str:
+def _resolve_folder_id(ws: Workspace, ref: str, *, scope: str | None = None) -> str:
     clean = str(ref or "").strip()
     if not clean:
         raise ValueError("folder_id cannot be empty")
-    row = ws.db.conn.execute("SELECT id FROM note_folders WHERE id = ?", (clean,)).fetchone()
+    row = ws.db.conn.execute("SELECT id, scope FROM note_folders WHERE id = ?", (clean,)).fetchone()
     if row is None:
         raise LookupError(f"note folder not found: {ref}")
+    if scope is not None and (row["scope"] or "research") != _norm_note_scope(scope):
+        raise ValueError(f"note folder {ref} belongs to a different workspace mode")
     return str(row["id"])
 
 
@@ -232,18 +249,20 @@ def _check_sibling_folder_unique(
     name: str,
     parent_id: str | None,
     *,
+    scope: str = "research",
     exclude_id: str | None = None,
     exclude_ids: set[str] | None = None,
 ) -> None:
+    eff_scope = _norm_note_scope(scope)
     if parent_id is None:
         rows = conn.execute(
-            "SELECT id FROM note_folders WHERE parent_id IS NULL AND lower(name) = lower(?)",
-            (name,),
+            "SELECT id FROM note_folders WHERE scope = ? AND parent_id IS NULL AND lower(name) = lower(?)",
+            (eff_scope, name),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT id FROM note_folders WHERE parent_id = ? AND lower(name) = lower(?)",
-            (parent_id, name),
+            "SELECT id FROM note_folders WHERE scope = ? AND parent_id = ? AND lower(name) = lower(?)",
+            (eff_scope, parent_id, name),
         ).fetchall()
     ignored = set(exclude_ids or ())
     if exclude_id is not None:
@@ -253,9 +272,10 @@ def _check_sibling_folder_unique(
             raise ValueError(f"a folder named {name!r} already exists here")
 
 
-def list_note_folders(ws: Workspace) -> list[dict[str, Any]]:
-    """List all note folders with path, depth, direct_count, and recursive total_count."""
-    by_id, children, direct_counts = _note_folder_tree_meta(ws)
+def list_note_folders(ws: Workspace, *, scope: str = "research") -> list[dict[str, Any]]:
+    """List all note folders in a scope with path, depth, direct_count, and recursive total_count."""
+    eff_scope = _norm_note_scope(scope)
+    by_id, children, direct_counts = _note_folder_tree_meta(ws, scope=eff_scope)
     out: list[dict[str, Any]] = []
     for fid, row in by_id.items():
         path, depth, _ = _note_folder_path(fid, by_id)
@@ -264,6 +284,7 @@ def list_note_folders(ws: Workspace) -> list[dict[str, Any]]:
         total_cnt = sum(direct_counts.get(d, 0) for d in desc)
         out.append({
             **row,
+            "scope": row.get("scope") or eff_scope,
             "parent_id": row.get("parent_id"),
             "path": path,
             "depth": depth,
@@ -280,25 +301,27 @@ def create_note_folder(
     name: str,
     *,
     parent_id: str | None = None,
+    scope: str = "research",
     actor: Actor = "human",
 ) -> dict[str, Any]:
     """Create a note folder (human-only)."""
     if actor != "human":
         raise AuthorityError("managing note folders is human-only")
+    eff_scope = _norm_note_scope(scope)
     clean = _clean_folder_name(name)
-    resolved_pid = _resolve_folder_id(ws, parent_id) if (parent_id and str(parent_id).strip()) else None
+    resolved_pid = _resolve_folder_id(ws, parent_id, scope=eff_scope) if (parent_id and str(parent_id).strip()) else None
     ts = now_iso()
     with ws.db.transaction(actor="human", tool="note_folder_create", summary=f"folder {clean}") as tx:
-        _check_sibling_folder_unique(tx.conn, clean, resolved_pid)
-        fid = short_id("nf", {"name": clean, "parent_id": resolved_pid, "ts": ts, "nonce": secrets.token_hex(3)})
+        _check_sibling_folder_unique(tx.conn, clean, resolved_pid, scope=eff_scope)
+        fid = short_id("nf", {"name": clean, "parent_id": resolved_pid, "scope": eff_scope, "ts": ts, "nonce": secrets.token_hex(3)})
         while tx.fetch_one("note_folders", {"id": fid}) is not None:
-            fid = short_id("nf", {"name": clean, "parent_id": resolved_pid, "ts": ts, "nonce": secrets.token_hex(4)})
+            fid = short_id("nf", {"name": clean, "parent_id": resolved_pid, "scope": eff_scope, "ts": ts, "nonce": secrets.token_hex(4)})
         tx.insert_row(
             "note_folders",
-            {"id": fid, "parent_id": resolved_pid, "name": clean, "created_at": ts, "updated_at": ts},
+            {"id": fid, "parent_id": resolved_pid, "name": clean, "scope": eff_scope, "created_at": ts, "updated_at": ts},
             {"id": fid},
         )
-    return next(f for f in list_note_folders(ws) if f["id"] == fid)
+    return next(f for f in list_note_folders(ws, scope=eff_scope) if f["id"] == fid)
 
 
 def update_note_folder(
@@ -308,15 +331,20 @@ def update_note_folder(
     name: str | None = None,
     parent_id: str | None = None,
     clear_parent: bool = False,
+    scope: str | None = None,
     actor: Actor = "human",
 ) -> dict[str, Any]:
     """Rename and/or move a note folder with cycle prevention (human-only)."""
     if actor != "human":
         raise AuthorityError("managing note folders is human-only")
-    fid = _resolve_folder_id(ws, ref)
+    fid = _resolve_folder_id(ws, ref, scope=scope)
+    row = ws.db.conn.execute("SELECT scope FROM note_folders WHERE id = ?", (fid,)).fetchone()
+    if row is None:
+        raise LookupError(f"note folder not found: {ref}")
+    eff_scope = row["scope"] or "research"
     ts = now_iso()
     with ws.db.transaction(actor="human", tool="note_folder_update", summary=f"update folder {fid}") as tx:
-        by_id, children, _ = _note_folder_tree_meta(ws)
+        by_id, children, _ = _note_folder_tree_meta(ws, scope=eff_scope)
         if fid not in by_id:
             raise LookupError(f"note folder not found: {ref}")
         existing = by_id[fid]
@@ -326,29 +354,30 @@ def update_note_folder(
             next_pid = None
         elif parent_id is not None:
             if str(parent_id).strip():
-                cand_pid = _resolve_folder_id(ws, parent_id)
+                cand_pid = _resolve_folder_id(ws, parent_id, scope=eff_scope)
                 if cand_pid in _descendant_folder_ids(fid, children):
                     raise ValueError("cannot move a folder into itself or one of its subfolders")
                 next_pid = cand_pid
             else:
                 next_pid = None
-        _check_sibling_folder_unique(tx.conn, next_name, next_pid, exclude_id=fid)
+        _check_sibling_folder_unique(tx.conn, next_name, next_pid, scope=eff_scope, exclude_id=fid)
         tx.update_row("note_folders", {"id": fid}, {"name": next_name, "parent_id": next_pid, "updated_at": ts})
-    return next(f for f in list_note_folders(ws) if f["id"] == fid)
+    return next(f for f in list_note_folders(ws, scope=eff_scope) if f["id"] == fid)
 
 
-def delete_note_folder(ws: Workspace, ref: str, *, actor: Actor = "human") -> dict[str, Any]:
+def delete_note_folder(ws: Workspace, ref: str, *, scope: str | None = None, actor: Actor = "human") -> dict[str, Any]:
     """Delete a note folder, reparenting its direct subfolders and notes up to its parent (human-only)."""
     if actor != "human":
         raise AuthorityError("managing note folders is human-only")
-    fid = _resolve_folder_id(ws, ref)
+    fid = _resolve_folder_id(ws, ref, scope=scope)
     ts = now_iso()
     with ws.db.transaction(actor="human", tool="note_folder_delete", summary=f"delete folder {fid}") as tx:
         row = tx.fetch_one("note_folders", {"id": fid})
         if row is None:
             raise LookupError(f"note folder not found: {ref}")
+        eff_scope = row.get("scope") or "research"
         parent_id = row.get("parent_id")
-        child_folders = tx.conn.execute("SELECT id, name FROM note_folders WHERE parent_id = ?", (fid,)).fetchall()
+        child_folders = tx.conn.execute("SELECT id, name FROM note_folders WHERE parent_id = ? AND scope = ?", (fid, eff_scope)).fetchall()
         for cf in child_folders:
             # Ensure no sibling name collision in target parent by disambiguating if needed
             cand_name = str(cf["name"])
@@ -360,6 +389,7 @@ def delete_note_folder(ws: Workspace, ref: str, *, actor: Actor = "human") -> di
                         tx.conn,
                         cand_name,
                         parent_id,
+                        scope=eff_scope,
                         exclude_ids={str(cf["id"]), fid},
                     )
                     break
@@ -380,16 +410,18 @@ def delete_note_folder(ws: Workspace, ref: str, *, actor: Actor = "human") -> di
 
 def _hydrate_note(ws: Workspace, row: Any, *, folder_paths: dict[str, str] | None = None) -> dict[str, Any]:
     d = dict(row)
+    eff_scope = d.get("scope") or "research"
+    d["scope"] = eff_scope
     cnt_row = ws.db.conn.execute(
         "SELECT COUNT(*) FROM note_versions WHERE note_id = ?",
         (d["id"],),
     ).fetchone()
-    d["marks"] = live_marks(ws, d)
+    d["marks"] = [] if eff_scope == "grading" else live_marks(ws, d)
     d["body_hash"] = _note_body_hash(d["title"], d["body_md"] or "")
-    d["include_in_evidence"] = bool(d.get("include_in_evidence"))
+    d["include_in_evidence"] = False if eff_scope == "grading" else bool(d.get("include_in_evidence"))
     d["version_count"] = int(cnt_row[0]) if cnt_row else 0
     pid = d.get("project_id")
-    if pid:
+    if pid and eff_scope == "research":
         prow = ws.db.conn.execute("SELECT title, slug FROM synth_projects WHERE id = ?", (pid,)).fetchone()
         d["project_title"] = prow["title"] if prow else ""
         d["project_slug"] = prow["slug"] if prow else ""
@@ -401,7 +433,7 @@ def _hydrate_note(ws: Workspace, row: Any, *, folder_paths: dict[str, str] | Non
         if folder_paths is not None:
             d["folder_path"] = folder_paths.get(str(fid), "")
         else:
-            by_id, _, _ = _note_folder_tree_meta(ws)
+            by_id, _, _ = _note_folder_tree_meta(ws, scope=eff_scope)
             d["folder_path"] = _note_folder_path(str(fid), by_id)[0] if str(fid) in by_id else ""
     else:
         d["folder_id"] = None
@@ -415,13 +447,15 @@ def list_notes(
     project_id: str | None = None,
     folder_id: str | None = None,
     include_subfolders: bool = True,
+    scope: str = "research",
 ) -> list[dict[str, Any]]:
-    """List user research notes (read-only view for UI and allowed agents)."""
-    by_id, children, _ = _note_folder_tree_meta(ws)
+    """List notes for one scope ('research' or 'grading')."""
+    eff_scope = _norm_note_scope(scope)
+    by_id, children, _ = _note_folder_tree_meta(ws, scope=eff_scope)
     folder_paths = {fid: _note_folder_path(fid, by_id)[0] for fid in by_id}
-    clauses: list[str] = []
-    params: list[Any] = []
-    if project_id:
+    clauses: list[str] = ["scope = ?"]
+    params: list[Any] = [eff_scope]
+    if project_id and eff_scope == "research":
         clauses.append("project_id = ?")
         params.append(project_id)
     if folder_id is not None:
@@ -431,7 +465,7 @@ def list_notes(
             fids = _descendant_folder_ids(folder_id, children) if include_subfolders else [folder_id]
             clauses.append(f"folder_id IN ({JSON_EACH_SQL})")
             params.append(json_id_array(fids))
-    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    where = f" WHERE {' AND '.join(clauses)}"
     rows = ws.db.conn.execute(f"SELECT * FROM notes{where} ORDER BY updated_at DESC", params).fetchall()
     counts = {
         r["note_id"]: int(r["cnt"])
@@ -440,7 +474,7 @@ def list_notes(
     proj_map = {
         r["id"]: (r["title"], r["slug"])
         for r in ws.db.conn.execute("SELECT id, title, slug FROM synth_projects").fetchall()
-    }
+    } if eff_scope == "research" else {}
     out: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
@@ -448,9 +482,10 @@ def list_notes(
         fid = d.get("folder_id")
         out.append({
             **d,
-            "marks": live_marks(ws, d),
+            "scope": d.get("scope") or eff_scope,
+            "marks": [] if eff_scope == "grading" else live_marks(ws, d),
             "body_hash": _note_body_hash(d["title"], d["body_md"] or ""),
-            "include_in_evidence": bool(d.get("include_in_evidence")),
+            "include_in_evidence": False if eff_scope == "grading" else bool(d.get("include_in_evidence")),
             "version_count": counts.get(d["id"], 0),
             "project_title": pt,
             "project_slug": ps,
@@ -460,17 +495,20 @@ def list_notes(
     return out
 
 
-def get_note(ws: Workspace, ref: str) -> dict[str, Any]:
-    """Fetch one user research note by id or slug."""
+def get_note(ws: Workspace, ref: str, *, scope: str | None = None) -> dict[str, Any]:
+    """Fetch one note by id or slug, optionally enforcing its scope."""
     row = ws.db.conn.execute("SELECT * FROM notes WHERE id = ? OR slug = ?", (ref, ref)).fetchone()
     if row is None:
+        raise LookupError(f"note not found: {ref}")
+    if scope is not None and (row["scope"] or "research") != _norm_note_scope(scope):
         raise LookupError(f"note not found: {ref}")
     return _hydrate_note(ws, row)
 
 
 def _insert_note_row(
     tx: Any, *, slug: str, title: str, fallback_title: str, body_md: str,
-    project_id: str | None, folder_id: str | None, include_in_evidence: bool, prov: Any, ts: str,
+    project_id: str | None, folder_id: str | None, scope: str = "research",
+    include_in_evidence: bool, prov: Any, ts: str,
 ) -> dict[str, Any]:
     nid = short_id("note", slug)
     return tx.insert_row(
@@ -478,6 +516,7 @@ def _insert_note_row(
         {
             "id": nid, "slug": slug, "title": title.strip() or fallback_title, "body_md": body_md,
             "marks_json": "[]", "project_id": project_id, "folder_id": folder_id,
+            "scope": scope,
             "include_in_evidence": 1 if include_in_evidence else 0,
             "owner": prov.owner, "origin_actor": prov.origin_actor, "origin_model": prov.origin_model,
             "approved_at": prov.approved_at, "created_at": ts, "updated_at": ts,
@@ -496,6 +535,7 @@ def upsert_note(
     clear_project: bool = False,
     folder_id: str | None = None,
     clear_folder: bool = False,
+    scope: str = "research",
     include_in_evidence: bool | None = None,
     create_only: bool = False,
     expected_hash: str | None = None,
@@ -503,6 +543,14 @@ def upsert_note(
     model: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
+    eff_scope = _norm_note_scope(scope)
+    if eff_scope == "grading":
+        if actor != "human":
+            raise AuthorityError("grading notes are human-only")
+        if include_in_evidence:
+            raise ValueError("grading notes cannot be included in research evidence")
+        if project_id is not None and str(project_id).strip():
+            raise ValueError("grading notes cannot be assigned to a synthesis project")
     if actor == "agent":
         if include_in_evidence is not None:
             raise AuthorityError("including notes in evidence is human-only")
@@ -516,17 +564,19 @@ def upsert_note(
         resolved_pid = _resolve_project_id(ws, str(project_id).strip())
     resolved_fid: str | None = None
     if folder_id is not None and str(folder_id).strip():
-        resolved_fid = _resolve_folder_id(ws, str(folder_id).strip())
-    ev_flag = bool(actor == "human" and include_in_evidence)
+        resolved_fid = _resolve_folder_id(ws, str(folder_id).strip(), scope=eff_scope)
+    ev_flag = bool(eff_scope == "research" and actor == "human" and include_in_evidence)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="note_save", summary=f"note {clean_slug}") as tx:
         if create_only:
             final_slug = _unique_note_slug(tx.conn, slug)
             row = _insert_note_row(
                 tx, slug=final_slug, title=title, fallback_title=final_slug, body_md=body_md,
-                project_id=resolved_pid, folder_id=resolved_fid, include_in_evidence=ev_flag, prov=prov, ts=ts,
+                project_id=resolved_pid, folder_id=resolved_fid, scope=eff_scope, include_in_evidence=ev_flag, prov=prov, ts=ts,
             )
         else:
             existing = tx.conn.execute("SELECT * FROM notes WHERE slug = ? OR id = ?", (clean_slug, slug)).fetchone()
+            if existing is not None and (existing["scope"] or "research") != eff_scope:
+                raise LookupError(f"note not found: {slug}")
             if expected_hash is not None:
                 if existing is not None:
                     cur_hash = _note_body_hash(existing["title"], existing["body_md"] or "")
@@ -551,13 +601,13 @@ def upsert_note(
                     upd["folder_id"] = None
                 elif folder_id is not None:
                     upd["folder_id"] = resolved_fid
-                if include_in_evidence is not None:
+                if include_in_evidence is not None and eff_scope == "research":
                     upd["include_in_evidence"] = 1 if include_in_evidence else 0
                 row = tx.update_row("notes", {"id": existing["id"]}, upd)
             else:
                 row = _insert_note_row(
                     tx, slug=clean_slug, title=title, fallback_title=clean_slug, body_md=body_md,
-                    project_id=resolved_pid, folder_id=resolved_fid, include_in_evidence=ev_flag, prov=prov, ts=ts,
+                    project_id=resolved_pid, folder_id=resolved_fid, scope=eff_scope, include_in_evidence=ev_flag, prov=prov, ts=ts,
                 )
         index_note(tx, row)
     return _hydrate_note(ws, row)
@@ -573,22 +623,31 @@ def update_note_meta(
     project_id: str | None = None,
     clear_project: bool = False,
     include_in_evidence: bool | None = None,
+    scope: str | None = None,
     actor: Actor = "human",
 ) -> dict[str, Any]:
     """Update a note's title, folder, project, or evidence flag without touching body_md (human-only)."""
     if actor != "human":
         raise AuthorityError("updating note metadata is human-only")
-    resolved_pid: str | None = None
-    if project_id is not None and str(project_id).strip():
-        resolved_pid = _resolve_project_id(ws, str(project_id).strip())
-    resolved_fid: str | None = None
-    if folder_id is not None and str(folder_id).strip():
-        resolved_fid = _resolve_folder_id(ws, str(folder_id).strip())
     ts = now_iso()
     with ws.db.transaction(actor="human", tool="note_meta", summary=f"note meta {ref}") as tx:
         existing = tx.conn.execute("SELECT * FROM notes WHERE id = ? OR slug = ?", (ref, ref)).fetchone()
         if existing is None:
             raise LookupError(f"note not found: {ref}")
+        existing_scope = existing["scope"] or "research"
+        if scope is not None and existing_scope != _norm_note_scope(scope):
+            raise LookupError(f"note not found: {ref}")
+        if existing_scope == "grading":
+            if include_in_evidence:
+                raise ValueError("grading notes cannot be included in research evidence")
+            if project_id is not None and str(project_id).strip():
+                raise ValueError("grading notes cannot be assigned to a synthesis project")
+        resolved_pid: str | None = None
+        if project_id is not None and str(project_id).strip():
+            resolved_pid = _resolve_project_id(ws, str(project_id).strip())
+        resolved_fid: str | None = None
+        if folder_id is not None and str(folder_id).strip():
+            resolved_fid = _resolve_folder_id(ws, str(folder_id).strip(), scope=existing_scope)
         upd: dict[str, Any] = {"updated_at": ts}
         if title is not None:
             clean_title = title.strip()
@@ -605,7 +664,7 @@ def update_note_meta(
             upd["project_id"] = None
         elif project_id is not None:
             upd["project_id"] = resolved_pid
-        if include_in_evidence is not None:
+        if include_in_evidence is not None and existing_scope == "research":
             upd["include_in_evidence"] = 1 if include_in_evidence else 0
             if include_in_evidence:
                 upd["owner"] = "human"
@@ -624,11 +683,18 @@ def append_to_note(
     create_title: str | None = None,
     project_id: str | None = None,
     folder_id: str | None = None,
+    scope: str = "research",
     actor: Actor = "human",
     model: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Append markdown prose or a cited excerpt to an existing note (agents may only append to AI-owned notes)."""
+    """Append markdown prose or a cited excerpt to an existing note (agents may only append to AI-owned research notes)."""
+    eff_scope = _norm_note_scope(scope)
+    if eff_scope == "grading":
+        if actor != "human":
+            raise AuthorityError("grading notes are human-only")
+        if project_id and str(project_id).strip():
+            raise ValueError("grading notes cannot be assigned to a synthesis project")
     chunk = str(text or "").strip()
     if not chunk:
         raise ValueError("text to append cannot be empty")
@@ -642,7 +708,7 @@ def append_to_note(
         resolved_pid = _resolve_project_id(ws, str(project_id).strip())
     resolved_fid: str | None = None
     if folder_id and str(folder_id).strip():
-        resolved_fid = _resolve_folder_id(ws, str(folder_id).strip())
+        resolved_fid = _resolve_folder_id(ws, str(folder_id).strip(), scope=eff_scope)
     ts = now_iso()
     prov = new_provenance(actor, model=model, ts=ts)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="note_append", summary=f"append {clean_slug}") as tx:
@@ -650,12 +716,14 @@ def append_to_note(
             "SELECT * FROM notes WHERE id = ? OR slug = ? OR slug = ?",
             (ref, ref, clean_slug),
         ).fetchone()
+        if row is not None and (row["scope"] or "research") != eff_scope:
+            raise LookupError(f"note not found: {ref}")
         if row is None:
             if create_title is None:
                 raise LookupError(f"note not found: {ref}")
             updated = _insert_note_row(
                 tx, slug=clean_slug, title=create_title, fallback_title=ref, body_md=chunk,
-                project_id=resolved_pid, folder_id=resolved_fid, include_in_evidence=False, prov=prov, ts=ts,
+                project_id=resolved_pid, folder_id=resolved_fid, scope=eff_scope, include_in_evidence=False, prov=prov, ts=ts,
             )
         else:
             require_write_permission(dict(row), actor, entity=f"note {row['slug']}")
@@ -694,6 +762,8 @@ def note_links(body_md: str) -> list[str]:
 def get_note_linked_sources(ws: Workspace, ref: str) -> list[dict[str, Any]]:
     """Parse [[slug...]], [[col:...]], [[item_id]], and [[quote_id]] wikilinks from a note body and resolve matching non-manuscript sources."""
     note = get_note(ws, ref)
+    if note.get("scope") == "grading":
+        return []
     body = note.get("body_md") or ""
     source_ids: list[str] = []
     seen: set[str] = set()
@@ -857,7 +927,7 @@ def set_note_marks(ws: Workspace, note_ref: str, marks: list[dict[str, Any]], *,
     marks handed back (`sentence`, `stale`) keep theirs.
     """
     forbid_user_keys(marks, "marks")
-    row = ws.db.conn.execute("SELECT * FROM notes WHERE id = ? OR slug = ?", (note_ref, note_ref)).fetchone()
+    row = ws.db.conn.execute("SELECT * FROM notes WHERE (id = ? OR slug = ?) AND scope = 'research'", (note_ref, note_ref)).fetchone()
     if row is None:
         raise LookupError(f"note not found: {note_ref}")
     raw_existing = json.loads(row["marks_json"] or "[]")

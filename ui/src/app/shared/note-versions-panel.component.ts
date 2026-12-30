@@ -244,7 +244,7 @@ type DiffViewMode = 'unified' | 'split' | 'preview';
                 @if (diffMode() === 'preview') {
                   <article class="ver-preview prose">
                     <h1>{{ fromSide().title }}</h1>
-                    <lk-safe-markdown [markdown]="fromSide().body" [drawings]="true" />
+                    <lk-safe-markdown [markdown]="fromSide().body" [drawings]="true" [noteScope]="scope()" />
                   </article>
                 } @else if (diffMode() === 'unified') {
                   <div class="diff-table mono">
@@ -546,6 +546,7 @@ export class NoteVersionsPanelComponent {
   readonly noteSlug = input.required<string>();
   readonly noteTitle = input<string>('');
   readonly currentBody = input<string>('');
+  readonly scope = input<'research' | 'grading'>('research');
 
   readonly closed = output<void>();
   readonly versionsChanged = output<number>();

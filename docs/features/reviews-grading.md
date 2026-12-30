@@ -20,4 +20,5 @@ Detail for [FEATURES.md](../FEATURES.md). Slash commands & export formats: [REFE
   Secondary LLM) and deterministic citation inventory (`author_year`/`numbered`) with selective sampling, rubrics, and
   `Follows` draft comparison.
 - Desk-isolated Grading review notes (`+ Review note` with auto-filled PDF line numbers, and opt-in
-  **Allow annotations & review notes** in `manuscript-chat`), reports, and annotated PDF export.
+  **Allow annotations & review notes** in `manuscript-chat`), isolated Grading Markdown notes (`/grading/notes`,
+  folders, versions, TODOs, Grading-only `[[` links), reports, and annotated PDF export.
