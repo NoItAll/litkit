@@ -6,13 +6,15 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 from difflib import SequenceMatcher
 from typing import Any
 
 from ..db import AuthorityError, promote_record_to_human, require_non_manuscript
 from ..models import Actor, new_provenance, now_iso, short_id
-from .knowledge import CRITIQUE, _critiques_of
-from .sources import _delete_orphaned_compare_cell_proposals, get_source
+from ._cascades import _delete_orphaned_compare_cell_proposals, delete_compare_rows_and_cols
+from .knowledge import CRITIQUE, _load_critiques_by_source, _match_critiques
+from .sources import get_source
 from .workspace import Workspace, dump_json
 
 _EDITABLE = {"name", "aliases", "description", "source_id"}
@@ -83,13 +85,17 @@ def list_methods(ws: Workspace, *, source_id: str | None = None) -> list[dict[st
     ):
         q = dict(r)
         passages.setdefault(q.pop("method_id"), []).append(q)
+    critiques_by_src = _load_critiques_by_source(
+        ws.db.conn,
+        (q["source_id"] for qs in passages.values() for q in qs),
+    )
     out = []
     for m in _live(ws.db.conn):
         found = passages.get(m["id"], [])
         if source_id and not found:
             continue
         m["aliases"] = json.loads(m.pop("aliases_json"))
-        out.append({**m, "passages": found, "critiques": _critiques_of(ws, found)})
+        out.append({**m, "passages": found, "critiques": _match_critiques(found, critiques_by_src)})
     return out
 
 
@@ -138,7 +144,7 @@ def add_method(
             if actor == "agent" and not new and (near := [r for n in names for r in _similar(rows, n)]):
                 listed = "; ".join(dict.fromkeys(f"{r['id']} {', '.join(_names(r))}" for r in near))
                 raise ValueError(f"similar methods exist: {listed}. If it is one of these, pass its method_id; if it is a different method, pass new=true")
-            mid = short_id("mt", {"name": _key(name), "at": prov.created_at}, length=8)
+            mid = short_id("mt", {"name": _key(name), "at": prov.created_at, "nonce": secrets.token_hex(4)}, length=8)
             method = tx.insert_row(
                 "methods",
                 {
@@ -216,6 +222,9 @@ def merge_methods(ws: Workspace, method_id: str, into_id: str) -> dict[str, Any]
         # Deduplicate comparison rows when both methods appear in the same question.
         old_crows = [dict(r) for r in tx.conn.execute("SELECT * FROM compare_rows WHERE method_id = ?", (old["id"],)).fetchall()]
         for old_row in old_crows:
+            if old_row["removed"]:
+                delete_compare_rows_and_cols(tx, [old_row["id"]], [])
+                continue
             keep_row_raw = tx.conn.execute(
                 "SELECT * FROM compare_rows WHERE rq_id = ? AND method_id = ? ORDER BY removed, created_at LIMIT 1",
                 (old_row["rq_id"], keep["id"]),

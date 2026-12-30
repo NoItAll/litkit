@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable, Iterator
 import codecs
+import contextlib
 import csv
 import hashlib
 import io
@@ -22,6 +24,7 @@ from ..db import AuthorityError, index_block, index_figure, index_source, requir
 from ..models import Actor, new_provenance, now_iso, short_id
 from . import citations as citations_svc
 from . import venues as venues_svc
+from ._common import distinct_venues
 from ._pdf_extract import (
     INBOX_PAGE1_CAP,
     MAX_PAGES,
@@ -283,6 +286,72 @@ def _parse_transcript_units(lines: list[str]) -> tuple[list[dict[str, Any]], lis
     return blocks, seen_speakers
 
 
+def _parse_and_format_transcript(raw_bytes: bytes) -> tuple[str, list[str], list[dict[str, Any]], str]:
+    """Decode transcript bytes into `(raw_text, lines_list, blocks, line_anchored_raw_md)`."""
+    raw_text = _decode_transcript_bytes(raw_bytes)
+    lines_list = re.split(r"\r\n|\r|\n", raw_text)
+    if lines_list and lines_list[-1] == "":
+        lines_list = lines_list[:-1]
+    blocks, _ = _parse_transcript_units(lines_list)
+    raw_md = "\n\n".join(
+        f"<!-- line {b['line_start']} -->\n{b['text'].replace('<!--', '&lt;!--')}"
+        for b in blocks
+    )
+    if raw_md:
+        raw_md += "\n"
+    return raw_text, lines_list, blocks, raw_md
+
+
+@contextlib.contextmanager
+def _staged_ingest_dir(ws: Workspace, sid: str, mdir: Path) -> Iterator[tuple[Path, Callable[[], None]]]:
+    """Stage source files into a sibling `.stage-*` dir and swap cleanly into `mdir` (must hold `_INGEST_LOCK`)."""
+    mdir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = mdir.parent / f".stage-{sid}-{secrets.token_hex(4)}"
+    orphan_backup: Path | None = None
+    swapped = False
+
+    def swap() -> None:
+        nonlocal orphan_backup, swapped
+        if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
+            existing = get_source(ws, sid)
+            raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing)
+        if mdir.exists() or mdir.is_symlink():
+            orphan_backup = mdir.parent / f".orphan-{sid}-{secrets.token_hex(4)}"
+            os.replace(mdir, orphan_backup)
+        os.replace(stage_dir, mdir)
+        swapped = True
+
+    def rollback() -> None:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if swapped:
+            shutil.rmtree(mdir, ignore_errors=True)
+        if (
+            orphan_backup is not None
+            and (orphan_backup.exists() or orphan_backup.is_symlink())
+            and not (mdir.exists() or mdir.is_symlink())
+        ):
+            os.replace(orphan_backup, mdir)
+
+    try:
+        stage_dir.mkdir(exist_ok=False)
+        yield stage_dir, swap
+    except sqlite3.IntegrityError:
+        rollback()
+        if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
+            existing = get_source(ws, sid)
+            raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing) from None
+        raise
+    except BaseException:
+        rollback()
+        raise
+    else:
+        if orphan_backup is not None and (orphan_backup.exists() or orphan_backup.is_symlink()):
+            if orphan_backup.is_symlink() or orphan_backup.is_file():
+                orphan_backup.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(orphan_backup, ignore_errors=True)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -373,12 +442,7 @@ def _extract_page1_meta_from_raw(
     pdf_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Run offline page-1 bibliographic heuristic extraction against non-manuscript workspace venues."""
-    existing_venues = [
-        str(r["venue"])
-        for r in ws.db.conn.execute(
-            "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript'"
-        ).fetchall()
-    ]
+    existing_venues = distinct_venues(ws)
     page1_head = re.sub(
         r"<!--\s*(?:page|line)\s+\d+\s*-->",
         "",
@@ -548,6 +612,16 @@ def ingest_pdf(
     """Extract and register a PDF paper or manuscript into immutable sources/ and SQLite."""
     if kind not in ("paper", "manuscript"):
         raise ValueError("kind must be paper or manuscript")
+    if kind == "manuscript" and actor != "human":
+        raise AuthorityError("ingesting a manuscript is human-only")
+    resolved_follows: str | None = None
+    if follows_source_id:
+        if kind != "manuscript":
+            raise ValueError("follows_source_id is only valid when kind='manuscript'")
+        fsrc = get_source(ws, follows_source_id)
+        if fsrc["kind"] != "manuscript" or fsrc.get("parent_source_id"):
+            raise ValueError("follows_source_id must reference a top-level manuscript")
+        resolved_follows = fsrc["id"]
     src_file = Path(pdf_path)
     if not src_file.is_file():
         raise FileNotFoundError(f"PDF not found: {src_file}")
@@ -562,12 +636,7 @@ def ingest_pdf(
     if auto_meta:
         extracted_meta, existing_venues = _extract_page1_meta_from_raw(ws, raw_md, pdf_meta=pdf_meta)
     else:
-        existing_venues = [
-            str(r["venue"])
-            for r in ws.db.conn.execute(
-                "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript'"
-            ).fetchall()
-        ]
+        existing_venues = distinct_venues(ws)
 
     eff_title = title.strip() or str(extracted_meta.get("title") or "").strip() or src_file.stem
     eff_authors = (
@@ -586,24 +655,16 @@ def ingest_pdf(
     figures = docling_figs if docling_figs else _detect_caption_figures(blocks)
     prov = new_provenance(actor, model)
 
-    created_mdir = False
     with _INGEST_LOCK:
         if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
             existing = get_source(ws, sid)
             raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing)
         final_slug = _safe_manuscript_slug(ws, base_slug) if kind == "manuscript" else _unique_slug(ws, base_slug)
-        try:
-            mdir.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                mdir.mkdir(exist_ok=False)
-                created_mdir = True
-            except FileExistsError:
-                if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
-                    existing = get_source(ws, sid)
-                    raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing) from None
-            shutil.copy2(src_file, mdir / "source.pdf")
-            (mdir / "raw.md").write_text(raw_md, encoding="utf-8")
-            table_paths = _write_figure_tables(mdir, figures)
+        with _staged_ingest_dir(ws, sid, mdir) as (stage_dir, swap_dir):
+            shutil.copy2(src_file, stage_dir / "source.pdf")
+            (stage_dir / "raw.md").write_text(raw_md, encoding="utf-8")
+            table_paths = _write_figure_tables(stage_dir, figures)
+            swap_dir()
             with ws.db.transaction(actor=actor, session_id=session_id, tool="ingest_pdf", summary=f"ingest {final_slug}") as tx:
                 if tx.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
                     existing = get_source(ws, sid)
@@ -619,7 +680,7 @@ def ingest_pdf(
                         "id": sid,
                         "slug": final_slug,
                         "kind": kind,
-                        "follows_source_id": follows_source_id,
+                        "follows_source_id": resolved_follows,
                         "title": eff_title,
                         "authors_json": dump_json(eff_authors),
                         "year": eff_year,
@@ -651,17 +712,6 @@ def ingest_pdf(
                     src_row = tx.fetch_one("sources", {"id": sid})
                     if src_row is not None:
                         index_source(tx, src_row)
-        except sqlite3.IntegrityError:
-            if created_mdir:
-                shutil.rmtree(mdir, ignore_errors=True)
-            if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
-                existing = get_source(ws, sid)
-                raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing) from None
-            raise
-        except BaseException:
-            if created_mdir:
-                shutil.rmtree(mdir, ignore_errors=True)
-            raise
     if kind != "manuscript":
         for col in collections or []:
             add_to_collection(ws, sid, col, actor=actor, model=model, session_id=session_id)
@@ -692,6 +742,13 @@ def ingest_transcript(
     """Ingest a line-addressed interview transcript or text resource into sources/papers/ and SQLite."""
     if actor != "human" and not _allow_agent_inbox:
         raise AuthorityError("direct transcript ingestion is human-only")
+    eff_resource_kind: str | None = None
+    if resource_kind is not None:
+        rk = str(resource_kind).strip().lower()
+        if rk:
+            if rk not in _VALID_RESOURCE_KINDS:
+                raise ValueError(f"resource_kind must be one of {sorted(_VALID_RESOURCE_KINDS)}")
+            eff_resource_kind = rk
     if parent_source_id:
         prow = ws.db.conn.execute(
             "SELECT id, parent_source_id FROM sources WHERE id = ?",
@@ -714,41 +771,23 @@ def ingest_transcript(
         existing = get_source(ws, sid)
         raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing)
 
-    raw_text = _decode_transcript_bytes(raw_bytes)
-    lines_list = re.split(r"\r\n|\r|\n", raw_text)
-    if lines_list and lines_list[-1] == "":
-        lines_list = lines_list[:-1]
-    blocks, _speakers = _parse_transcript_units(lines_list)
-    raw_md = "\n\n".join(
-        f"<!-- line {b['line_start']} -->\n{b['text'].replace('<!--', '&lt;!--')}"
-        for b in blocks
-    )
-    if raw_md:
-        raw_md += "\n"
+    raw_text, lines_list, blocks, raw_md = _parse_and_format_transcript(raw_bytes)
     clean_title = title.strip() or p.stem
     base_slug = slug or make_default_slug(clean_title, None, None)
     mdir = ws.source_dir(sid, "transcript")
     suffix = p.suffix.lower() if p.suffix.lower() in (".txt", ".md") else ".txt"
     prov = new_provenance(actor, model)
 
-    created_mdir = False
     with _INGEST_LOCK:
         if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
             existing = get_source(ws, sid)
             raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing)
         final_slug = _unique_slug(ws, base_slug)
-        try:
-            mdir.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                mdir.mkdir(exist_ok=False)
-                created_mdir = True
-            except FileExistsError:
-                if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
-                    existing = get_source(ws, sid)
-                    raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing) from None
-            (mdir / f"source{suffix}").write_bytes(raw_bytes)
-            (mdir / "raw.orig.txt").write_text(raw_text, encoding="utf-8")
-            (mdir / "raw.md").write_text(raw_md, encoding="utf-8")
+        with _staged_ingest_dir(ws, sid, mdir) as (stage_dir, swap_dir):
+            (stage_dir / f"source{suffix}").write_bytes(raw_bytes)
+            (stage_dir / "raw.orig.txt").write_text(raw_text, encoding="utf-8")
+            (stage_dir / "raw.md").write_text(raw_md, encoding="utf-8")
+            swap_dir()
             with ws.db.transaction(actor=actor, session_id=session_id, tool="transcript", summary=f"transcript {final_slug}") as tx:
                 if tx.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
                     existing = get_source(ws, sid)
@@ -760,7 +799,7 @@ def ingest_transcript(
                         "id": sid,
                         "slug": final_slug,
                         "kind": "transcript",
-                        "resource_kind": resource_kind,
+                        "resource_kind": eff_resource_kind,
                         "parent_source_id": parent_source_id,
                         "study_id": study_id,
                         "title": clean_title,
@@ -781,17 +820,6 @@ def ingest_transcript(
                 tr_row = tx.fetch_one("sources", {"id": sid})
                 if tr_row is not None:
                     index_source(tx, tr_row)
-        except sqlite3.IntegrityError:
-            if created_mdir:
-                shutil.rmtree(mdir, ignore_errors=True)
-            if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone():
-                existing = get_source(ws, sid)
-                raise DuplicateSourceError(f"already in workspace as {existing['slug']}", existing=existing) from None
-            raise
-        except BaseException:
-            if created_mdir:
-                shutil.rmtree(mdir, ignore_errors=True)
-            raise
     for col in collections or []:
         add_to_collection(ws, sid, col, actor=actor, model=model, session_id=session_id)
     if ws.on_source_added:
@@ -868,8 +896,8 @@ def create_manuscript_dossier(
     resolved_follows: str | None = None
     if follows_source_id:
         fsrc = get_source(ws, follows_source_id)
-        if fsrc["kind"] != "manuscript":
-            raise ValueError("follows_source_id must reference a manuscript")
+        if fsrc["kind"] != "manuscript" or fsrc.get("parent_source_id"):
+            raise ValueError("follows_source_id must reference a top-level manuscript")
         resolved_follows = fsrc["id"]
     resolved_rubric: str | None = None
     if rubric_id:
@@ -957,17 +985,7 @@ def _write_manuscript_media(
         extractor = "csv"
         blocks = _parse_blocks(raw_md, is_transcript=True)
     elif resource_kind == "transcript":
-        raw_text = _decode_transcript_bytes(raw_bytes)
-        lines_list = re.split(r"\r\n|\r|\n", raw_text)
-        if lines_list and lines_list[-1] == "":
-            lines_list = lines_list[:-1]
-        blocks, _ = _parse_transcript_units(lines_list)
-        raw_md = "\n\n".join(
-            f"<!-- line {b['line_start']} -->\n{b['text'].replace('<!--', '&lt;!--')}"
-            for b in blocks
-        )
-        if raw_md:
-            raw_md += "\n"
+        raw_text, lines_list, blocks, raw_md = _parse_and_format_transcript(raw_bytes)
         (mdir / "raw.orig.txt").write_text(raw_text, encoding="utf-8")
         line_count = len(lines_list)
         extractor = "transcript"
@@ -1055,8 +1073,10 @@ def attach_manuscript_body(
                 title_edited_concurrently = cur_title != str(src["title"] or "")
                 allow_auto_title = bool(auto_title and not title_edited_concurrently)
 
-                tx.conn.execute("DELETE FROM source_blocks WHERE source_id = ?", (sid,))
-                tx.conn.execute("DELETE FROM source_figures WHERE source_id = ?", (sid,))
+                for r in tx.conn.execute("SELECT block_id FROM source_blocks WHERE source_id = ?", (sid,)).fetchall():
+                    tx.delete_row("source_blocks", {"source_id": sid, "block_id": r["block_id"]})
+                for r in tx.conn.execute("SELECT fig_id FROM source_figures WHERE source_id = ?", (sid,)).fetchall():
+                    tx.delete_row("source_figures", {"source_id": sid, "fig_id": r["fig_id"]})
                 src_updates: dict[str, Any] = {
                     "pages": pages,
                     "page_labels_json": dump_json(page_labels),

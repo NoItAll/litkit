@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import secrets
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import Any
 
 from ..db import (
@@ -161,13 +163,23 @@ def _unique_codebook_slug(ws: Workspace, base: str) -> str:
 
 def _check_unique_sibling_name(conn: Any, codebook_id: str, parent_id: str | None, name: str, *, exclude_id: str | None = None) -> None:
     low = name.strip().lower()
-    if parent_id is None:
-        rows = conn.execute("SELECT id, name FROM code_nodes WHERE codebook_id = ? AND parent_id IS NULL", (codebook_id,)).fetchall()
-    else:
-        rows = conn.execute("SELECT id, name FROM code_nodes WHERE codebook_id = ? AND parent_id = ?", (codebook_id, parent_id)).fetchall()
+    rows = conn.execute(
+        "SELECT id, name FROM code_nodes WHERE codebook_id = ? AND parent_id IS ?",
+        (codebook_id, parent_id),
+    ).fetchall()
     for r in rows:
         if r["id"] != exclude_id and str(r["name"]).strip().lower() == low:
             raise ValueError(f"sibling code {name!r} already exists under this parent")
+
+
+def _delete_code_nodes_ordered(tx: Any, node_ids: Iterable[str]) -> None:
+    """Delete assignments first, then code nodes deepest-first so Undo restores parents before children/assignments."""
+    ordered_nodes = sorted(dict.fromkeys(node_ids), key=lambda nid: _node_depth(tx.conn, nid), reverse=True)
+    for nid in ordered_nodes:
+        for arow in tx.conn.execute("SELECT quote_id FROM code_assignments WHERE code_id = ?", (nid,)).fetchall():
+            tx.delete_row("code_assignments", {"code_id": nid, "quote_id": arow["quote_id"]})
+    for nid in ordered_nodes:
+        tx.delete_row("code_nodes", {"id": nid})
 
 
 def _node_sig(name: str, definition: str, parent_id: str | None) -> str:
@@ -251,12 +263,7 @@ def delete_codebook(ws: Workspace, ref: str, *, actor: Actor = "human") -> dict[
             r["id"]
             for r in tx.conn.execute("SELECT id FROM code_nodes WHERE codebook_id = ?", (cb["id"],)).fetchall()
         ]
-        ordered_nodes = sorted(node_ids, key=lambda nid: _node_depth(tx.conn, nid), reverse=True)
-        for nid in ordered_nodes:
-            for arow in tx.conn.execute("SELECT quote_id FROM code_assignments WHERE code_id = ?", (nid,)).fetchall():
-                tx.delete_row("code_assignments", {"code_id": nid, "quote_id": arow["quote_id"]})
-        for nid in ordered_nodes:
-            tx.delete_row("code_nodes", {"id": nid})
+        _delete_code_nodes_ordered(tx, node_ids)
         tx.delete_row("codebooks", {"id": cb["id"]})
     return {"deleted": True, "id": cb["id"], "slug": cb["slug"]}
 
@@ -310,6 +317,7 @@ def _promote_ancestors(tx: Any, code_id: str, ts: str) -> None:
                 "code_nodes",
                 {"id": aid},
                 check_sig=_node_sig(nrow["name"], nrow["definition"], nrow["parent_id"]),
+                check_note="" if nrow["check_state"] == "rejected" else None,
                 ts=ts,
             )
 
@@ -338,7 +346,7 @@ def add_code_node(
     clean_parent = str(parent_id).strip() if parent_id else None
 
     prov = new_provenance(actor, model)
-    cid = short_id("cd", {"cb": cb["id"], "parent": clean_parent, "name": clean_name.lower(), "ts": prov.created_at})
+    cid = short_id("cd", {"cb": cb["id"], "parent": clean_parent, "name": clean_name.lower(), "ts": prov.created_at, "nonce": secrets.token_hex(4)})
     sig = _node_sig(clean_name, clean_def, clean_parent)
 
     with ws.db.transaction(actor=actor, session_id=session_id, tool="code_node_add", summary=f"code {cb['slug']}: {clean_name}") as tx:
@@ -362,10 +370,10 @@ def add_code_node(
 
         eff_sort = sort_order
         if eff_sort is None:
-            if clean_parent is None:
-                mx = tx.conn.execute("SELECT COALESCE(MAX(sort_order), -1) FROM code_nodes WHERE codebook_id = ? AND parent_id IS NULL", (cb["id"],)).fetchone()[0]
-            else:
-                mx = tx.conn.execute("SELECT COALESCE(MAX(sort_order), -1) FROM code_nodes WHERE codebook_id = ? AND parent_id = ?", (cb["id"], clean_parent)).fetchone()[0]
+            mx = tx.conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) FROM code_nodes WHERE codebook_id = ? AND parent_id IS ?",
+                (cb["id"], clean_parent),
+            ).fetchone()[0]
             eff_sort = int(mx) + 1
 
         node = tx.insert_row(
@@ -475,7 +483,14 @@ def update_code_node(
         }
         updated = tx.update_row("code_nodes", {"id": code_id}, updates)
         if actor == "human":
-            updated = promote_record_to_human(tx, "code_nodes", {"id": code_id}, check_sig=sig, ts=ts)
+            updated = promote_record_to_human(
+                tx,
+                "code_nodes",
+                {"id": code_id},
+                check_sig=sig,
+                check_note="" if node["check_state"] == "rejected" else None,
+                ts=ts,
+            )
             if new_parent is not None:
                 _promote_ancestors(tx, new_parent, ts)
         _touch_codebook(tx, cb_id, ts)
@@ -503,7 +518,7 @@ def check_code_node(
         sig = _node_sig(node["name"], node["definition"], node["parent_id"])
         if verdict == "accept":
             _guard_no_coded_ancestors(tx.conn, node["parent_id"])
-            updated = promote_record_to_human(tx, "code_nodes", {"id": code_id}, check_sig=sig, check_note=note.strip() or None, ts=ts)
+            updated = promote_record_to_human(tx, "code_nodes", {"id": code_id}, check_sig=sig, check_note=note.strip(), ts=ts)
             if node["parent_id"] is not None:
                 _promote_ancestors(tx, node["parent_id"], ts)
         else:
@@ -539,13 +554,7 @@ def delete_code_node(
             for aid in subtree_ids:
                 for arow in tx.conn.execute("SELECT * FROM code_assignments WHERE code_id = ?", (aid,)).fetchall():
                     require_write_permission(dict(arow), actor, entity=f"code assignment {aid}:{arow['quote_id']}")
-        # Delete assignments first, then nodes deepest-first so Undo restores parents before children/assignments
-        ordered_nodes = sorted(subtree_ids, key=lambda nid: _node_depth(tx.conn, nid), reverse=True)
-        for nid in ordered_nodes:
-            for arow in tx.conn.execute("SELECT quote_id FROM code_assignments WHERE code_id = ?", (nid,)).fetchall():
-                tx.delete_row("code_assignments", {"code_id": nid, "quote_id": arow["quote_id"]})
-        for nid in ordered_nodes:
-            tx.delete_row("code_nodes", {"id": nid})
+        _delete_code_nodes_ordered(tx, subtree_ids)
         _touch_codebook(tx, node["codebook_id"], ts)
     return {"deleted": True, "id": code_id, "name": node["name"]}
 
@@ -635,14 +644,7 @@ def merge_code_nodes(
                         tx.update_row("code_assignments", pk_dst, upd_dst)
                 tx.delete_row("code_assignments", {"code_id": sid, "quote_id": a["quote_id"]})
             desc_ids = _descendant_ids(tx.conn, sid)
-            if desc_ids:
-                ordered_desc = sorted(desc_ids, key=lambda nid: _node_depth(tx.conn, nid), reverse=True)
-                for did in ordered_desc:
-                    for arow in tx.conn.execute("SELECT quote_id FROM code_assignments WHERE code_id = ?", (did,)).fetchall():
-                        tx.delete_row("code_assignments", {"code_id": did, "quote_id": arow["quote_id"]})
-                for did in ordered_desc:
-                    tx.delete_row("code_nodes", {"id": did})
-            tx.delete_row("code_nodes", {"id": sid})
+            _delete_code_nodes_ordered(tx, [sid, *desc_ids])
         _promote_ancestors(tx, target_id, ts)
         _touch_codebook(tx, target["codebook_id"], ts)
     return get_codebook(ws, target["codebook_id"])
@@ -697,6 +699,7 @@ def assign_code(
                     "code_assignments",
                     {"code_id": code_id, "quote_id": quote_id},
                     check_sig=_assignment_sig(code_id, quote_id, res["note"]),
+                    check_note="" if existing["check_state"] == "rejected" else None,
                     cascade_quote_ids=[quote_id],
                     ts=prov.updated_at,
                 )
@@ -768,16 +771,10 @@ def assign_passage(
             cur_parent: str | None = None
             for idx, part in enumerate(parts):
                 is_last = idx == len(parts) - 1
-                if cur_parent is None:
-                    sibs = tx.conn.execute(
-                        "SELECT id, name FROM code_nodes WHERE codebook_id = ? AND parent_id IS NULL",
-                        (cb["id"],),
-                    ).fetchall()
-                else:
-                    sibs = tx.conn.execute(
-                        "SELECT id, name FROM code_nodes WHERE codebook_id = ? AND parent_id = ?",
-                        (cb["id"], cur_parent),
-                    ).fetchall()
+                sibs = tx.conn.execute(
+                    "SELECT id, name FROM code_nodes WHERE codebook_id = ? AND parent_id IS ?",
+                    (cb["id"], cur_parent),
+                ).fetchall()
                 low_part = part.lower()
                 row = next((r for r in sibs if str(r["name"]).strip().lower() == low_part), None)
                 if row is not None:
@@ -956,7 +953,7 @@ def check_assignments(
                     "code_assignments",
                     {"code_id": code_id, "quote_id": quote_id},
                     check_sig=sig,
-                    check_note=note.strip() or None,
+                    check_note=note.strip(),
                     cascade_quote_ids=[quote_id],
                     ts=ts,
                 )
@@ -1283,16 +1280,8 @@ def source_quote_codes(ws: Workspace, source_ref: str) -> dict[str, Any]:
             ).fetchall()
         }
         rej_node_ids.update(_rejected_subtree_ids(list(nodes.values())))
-        for nid, n in nodes.items():
-            parts: list[str] = []
-            cur: dict[str, Any] | None = n
-            seen: set[str] = set()
-            while cur is not None and cur["id"] not in seen:
-                seen.add(cur["id"])
-                parts.append(cur["name"])
-                cur = nodes.get(cur["parent_id"]) if cur["parent_id"] else None
-            parts.reverse()
-            path_cache[nid] = " › ".join(parts)
+        for nid in nodes:
+            path_cache[nid], _, _ = tree_path(nid, nodes, sep=" › ")
 
     by_quote: dict[str, list[dict[str, Any]]] = defaultdict(list)
     entries: list[dict[str, Any]] = []

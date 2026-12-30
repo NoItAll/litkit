@@ -981,6 +981,235 @@ class TestPdfCsvAndCitationRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_attach_manuscript_body_logs_block_and_figure_deletes_for_undo(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                dos = ingest.create_manuscript_dossier(ws, "Undoable Draft", actor="human")
+                sid = dos["source"]["id"]
+                v1_pdf = make_pdf(Path(tmp) / "v1.pdf", "Version one body.\n\nFigure 1: Baseline plot.")
+                v2_pdf = make_pdf(Path(tmp) / "v2.pdf", "Version two body.\n\nFigure 2: Updated plot.")
+                ingest.attach_manuscript_body(ws, sid, v1_pdf, actor="human")
+                v1_blocks = {
+                    r["block_id"]
+                    for r in ws.db.conn.execute("SELECT block_id FROM source_blocks WHERE source_id = ?", (sid,)).fetchall()
+                }
+                v1_figs = {
+                    r["fig_id"]
+                    for r in ws.db.conn.execute("SELECT fig_id FROM source_figures WHERE source_id = ?", (sid,)).fetchall()
+                }
+                self.assertTrue(v1_blocks)
+                self.assertTrue(v1_figs)
+
+                before_rev = ws.db.conn.execute("SELECT COALESCE(MAX(rev_id), 0) FROM revisions").fetchone()[0]
+                ingest.attach_manuscript_body(ws, sid, v2_pdf, actor="human")
+
+                deltas = [
+                    d
+                    for r in ws.db.conn.execute("SELECT deltas_json FROM revisions WHERE rev_id > ?", (before_rev,)).fetchall()
+                    for d in json.loads(r["deltas_json"] or "[]")
+                ]
+                deleted_blocks = {d["pk"]["block_id"] for d in deltas if d["table"] == "source_blocks" and d["op"] == "delete"}
+                deleted_figs = {d["pk"]["fig_id"] for d in deltas if d["table"] == "source_figures" and d["op"] == "delete"}
+                self.assertEqual(deleted_blocks, v1_blocks)
+                self.assertEqual(deleted_figs, v1_figs)
+            finally:
+                ws.close()
+
+    def test_reingest_after_undo_replaces_orphan_mdir_without_duplicate_tables(self) -> None:
+        from litkit.db import undo_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                pdf_path = _make_pdf(Path(tmp) / "table_paper.pdf", "Table 1 Results across cohorts.")
+                fake_figs = [
+                    {
+                        "fig_id": "tab-1",
+                        "kind": "table",
+                        "label": "Table 1",
+                        "page": 1,
+                        "caption": "Results",
+                        "table_md": "| A | B |\n|---|---|\n| 1 | 2 |\n",
+                    }
+                ]
+                fake_extract = ("<!-- page 1 -->\nTable 1 Results across cohorts.\n", 1, "docling", fake_figs, {}, [])
+                with mock.patch.object(ingest, "_extract_pdf_text", return_value=fake_extract):
+                    src1 = ingest.ingest_pdf(ws, pdf_path, title="Table Paper", actor="agent", session_id="ses-ing1")
+                mdir = ws.source_dir(src1["id"], "paper")
+                self.assertTrue((mdir / "tables" / "tab-1.md").is_file())
+                (mdir / "stale.tmp").write_text("orphan", encoding="utf-8")
+
+                # Undo removes DB rows while leaving orphan mdir on disk
+                undo_session(ws.db, ["ses-ing1"])
+                self.assertIsNone(ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (src1["id"],)).fetchone())
+                self.assertTrue(mdir.is_dir())
+
+                # Re-ingesting stages and swaps cleanly without creating tables/tab-1-2.md
+                with mock.patch.object(ingest, "_extract_pdf_text", return_value=fake_extract):
+                    src2 = ingest.ingest_pdf(ws, pdf_path, title="Table Paper", actor="human")
+                self.assertEqual(src2["id"], src1["id"])
+                table_files = sorted(p.name for p in (mdir / "tables").glob("*.md"))
+                self.assertEqual(table_files, ["tab-1.md"])
+                self.assertFalse((mdir / "stale.tmp").exists())
+                leftovers = [p.name for p in mdir.parent.iterdir() if p.name.startswith((".stage-", ".orphan-"))]
+                self.assertEqual(leftovers, [])
+
+                # Same clean swap for transcript re-ingest after Undo
+                tr_path = Path(tmp) / "iv.txt"
+                tr_path.write_text("P1: Night shifts are tough.\n", encoding="utf-8")
+                tr1 = ingest.ingest_transcript(
+                    ws, tr_path, title="IV1", actor="agent", session_id="ses-tr1", _allow_agent_inbox=True
+                )
+                tr_dir = ws.source_dir(tr1["id"], "transcript")
+                (tr_dir / "stale.tmp").write_text("orphan", encoding="utf-8")
+                undo_session(ws.db, ["ses-tr1"])
+                tr2 = ingest.ingest_transcript(ws, tr_path, title="IV1", actor="human")
+                self.assertEqual(tr2["id"], tr1["id"])
+                self.assertFalse((tr_dir / "stale.tmp").exists())
+                self.assertEqual([p.name for p in tr_dir.parent.iterdir() if p.name.startswith((".stage-", ".orphan-"))], [])
+
+                # Fresh ingest DB failure rolls back mdir and leaves no staging dirs
+                fail_pdf = _make_pdf(Path(tmp) / "fail_fresh.pdf", "Fresh fail body.")
+                fail_sid = ingest.short_id("src", {"hash": ingest._sha256_file(fail_pdf), "kind": "paper"}, length=10)
+                with mock.patch.object(ws.db, "transaction", side_effect=RuntimeError("db boom")):
+                    with self.assertRaises(RuntimeError):
+                        ingest.ingest_pdf(ws, fail_pdf, title="Fail Fresh", actor="human")
+                self.assertFalse(ws.source_dir(fail_sid, "paper").exists())
+                self.assertEqual([p.name for p in ws.papers_dir.iterdir() if p.name.startswith((".stage-", ".orphan-"))], [])
+            finally:
+                ws.close()
+
+    def test_ingest_defense_in_depth_manuscript_authority_follows_and_resource_kind(self) -> None:
+        from litkit.db import AuthorityError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p_pdf = _make_pdf(Path(tmp) / "p.pdf", "A regular research paper.")
+                m1_pdf = _make_pdf(Path(tmp) / "m1.pdf", "Manuscript draft version 1.")
+                m2_pdf = _make_pdf(Path(tmp) / "m2.pdf", "Manuscript draft version 2.")
+                paper = ingest.ingest_pdf(ws, p_pdf, title="Regular Paper", actor="human")
+
+                with self.assertRaises(AuthorityError):
+                    ingest.ingest_pdf(ws, m1_pdf, title="Agent MS", kind="manuscript", actor="agent")
+                with self.assertRaises(LookupError):
+                    ingest.ingest_pdf(ws, m1_pdf, title="Missing Follows", kind="manuscript", follows_source_id="src-missing", actor="human")
+                with self.assertRaises(ValueError):
+                    ingest.ingest_pdf(ws, m1_pdf, title="Paper Follows", kind="manuscript", follows_source_id=paper["id"], actor="human")
+
+                ms1 = ingest.ingest_pdf(ws, m1_pdf, title="MS 1", kind="manuscript", actor="human")
+                ms2 = ingest.ingest_pdf(ws, m2_pdf, title="MS 2", kind="manuscript", follows_source_id=ms1["id"], actor="human")
+                self.assertEqual(ms2["follows_source_id"], ms1["id"])
+                dos_follows = ingest.create_manuscript_dossier(ws, "MS Dossier Follows", follows_source_id=ms1["id"], actor="human")
+                self.assertEqual(dos_follows["source"]["follows_source_id"], ms1["id"])
+
+                # Paper cannot set follows_source_id, and manuscript cannot follow an attachment
+                p2_pdf = _make_pdf(Path(tmp) / "p2.pdf", "Another regular research paper.")
+                with self.assertRaises(ValueError):
+                    ingest.ingest_pdf(ws, p2_pdf, title="Paper Follows MS", kind="paper", follows_source_id=ms1["id"], actor="human")
+
+                att_txt = Path(tmp) / "ms_att.txt"
+                att_txt.write_text("Appendix notes for MS 1.\n", encoding="utf-8")
+                ms_att = ingest.ingest_manuscript_attachment(ws, ms1["id"], att_txt, title="Appendix", actor="human")
+                m3_pdf = _make_pdf(Path(tmp) / "m3.pdf", "Manuscript draft version 3.")
+                with self.assertRaises(ValueError):
+                    ingest.ingest_pdf(ws, m3_pdf, title="MS Follows Attachment", kind="manuscript", follows_source_id=ms_att["id"], actor="human")
+
+                tr_path = Path(tmp) / "tr.txt"
+                tr_path.write_text("P1: Hello.\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    ingest.ingest_transcript(ws, tr_path, title="Bad RK", resource_kind="bogus", actor="human")
+
+                # Staged ingest handles regular file and dangling symlink at mdir without leaving .orphan-* behind
+                s_pdf = _make_pdf(Path(tmp) / "orphan_file.pdf", "Clean paper for regular file.")
+                sid_f = ingest.short_id("src", {"hash": ingest._sha256_file(s_pdf), "kind": "paper"}, length=10)
+                mdir_f = ws.source_dir(sid_f, "paper")
+                mdir_f.parent.mkdir(parents=True, exist_ok=True)
+                mdir_f.write_text("stale file", encoding="utf-8")
+                ingested_f = ingest.ingest_pdf(ws, s_pdf, title="Orphan Regular File", actor="human")
+                self.assertEqual(ingested_f["id"], sid_f)
+                self.assertTrue(mdir_f.is_dir() and not mdir_f.is_symlink())
+                self.assertEqual([p.name for p in mdir_f.parent.iterdir() if p.name.startswith((".stage-", ".orphan-"))], [])
+
+                mdir_sym = ws.papers_dir / "src-dangling-sym"
+                mdir_sym.symlink_to(Path(tmp) / "does-not-exist")
+                # Rollback restores dangling symlink
+                with self.assertRaises(RuntimeError):
+                    with ingest._staged_ingest_dir(ws, "src-dangling-sym", mdir_sym) as (stage_dir, swap_dir):
+                        (stage_dir / "raw.md").write_text("staged", encoding="utf-8")
+                        swap_dir()
+                        raise RuntimeError("boom")
+                self.assertTrue(mdir_sym.is_symlink())
+                # Successful commit replaces dangling symlink and unlinks orphan backup cleanly
+                with ingest._staged_ingest_dir(ws, "src-dangling-sym", mdir_sym) as (stage_dir, swap_dir):
+                    (stage_dir / "raw.md").write_text("committed", encoding="utf-8")
+                    swap_dir()
+                self.assertTrue(mdir_sym.is_dir() and not mdir_sym.is_symlink())
+                self.assertEqual((mdir_sym / "raw.md").read_text(encoding="utf-8"), "committed")
+                self.assertEqual([p.name for p in ws.papers_dir.iterdir() if p.name.startswith((".stage-", ".orphan-"))], [])
+
+                # add_work normalizes blank/whitespace matched_source_id to None and strips padded valid IDs
+                wk_blank = sources.add_work(ws, reference_text="Blank Ref (2024)", matched_source_id="   ", actor="human")
+                self.assertIsNone(wk_blank["matched_source_id"])
+                wk_padded = sources.add_work(ws, reference_text="Padded Ref (2024)", matched_source_id=f" {paper['id']} ", actor="human")
+                self.assertEqual(wk_padded["matched_source_id"], paper["id"])
+            finally:
+                ws.close()
+
+    def test_inbox_receipt_study_creation_del_char_sanitization_and_cache_deepcopy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                # 1. Agent filing a transcript whose human upload receipt names a new study creates the study
+                staged_rec = ingest.stage_upload(
+                    ws,
+                    b"P1: Night shifts affect recovery.\n",
+                    "p1.txt",
+                    kind="transcript",
+                    study="Receipt Study",
+                    collections=["Shift Work"],
+                )
+                # Cache deepcopy: mutating returned dict must not corrupt cached entry
+                staged_rec["collections"].append("MUTATED")
+                staged_rec["suggested_meta"]["authors"].append("Ghost")
+                relisted = ingest.list_inbox(ws)
+                self.assertEqual(relisted[0]["collections"], ["Shift Work"])
+                self.assertEqual(relisted[0]["suggested_meta"]["authors"], [])
+
+                filed_rec = ingest.file_inbox_item(ws, staged_rec["inbox_id"], actor="agent", model="m/1")
+                self.assertEqual(filed_rec["study_name"], "Receipt Study")
+                self.assertTrue(filed_rec["study_id"])
+
+                # 2. Agent-supplied study NOT in human receipt must NOT create a new study
+                staged_no_study = ingest.stage_upload(
+                    ws,
+                    b"P2: Morning light wakes me up.\n",
+                    "p2.txt",
+                    kind="transcript",
+                )
+                filed_no_study = ingest.file_inbox_item(
+                    ws, staged_no_study["inbox_id"], study="Agent Invented Study", actor="agent", model="m/1"
+                )
+                self.assertIsNone(filed_no_study["study_id"])
+                self.assertIsNone(
+                    ws.db.conn.execute("SELECT 1 FROM studies WHERE name = ?", ("Agent Invented Study",)).fetchone()
+                )
+
+                # 3. \x7f (DEL) sanitized out of uploaded filename
+                staged_del = ingest.stage_upload(
+                    ws,
+                    b"P3: Clean text.\n",
+                    "bad\x7fname.txt",
+                    kind="transcript",
+                )
+                self.assertNotIn("\x7f", staged_del["filename"])
+                self.assertEqual(staged_del["filename"], "bad_name.txt")
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

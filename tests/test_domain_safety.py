@@ -152,6 +152,9 @@ class TestExportsWave2C(_WsTestCase):
         tr = self._transcript("Interview 1", "Anna: We use spaced repetition.")
         st = sources.set_study_profile(self.ws, "Study A", {"setting": "Lab"})
         ms = ingest.ingest_pdf(self.ws, _make_pdf(self.tmp / "ms.pdf", "Draft text."), title="Draft MS", kind="manuscript", actor="human")
+        att_txt = self.tmp / "att.txt"
+        att_txt.write_text("Supplement note.\n", encoding="utf-8")
+        att = ingest.ingest_manuscript_attachment(self.ws, ms["id"], att_txt, title="Supplement", resource_kind="appendix", actor="human")
         sources.add_annotation(self.ws, paper["id"], page=1, rects=[[0, 0, 1, 1]], text="Transformer", note="n")
         work = sources.add_work(self.ws, reference_text="Vaswani 2017", title="Attention", year=2017)
         col = sources.upsert_collection(self.ws, "NLP", actor="human")
@@ -172,7 +175,7 @@ class TestExportsWave2C(_WsTestCase):
         arg_map = {
             "paper": paper["id"],
             "transcript": tr["id"],
-            "resource": paper["id"],
+            "resource": att["id"],
             "manuscript": ms["id"],
             "item": fn["id"],
             "quote": q["id"],
@@ -754,6 +757,31 @@ class TestSearchSafety(_WsTestCase):
         ):
             with self.assertRaises(ValueError, msg=bad):
                 search.glob_sources(self.ws, bad)
+
+    def test_scan_manuscript_citations_missing_raw_md_and_source_defense_in_depth(self) -> None:
+        dos = ingest.create_manuscript_dossier(self.ws, "Empty Dossier", actor="human")
+        sid = dos["source"]["id"]
+        scanned = citations.scan_manuscript_citations(self.ws, sid)
+        listed = citations.list_manuscript_citations(self.ws, sid)
+        self.assertEqual(scanned, listed)
+        self.assertEqual(set(scanned.keys()), {"source_id", "style", "occurrences", "references", "anomalies", "summary"})
+        self.assertNotIn("total", scanned)
+
+        paper = self._paper("Card Paper", "Sample evidence text.")
+        with self.assertRaisesRegex(ValueError, "remote embed"):
+            sources.set_card(
+                self.ws,
+                paper["id"],
+                {"summary": "![tracker](https://evil.example/pixel.png)"},
+                actor="human",
+            )
+        with self.assertRaises(LookupError):
+            sources.add_work(
+                self.ws,
+                reference_text="Smith (2020). Missing paper.",
+                matched_source_id="src-does-not-exist",
+                actor="human",
+            )
 
 
 if __name__ == "__main__":

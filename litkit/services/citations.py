@@ -12,7 +12,7 @@ from typing import Any
 from .. import grounding
 from ..db import JSON_EACH_SQL, json_id_array
 from ..models import Actor, now_iso, short_id
-from ._common import norm_doi
+from ._common import LATIN_FOLD, norm_doi
 from .sources import get_source
 from .workspace import Workspace, dump_json, safe_child
 
@@ -41,17 +41,6 @@ _NUM_CITE_RE = re.compile(r"\[(\s*\d+(?:\s*(?:[-–—]|,|;)\s*\d+)*\s*)\]")
 # Author-year building blocks (bounded quantifiers to avoid ReDoS)
 _LU = "".join(chr(c) for c in (*range(0x0041, 0x0250), *range(0x1E00, 0x1F00)) if chr(c).isupper())
 _LETTER = r"[^\W\d_]"
-_LATIN_FOLD = str.maketrans({
-    "ł": "l", "Ł": "l",
-    "ø": "o", "Ø": "o",
-    "ı": "i", "İ": "i",
-    "đ": "d", "Đ": "d",
-    "ð": "d", "Ð": "d",
-    "þ": "th", "Þ": "th",
-    "ß": "ss", "ẞ": "ss",
-    "æ": "ae", "Æ": "ae",
-    "œ": "oe", "Œ": "oe",
-})
 _ARXIV_ID_RE = re.compile(r"\barxiv\s*:\s*\d{4}\.\d{4,5}(?:v\d+)?\b", re.I)
 _PARTICLE = r"(?:van|von|de|del|der|den|la|le|da|di|du|dos|das)"
 _SURNAME = (
@@ -140,7 +129,7 @@ def _clean_surname(raw_author: str) -> str:
     s = re.sub(r"(?:\b(?:et\s+al\.?|and|und)|&).*$", "", raw_author, flags=re.I).strip(" ,.;:")
     if "," in s:
         s = s.split(",", 1)[0].strip()
-    folded = unicodedata.normalize("NFKD", grounding.fold(s).translate(_LATIN_FOLD)).encode("ascii", "ignore").decode("ascii")
+    folded = unicodedata.normalize("NFKD", grounding.fold(s).translate(LATIN_FOLD)).encode("ascii", "ignore").decode("ascii")
     toks = re.findall(r"[a-z0-9]+", folded)
     return toks[-1] if toks else ""
 
@@ -701,7 +690,7 @@ def _load_library_index(ws: Workspace, *, source_id: str | None = None) -> list[
                 first_surname = sn
                 break
         title_toks = {
-            w for w in re.findall(r"[a-z0-9]{4,}", grounding.fold(r["title"] or "").translate(_LATIN_FOLD))
+            w for w in re.findall(r"[a-z0-9]{4,}", grounding.fold(r["title"] or "").translate(LATIN_FOLD))
             if w not in _STOP_TITLE
         }
         lib.append({
@@ -753,7 +742,7 @@ def _match_library_source(
 
     bib_title = str((bib or {}).get("title") or "")
     bib_title_toks = {
-        w for w in re.findall(r"[a-z0-9]{4,}", grounding.fold(bib_title).translate(_LATIN_FOLD))
+        w for w in re.findall(r"[a-z0-9]{4,}", grounding.fold(bib_title).translate(LATIN_FOLD))
         if w not in _STOP_TITLE
     }
 
@@ -828,7 +817,7 @@ def match_work(
     norm_doi = _norm_doi(doi)
     if norm_doi and _norm_doi(hit.get("doi")) == norm_doi:
         return hit["id"]
-    words = {w for w in re.findall(r"[a-z0-9]{4,}", grounding.fold(title).translate(_LATIN_FOLD)) if w not in _STOP_TITLE}
+    words = {w for w in re.findall(r"[a-z0-9]{4,}", grounding.fold(title).translate(LATIN_FOLD)) if w not in _STOP_TITLE}
     return hit["id"] if len(words & hit["title_toks"]) * 2 >= max(1, len(words)) else None
 
 
@@ -1029,7 +1018,14 @@ def scan_manuscript_citations(ws: Workspace, source_ref: str) -> dict[str, Any]:
         raise ValueError(f"{src['slug']} is not a manuscript")
     raw_path = safe_child(ws.source_dir(src["id"], "manuscript"), "raw.md")
     if not raw_path.is_file():
-        return {"source_id": src["id"], "style": "author_year", "total": 0, "occurrences": [], "summary": _empty_summary()}
+        return {
+            "source_id": src["id"],
+            "style": "author_year",
+            "occurrences": [],
+            "references": [],
+            "anomalies": [],
+            "summary": _empty_summary(),
+        }
 
     raw_md = raw_path.read_text(encoding="utf-8", errors="replace")
     is_line_mode = int(src.get("pages") or 0) == 0 and int(src.get("lines") or 0) > 0

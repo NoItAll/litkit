@@ -292,6 +292,53 @@ def delete_review_rows(
     return len(linked_items), len(inclusions)
 
 
+def delete_compare_rows_and_cols(
+    tx: Any,
+    row_ids: Iterable[str],
+    col_ids: Iterable[str],
+    *,
+    deleted_item_ids: set[str] | frozenset[str] = frozenset(),
+    open_only: bool = False,
+) -> dict[str, int]:
+    """Delete comparison rows, columns, cells, evidence, and orphaned compare_cell proposals (logged for Undo)."""
+    rids = list(dict.fromkeys(str(r) for r in row_ids if r))
+    cids = list(dict.fromkeys(str(c) for c in col_ids if c))
+    seen_ev: set[str] = set()
+    seen_cells: set[tuple[str, str]] = set()
+    for rid in rids:
+        for ev in tx.conn.execute("SELECT id FROM compare_evidence WHERE row_id = ?", (rid,)).fetchall():
+            if ev["id"] not in seen_ev:
+                seen_ev.add(ev["id"])
+                tx.delete_row("compare_evidence", {"id": ev["id"]})
+        for cc in tx.conn.execute("SELECT column_id FROM compare_cells WHERE row_id = ?", (rid,)).fetchall():
+            key = (rid, cc["column_id"])
+            if key not in seen_cells:
+                seen_cells.add(key)
+                tx.delete_row("compare_cells", {"row_id": rid, "column_id": cc["column_id"]})
+    for cid in cids:
+        for ev in tx.conn.execute("SELECT id FROM compare_evidence WHERE column_id = ?", (cid,)).fetchall():
+            if ev["id"] not in seen_ev:
+                seen_ev.add(ev["id"])
+                tx.delete_row("compare_evidence", {"id": ev["id"]})
+        for cc in tx.conn.execute("SELECT row_id FROM compare_cells WHERE column_id = ?", (cid,)).fetchall():
+            key = (cc["row_id"], cid)
+            if key not in seen_cells:
+                seen_cells.add(key)
+                tx.delete_row("compare_cells", {"row_id": cc["row_id"], "column_id": cid})
+    for rid in rids:
+        tx.delete_row("compare_rows", {"id": rid})
+    for cid in cids:
+        tx.delete_row("compare_columns", {"id": cid})
+    _delete_orphaned_compare_cell_proposals(
+        tx,
+        deleted_row_ids=set(rids),
+        deleted_col_ids=set(cids),
+        deleted_item_ids=deleted_item_ids,
+        open_only=open_only,
+    )
+    return {"candidates": len(rids), "capabilities": len(cids), "cells": len(seen_cells)}
+
+
 def delete_item_rows(tx: Any, iid: str, *, open_only: bool = False) -> None:
     """Delete an item with every row that names it, all logged for Undo."""
     for r in tx.conn.execute("SELECT quote_id FROM item_quotes WHERE item_id = ?", (iid,)).fetchall():
@@ -320,39 +367,7 @@ def delete_item_rows(tx: Any, iid: str, *, open_only: bool = False) -> None:
             (iid,),
         ).fetchall()
     ]
-    seen_ev: set[str] = set()
-    seen_cells: set[tuple[str, str]] = set()
-    for rid in cmp_row_ids:
-        for ev in tx.conn.execute("SELECT id FROM compare_evidence WHERE row_id = ?", (rid,)).fetchall():
-            if ev["id"] not in seen_ev:
-                seen_ev.add(ev["id"])
-                tx.delete_row("compare_evidence", {"id": ev["id"]})
-        for cc in tx.conn.execute("SELECT column_id FROM compare_cells WHERE row_id = ?", (rid,)).fetchall():
-            key = (rid, cc["column_id"])
-            if key not in seen_cells:
-                seen_cells.add(key)
-                tx.delete_row("compare_cells", {"row_id": rid, "column_id": cc["column_id"]})
-    for cid in cmp_col_ids:
-        for ev in tx.conn.execute("SELECT id FROM compare_evidence WHERE column_id = ?", (cid,)).fetchall():
-            if ev["id"] not in seen_ev:
-                seen_ev.add(ev["id"])
-                tx.delete_row("compare_evidence", {"id": ev["id"]})
-        for cc in tx.conn.execute("SELECT row_id FROM compare_cells WHERE column_id = ?", (cid,)).fetchall():
-            key = (cc["row_id"], cid)
-            if key not in seen_cells:
-                seen_cells.add(key)
-                tx.delete_row("compare_cells", {"row_id": cc["row_id"], "column_id": cid})
-    for rid in cmp_row_ids:
-        tx.delete_row("compare_rows", {"id": rid})
-    for cid in cmp_col_ids:
-        tx.delete_row("compare_columns", {"id": cid})
-    _delete_orphaned_compare_cell_proposals(
-        tx,
-        deleted_row_ids=set(cmp_row_ids),
-        deleted_col_ids=set(cmp_col_ids),
-        deleted_item_ids={iid},
-        open_only=open_only,
-    )
+    delete_compare_rows_and_cols(tx, cmp_row_ids, cmp_col_ids, deleted_item_ids={iid}, open_only=open_only)
     for r in tx.conn.execute("SELECT id, questions_json FROM reviews WHERE EXISTS (SELECT 1 FROM json_each(questions_json) WHERE value = ?)", (iid,)).fetchall():
         tx.update_row("reviews", {"id": r["id"]}, {"questions_json": dump_json([q for q in json.loads(r["questions_json"]) if q != iid])})
     tx.delete_row("items", {"id": iid})

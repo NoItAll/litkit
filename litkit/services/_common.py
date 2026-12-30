@@ -1,4 +1,4 @@
-"""Shared pure helper functions for domain services (trees, labels, DOI normalization)."""
+"""Shared helper functions for domain services (trees, labels, Latin folding, DOI normalization, venues)."""
 from __future__ import annotations
 
 import re
@@ -6,6 +6,18 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.I)
+
+LATIN_FOLD = str.maketrans({
+    "ł": "l", "Ł": "l",
+    "ø": "o", "Ø": "o",
+    "ı": "i", "İ": "i",
+    "đ": "d", "Đ": "d",
+    "ð": "d", "Ð": "d",
+    "þ": "th", "Þ": "th",
+    "ß": "ss", "ẞ": "ss",
+    "æ": "ae", "Æ": "ae",
+    "œ": "oe", "Œ": "oe",
+})
 
 
 def tree_path(
@@ -65,3 +77,18 @@ def norm_doi(s: str | None) -> str:
             break
         val = nxt
     return val.rstrip(".,;:)]}>").lower()
+
+
+def distinct_venues(ws_or_conn: Any, *, exclude_id: str | None = None) -> list[str]:
+    """Return sorted distinct non-empty venue names across non-manuscript sources."""
+    conn = ws_or_conn.db.conn if hasattr(ws_or_conn, "db") else ws_or_conn
+    if exclude_id is not None:
+        rows = conn.execute(
+            "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript' AND id != ? ORDER BY venue",
+            (exclude_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript' ORDER BY venue"
+        ).fetchall()
+    return [str(r["venue"]) for r in rows]

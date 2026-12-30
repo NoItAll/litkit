@@ -435,6 +435,61 @@ class ComparisonTests(unittest.TestCase):
             finally:
                 ws2.close()
 
+    def test_agent_blocked_from_human_abstract_only_quote_and_column_id_and_delete_cleanup(self) -> None:
+        from tests._pdf_helpers import make_pdf
+
+        pdf_path = Path(self.ws.root) / "abs_study.pdf"
+        make_pdf(
+            pdf_path,
+            "Abstract\n"
+            "Sleep spindles uniquely predicted overnight consolidation gains of thirty percent.\n\n"
+            "1 Introduction\n"
+            "Memory consolidation has been studied extensively across behavioral paradigms and EEG trials.\n\n"
+            "2 Results\n"
+            "Participants in the sleep group recalled significantly more word pairs than awake controls.",
+        )
+        paper = ingest.ingest_pdf(self.ws, pdf_path, title="Abstract Study", actor="human")
+        abs_quote = knowledge.add_quote(
+            self.ws,
+            paper["id"],
+            "Sleep spindles uniquely predicted overnight consolidation gains of thirty percent.",
+            page=1,
+            actor="human",
+        )
+
+        # Agent cannot cite a human-created abstract-only quote in comparisons
+        with self.assertRaisesRegex(ValueError, "Abstract"):
+            self._agent(self.replay, capability="Spindles", value="yes", evidence=[{"id": abs_quote["id"]}])
+
+        # Human CAN cite it directly
+        comparisons.add_candidate(self.ws, self.rq, self.replay)
+        comparisons.add_capability(self.ws, self.rq, "explanation", "Spindles")
+        tbl = self._table()
+        row_id = tbl["candidates"][0]["id"]
+        col_id = tbl["capabilities"][0]["id"]
+        comparisons.set_cell(self.ws, row_id, col_id, "yes", evidence=[{"id": abs_quote["id"]}])
+        self.assertEqual(self._cell()["value"], "yes")
+
+        # Same-second rename + recreate capability avoids short_id collision
+        with mock.patch("litkit.models.common.now_iso", return_value="2026-06-01T12:00:00Z"), mock.patch.object(
+            comparisons, "now_iso", return_value="2026-06-01T12:00:00Z"
+        ):
+            c1 = self._agent(self.replay, capability="Speed", value="yes", evidence=[{"id": self.fn_doe}])["column_id"]
+            comparisons.update_capability(self.ws, c1, {"name": "Latency"})
+            c2 = self._agent(self.replay, capability="Speed", value="yes", evidence=[{"id": self.fn_doe}])["column_id"]
+        self.assertNotEqual(c1, c2)
+
+        # delete_comparison_rows cleans orphaned compare_cell proposals as well
+        prop = self._agent(self.replay, capability="Spindles", value="partly", evidence=[{"id": self.fn_doe}], note="Update")
+        self.assertTrue(prop["proposed"])
+        with self.ws.db.transaction(actor="human", tool="test_del_cmp") as tx:
+            deleted = comparisons.delete_comparison_rows(tx, self.rq)
+        self.assertEqual(deleted["candidates"], 1)
+        self.assertEqual(
+            self.ws.db.conn.execute("SELECT COUNT(*) FROM proposals WHERE id = ?", (prop["proposal_id"],)).fetchone()[0],
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

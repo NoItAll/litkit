@@ -29,6 +29,7 @@ from ..models import (
     now_iso,
     short_id,
 )
+from ..models.common import quote_check_sig
 from . import _passage, screening
 from .sources import (
     _delete_orphaned_proposals,
@@ -384,7 +385,7 @@ def _update_existing_quote(
         if upd:
             upd["updated_at"] = updated_at
             tx.update_row("quotes", {"id": qid}, upd)
-        final_sig = canonical_digest({"source_id": source_id, "text": existing["text"], "label": final_label})
+        final_sig = quote_check_sig(source_id, existing["text"], final_label)
         clear_note = "" if existing["check_state"] == "rejected" else None
         return promote_record_to_human(
             tx, "quotes", {"id": qid}, check_sig=final_sig, check_note=clear_note, ts=updated_at
@@ -461,7 +462,7 @@ def add_quote(
     base_qid = short_id("q", base_payload, length=8)
     use_place_id = bool(place_tag and occ_count > 1 and not is_first_occurrence)
     qid = short_id("q", {**base_payload, "place": place_tag}, length=8) if use_place_id else base_qid
-    sig = canonical_digest({"source_id": src["id"], "text": clean, "label": clean_label})
+    sig = quote_check_sig(src["id"], clean, clean_label)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="quote", summary=f"quote {qid}") as tx:
         existing = tx.fetch_one("quotes", {"id": qid})
         if existing and not use_place_id and place_tag and not _same_quote_place(
@@ -586,7 +587,7 @@ def check_quote(
         q = tx.fetch_one("quotes", {"id": quote_id})
         if q is None:
             raise LookupError(f"quote not found: {quote_id}")
-        sig = canonical_digest({"source_id": q["source_id"], "text": q["text"], "label": q["label"]})
+        sig = quote_check_sig(q["source_id"], q["text"], q["label"])
         if expected_sig is not None and sig != expected_sig:
             raise StaleCheckError(f"quote {quote_id} changed since it was loaded; reload and review again")
         if verdict == "accept":
@@ -711,18 +712,50 @@ def _sync_item_search(tx: Any, item_id: str) -> None:
         index_item(tx, row)
 
 
+def _load_critiques_by_source(conn: Any, source_ids: Iterable[str]) -> dict[str, list[tuple[int, dict[str, Any], str]]]:
+    """Batch-load non-rejected critique quotes for `source_ids`, preserving SQL creation order."""
+    sids = sorted({str(s) for s in source_ids if s})
+    if not sids:
+        return {}
+    by_src: dict[str, list[tuple[int, dict[str, Any], str]]] = {}
+    for idx, r in enumerate(
+        conn.execute(
+            f"SELECT id, source_id, text, note, page, owner, check_state FROM quotes "
+            f"WHERE LOWER(TRIM(label)) = ? AND check_state != 'rejected' AND source_id IN ({JSON_EACH_SQL}) ORDER BY created_at, id",
+            (CRITIQUE, json_id_array(sids)),
+        ).fetchall()
+    ):
+        cd = dict(r)
+        by_src.setdefault(cd["source_id"], []).append((idx, cd, grounding.norm(cd["text"])))
+    return by_src
+
+
+def _match_critiques(
+    quotes: list[dict[str, Any]],
+    critiques_by_src: dict[str, list[tuple[int, dict[str, Any], str]]],
+) -> list[dict[str, Any]]:
+    """Return critiques from `critiques_by_src` whose passage overlaps any quote in `quotes`."""
+    if not quotes or not critiques_by_src:
+        return []
+    texts_by_src: dict[str, list[str]] = {}
+    for q in quotes:
+        texts_by_src.setdefault(q["source_id"], []).append(grounding.norm(q["text"]))
+    matched: list[tuple[int, dict[str, Any]]] = []
+    seen_cids: set[str] = set()
+    for sid, qnorms in texts_by_src.items():
+        for idx, cd, cnorm in critiques_by_src.get(sid, ()):
+            if cd["id"] not in seen_cids and any(cnorm in t or t in cnorm for t in qnorms):
+                seen_cids.add(cd["id"])
+                matched.append((idx, cd))
+    matched.sort(key=lambda pair: pair[0])
+    return [cd for _, cd in matched]
+
+
 def _critiques_of(ws: Workspace, quotes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Critiques whose passage overlaps one of these passages."""
     if not quotes:
         return []
-    texts: dict[str, list[str]] = {}
-    for q in quotes:
-        texts.setdefault(q["source_id"], []).append(grounding.norm(q["text"]))
-    rows = ws.db.conn.execute(
-        f"SELECT id, source_id, text, note, page, owner, check_state FROM quotes WHERE LOWER(TRIM(label)) = ? AND check_state != 'rejected' AND source_id IN ({JSON_EACH_SQL}) ORDER BY created_at, id",
-        (CRITIQUE, json_id_array(list(texts))),
-    ).fetchall()
-    return [dict(c) for c in rows if any((n := grounding.norm(c["text"])) in t or t in n for t in texts[c["source_id"]])]
+    return _match_critiques(quotes, _load_critiques_by_source(ws.db.conn, (q["source_id"] for q in quotes)))
 
 
 def _hydrate_items(ws: Workspace, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -775,7 +808,7 @@ def _hydrate_items(ws: Workspace, rows: list[dict[str, Any]]) -> list[dict[str, 
             iid = d.pop("_hyd_item_id")
             pqs_by_item[iid].append(d)
 
-    critiques_by_src: dict[str, list[tuple[dict[str, Any], str]]] = {}
+    critiques_by_src: dict[str, list[tuple[int, dict[str, Any], str]]] = {}
     labels_by_src: dict[str, list[str]] = {}
     if quote_source_ids:
         src_json = json_id_array(sorted(quote_source_ids))
@@ -784,13 +817,7 @@ def _hydrate_items(ws: Workspace, rows: list[dict[str, Any]]) -> list[dict[str, 
             (src_json,),
         ).fetchall():
             labels_by_src[sr["id"]] = resolve_source_page_labels(sr)
-        for r in ws.db.conn.execute(
-            f"SELECT id, source_id, text, note, page, owner, check_state FROM quotes "
-            f"WHERE LOWER(TRIM(label)) = ? AND check_state != 'rejected' AND source_id IN ({JSON_EACH_SQL}) ORDER BY created_at, id",
-            (CRITIQUE, src_json),
-        ).fetchall():
-            cd = dict(r)
-            critiques_by_src.setdefault(cd["source_id"], []).append((cd, grounding.norm(cd["text"])))
+        critiques_by_src = _load_critiques_by_source(ws.db.conn, quote_source_ids)
 
     for qlist in quotes_by_item.values():
         for qd in qlist:
@@ -807,18 +834,7 @@ def _hydrate_items(ws: Workspace, rows: list[dict[str, Any]]) -> list[dict[str, 
         objs = objs_by_item[iid]
         paper_questions = pqs_by_item[iid]
         qids = [q["id"] for q in qrows]
-
-        critiques: list[dict[str, Any]] = []
-        if qrows:
-            texts_by_src: dict[str, list[str]] = {}
-            for q in qrows:
-                texts_by_src.setdefault(q["source_id"], []).append(grounding.norm(q["text"]))
-            seen_cids: set[str] = set()
-            for sid, qnorms in texts_by_src.items():
-                for cd, cnorm in critiques_by_src.get(sid, ()):
-                    if cd["id"] not in seen_cids and any(cnorm in t or t in cnorm for t in qnorms):
-                        seen_cids.add(cd["id"])
-                        critiques.append(cd)
+        critiques = _match_critiques(qrows, critiques_by_src)
 
         cur_sig = _item_sig_from_parts(row, qids, rels)
         open_objs = any(not o["settled"] for o in objs)

@@ -292,6 +292,79 @@ class TestMethods(unittest.TestCase):
         self.assertEqual(r_rej3_after["check_state"], "rejected")
         self.assertEqual((r_ok3_after["owner"], r_ok3_after["check_state"]), ("human", "checked"))
 
+    def test_merge_methods_deletes_removed_comparison_row_instead_of_migrating(self) -> None:
+        rq1 = knowledge.create_item(self.ws, kind="question", statement="Which model works on task 1?", actor="human")["id"]
+        rq2 = knowledge.create_item(self.ws, kind="question", statement="Which model works on task 2?", actor="human")["id"]
+        old = self._add(self.p1, "OldNet")
+        keep = self._add(self.p2, "KeepNet", new=True)
+        q_old = old["passages"][0]["id"]
+        q_keep = keep["passages"][0]["id"]
+
+        # Case 1: old has a removed row in rq1 where keep is absent (with cell + open proposal)
+        ids1 = comparisons.agent_set(
+            self.ws, rq1, old["id"], capability="Fast", value="yes",
+            evidence=[{"id": q_old, "result": "90", "metric": "F1"}], model="m/1", session_id="s-m1",
+        )
+        comparisons.check_cell(self.ws, ids1["row_id"], ids1["column_id"], "accept")
+        prop1 = comparisons.agent_set(
+            self.ws, rq1, old["id"], capability="Fast", value="no",
+            evidence=[{"id": q_old, "result": "50", "metric": "F1"}], note="Revised", model="m/1", session_id="s-m2",
+        )
+        self.assertTrue(prop1["proposed"])
+        comparisons.remove(self.ws, ids1["row_id"])
+
+        # Case 2: old has a removed row in rq2 where keep also has an active row
+        ids2_old = comparisons.agent_set(
+            self.ws, rq2, old["id"], capability="Robust", value="no",
+            evidence=[{"id": q_old}], model="m/1", session_id="s-m3",
+        )
+        comparisons.remove(self.ws, ids2_old["row_id"])
+        comparisons.agent_set(
+            self.ws, rq2, keep["id"], capability="Accurate", value="yes",
+            evidence=[{"id": q_keep}], model="m/1", session_id="s-m4",
+        )
+
+        methods.merge_methods(self.ws, old["id"], keep["id"])
+
+        # Old removed rows, cells, evidence, and proposals are deleted rather than migrated onto keep
+        self.assertEqual(
+            self.ws.db.conn.execute("SELECT COUNT(*) FROM compare_rows WHERE rq_id = ?", (rq1,)).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.ws.db.conn.execute("SELECT COUNT(*) FROM proposals WHERE id = ?", (prop1["proposal_id"],)).fetchone()[0],
+            0,
+        )
+        # Agent can cleanly add keep to rq1 without hitting a migrated removed row
+        added = comparisons.agent_set(
+            self.ws, rq1, keep["id"], capability="Fast", value="yes",
+            evidence=[{"id": q_keep}], model="m/1", session_id="s-m5",
+        )
+        self.assertFalse(added["proposed"])
+
+        # In rq2, keep did NOT inherit old's removed "Robust" cell and no merge proposal was filed
+        tbl2 = next(t for t in comparisons.get_comparison(self.ws, rq2)["tables"] if t["type"] == "method")
+        cand2 = tbl2["candidates"][0]
+        self.assertEqual(len(cand2["cells"]), 1)
+        self.assertEqual(proposals.list_proposals(self.ws, status="open"), [])
+
+    def test_add_method_same_second_recreate_and_batched_list_critiques(self) -> None:
+        with mock.patch("litkit.models.common.now_iso", return_value="2026-06-01T12:00:00Z"), mock.patch.object(
+            methods, "now_iso", return_value="2026-06-01T12:00:00Z"
+        ):
+            m1 = self._add(self.p1, "FlashAttn")
+            methods.delete_method(self.ws, m1["id"])
+            m2 = self._add(self.p1, "FlashAttn")
+        self.assertNotEqual(m1["id"], m2["id"])
+
+        # Multiple methods across sources pick up their overlapping critiques via batched query
+        knowledge.add_quote(self.ws, self.p1["id"], RESULT, page=1, label="critique", note="Alpha critique", actor="human")
+        knowledge.add_quote(self.ws, self.p2["id"], SIDE, page=1, label="critique", note="Beta critique", actor="human")
+        self._add(self.p2, "SparseAttn", SIDE, new=True)
+        listed = {m["name"]: [c["note"] for c in m["critiques"]] for m in methods.list_methods(self.ws)}
+        self.assertEqual(listed["FlashAttn"], ["Alpha critique"])
+        self.assertEqual(listed["SparseAttn"], ["Beta critique"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -870,6 +870,59 @@ class TestHierarchicalCoding(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_stale_rejection_notes_cleared_and_same_second_recreate_no_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p = Path(tmp) / "p1.txt"
+                p.write_text(SAMPLE_TRANSCRIPT, encoding="utf-8")
+                tr = ingest.ingest_transcript(ws, p, title="Interview P1", actor="human")
+                q1 = knowledge.add_quote(ws, tr["id"], "I cannot sleep past ten in the morning.", actor="human")
+                cb = coding.create_codebook(ws, "Note Cleanup CB", actor="human")
+
+                # 1. check_code_node accept clears stale rejection check_note
+                n1 = coding.add_code_node(ws, cb["id"], "Fatigue", actor="agent", model="m/1")
+                coding.check_code_node(ws, n1["id"], "reject", note="Too vague", actor="human")
+                accepted_n1 = coding.check_code_node(ws, n1["id"], "accept", note="", actor="human")
+                self.assertEqual((accepted_n1["check_state"], accepted_n1["check_note"]), ("checked", ""))
+
+                # 2. update_code_node by human clears stale rejection check_note
+                coding.check_code_node(ws, n1["id"], "reject", note="Needs rewrite", actor="human")
+                updated_n1 = coding.update_code_node(ws, n1["id"], name="Post-shift fatigue", actor="human")
+                self.assertEqual((updated_n1["check_state"], updated_n1["check_note"]), ("checked", ""))
+
+                # 3. _promote_ancestors clears stale rejection check_note on promoted parent
+                parent = coding.add_code_node(ws, cb["id"], "Parent Theme", actor="agent", model="m/1")
+                coding.check_code_node(ws, parent["id"], "reject", note="Old parent reject", actor="human")
+                child = coding.add_code_node(ws, cb["id"], "Sub Theme", parent_id=parent["id"], actor="human")
+                parent_after = ws.db.conn.execute("SELECT check_state, check_note FROM code_nodes WHERE id = ?", (parent["id"],)).fetchone()
+                self.assertEqual((parent_after["check_state"], parent_after["check_note"]), ("checked", ""))
+
+                # 4. check_assignments accept and assign_code human update clear stale rejection check_note
+                coding.assign_code(ws, cb["id"], q1["id"], child["id"], actor="agent", model="m/1")
+                coding.check_assignments(ws, [(child["id"], q1["id"])], "reject", note="Wrong leaf", actor="human")
+                acc_a = coding.check_assignments(ws, [(child["id"], q1["id"])], "accept", note="", actor="human")[0]
+                self.assertEqual((acc_a["check_state"], acc_a["check_note"]), ("checked", ""))
+
+                coding.check_assignments(ws, [(child["id"], q1["id"])], "reject", note="Reject again", actor="human")
+                reassigned = coding.assign_code(ws, cb["id"], q1["id"], child["id"], note="Confirmed", actor="human")
+                self.assertEqual((reassigned["check_state"], reassigned["check_note"]), ("checked", ""))
+
+                # Verify tree_path reuse in source_quote_codes
+                sqc = coding.source_quote_codes(ws, tr["id"])
+                self.assertEqual(sqc["by_quote"][q1["id"]][0]["path"], "Parent Theme › Sub Theme")
+
+                # 5. Same-second delete + recreate of identical code name produces distinct ID without collision
+                with mock.patch("litkit.models.common.now_iso", return_value="2026-06-01T12:00:00Z"), mock.patch.object(
+                    coding, "now_iso", return_value="2026-06-01T12:00:00Z"
+                ):
+                    tmp_node = coding.add_code_node(ws, cb["id"], "Transient", actor="human")
+                    coding.delete_code_node(ws, tmp_node["id"], actor="human")
+                    recreated = coding.add_code_node(ws, cb["id"], "Transient", actor="human")
+                self.assertNotEqual(tmp_node["id"], recreated["id"])
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

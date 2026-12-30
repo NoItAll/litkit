@@ -1,6 +1,7 @@
 """Inbox staging, page-1 bibliographic heuristic extraction & verification, and server-side inbox filing."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from typing import Any
 from .. import cleanup, grounding
 from ..models import Actor, short_id
 from . import venues as venues_svc
+from ._common import distinct_venues
 from ._pdf_extract import (
     INBOX_PAGE1_CAP,
     MAX_PDF_BYTES,
@@ -500,17 +502,12 @@ def _build_inbox_item(ws: Workspace, p: Path) -> dict[str, Any]:
     st = p.stat()
     rp = _receipt_path(ws, p)
     rp_mtime = rp.stat().st_mtime_ns if (rp.is_file() and not rp.is_symlink()) else 0
-    existing_venues = tuple(sorted({
-        str(r["venue"])
-        for r in ws.db.conn.execute(
-            "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript'"
-        ).fetchall()
-    }))
+    existing_venues = tuple(distinct_venues(ws))
     cache_key = (str(p), st.st_mtime_ns, st.st_size, rp_mtime, existing_venues)
     with _INBOX_CACHE_LOCK:
         cached = _INBOX_ITEM_CACHE.get(cache_key)
         if cached is not None:
-            return dict(cached)
+            return copy.deepcopy(cached)
     receipt = _read_receipt(ws, p)
     default_kind = "transcript" if p.suffix.lower() in (".txt", ".md") else "paper"
     unreadable_reason = _receipt_unreadable_for(receipt, st)
@@ -552,7 +549,7 @@ def _build_inbox_item(ws: Workspace, p: Path) -> dict[str, Any]:
         if len(_INBOX_ITEM_CACHE) >= _INBOX_CACHE_MAX:
             _INBOX_ITEM_CACHE.pop(next(iter(_INBOX_ITEM_CACHE)))
         _INBOX_ITEM_CACHE[cache_key] = item
-    return dict(item)
+    return copy.deepcopy(item)
 
 
 def stage_upload(
@@ -577,7 +574,7 @@ def stage_upload(
     max_pdf = int(_ingest_attr("MAX_PDF_BYTES", MAX_PDF_BYTES))
     text_cap = int(_ingest_attr("TEXT_CAP", TEXT_CAP))
     raw_name = Path(str(filename or "")).name
-    clean_name = re.sub(r"[\x00-\x1f/\\<>]+", "_", raw_name).lstrip(".")
+    clean_name = re.sub(r"[\x00-\x1f\x7f/\\<>]+", "_", raw_name).lstrip(".")
     if kind in ("paper", "manuscript"):
         if len(data) > max_pdf:
             raise ValueError(f"PDF exceeds {max_pdf} byte limit")
@@ -698,7 +695,9 @@ def file_inbox_item(
         if actor == "agent" and (eff_kind == "manuscript" or receipt_kind == "manuscript"):
             raise ValueError("agents cannot file manuscripts")
         eff_collections = collections if collections is not None else list(receipt.get("collections") or [])
-        eff_study = (study if study is not None else str(receipt.get("study") or "")).strip()
+        receipt_study = str(receipt.get("study") or "").strip()
+        eff_study = (study if study is not None else receipt_study).strip()
+        study_from_receipt = study is None and bool(receipt_study)
         eff_slug = (slug or str(receipt.get("slug") or "")).strip() or None
         receipt_title = str(receipt.get("title") or "").strip()
         eff_title_in = (title.strip() or receipt_title) if actor == "human" else (receipt_title or title.strip())
@@ -732,7 +731,7 @@ def file_inbox_item(
                 ).fetchone()
                 if srow is not None:
                     study_id = srow["id"]
-                elif actor == "human":
+                elif actor == "human" or study_from_receipt:
                     study_id = set_study_profile(ws, eff_study, {}, actor="human")["id"]
             if actor == "human":
                 final_title = eff_title_in or target.stem

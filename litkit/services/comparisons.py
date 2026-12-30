@@ -6,12 +6,15 @@ stated by the authors or tested follows from its evidence; nobody sets it.
 from __future__ import annotations
 
 from collections.abc import Iterable
+import secrets
 from typing import Any
 
 from ..db import AuthorityError, promote_record_to_human, require_non_manuscript, require_write_permission
 from ..models import Actor, canonical_digest, compute_check_state, new_provenance, now_iso, short_id
-from .knowledge import CRITIQUE, get_item
+from ._cascades import delete_compare_rows_and_cols
+from .knowledge import CRITIQUE, _is_abstract_only_quote, get_item
 from .methods import _resolve, get_method
+from .sources import get_source
 from .workspace import CUSTOM_CLAIM_TYPE_SLUG_RE, Workspace, dump_json
 
 TYPES = ("explanation", "process", "method")
@@ -219,7 +222,7 @@ def _add_column(tx: Any, rq_id: str, kind: str, name: str, description: str, act
     if hit := next((r for r in rows if _norm(r["name"]) == _norm(clean)), None):
         return _put_back(tx, "compare_columns", dict(hit), actor)
     prov = _provenance(actor, model)
-    cid = short_id("cc", {"rq": rq_id, "type": kind, "name": _norm(clean), "at": prov["created_at"]})
+    cid = short_id("cc", {"rq": rq_id, "type": kind, "name": _norm(clean), "at": prov["created_at"], "nonce": secrets.token_hex(4)})
     row = {"id": cid, "rq_id": rq_id, "type": kind, "name": clean, "description": description.strip(), "essential": 0, "removed": 0, **prov}
     return tx.insert_row("compare_columns", row, {"id": cid})
 
@@ -271,12 +274,22 @@ def remove(ws: Workspace, ref: str) -> dict[str, Any]:
     return get_comparison(ws, row["rq_id"])
 
 
-def _check_evidence(tx: Any, row: dict[str, Any], kind: str, value: str, evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _check_evidence(
+    ws: Workspace,
+    tx: Any,
+    row: dict[str, Any],
+    kind: str,
+    value: str,
+    evidence: list[dict[str, Any]],
+    *,
+    actor: Actor = "human",
+) -> list[dict[str, Any]]:
     if value not in VALUES:
         raise ValueError(f"value must be one of {', '.join(VALUES)}")
     if not evidence and value != "not_addressed":
         raise ValueError("a cell needs evidence: a passage (q-) or a claim (fn-, fa-, sf-); only not_addressed can do without")
     out: dict[str, dict[str, Any]] = {}
+    src_cache: dict[str, dict[str, Any]] = {}
     for e in evidence:
         ref = str(e.get("id") or "").strip()
         quote, item = tx.fetch_one("quotes", {"id": ref}), tx.fetch_one("items", {"id": ref})
@@ -291,6 +304,14 @@ def _check_evidence(tx: Any, row: dict[str, Any], kind: str, value: str, evidenc
         if not _usable(found):
             raise ValueError(f"{ref} is retracted or rejected")
         require_non_manuscript(tx.conn, found["source_id"])
+        if quote is not None and actor == "agent":
+            sid = quote["source_id"]
+            if sid not in src_cache:
+                src_cache[sid] = get_source(ws, sid)
+            if _is_abstract_only_quote(ws, src_cache[sid], quote["text"], in_table=(quote["locator_type"] == "table")):
+                raise ValueError(
+                    "quotes from the Abstract cannot be used as evidence; cite the paper's body (Results, Discussion, Methods, or tables)"
+                )
         details = {k: " ".join(str(e.get(k) or "").split()) for k in _RESULT}
         if any(details.values()) and kind != "method":
             raise ValueError("reported values belong to methods only")
@@ -319,7 +340,7 @@ def _write_cell(
         raise ValueError("candidate and capability belong to different tables")
     if row["removed"] or col["removed"]:
         raise ValueError("candidate or capability was removed from the comparison")
-    rows, note = _check_evidence(tx, row, kind, value, evidence), note.strip()
+    rows, note = _check_evidence(ws, tx, row, kind, value, evidence, actor=actor), note.strip()
     if actor == "agent" and value == "not_addressed" and not note:
         raise ValueError("say in the note what you read without finding anything")
     pk = {"row_id": row["id"], "column_id": col["id"]}
@@ -511,20 +532,10 @@ def comparison_counts(ws: Workspace, rq_id: str) -> dict[str, int]:
 
 
 def delete_comparison_rows(tx: Any, rq_id: str) -> dict[str, int]:
-    """Delete a question's comparison rows explicitly via `tx.delete_row` so every deletion is revision-logged."""
+    """Delete a question's comparison rows, columns, cells, evidence, and orphaned proposals (logged for Undo)."""
     row_ids = [r["id"] for r in tx.conn.execute("SELECT id FROM compare_rows WHERE rq_id = ?", (rq_id,)).fetchall()]
     col_ids = [r["id"] for r in tx.conn.execute("SELECT id FROM compare_columns WHERE rq_id = ?", (rq_id,)).fetchall()]
-    cells_deleted = 0
-    for rid in row_ids:
-        for ev in tx.conn.execute("SELECT id FROM compare_evidence WHERE row_id = ?", (rid,)).fetchall():
-            tx.delete_row("compare_evidence", {"id": ev["id"]})
-        for cc in tx.conn.execute("SELECT column_id FROM compare_cells WHERE row_id = ?", (rid,)).fetchall():
-            tx.delete_row("compare_cells", {"row_id": rid, "column_id": cc["column_id"]})
-            cells_deleted += 1
-        tx.delete_row("compare_rows", {"id": rid})
-    for cid in col_ids:
-        tx.delete_row("compare_columns", {"id": cid})
-    return {"candidates": len(row_ids), "capabilities": len(col_ids), "cells": cells_deleted}
+    return delete_compare_rows_and_cols(tx, row_ids, col_ids)
 
 
 def describe_cell(ws: Workspace, target_id: str, after: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]] | None:

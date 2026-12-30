@@ -31,6 +31,7 @@ from ..models import (
     short_id,
 )
 from . import _passage, venues as venues_svc
+from ._common import LATIN_FOLD, distinct_venues
 from ._cascades import (
     _collect_descendant_sources,
     _delete_orphaned_compare_cell_proposals,
@@ -77,24 +78,15 @@ _ANNOTATION_COLORS = frozenset({"yellow", "green", "red", "blue"})
 
 
 _SLUG_SKIP_SUFFIX = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "phd", "md"})
-_SLUG_LATIN_FOLD = str.maketrans({
-    "ß": "ss", "ẞ": "ss",
-    "ø": "o", "Ø": "o",
-    "ł": "l", "Ł": "l",
-    "æ": "ae", "Æ": "ae",
-    "œ": "oe", "Œ": "oe",
-    "đ": "d", "Đ": "d",
-    "ð": "d", "Ð": "d",
-})
 
 
 def make_default_slug(title: str, authors: list[str] | None, year: int | None) -> str:
     """Build a concise default source slug (<surname>-<year>-<4-words> or <year>-<title>, <=50 chars)."""
-    clean_title = " ".join(str(title or "").split()).translate(_SLUG_LATIN_FOLD)
+    clean_title = " ".join(str(title or "").split()).translate(LATIN_FOLD)
     first_author = next((str(a).strip() for a in (authors or []) if str(a).strip()), "")
     if first_author:
         surname_src = first_author.split(",", 1)[0].strip() if "," in first_author else first_author
-        author_words = re.findall(r"[a-z0-9]+", slugify(surname_src.translate(_SLUG_LATIN_FOLD), max_len=60))
+        author_words = re.findall(r"[a-z0-9]+", slugify(surname_src.translate(LATIN_FOLD), max_len=60))
         filtered = [w for w in author_words if len(w) > 1 and w not in _SLUG_SKIP_SUFFIX]
         surname = (filtered[-1] if filtered else (author_words[-1] if author_words else ""))
         title_words = re.findall(r"[a-z0-9]+", slugify(clean_title, max_len=200))
@@ -492,13 +484,7 @@ def rename_source(ws: Workspace, ref: str, new_slug: str, *, actor: Actor = "hum
 
 def _normalize_source_venue(tx: Any, source_id: str, raw_venue: str) -> tuple[str, str]:
     """Normalize `raw_venue` against existing library venues, returning `(canonical, venue_raw)`."""
-    existing_venues = [
-        str(r["venue"])
-        for r in tx.conn.execute(
-            "SELECT DISTINCT venue FROM sources WHERE venue != '' AND kind != 'manuscript' AND id != ?",
-            (source_id,),
-        ).fetchall()
-    ]
+    existing_venues = distinct_venues(tx.conn, exclude_id=source_id)
     canon = venues_svc.normalize_venue(raw_venue, existing_venues=existing_venues)
     return canon, (raw_venue if raw_venue != canon else "")
 
@@ -734,6 +720,7 @@ def set_card(
     session_id: str | None = None,
 ) -> dict[str, Any]:
     src = get_source(ws, ref)
+    refuse_remote(card, where="card")
     if actor == "agent":
         forbid_user_keys(card, "card")
     prov = new_provenance(actor, model)
@@ -1264,7 +1251,10 @@ def list_all_annotations(ws: Workspace) -> list[dict[str, Any]]:
 def add_work(ws: Workspace, *, reference_text: str, title: str = "", authors: list[str] | None = None, year: int | None = None, doi: str = "", matched_source_id: str | None = None, actor: Actor = "human", session_id: str | None = None) -> dict[str, Any]:
     slug = slugify(f"{(authors or ['work'])[0]}-{year or ''}-{title or reference_text[:40]}")
     wid = short_id("wk", {"ref": reference_text.strip(), "doi": doi.strip()})
+    matched_source_id = (matched_source_id or "").strip() or None
     if matched_source_id:
+        if ws.db.conn.execute("SELECT 1 FROM sources WHERE id = ?", (matched_source_id,)).fetchone() is None:
+            raise LookupError(f"source not found: {matched_source_id}")
         require_non_manuscript(ws.db.conn, matched_source_id, what="cited works")
     with ws.db.transaction(actor=actor, session_id=session_id, tool="work_add", summary=f"work {slug}") as tx:
         existing = tx.fetch_one("works", {"id": wid})
