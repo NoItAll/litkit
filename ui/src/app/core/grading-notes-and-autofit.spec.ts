@@ -558,7 +558,7 @@ describe('Grading Notes UI & scoped references', () => {
     expect(navigate).toHaveBeenCalledWith(['/grading/notes', 'cohort-b'], { replaceUrl: true });
   });
 
-  it('ChatPanelComponent in grading mode hides +Link, disables options badge, and omits /viz slash command', () => {
+  it('ChatPanelComponent in grading mode hides +Link, disables options badge, enables /viz, and shows viz: Refine chips only', () => {
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
     globalThis.fetch = vi.fn(async () => jsonResponse({})) as unknown as typeof fetch;
@@ -599,12 +599,14 @@ describe('Grading Notes UI & scoped references', () => {
     Object.defineProperty(panel, 'mode', { value: signal<'reader' | 'synth' | 'manuscript' | 'grading'>('grading') });
     Object.defineProperty(panel, 'searchLibrary', { value: signal(true) });
     Object.defineProperty(panel, 'propose', { value: signal(true) });
+    Object.defineProperty(panel, 'linkedRefs', { value: signal(['viz:cohort-cmp', 'alpha-2024', 'notes/rubric']) });
 
     expect(panel.showLinkButton()).toBe(false);
     expect(panel.activeOptionsCount()).toBe(0);
-    expect(panel.slashModes().some((m) => m.key === 'viz')).toBe(false);
+    expect(panel.slashModes().some((m) => m.key === 'viz')).toBe(true);
     expect(panel.slashModes().some((m) => m.key === 'compact')).toBe(true);
-    expect(panel.composerPlaceholder()).toContain('Discuss across your manuscripts, research sources, and notes');
+    expect(panel.visibleLinkedRefs()).toEqual(['viz:cohort-cmp']);
+    expect(panel.composerPlaceholder()).toContain('/viz subagent');
 
     destroyRef.destroy();
   });

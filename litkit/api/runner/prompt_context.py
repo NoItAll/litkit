@@ -9,7 +9,7 @@ from ...db.revisions import session_tree
 from ...models import canonical_digest
 from ...services import notes_chats, sources
 from ...services.workspace import Workspace, escape_prompt_tags
-from .._scope import item_in_allowed_papers, viz_in_reader_scope
+from .._scope import grading_viz_allowed, item_in_allowed_papers, viz_in_reader_scope
 from .policy import (
     _MAX_CONTEXT_ANNOTATIONS,
     _MAX_CONTEXT_PAGES,
@@ -276,6 +276,7 @@ def format_linked_context(
     *,
     skip_note_ids: set[str],
     chat_kind: str = "synth",
+    chat_id: str | None = None,
     allowed_paper_ids: set[str] | None = None,
     allowed_note_ids: set[str] | None = None,
     allowed_collection_ids: set[str] | None = None,
@@ -291,14 +292,19 @@ def format_linked_context(
             continue
         seen.add(ref)
         grading_viz_handled = False
-        if chat_kind == "manuscript" and (m_viz := _LINKED_VIZ_RE.match(ref)):
+        if chat_kind in ("manuscript", "grading") and (m_viz := _LINKED_VIZ_RE.match(ref)):
             vref = m_viz.group(1).strip()
             vrow = ws.db.conn.execute(
-                "SELECT id, slug, title, owner, prompt, spec_json, scope, source_id FROM visualizations WHERE id = ? OR slug = ?",
+                "SELECT id, slug, title, owner, prompt, spec_json, scope, scope_json, source_id FROM visualizations WHERE id = ? OR slug = ?",
                 (vref, vref),
             ).fetchone()
             if vrow is not None and (vrow["scope"] or "research") == "grading":
-                if not dossier_ids or vrow["source_id"] not in dossier_ids:
+                if not grading_viz_allowed(
+                    dict(vrow),
+                    chat_kind=chat_kind,
+                    chat_id=chat_id,
+                    dossier_ids=dossier_ids or set(),
+                ):
                     continue
                 try:
                     spec = json.loads(vrow["spec_json"] or "{}")

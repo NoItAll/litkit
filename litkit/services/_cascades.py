@@ -601,6 +601,19 @@ def delete_source(ws: Workspace, ref: str, *, delete_item_ids: list[str] | None 
                     tx.delete_row("visualizations", {"id": r["id"]})
             else:
                 tx.update_row("visualizations", {"id": r["id"]}, {"source_id": None})
+        if src["kind"] == "manuscript":
+            owned_set = set(owned_list)
+            for r in tx.conn.execute(
+                "SELECT id, scope_json FROM visualizations WHERE scope = 'grading' AND source_id IS NULL",
+            ).fetchall():
+                try:
+                    vsc = json.loads(r["scope_json"] or "{}")
+                except ValueError:
+                    continue
+                if isinstance(vsc, dict) and isinstance(vsc.get("manuscript_ids"), list):
+                    kept = [m for m in vsc["manuscript_ids"] if str(m) not in owned_set]
+                    if len(kept) != len(vsc["manuscript_ids"]):
+                        tx.update_row("visualizations", {"id": r["id"]}, {"scope_json": dump_json({**vsc, "manuscript_ids": kept})})
         for r in tx.conn.execute(f"SELECT id FROM methods WHERE source_id IN ({JSON_EACH_SQL})", (owned_json,)).fetchall():
             tx.update_row("methods", {"id": r["id"]}, {"source_id": None})
         for r in tx.conn.execute(

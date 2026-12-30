@@ -1064,6 +1064,13 @@ export class GradingNotesStore {
     if (this.activeChatId()) void this.patchActiveChat({ thinking });
   }
 
+  onLinkedRefsChange(refs: string[]): void {
+    const s = this.activeScope();
+    if (this.activeChatId()) {
+      void this.patchActiveChat({ scope: serializeScope({ ...s, linked_refs: refs }) });
+    }
+  }
+
   private deriveChatTitleFromMessage(content: string): string {
     const cleaned = content
       .replace(/^\s*\/[a-z_-]+\s*/i, '')
@@ -1192,6 +1199,7 @@ export class GradingNotesStore {
           propose: false,
           note_slug: primarySlug || null,
           note_slugs: allSlugs.length > 0 ? allSlugs : null,
+          linked_refs: ev.linkedRefs.length > 0 ? ev.linkedRefs : null,
         },
       });
       if (res.error) {

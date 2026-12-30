@@ -293,6 +293,19 @@ def save_viz(
             if src["kind"] != "manuscript":
                 raise ValueError("grading visualizations can only attach to manuscript sources")
             source_id = str(src["id"])
+        if isinstance(scope, dict) and scope.get("manuscript_ids") is not None:
+            raw_mids = scope.get("manuscript_ids")
+            if not isinstance(raw_mids, list):
+                raise ValueError("grading visualization scope.manuscript_ids must be a list")
+            norm_mids: list[str] = []
+            for mid in raw_mids:
+                ms_src = get_source(ws, str(mid))
+                if ms_src["kind"] != "manuscript":
+                    raise ValueError("grading visualization scope.manuscript_ids can only reference manuscript sources")
+                root_mid = str(ms_src.get("parent_source_id") or ms_src["id"])
+                if root_mid not in norm_mids:
+                    norm_mids.append(root_mid)
+            scope = {**scope, "manuscript_ids": norm_mids}
     else:
         if source_id:
             source_id = str(get_source(ws, source_id)["id"])
@@ -331,7 +344,14 @@ def save_viz(
                 },
             )
         if viz_scope == "grading" and not source_id:
-            raise ValueError("grading visualizations require a manuscript source_id")
+            chat_id = str(scope.get("chat_id") or "").strip() if isinstance(scope, dict) else ""
+            crow = (
+                tx.conn.execute("SELECT id FROM chats WHERE id = ? AND kind = 'grading'", (chat_id,)).fetchone()
+                if chat_id
+                else None
+            )
+            if crow is None:
+                raise ValueError("grading visualizations require a manuscript source_id or grading chat scope")
         return tx.insert_row(
             "visualizations",
             {"id": vid, "slug": clean_slug, "title": validated["title"], "scope": viz_scope, "scope_json": dump_json(scope or {}), "source_id": source_id, "collection_id": collection_id, "prompt": prompt, "spec_json": dump_json(validated), "owner": prov.owner, "origin_actor": prov.origin_actor, "origin_model": prov.origin_model, "created_at": prov.created_at, "updated_at": prov.updated_at, "approved_at": prov.approved_at},
@@ -345,6 +365,7 @@ def patch_viz(
     *,
     patch: dict[str, Any],
     title: str | None = None,
+    scope: dict[str, Any] | None = None,
     prompt: str = "",
     actor: Actor = "human",
     model: str | None = None,
@@ -359,18 +380,17 @@ def patch_viz(
         old_spec = json.loads(existing["spec_json"] or "{}")
         validated = apply_viz_patch(old_spec, patch, title=title, fallback_title=str(existing["title"] or ""))
         prov = new_provenance(actor, model)
-        return tx.update_row(
-            "visualizations",
-            {"id": existing["id"]},
-            {
-                "title": validated["title"],
-                "prompt": prompt or existing["prompt"],
-                "spec_json": dump_json(validated),
-                "owner": prov.owner,
-                "updated_at": prov.updated_at,
-                "approved_at": (existing["approved_at"] or prov.approved_at) if actor == "human" else existing["approved_at"],
-            },
-        )
+        updates: dict[str, Any] = {
+            "title": validated["title"],
+            "prompt": prompt or existing["prompt"],
+            "spec_json": dump_json(validated),
+            "owner": prov.owner,
+            "updated_at": prov.updated_at,
+            "approved_at": (existing["approved_at"] or prov.approved_at) if actor == "human" else existing["approved_at"],
+        }
+        if scope is not None:
+            updates["scope_json"] = dump_json(scope)
+        return tx.update_row("visualizations", {"id": existing["id"]}, updates)
 
 
 def _viz_row(conn: Any, slug: str) -> dict[str, Any]:
@@ -433,6 +453,21 @@ def viz_dossier_ids(conn: Any, source_id: str | None) -> set[str]:
         str(r["id"])
         for r in conn.execute("SELECT id FROM sources WHERE id = ? OR parent_source_id = ?", (root_id, root_id)).fetchall()
     }
+
+
+def viz_allowed_dossier_ids(conn: Any, row: dict[str, Any]) -> set[str]:
+    """Return all manuscript dossier + attachment source IDs allowed for a grading visualization row."""
+    dids = viz_dossier_ids(conn, row.get("source_id"))
+    raw_scope = row.get("scope_json")
+    try:
+        sc = json.loads(raw_scope or "{}") if isinstance(raw_scope, str) else (raw_scope if isinstance(raw_scope, dict) else {})
+    except ValueError:
+        sc = {}
+    if isinstance(sc, dict) and isinstance(sc.get("manuscript_ids"), list):
+        for mid in sc["manuscript_ids"]:
+            if isinstance(mid, str) and mid.strip():
+                dids |= viz_dossier_ids(conn, mid.strip())
+    return dids
 
 
 def viz_for_agent(ws: Workspace, slug: str) -> dict[str, Any]:
@@ -819,7 +854,7 @@ def render_viz(ws: Workspace, slug: str, *, fmt: str = "layout") -> Any:
         return viz_export.export_graphml(computed)
     if fmt == "layout":
         vscope = str(row.get("scope") or "research")
-        dids = viz_dossier_ids(ws.db.conn, row.get("source_id")) if vscope == "grading" else None
+        dids = viz_allowed_dossier_ids(ws.db.conn, row) if vscope == "grading" else None
         computed["citation_labels"] = resolve_viz_citation_labels(ws, computed, viz_scope=vscope, dossier_ids=dids)
     return {"meta": row, "spec": spec, "layout": computed}
 

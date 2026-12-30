@@ -1415,9 +1415,7 @@ export class ChatPanelComponent implements OnDestroy {
           hint: map[k]?.hint || '',
           kind: 'mode' as const,
         }));
-    return this.mode() === 'grading'
-      ? [...base, COMPACT_SLASH_OPT]
-      : [...base, VIZ_SLASH_OPT, COMPACT_SLASH_OPT];
+    return [...base, VIZ_SLASH_OPT, COMPACT_SLASH_OPT];
   });
 
   readonly activeModeLabel = computed(() => {
@@ -1468,7 +1466,7 @@ export class ChatPanelComponent implements OnDestroy {
 
   readonly visibleLinkedRefs = computed<string[]>(() => {
     if (this.showLinkButton()) return this.linkedRefs();
-    if (this.isDocChat()) return this.linkedRefs().filter((r) => /^viz:/i.test(r));
+    if (this.isDocChat() || this.mode() === 'grading') return this.linkedRefs().filter((r) => /^viz:/i.test(r));
     return [];
   });
 
@@ -1648,7 +1646,7 @@ export class ChatPanelComponent implements OnDestroy {
       return `${this.activeModeLabel()} mode… (Enter to send, /discuss to reset)`;
     }
     if (this.mode() === 'grading') {
-      return 'Discuss across your manuscripts, research sources, and notes… (type / for modes & commands, Enter to send)';
+      return 'Discuss across your manuscripts, research sources, and notes… (type / for modes, /viz subagent & commands, Enter to send)';
     }
     if (this.mode() === 'manuscript') {
       return 'Ask about this manuscript, attached interviews, or citations… (type / for modes & commands, Enter to send)';

@@ -46,6 +46,7 @@ from .synthesis import (
     find_cluster_group,
     normalize_viz_spec,
     resolve_viz_citation_labels,
+    viz_allowed_dossier_ids,
     viz_diff_summary,
     viz_dossier_ids,
 )
@@ -993,6 +994,33 @@ def _val_edit_viz(_tid: str, after: dict[str, Any]) -> None:
     for sfield in ("prompt", "summary"):
         if sfield in after and after[sfield] is not None and not isinstance(after[sfield], str):
             raise ValueError(f"viz edit proposal {sfield!r} must be a string")
+    if "manuscript_ids" in after and after["manuscript_ids"] is not None:
+        mids = after["manuscript_ids"]
+        if not isinstance(mids, list) or not all(isinstance(m, str) and m.strip() for m in mids):
+            raise ValueError("viz edit proposal 'manuscript_ids' must be a list of non-empty strings")
+
+
+def _merged_grading_viz_scope_json(conn: Any, vrow: Any, after: dict[str, Any]) -> str:
+    raw_scope = str(vrow["scope_json"] or "{}")
+    if (vrow["scope"] or "research") != "grading" or vrow["source_id"]:
+        return raw_scope
+    mids = after.get("manuscript_ids")
+    if not isinstance(mids, list) or not mids:
+        return raw_scope
+    try:
+        sc = json.loads(raw_scope)
+        if not isinstance(sc, dict):
+            sc = {}
+    except ValueError:
+        sc = {}
+    merged = [str(m) for m in (sc.get("manuscript_ids") or []) if isinstance(m, str) and m.strip()]
+    for raw_mid in mids:
+        srow = conn.execute("SELECT id, kind, parent_source_id FROM sources WHERE id = ?", (str(raw_mid).strip(),)).fetchone()
+        if srow is not None and srow["kind"] == "manuscript":
+            root_mid = str(srow["parent_source_id"] or srow["id"])
+            if root_mid not in merged:
+                merged.append(root_mid)
+    return dump_json({**sc, "manuscript_ids": merged})
 
 
 def _exists_viz(ws: Workspace, _row: dict[str, Any], tid: str, _after: dict[str, Any] | None) -> bool:
@@ -1025,10 +1053,11 @@ def _accept_edit_viz(_ws: Workspace, tx: Any, _row: dict[str, Any], tid: str, af
         raise LookupError(f"visualization not found: {tid}")
     _, final_spec, new_title, new_prompt = _resolve_viz_after(vrow, after)
     ts = now_iso()
+    next_scope_json = _merged_grading_viz_scope_json(tx.conn, vrow, after)
     tx.update_row(
         "visualizations",
         {"id": vrow["id"]},
-        {"title": new_title, "prompt": new_prompt, "spec_json": dump_json(final_spec), "updated_at": ts},
+        {"title": new_title, "prompt": new_prompt, "scope_json": next_scope_json, "spec_json": dump_json(final_spec), "updated_at": ts},
     )
     promote_record_to_human(tx, "visualizations", {"id": vrow["id"]}, ts=ts)
 
@@ -1361,7 +1390,7 @@ _PROPOSAL_HANDLERS: dict[tuple[str, str], ProposalHandler] = {
     ("edit", "code_node"): ProposalHandler(frozenset({"name", "label", "definition", "color", "parent_id"}), _val_edit_code_node, _exists_code_node, _enrich_code_node, _accept_edit_code_node),
     ("edit", "code_assignment"): ProposalHandler(frozenset({"code_id", "note"}), _val_edit_code_assignment, _exists_code_assignment, _enrich_code_assignment, _accept_edit_code_assignment),
     ("edit", "compare_cell"): ProposalHandler(frozenset({"value", "note", "evidence"}), _val_edit_compare_cell, _exists_compare_cell, _enrich_compare_cell, _accept_compare_cell),
-    ("edit", "viz"): ProposalHandler(frozenset({"title", "spec", "patch", "prompt", "summary"}), _val_edit_viz, _exists_viz, _enrich_edit_viz, _accept_edit_viz),
+    ("edit", "viz"): ProposalHandler(frozenset({"title", "spec", "patch", "prompt", "summary", "manuscript_ids"}), _val_edit_viz, _exists_viz, _enrich_edit_viz, _accept_edit_viz),
     ("drop", "item"): ProposalHandler(frozenset({"action"}), _val_drop, _exists_item, _enrich_drop_item, _accept_drop_item),
     ("drop", "code_node"): ProposalHandler(frozenset({"action"}), _val_drop, _exists_code_node, _enrich_code_node, _accept_drop_code_node),
     ("drop", "code_assignment"): ProposalHandler(frozenset({"action"}), _val_drop_code_assignment, _exists_code_assignment, _enrich_code_assignment, _accept_drop_code_assignment),
@@ -1724,7 +1753,11 @@ def preview_viz_proposal(ws: Workspace, proposal_id: str) -> dict[str, Any]:
     )
     computed = viz_engine.compute_viz(final_spec)
     vscope = str(vrow["scope"] or "research")
-    dids = viz_dossier_ids(ws.db.conn, vrow["source_id"]) if vscope == "grading" else None
+    if vscope == "grading":
+        merged_vrow = {**dict(vrow), "scope_json": _merged_grading_viz_scope_json(ws.db.conn, vrow, after)}
+        dids = viz_allowed_dossier_ids(ws.db.conn, merged_vrow)
+    else:
+        dids = None
     computed["citation_labels"] = resolve_viz_citation_labels(ws, computed, viz_scope=vscope, dossier_ids=dids)
     return {
         "proposal_id": str(row["id"]),
@@ -1774,6 +1807,7 @@ def apply_viz_proposal_as_copy(
             new_slug = copy_viz_slug(ws, str(vrow["slug"]))
         vid = short_id("viz", new_slug)
         ts = now_iso()
+        next_scope_json = _merged_grading_viz_scope_json(tx.conn, vrow, after)
         saved = tx.insert_row(
             "visualizations",
             {
@@ -1781,7 +1815,7 @@ def apply_viz_proposal_as_copy(
                 "slug": new_slug,
                 "title": proposed_title,
                 "scope": str(vrow["scope"] or "research"),
-                "scope_json": str(vrow["scope_json"] or "{}"),
+                "scope_json": next_scope_json,
                 "source_id": vrow["source_id"],
                 "collection_id": vrow["collection_id"],
                 "prompt": proposed_prompt,

@@ -195,3 +195,36 @@ def parse_verify_manuscript_ref(args_text: str) -> str:
         if tok.startswith("--manuscript="):
             return tok.split("=", 1)[1].strip()
     return ""
+
+
+def grading_viz_allowed(
+    row: dict[str, Any],
+    *,
+    chat_kind: str,
+    chat_id: str | None,
+    dossier_ids: set[str],
+    allow_dossier_figs: bool = True,
+) -> bool:
+    """Check whether a grading-scoped visualization row is accessible from a manuscript or Grading Notes chat."""
+    if (row.get("scope") or "research") != "grading":
+        return False
+    src_id = row.get("source_id")
+    if src_id:
+        return bool(allow_dossier_figs and src_id in dossier_ids)
+    if chat_kind != "grading" or not chat_id:
+        return False
+    raw_sc = row.get("scope_json")
+    try:
+        sc = json.loads(raw_sc or "{}") if isinstance(raw_sc, str) else (raw_sc if isinstance(raw_sc, dict) else {})
+    except ValueError:
+        return False
+    if not isinstance(sc, dict) or str(sc.get("chat_id") or "") != chat_id:
+        return False
+    raw_mids = sc.get("manuscript_ids")
+    if raw_mids is not None:
+        if not isinstance(raw_mids, list):
+            return False
+        for mid in raw_mids:
+            if not isinstance(mid, str) or mid not in dossier_ids:
+                return False
+    return True

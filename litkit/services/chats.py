@@ -391,10 +391,25 @@ def delete_chat(ws: Workspace, chat_id: str, *, actor: Actor = "human") -> dict[
     """Delete a chat thread (human-only)."""
     if actor != "human":
         raise AuthorityError("deleting chats is human-only")
-    row = ws.db.conn.execute("SELECT id FROM chats WHERE id = ?", (chat_id,)).fetchone()
+    row = ws.db.conn.execute("SELECT id, kind FROM chats WHERE id = ?", (chat_id,)).fetchone()
     if row is None:
         raise LookupError(f"chat not found: {chat_id}")
     with ws.db.transaction(actor="human", record_revision=False) as tx:
+        if row["kind"] == "grading":
+            for vr in tx.conn.execute(
+                "SELECT id, slug, scope_json FROM visualizations WHERE scope = 'grading' AND source_id IS NULL",
+            ).fetchall():
+                try:
+                    vsc = json.loads(vr["scope_json"] or "{}")
+                except ValueError:
+                    continue
+                if isinstance(vsc, dict) and str(vsc.get("chat_id") or "") == chat_id:
+                    for pr in tx.conn.execute(
+                        "SELECT id FROM proposals WHERE target_type = 'viz' AND target_id IN (?, ?)",
+                        (vr["id"], vr["slug"]),
+                    ).fetchall():
+                        tx.delete_row("proposals", {"id": pr["id"]})
+                    tx.delete_row("visualizations", {"id": vr["id"]})
         tx.delete_row("chats", {"id": chat_id})
     return {"deleted": True, "id": chat_id}
 

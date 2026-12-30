@@ -26,7 +26,7 @@ export interface MessageVizSlot {
             : mode() === 'manuscript'
               ? 'Ask about this manuscript, attached materials, or citations. Type / for modes, /viz subagent, or /compact.'
               : mode() === 'grading'
-                ? 'Discuss across your selected manuscripts, research sources, and grading notes. Type / for discussion modes or /compact.'
+                ? 'Discuss across your selected manuscripts, research sources, and grading notes. Type / for modes, /viz subagent, or /compact.'
                 : 'Discuss across your sources. Type / for modes, /viz subagent, or /compact.') }}
         </p>
       </div>

@@ -480,6 +480,7 @@ class ChatMixin:
         *,
         skip_note_ids: set[str],
         chat_kind: str = "synth",
+        chat_id: str | None = None,
         allowed_paper_ids: set[str] | None = None,
         allowed_note_ids: set[str] | None = None,
         allowed_collection_ids: set[str] | None = None,
@@ -490,6 +491,7 @@ class ChatMixin:
             refs,
             skip_note_ids=skip_note_ids,
             chat_kind=chat_kind,
+            chat_id=chat_id,
             allowed_paper_ids=allowed_paper_ids,
             allowed_note_ids=allowed_note_ids,
             allowed_collection_ids=allowed_collection_ids,
@@ -1149,6 +1151,7 @@ class ChatMixin:
                 raw_linked,
                 skip_note_ids=seen_nids,
                 chat_kind=kind,
+                chat_id=chat_id,
                 allowed_paper_ids=allowed_paper_set,
                 allowed_note_ids=set() if kind in ("manuscript", "grading") else seen_nids,
                 allowed_collection_ids=allowed_col_ids if allowed_paper_set is not None else None,
@@ -1169,7 +1172,7 @@ class ChatMixin:
         if prev_propose is None or eff_propose != prev_propose:
             if kind == "grading":
                 blocks.append(
-                    '<propose-mode enabled="off">Read-only comparison mode: do not call write tools; present grounded comparisons with verbatim quotes and exact locators so the user can save insights to their grading notes.</propose-mode>'
+                    '<propose-mode enabled="off">Read-only comparison mode: do not call note/annotation/evaluation write tools; present grounded comparisons with verbatim quotes and exact locators so the user can save insights to their grading notes. (Invoking the `visualizer` subagent to create or refine segregated grading figures is allowed.)</propose-mode>'
                 )
             else:
                 opt_name = "Allow annotations & review notes" if kind == "manuscript" else "Allow proposals"
@@ -1184,7 +1187,7 @@ class ChatMixin:
                     )
 
         prompt_content = content
-        viz_cmd_match = re.match(r"^/viz(?:\s+(.*))?$", content.strip(), re.I | re.S) if kind in ("synth", "reader", "manuscript") else None
+        viz_cmd_match = re.match(r"^/viz(?:\s+(.*))?$", content.strip(), re.I | re.S) if kind in ("synth", "reader", "manuscript", "grading") else None
         if viz_cmd_match is not None:
             viz_goal = (viz_cmd_match.group(1) or "").strip()
             if kind == "manuscript":
@@ -1193,6 +1196,12 @@ class ChatMixin:
                     "its attachments (and <library-scope> only if enabled), exact locators/numbers, and any linked viz:<slug> to refine, "
                     "then invoke the `visualizer` subagent to create or patch the figure (passing the dossier source_id). "
                     "This does not require Allow annotations & review notes.</viz-request>"
+                )
+            elif kind == "grading":
+                blocks.append(
+                    "<viz-request>The user explicitly invoked /viz. Gather all relevant grounded evidence from the selected manuscript dossiers "
+                    "(and any selected Research sources, reviews, or attached grading notes), exact locators/numbers, and any linked viz:<slug> to refine, "
+                    "then invoke the `visualizer` subagent to create or patch the figure (segregated in grading scope; omit collection_id).</viz-request>"
                 )
             else:
                 blocks.append(
@@ -1465,7 +1474,7 @@ class ChatMixin:
             "rev_max": turn_end_rev,
             "ts": now_iso(),
         }
-        if kind in ("synth", "reader", "manuscript"):
+        if kind in ("synth", "reader", "manuscript", "grading"):
             viz_events = collect_turn_viz_events(self.ws, sid, turn_start_rev)
             if viz_events:
                 msg_extra["viz_events"] = viz_events

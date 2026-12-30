@@ -1,6 +1,7 @@
 """Tests for Grading-scoped notes: CRUD, folder isolation, reference isolation, search/agent/export isolation."""
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -622,24 +623,174 @@ class TestGradingNotes(unittest.TestCase):
             403,
         )
 
-        # viz_read and visualizer subagent ALWAYS denied with 403
-        self.assertEqual(call("viz_read", {}).status_code, 403)
-        self.assertEqual(call("viz_read", {}, sid="ses-viz-g1").status_code, 403)
-        self.assertEqual(
-            call(
-                "viz_save",
-                {"slug": "blocked-v", "title": "Blocked", "spec": {"kind": "graph", "nodes": [{"id": "a", "label": "A"}], "edges": []}},
-                sid="ses-viz-g1",
-            ).status_code,
-            403,
+        # Visualizer subagent & viz_read in Grading Notes chat: segregated grading scope with strict boundaries
+        from litkit.api.runner.prompt_context import format_linked_context
+        from litkit.services import proposals, synthesis
+
+        res_fig = synthesis.save_viz(
+            self.ws, "res-only-fig", title="Research Fig",
+            spec={"kind": "graph", "nodes": [{"id": "r1", "label": "R"}], "edges": []},
+            viz_scope="research", source_id=self.paper["id"], actor="agent",
+        )
+        dos1_fig = synthesis.save_viz(
+            self.ws, "dos1-only-fig", title="Dossier 1 Fig",
+            spec={"kind": "graph", "nodes": [{"id": "d1", "label": "D1"}], "edges": []},
+            viz_scope="grading", source_id=dos1["source"]["id"], actor="agent",
+        )
+        dos3_fig = synthesis.save_viz(
+            self.ws, "dos3-secret-fig", title="Secret Dossier 3 Fig",
+            spec={"kind": "graph", "nodes": [{"id": "d3", "label": "D3"}], "edges": []},
+            viz_scope="grading", source_id=dos3["source"]["id"], actor="agent",
+        )
+        other_gchat = notes_chats.create_chat(
+            self.ws, kind="grading", title="Other Grading Chat",
+            scope={"manuscripts": [dos1["source"]["id"]]},
+        )
+        other_gfig = synthesis.save_viz(
+            self.ws, "other-gchat-fig", title="Other Grading Chat Fig",
+            spec={"kind": "graph", "nodes": [{"id": "o1", "label": "O1"}], "edges": []},
+            viz_scope="grading", scope={"chat_id": other_gchat["id"], "manuscript_ids": [dos1["source"]["id"]]}, actor="agent",
         )
 
-        # Update chat scope to restrict Research to col1 + rev1
+        # Save a new comparison figure from ses-viz-g1 (segregated in grading scope, source_id=None)
+        cmp_spec = {
+            "kind": "graph",
+            "nodes": [
+                {"id": "a", "label": "Thesis One", "citations": [f"{dos1['source']['slug']}, p. 1", f"{att1['slug']}, p. 1"]},
+                {"id": "b", "label": "Thesis Two", "citations": [f"{dos2['source']['slug']}, p. 1", f"{dos3['source']['slug']}, p. 1"]},
+            ],
+            "edges": [{"source": "a", "target": "b", "label": "vs"}],
+        }
+        r_vsave = call(
+            "viz_save",
+            {"slug": "cohort-cmp", "title": "Cohort Comparison", "spec": cmp_spec},
+            sid="ses-viz-g1",
+        )
+        self.assertEqual(r_vsave.status_code, 200, r_vsave.text)
+        self.assertEqual(r_vsave.json()["result"]["scope"], "grading")
+        saved_row = self.ws.db.conn.execute("SELECT scope, source_id, scope_json FROM visualizations WHERE slug = 'cohort-cmp'").fetchone()
+        self.assertEqual(saved_row["scope"], "grading")
+        self.assertIsNone(saved_row["source_id"])
+        self.assertEqual(
+            set(json.loads(saved_row["scope_json"])["manuscript_ids"]),
+            {dos1["source"]["id"], dos2["source"]["id"]},
+        )
+        self.assertEqual(json.loads(saved_row["scope_json"])["chat_id"], gchat["id"])
+
+        # Rejects collection_id, unselected source_id, and modifying Research / single-dossier / other-chat figures
+        self.assertEqual(
+            call("viz_save", {"slug": "bad-col", "title": "Bad", "spec": cmp_spec, "collection_id": col1["id"]}, sid="ses-viz-g1").status_code,
+            403,
+        )
+        self.assertEqual(
+            call("viz_save", {"slug": "bad-src", "title": "Bad", "spec": cmp_spec, "source_id": dos3["source"]["id"]}, sid="ses-viz-g1").status_code,
+            403,
+        )
+        for forbidden_slug in (res_fig["slug"], dos1_fig["slug"], dos3_fig["slug"], other_gfig["slug"]):
+            self.assertEqual(
+                call("viz_save", {"slug": forbidden_slug, "title": "Overwrite", "spec": cmp_spec}, sid="ses-viz-g1").status_code,
+                403,
+                f"expected 403 overwriting {forbidden_slug} from grading notes chat",
+            )
+
+        # viz_read lists ONLY own grading chat figure + selected dossiers' figures (never Research, dos3, or other_gchat)
+        r_vlist = call("viz_read", {})
+        self.assertEqual(r_vlist.status_code, 200, r_vlist.text)
+        listed_slugs = {v["slug"] for v in (r_vlist.json()["result"]["items"] if isinstance(r_vlist.json()["result"], dict) else r_vlist.json()["result"])}
+        self.assertEqual(listed_slugs, {"cohort-cmp", "dos1-only-fig"})
+        self.assertEqual(call("viz_read", {"slug": "cohort-cmp"}, sid="ses-viz-g1").status_code, 200)
+        for hidden_slug in ("res-only-fig", "dos3-secret-fig", "other-gchat-fig"):
+            self.assertEqual(call("viz_read", {"slug": hidden_slug}).status_code, 403)
+            self.assertEqual(call("viz_read", {"slug": hidden_slug}, sid="ses-viz-g1").status_code, 403)
+
+        # Single-dossier manuscript chat for dos1 CANNOT read or modify gchat's cross-manuscript figure
+        ms1_chat = notes_chats.create_chat(self.ws, kind="manuscript", source_id=dos1["source"]["id"], title="MS1 Chat")
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.conn.execute("UPDATE chats SET session_id = 'ses-ms1' WHERE id = ?", (ms1_chat["id"],))
+        sessions["ses-ms1"] = SessionInfo(session_id="ses-ms1", agent="manuscript-chat", model="m/1")
+        self.assertEqual(call("viz_read", {"slug": "cohort-cmp"}, sid="ses-ms1").status_code, 403)
+        self.assertEqual(call("viz_read", {"slug": "dos1-only-fig"}, sid="ses-ms1").status_code, 200)
+
+        # Citation labels resolve selected dossiers + attachment only (never unselected dos3)
+        labels = synthesis.render_viz(self.ws, "cohort-cmp", fmt="layout")["layout"]["citation_labels"]
+        self.assertIn("Thesis One", labels.get(f"{dos1['source']['slug']}, p. 1", ""))
+        self.assertIn("Interview P1", labels.get(f"{att1['slug']}, p. 1", ""))
+        self.assertIn("Thesis Two", labels.get(f"{dos2['source']['slug']}, p. 1", ""))
+        self.assertNotIn(f"{dos3['source']['slug']}, p. 1", labels)
+
+        # Human-owned grading chat figure auto-proposes; preview & apply-copy preserve grading scope
+        synthesis.approve_viz(self.ws, "cohort-cmp")
+        r_vprop = call(
+            "viz_save",
+            {"slug": "cohort-cmp", "patch": {"update_nodes": [{"id": "a", "subtitle": "42% retention"}]}, "reason": "add metric"},
+            sid="ses-viz-g1",
+        )
+        self.assertEqual(r_vprop.status_code, 200, r_vprop.text)
+        self.assertEqual(r_vprop.json()["result"]["status"], "proposed")
+        pid = r_vprop.json()["result"]["proposal_id"]
+        prev = proposals.preview_viz_proposal(self.ws, pid)
+        self.assertEqual(prev["scope"], "grading")
+        self.assertIn("Thesis One", prev["layout"]["citation_labels"].get(f"{dos1['source']['slug']}, p. 1", ""))
+        copied = proposals.apply_viz_proposal_as_copy(self.ws, pid, actor="human")
+        self.assertEqual(copied["viz"]["scope"], "grading")
+        self.assertIsNone(copied["viz"]["source_id"])
+
+        # viz_export writes under exports/manuscripts/visualizations/
+        r_vexp = call("viz_export", {"slug": "cohort-cmp"}, sid="ses-viz-g1")
+        self.assertEqual(r_vexp.status_code, 200, r_vexp.text)
+        self.assertTrue(all(f.startswith("exports/manuscripts/visualizations/") for f in r_vexp.json()["result"]["files"]))
+
+        # format_linked_context resolves own grading chat viz & selected dossier viz only
+        linked_ctx = format_linked_context(
+            self.ws,
+            ["viz:cohort-cmp", "viz:dos1-only-fig", "viz:res-only-fig", "viz:dos3-secret-fig", "viz:other-gchat-fig"],
+            skip_note_ids=set(),
+            chat_kind="grading",
+            chat_id=gchat["id"],
+            allowed_paper_ids=set(),
+            dossier_ids={dos1["source"]["id"], att1["id"], dos2["source"]["id"]},
+        )
+        self.assertIn("viz:cohort-cmp", linked_ctx)
+        self.assertIn("viz:dos1-only-fig", linked_ctx)
+        self.assertNotIn("viz:res-only-fig", linked_ctx)
+        self.assertNotIn("viz:dos3-secret-fig", linked_ctx)
+        self.assertNotIn("viz:other-gchat-fig", linked_ctx)
+
+        # Deleting other_gchat cascades to its unattached grading viz & proposals without touching dos1_fig or cohort-cmp
+        from litkit.api._scope import grading_viz_allowed
+
+        self.assertFalse(
+            grading_viz_allowed(
+                {"scope": "grading", "source_id": None, "scope_json": json.dumps({"chat_id": gchat["id"], "manuscript_ids": "bad"})},
+                chat_kind="grading",
+                chat_id=gchat["id"],
+                dossier_ids={dos1["source"]["id"]},
+            )
+        )
+        synthesis.approve_viz(self.ws, other_gfig["slug"])
+        other_prop = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="viz",
+            target_id=other_gfig["slug"],
+            after={"title": "Other Updated"},
+            actor="agent",
+            allow_grading_viz=True,
+        )
+        notes_chats.delete_chat(self.ws, other_gchat["id"], actor="human")
+        self.assertIsNone(self.ws.db.conn.execute("SELECT 1 FROM visualizations WHERE slug = ?", (other_gfig["slug"],)).fetchone())
+        self.assertIsNone(self.ws.db.conn.execute("SELECT 1 FROM proposals WHERE id = ?", (other_prop["id"],)).fetchone())
+        self.assertIsNotNone(self.ws.db.conn.execute("SELECT 1 FROM visualizations WHERE slug = 'cohort-cmp'").fetchone())
+        self.assertIsNotNone(self.ws.db.conn.execute("SELECT 1 FROM visualizations WHERE slug = 'dos1-only-fig'").fetchone())
+
+        # Update chat scope to restrict Research to col1 + rev1 (and deselect dos2 -> hides cohort-cmp!)
         notes_chats.update_chat(
             self.ws,
             gchat["id"],
             scope={"manuscripts": [dos1["source"]["id"]], "collections": [col1["id"]], "reviews": [rev1["slug"]]},
         )
+        self.assertEqual(call("viz_read", {"slug": "cohort-cmp"}).status_code, 403)
+        self.assertEqual(call("viz_read", {"slug": "dos1-only-fig"}).status_code, 200)
         # Selected paper & review succeed
         sr = call("search", {"query": "recall", "lexical": True})
         self.assertEqual(sr.status_code, 200)
@@ -775,7 +926,9 @@ class TestGradingNotes(unittest.TestCase):
         self.assertIn("Compare sample sizes.", framed)
         self.assertNotIn("Must not leak into grading chat.", framed)
         self.assertIn('<propose-mode enabled="off">Read-only comparison mode:', framed)
-        self.assertNotIn("<viz-request>", framed)
+        self.assertIn("visualizer", framed)
+        self.assertIn("<viz-request>", framed)
+        self.assertIn("segregated in grading scope", framed)
 
     def test_grading_chat_status_marks_is_grading_and_scalar_plural_scope_keys(self) -> None:
         from litkit.api._scope import resolve_grading_research_scope

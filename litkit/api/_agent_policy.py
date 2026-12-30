@@ -124,7 +124,7 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
     if expected_kinds is None:
         return None
     row = ws.db.conn.execute(
-        "SELECT kind, source_id, note_id, project_id, scope_json, context_state_json, propose_enabled FROM chats WHERE session_id = ? LIMIT 1",
+        "SELECT id, kind, source_id, note_id, project_id, scope_json, context_state_json, propose_enabled FROM chats WHERE session_id = ? LIMIT 1",
         (info.session_id,),
     ).fetchone()
     if row is None or row["kind"] not in expected_kinds:
@@ -170,17 +170,19 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
             "allowed_note_ids": set(),
         }
     if kind == "grading":
-        _, dossier_ids = resolve_grading_manuscripts(ws, scope)
+        selected_ms, dossier_ids = resolve_grading_manuscripts(ws, scope)
         lib = resolve_grading_research_scope(ws, scope)
         scoped_review_ids = {str(r["id"]) for r in resolve_scoped_review_rows(ws, scope)}
         return {
             "kind": "grading",
+            "chat_id": str(row["id"]),
             "own_source_id": None,
             "search_library": lib.search_library,
             "allowed_paper_ids": lib.allowed_paper_ids,
             "allowed_collection_ids": lib.allowed_collection_ids,
             "scoped_review_ids": scoped_review_ids,
             "dossier_ids": dossier_ids,
+            "root_manuscript_ids": sorted(str(m["id"]) for m in selected_ms),
             "propose_enabled": False,
             "allowed_note_ids": set(),
         }
@@ -246,7 +248,7 @@ def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
     while cur_sid and cur_sid not in seen:
         seen.add(cur_sid)
         row = ws.db.conn.execute(
-            "SELECT kind, source_id, project_id, scope_json FROM chats WHERE session_id = ? LIMIT 1",
+            "SELECT id, kind, source_id, project_id, scope_json FROM chats WHERE session_id = ? LIMIT 1",
             (cur_sid,),
         ).fetchone()
         if row is not None:
@@ -258,10 +260,22 @@ def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
         cur_sid = str(prow["parent_id"]) if prow is not None and prow["parent_id"] else None
     if row is None:
         raise AuthorityError("visualizer subagent is not bound to an active chat")
-    if row["kind"] == "grading":
-        raise AuthorityError("visualizer subagent is not available in Grading Notes comparison chat")
     scope = json.loads(row["scope_json"] or "{}")
     own_sid = str(row["source_id"]) if row["source_id"] else None
+    if row["kind"] == "grading":
+        selected_ms, dossier_ids = resolve_grading_manuscripts(ws, scope)
+        lib = resolve_grading_research_scope(ws, scope)
+        return {
+            "kind": "grading",
+            "chat_id": str(row["id"]),
+            "own_source_id": None,
+            "project_id": None,
+            "search_library": lib.search_library,
+            "allowed_paper_ids": set(lib.allowed_paper_ids) if lib.allowed_paper_ids is not None else None,
+            "allowed_collection_ids": lib.allowed_collection_ids,
+            "dossier_ids": dossier_ids,
+            "root_manuscript_ids": sorted(str(m["id"]) for m in selected_ms),
+        }
     if row["kind"] in ("manuscript", "reader"):
         return {
             **_base_chat_policy(ws, str(row["kind"]), own_sid, scope, paper_ids_as_set=True),
@@ -277,15 +291,18 @@ def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
     }
 
 
-def active_manuscript_viz_dossier_ids(
+def active_grading_viz_context(
     policy: dict[str, Any] | None,
     viz_parent: dict[str, Any] | None,
-) -> set[str] | None:
-    """Return active dossier IDs when caller is a manuscript chat or its visualizer subagent, else None."""
-    if viz_parent is not None and viz_parent["kind"] == "manuscript":
-        return set(viz_parent.get("dossier_ids") or ())
-    if policy is not None and policy["kind"] == "manuscript":
-        return set(policy.get("dossier_ids") or ())
+) -> dict[str, Any] | None:
+    """Return active grading viz boundary (`kind`, `chat_id`, `dossier_ids`) for manuscript/grading chats or their visualizer."""
+    for src in (viz_parent, policy):
+        if src is not None and src["kind"] in ("manuscript", "grading"):
+            return {
+                "kind": str(src["kind"]),
+                "chat_id": str(src["chat_id"]) if src.get("chat_id") else None,
+                "dossier_ids": set(src.get("dossier_ids") or ()),
+            }
     return None
 
 
@@ -689,6 +706,7 @@ def viz_propose_if_human(
     new_title: str,
     new_spec: dict[str, Any],
     patch: dict[str, Any] | None = None,
+    manuscript_ids: list[str] | None = None,
     prompt: str = "",
     reason: str = "",
     model: str | None,
@@ -708,6 +726,8 @@ def viz_propose_if_human(
     }
     if patch is not None:
         after_payload["patch"] = patch
+    if manuscript_ids:
+        after_payload["manuscript_ids"] = list(manuscript_ids)
     if prompt:
         after_payload["prompt"] = prompt
     prop = proposals.create_proposal(
