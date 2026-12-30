@@ -122,7 +122,8 @@ class TestOpenCodeConfig(unittest.TestCase):
         self.assertEqual(self._effective(mc_rules, "litkit_eval_record", "*"), "allow")
         for mut in ("litkit_k_add", "litkit_propose", "litkit_quote", "litkit_note_write"):
             self.assertEqual(self._effective(mc_rules, mut, "*"), "deny", mut)
-        self.assertEqual(self._effective(mc_rules, "subagent", "visualizer"), "deny")
+        self.assertEqual(self._effective(mc_rules, "subagent", "visualizer"), "allow")
+        self.assertEqual(self._effective(mc_rules, "subagent", "extractor"), "deny")
 
         # AGENTS.md does not grant verifier manuscript access
         oc_agents_md = (OC / "AGENTS.md").read_text(encoding="utf-8")

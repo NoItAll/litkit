@@ -17,8 +17,10 @@ import {
   groupSlashModes,
   isPermissionToolError,
   isSubagentTool,
+  isVizCommandText,
   parseLeadingSlash,
   parsePageSelectionInput,
+  stripVizCommandText,
   toolDetailTitle,
 } from '../core/chat-panel-helpers';
 import { DRAFT_CHAT_PREFIX, isDraftChatId } from '../core/chat-scope';
@@ -296,7 +298,7 @@ interface PendingSend {
           <div
             class="slash-menu"
             role="listbox"
-            [attr.aria-label]="mode() === 'manuscript' ? 'Chat modes and commands' : 'Chat modes, subagents, and commands'"
+            aria-label="Chat modes, subagents, and commands"
           >
             @for (grp of groupedSlashModes(); track grp.kind) {
               <div class="slash-group" role="group" [attr.aria-label]="grp.label">
@@ -1372,9 +1374,6 @@ export class ChatPanelComponent implements OnDestroy {
 
   readonly messageVizByIndex = computed<Array<{ events: ChatVizEvent[]; olderSlugs: Set<string> }>>(() => {
     const msgs = this.messages();
-    if (this.mode() === 'manuscript') {
-      return msgs.map(() => ({ events: [], olderSlugs: new Set<string>() }));
-    }
     const perMsg = msgs.map((m) => (m['role'] === 'assistant' ? this.extractMsgVizEvents(m) : []));
     const seenLater = new Set<string>();
     const result: Array<{ events: ChatVizEvent[]; olderSlugs: Set<string> }> = new Array(msgs.length);
@@ -1408,9 +1407,7 @@ export class ChatPanelComponent implements OnDestroy {
           hint: map[k]?.hint || '',
           kind: 'mode' as const,
         }));
-    return this.mode() === 'manuscript'
-      ? [...base, COMPACT_SLASH_OPT]
-      : [...base, VIZ_SLASH_OPT, COMPACT_SLASH_OPT];
+    return [...base, VIZ_SLASH_OPT, COMPACT_SLASH_OPT];
   });
 
   readonly activeModeLabel = computed(() => {
@@ -1461,7 +1458,7 @@ export class ChatPanelComponent implements OnDestroy {
 
   readonly visibleLinkedRefs = computed<string[]>(() => {
     if (this.showLinkButton()) return this.linkedRefs();
-    if (this.mode() === 'reader') return this.linkedRefs().filter((r) => /^viz:/i.test(r));
+    if (this.isDocChat()) return this.linkedRefs().filter((r) => /^viz:/i.test(r));
     return [];
   });
 
@@ -2477,17 +2474,8 @@ export class ChatPanelComponent implements OnDestroy {
   readonly isPermissionToolError = isPermissionToolError;
   readonly isSubagentTool = isSubagentTool;
   readonly toolDetailTitle = toolDetailTitle;
-
-  isVizCommandText(text: string): boolean {
-    return this.mode() !== 'manuscript' && /^\/viz(?:\s+|$)/i.test(String(text || '').trimStart());
-  }
-
-  stripVizCommandText(text: string): string {
-    const raw = String(text || '');
-    if (!this.isVizCommandText(raw)) return raw;
-    const stripped = raw.trimStart().replace(/^\/viz\s+/i, '');
-    return stripped || raw;
-  }
+  readonly isVizCommandText = isVizCommandText;
+  readonly stripVizCommandText = stripVizCommandText;
 
   contextSourceLabel(cu: { tokens: number; estimated: boolean; compactedAt: string }): string {
     if (cu.tokens === 0) {
@@ -2588,7 +2576,7 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   private parseLeadingSlash(raw: string): { mode: string | null; rest: string } {
-    return parseLeadingSlash(raw, this.slashModes(), this.mode());
+    return parseLeadingSlash(raw, this.slashModes());
   }
 
   onKeydown(ev: KeyboardEvent): void {
@@ -2774,7 +2762,7 @@ export class ChatPanelComponent implements OnDestroy {
       void this.compactChat();
       return;
     }
-    if (parsed.mode === 'viz' && this.mode() !== 'manuscript') {
+    if (parsed.mode === 'viz') {
       if (!parsed.rest) {
         this.setDraft('/viz ');
         this.toast.show('Describe what to visualize after /viz', 'info');

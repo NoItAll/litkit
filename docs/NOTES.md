@@ -44,9 +44,10 @@ Annotations hold working thoughts; notes default to working thoughts and opt int
 
 ## Discussion & Sparring (`/discuss`)
 - One read-only-by-default agent per view (`litdesk-chat`, `analyst-propose`, `manuscript-chat`; live
-  `Allow proposals`/`Search library` gating; empty chats stay unsaved drafts until the first message is sent). `/`
-  groups **Discussion modes** (`/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`), **Subagents**
-  (`/viz`), and **Commands** (`/compact`). Follow-ups enqueue while a turn runs.
+  `Allow proposals`/`Search library` gating; empty chats stay unsaved drafts until the first message is sent). Chat
+  messages render safe Markdown, LaTeX math (`$`/`$$`/`\(`/`\[`), and Mermaid diagrams. `/` groups **Discussion modes**
+  (`/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`), **Subagents** (`/viz`), and **Commands**
+  (`/compact`). Follow-ups enqueue while a turn runs.
 - Reader & Grading chats support `Current page`, pinned pages (`+ Pages`, `p. N → Chat`), `Full source brief`
   (`small-reader` on `helper`, per-chat **Secondary LLM** `2nd` override), `Annotations` (on by default), and live
   context indicator + **Compact** (`/api/chats/{id}/compact`).

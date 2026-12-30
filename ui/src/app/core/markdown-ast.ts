@@ -12,6 +12,7 @@ export type CalloutType = 'gap' | 'inference' | 'note' | 'warning';
 
 export type InlineToken =
   | { kind: 'text'; text: string }
+  | { kind: 'br' }
   | { kind: 'bold'; text: string; children?: InlineToken[] }
   | { kind: 'italic'; text: string; children?: InlineToken[] }
   | { kind: 'strike'; text: string; children?: InlineToken[] }
@@ -42,13 +43,13 @@ export type BlockNode =
   | { kind: 'callout'; calloutType: CalloutType; title: string; tokens: InlineToken[] }
   | { kind: 'quote'; tokens: InlineToken[]; blocks?: BlockNode[] }
   | { kind: 'code'; lang: string; text: string }
-  | { kind: 'math_block'; tex: string }
-  | { kind: 'mermaid'; text: string }
+  | { kind: 'math_block'; tex: string; unclosed?: boolean }
+  | { kind: 'mermaid'; text: string; unclosed?: boolean }
   | { kind: 'todo'; text: string; todoIndex: number }
   | { kind: 'paragraph'; tokens: InlineToken[] };
 
 const INLINE_RE =
-  /!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/\/[^\s)]+)\)|\[\[([a-zA-Z0-9][a-zA-Z0-9._:/^#-]*)(?:\|([^\]]+))?\]\]|`([^`]+)`|(?<![\\$])\$(?!\$)(?!\s)((?:\\[^\n]|[^\\\n$])+?)(?<!\s)\$|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|(?<!\w)__([^_\n]+?)__(?!\w)|~~([^~]+)~~|\*([^*]+)\*|(?<!\w)_([^_\n]+?)_(?!\w)|(https?:\/\/[^\s<>)]+)|@due\(\s*(\d{4}-\d{2}-\d{2})\s*\)|(?:(?<=^)|(?<=\s))due:(\d{4}-\d{2}-\d{2})(?=$|\s|[,.;:!?)\]])/gi;
+  /!\[([^\]]*)\]\(([^)]+)\)|\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/\/[^\s)]+)\)|\[\[([a-zA-Z0-9][a-zA-Z0-9._:/^#-]*)(?:\|([^\]]+))?\]\]|`([^`]+)`|(?<![\\$])\$\$(?!\$)((?:\\[^\n]|[^\\\n$])+?)\$\$(?!\$)|(?<![\\$])\$(?!\$)(?!\s)((?:\\[^\n]|[^\\\n$])+?)(?<!\s)\$|(?<!\\)\\\(((?:[^\\\n]|\\[^)\n])+?)\\\)|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|(?<!\w)__([^_\n]+?)__(?!\w)|~~([^~]+)~~|\*([^*]+)\*|(?<!\w)_([^_\n]+?)_(?!\w)|(https?:\/\/[^\s<>)]+)|@due\(\s*(\d{4}-\d{2}-\d{2})\s*\)|(?:(?<=^)|(?<=\s))due:(\d{4}-\d{2}-\d{2})(?=$|\s|[,.;:!?)\]])/gi;
 
 const FIGURE_RE = /^(map|compare|viz):(.+)$/i;
 const MAX_INLINE_DEPTH = 4;
@@ -116,26 +117,34 @@ export function parseInline(text: string, depth = 0): InlineToken[] {
     } else if (m[7] !== undefined) {
       out.push({ kind: 'code', text: m[7] });
     } else if (m[8] !== undefined) {
-      out.push({ kind: 'math_inline', tex: m[8] });
+      const tex = m[8].trim();
+      if (tex) out.push({ kind: 'math_inline', tex });
+      else out.push({ kind: 'text', text: m[0] });
     } else if (m[9] !== undefined) {
-      const innerItalic = buildFormattedToken('italic', m[9], depth + 1);
-      out.push({ kind: 'bold', text: m[9], children: [innerItalic] });
+      out.push({ kind: 'math_inline', tex: m[9] });
     } else if (m[10] !== undefined) {
-      out.push(buildFormattedToken('bold', m[10], depth));
+      const tex = m[10].trim();
+      if (tex) out.push({ kind: 'math_inline', tex });
+      else out.push({ kind: 'text', text: m[0] });
     } else if (m[11] !== undefined) {
-      out.push(buildFormattedToken('bold', m[11], depth));
+      const innerItalic = buildFormattedToken('italic', m[11], depth + 1);
+      out.push({ kind: 'bold', text: m[11], children: [innerItalic] });
     } else if (m[12] !== undefined) {
-      out.push(buildFormattedToken('strike', m[12], depth));
+      out.push(buildFormattedToken('bold', m[12], depth));
     } else if (m[13] !== undefined) {
-      out.push(buildFormattedToken('italic', m[13], depth));
+      out.push(buildFormattedToken('bold', m[13], depth));
     } else if (m[14] !== undefined) {
-      out.push(buildFormattedToken('italic', m[14], depth));
+      out.push(buildFormattedToken('strike', m[14], depth));
     } else if (m[15] !== undefined) {
-      const { url, trail } = trimTrailingPunct(m[15]);
+      out.push(buildFormattedToken('italic', m[15], depth));
+    } else if (m[16] !== undefined) {
+      out.push(buildFormattedToken('italic', m[16], depth));
+    } else if (m[17] !== undefined) {
+      const { url, trail } = trimTrailingPunct(m[17]);
       out.push({ kind: 'external_link', label: url, url });
       if (trail) out.push({ kind: 'text', text: trail });
-    } else if (m[16] !== undefined || m[17] !== undefined) {
-      const candidate = (m[16] ?? m[17]).trim();
+    } else if (m[18] !== undefined || m[19] !== undefined) {
+      const candidate = (m[18] ?? m[19]).trim();
       if (isValidIsoDate(candidate)) {
         out.push({ kind: 'due_date', date: candidate });
       } else {
@@ -155,8 +164,17 @@ const TASK_RE = /^([ \t]*)[-*+]\s+\[([ xX])\]\s+(.*)$/;
 const UL_RE = /^([ \t]*)[-*+]\s+(.*)$/;
 const OL_RE = /^([ \t]*)(\d+)[.)]\s+(.*)$/;
 const CALLOUT_RE = /^\[!(gap|inference|note|warning)\](?:\s+(.*))?$/i;
-const MATH_SINGLE_LINE_RE = /^\s*\$\$(.+)\$\$\s*$/;
-const MATH_FENCE_RE = /^\s*\$\$\s*$/;
+const MATH_SINGLE_LINE_RE = /^\s*(?:\$\$((?:(?!\$\$).)+)\$\$|\\\[((?:(?!\\\]).)+)\\\])\s*$/;
+const MATH_FENCE_RE = /^\s*(\$\$|\\\[)\s*$/;
+const MATH_DOLLAR_CLOSE_RE = /^\s*\$\$\s*$/;
+const MATH_BRACKET_CLOSE_RE = /^\s*\\\]\s*$/;
+
+function matchSingleLineMath(line: string): string | null {
+  const m = line.match(MATH_SINGLE_LINE_RE);
+  if (!m) return null;
+  const tex = (m[1] ?? m[2] ?? '').trim();
+  return tex || null;
+}
 
 type ListKind = 'task_list' | 'ul' | 'ol';
 
@@ -225,7 +243,7 @@ function splitTableRow(line: string): string[] {
   let cur = '';
   let wikiDepth = 0;
   let codeTicks = 0;
-  let inMath = false;
+  let mathMode: '' | '$' | '$$' | '\\(' = '';
 
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i];
@@ -245,7 +263,19 @@ function splitTableRow(line: string): string[] {
 
     if (ch === '\\' && i + 1 < trimmed.length) {
       const next = trimmed[i + 1];
-      if (next === '|' && !inMath && wikiDepth === 0) {
+      if (!mathMode && wikiDepth === 0 && next === '(' && trimmed.indexOf('\\)', i + 2) >= 0) {
+        mathMode = '\\(';
+        cur += '\\(';
+        i++;
+        continue;
+      }
+      if (mathMode === '\\(' && next === ')') {
+        mathMode = '';
+        cur += '\\)';
+        i++;
+        continue;
+      }
+      if (next === '|' && !mathMode && wikiDepth === 0) {
         cur += '|';
       } else {
         cur += ch + next;
@@ -254,8 +284,23 @@ function splitTableRow(line: string): string[] {
       continue;
     }
 
+    if (!mathMode && wikiDepth === 0 && ch === '$' && trimmed[i + 1] === '$' && trimmed[i - 1] !== '$' && trimmed[i + 2] !== '$') {
+      const closeIdx = trimmed.indexOf('$$', i + 2);
+      if (closeIdx > i + 2 && trimmed[closeIdx + 2] !== '$') {
+        mathMode = '$$';
+        cur += '$$';
+        i++;
+        continue;
+      }
+    } else if (mathMode === '$$' && ch === '$' && trimmed[i + 1] === '$') {
+      mathMode = '';
+      cur += '$$';
+      i++;
+      continue;
+    }
+
     if (
-      !inMath &&
+      !mathMode &&
       wikiDepth === 0 &&
       ch === '$' &&
       trimmed[i - 1] !== '$' &&
@@ -277,30 +322,30 @@ function splitTableRow(line: string): string[] {
         }
       }
       if (hasClose) {
-        inMath = true;
+        mathMode = '$';
         cur += ch;
         continue;
       }
-    } else if (inMath && ch === '$' && trimmed[i + 1] !== '$' && !/\s/.test(trimmed[i - 1])) {
-      inMath = false;
+    } else if (mathMode === '$' && ch === '$' && trimmed[i + 1] !== '$' && !/\s/.test(trimmed[i - 1])) {
+      mathMode = '';
       cur += ch;
       continue;
     }
 
-    if (!inMath && ch === '[' && trimmed[i + 1] === '[' && trimmed.indexOf(']]', i + 2) >= 0) {
+    if (!mathMode && ch === '[' && trimmed[i + 1] === '[' && trimmed.indexOf(']]', i + 2) >= 0) {
       wikiDepth++;
       cur += '[[';
       i++;
       continue;
     }
-    if (!inMath && wikiDepth > 0 && ch === ']' && trimmed[i + 1] === ']') {
+    if (!mathMode && wikiDepth > 0 && ch === ']' && trimmed[i + 1] === ']') {
       wikiDepth--;
       cur += ']]';
       i++;
       continue;
     }
 
-    if (!inMath && wikiDepth === 0 && ch === '`') {
+    if (!mathMode && wikiDepth === 0 && ch === '`') {
       let count = 1;
       while (i + count < trimmed.length && trimmed[i + count] === '`') count++;
       let pos = i + count;
@@ -322,7 +367,7 @@ function splitTableRow(line: string): string[] {
       continue;
     }
 
-    if (ch === '|' && wikiDepth === 0 && !inMath) {
+    if (ch === '|' && wikiDepth === 0 && !mathMode) {
       cells.push(cur.trim());
       cur = '';
       continue;
@@ -344,7 +389,7 @@ function isBlockStart(lines: string[], i: number): boolean {
   const line = lines[i];
   if (!line.trim()) return true;
   if (FENCE_OPEN_RE.test(line)) return true;
-  if (MATH_SINGLE_LINE_RE.test(line) || MATH_FENCE_RE.test(line)) return true;
+  if (matchSingleLineMath(line) !== null || MATH_FENCE_RE.test(line)) return true;
   if (/^#{1,6}\s+/.test(line)) return true;
   if (HR_RE.test(line)) return true;
   if (line.startsWith('>')) return true;
@@ -442,7 +487,11 @@ function parseList(
   return { node: { kind: 'ul', items: listItems }, nextIdx: i };
 }
 
-export function parseMarkdown(src: string, depth = 0): BlockNode[] {
+export interface ParseMarkdownOptions {
+  preserveLineBreaks?: boolean;
+}
+
+export function parseMarkdown(src: string, depth = 0, opts?: ParseMarkdownOptions): BlockNode[] {
   const lines = (src || '').replace(/\r\n/g, '\n').split('\n');
   const blocks: BlockNode[] = [];
   let todoIndex = 0;
@@ -467,10 +516,15 @@ export function parseMarkdown(src: string, depth = 0): BlockNode[] {
         buf.push(lines[i]);
         i++;
       }
-      if (i < lines.length) i++;
+      const closed = i < lines.length;
+      if (closed) i++;
       const lowerLang = lang.toLowerCase();
       if (lowerLang === 'mermaid') {
-        blocks.push({ kind: 'mermaid', text: buf.join('\n') });
+        blocks.push(
+          closed
+            ? { kind: 'mermaid', text: buf.join('\n') }
+            : { kind: 'mermaid', text: buf.join('\n'), unclosed: true },
+        );
       } else if (lowerLang === 'todo' || lowerLang === 'todos') {
         blocks.push({ kind: 'todo', text: buf.join('\n'), todoIndex: todoIndex++ });
       } else {
@@ -479,22 +533,26 @@ export function parseMarkdown(src: string, depth = 0): BlockNode[] {
       continue;
     }
 
-    const mSingle = line.match(MATH_SINGLE_LINE_RE);
-    if (mSingle) {
-      blocks.push({ kind: 'math_block', tex: mSingle[1].trim() });
+    const mSingleTex = matchSingleLineMath(line);
+    if (mSingleTex !== null) {
+      blocks.push({ kind: 'math_block', tex: mSingleTex });
       i++;
       continue;
     }
 
-    if (MATH_FENCE_RE.test(line)) {
+    const mFence = line.match(MATH_FENCE_RE);
+    if (mFence) {
+      const closeRe = mFence[1] === '\\[' ? MATH_BRACKET_CLOSE_RE : MATH_DOLLAR_CLOSE_RE;
       const buf: string[] = [];
       i++;
-      while (i < lines.length && !MATH_FENCE_RE.test(lines[i])) {
+      while (i < lines.length && !closeRe.test(lines[i])) {
         buf.push(lines[i]);
         i++;
       }
-      if (i < lines.length) i++;
-      blocks.push({ kind: 'math_block', tex: buf.join('\n').trim() });
+      const closed = i < lines.length;
+      if (closed) i++;
+      const tex = buf.join('\n').trim();
+      blocks.push(closed ? { kind: 'math_block', tex } : { kind: 'math_block', tex, unclosed: true });
       continue;
     }
 
@@ -540,7 +598,7 @@ export function parseMarkdown(src: string, depth = 0): BlockNode[] {
         blocks.push({ kind: 'callout', calloutType, title, tokens: parseInline(body) });
       } else {
         const innerMd = buf.join('\n');
-        const innerBlocks = depth < MAX_BLOCK_DEPTH ? parseMarkdown(innerMd, depth + 1) : undefined;
+        const innerBlocks = depth < MAX_BLOCK_DEPTH ? parseMarkdown(innerMd, depth + 1, opts) : undefined;
         blocks.push({
           kind: 'quote',
           tokens: parseInline(buf.join(' ')),
@@ -563,7 +621,16 @@ export function parseMarkdown(src: string, depth = 0): BlockNode[] {
       i++;
     }
     if (para.length) {
-      blocks.push({ kind: 'paragraph', tokens: parseInline(para.join(' ')) });
+      if (opts?.preserveLineBreaks && para.length > 1) {
+        const tokens: InlineToken[] = [];
+        para.forEach((pl, idx) => {
+          if (idx > 0) tokens.push({ kind: 'br' });
+          tokens.push(...parseInline(pl));
+        });
+        blocks.push({ kind: 'paragraph', tokens });
+      } else {
+        blocks.push({ kind: 'paragraph', tokens: parseInline(para.join(' ')) });
+      }
     } else {
       i++;
     }

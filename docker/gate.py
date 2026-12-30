@@ -332,7 +332,7 @@ def _allowed_rule(rule, agent=None):
     if act == "skill":
         return bool(re.fullmatch(r"lit-[a-z-]+", res))
     if act == "subagent":
-        return agent in ("analyst-propose", "litdesk-chat") and res == "visualizer"
+        return agent in ("analyst-propose", "litdesk-chat", "manuscript-chat") and res == "visualizer"
     if act in READ_ACTIONS:
         return agent != "manuscript-chat" and bool(_PAPER_READ_RE.fullmatch(res))
     if agent == "manuscript-chat":

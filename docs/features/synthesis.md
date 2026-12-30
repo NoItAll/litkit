@@ -27,6 +27,6 @@ Detail for [FEATURES.md](../FEATURES.md). Hybrid search settings: [REFERENCE.md]
 
 ## Visualizations
 - **Evidence map** (Knowledge, no agent): claim/RQ/source support graph + Timeline overview.
-- **Figures** (Synth & Reader chat via `/viz` + `visualizer` subagent, Research-only): graphs, charts, matrices, flows,
-  and dashboards from papers/notes/collections/items; inline chat + Synth view; 1-click **Apply** on human figures;
-  offline SVG/GraphML export.
+- **Figures** (Synth, Reader, and Grading/Manuscript chat via `/viz` + `visualizer` subagent; Grading figures stay
+  dossier-scoped & segregated from Research): graphs, charts, matrices, flows, and dashboards; inline chat + Synth view;
+  1-click **Apply** on human figures; offline SVG/GraphML export.

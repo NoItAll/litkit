@@ -87,7 +87,7 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
             </div>
 
             <div class="row">
-              @if ((activeKind() === 'source' && source()) || (activeKind() === 'quote' && quote())) {
+              @if ((activeKind() === 'source' && source() && !isManuscriptSource()) || (activeKind() === 'quote' && quote())) {
                 <button type="button" class="primary sm" (click)="openInReader()">Open in Reader →</button>
               } @else if (activeKind() === 'item' && item()) {
                 <button type="button" class="primary sm" (click)="openInKnowledge()">Open in Knowledge →</button>
@@ -97,7 +97,7 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
                 <button type="button" class="primary sm" (click)="openInCollection()">Open Collection →</button>
               } @else if (activeKind() === 'review' && review()) {
                 <button type="button" class="primary sm" (click)="openInReviews()">Open Review →</button>
-              } @else if (activeKind() === 'viz' && viz()) {
+              } @else if (activeKind() === 'viz' && viz() && vizScope() !== 'grading') {
                 <button type="button" class="primary sm" (click)="openVizInSynth()">Open in Synth →</button>
               }
               <button type="button" class="ghost sm" (click)="close()" aria-label="Close modal">✕</button>
@@ -223,7 +223,7 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
                 </div>
               }
             } @else if (activeKind() === 'viz' && viz(); as v) {
-              <lk-viz-view [panels]="vizPanels()" (openRecord)="cite.openTarget($event)" />
+              <lk-viz-view [panels]="vizPanels()" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
             } @else if (activeKind() === 'figure') {
               <lk-record-figure [target]="figure()" />
             } @else if (item(); as it) {
@@ -590,7 +590,15 @@ export class CiteModalComponent {
         await this.resolveTargetViaApi(`rev:${st.reviewRef}`, seq);
       } else if (st.kind === 'viz') {
         this.activeKind.set('viz');
-        await this.resolveTargetViaApi(`viz:${st.vizRef}`, seq);
+        const res = await this.api.client.GET('/api/synthesis/viz/{slug}', {
+          params: { path: { slug: st.vizRef } },
+        });
+        if (seq !== this.loadSeq) return;
+        if (res.error || !res.data) {
+          this.error.set(extractError(res.error, `Visualization not found: ${st.vizRef}`));
+          return;
+        }
+        this.viz.set(res.data as Record<string, unknown>);
       } else if (st.kind === 'figure') {
         this.figure.set(st.target.toLowerCase());
         this.activeKind.set('figure');
@@ -611,6 +619,7 @@ export class CiteModalComponent {
   }
 
   sourceTitle(): string { return String(this.source()?.['title'] ?? ''); }
+  isManuscriptSource(): boolean { return String(this.source()?.['kind'] ?? '') === 'manuscript'; }
   sourceSlug(): string { return String(this.source()?.['slug'] ?? ''); }
   sourceYear(): string { return this.source()?.['year'] ? String(this.source()!['year']) : ''; }
   sourceAuthors(): string {
@@ -669,6 +678,10 @@ export class CiteModalComponent {
   vizSlug(): string {
     const meta = this.viz()?.['meta'] as Record<string, unknown> | undefined;
     return String(meta?.['slug'] ?? this.viz()?.['slug'] ?? '');
+  }
+  vizScope(): 'research' | 'grading' {
+    const meta = this.viz()?.['meta'] as Record<string, unknown> | undefined;
+    return String(meta?.['scope'] ?? '') === 'grading' ? 'grading' : 'research';
   }
 
   itemId(): string { return String(this.item()?.['id'] ?? ''); }

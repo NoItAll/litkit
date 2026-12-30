@@ -1262,6 +1262,10 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
     expect(msgListSrc).toContain("@for (m of messages(); track chatId() + ':' + $index)");
     expect(msgListSrc).toContain('<lk-chat-tool-trace [tools]="msgTools(m)" [live]="false" />');
     expect(msgListSrc).toContain('<lk-chat-tool-trace [tools]="streamTools()" [live]="true" />');
+    expect(msgListSrc).toContain('[markdown]="isVizMsg ? stripVizCommandText(userContent) : userContent"');
+    expect(msgListSrc).toContain('[preserveLineBreaks]="true"');
+    expect(msgListSrc).toContain('<lk-safe-markdown [markdown]="String(m[\'content\'] || \'\')" [renderMermaid]="true" />');
+    expect(msgListSrc).toContain('<lk-safe-markdown [markdown]="streamText()" [renderMermaid]="true" [streaming]="true" />');
     expect(toolTraceSrc).toContain('[class.has-perm-error]="permCount > 0"');
     expect(toolTraceSrc).toContain("[attr.open]=\"permCount > 0 || (live() && waitCount > 0) ? '' : null\"");
     expect(toolTraceSrc).toContain('class="tool-perm-summary"');
@@ -1286,8 +1290,9 @@ describe('ChatPanelComponent — IME guard & draft preservation', () => {
     expect(groups.flatMap((g) => g.items.map((e) => e.flatIndex))).toEqual(panel.slashModes().map((_, i) => i));
 
     modeSig.set('manuscript');
-    expect(panel.groupedSlashModes().map((g) => g.label)).toEqual(['Discussion modes', 'Commands']);
-    expect(panel.isVizCommandText('/viz Plot')).toBe(false);
+    expect(panel.groupedSlashModes().map((g) => g.label)).toEqual(['Discussion modes', 'Subagents', 'Commands']);
+    expect(panel.isVizCommandText('/viz Plot')).toBe(true);
+    expect(panel.stripVizCommandText('/viz Plot')).toBe('Plot');
     modeSig.set('synth');
 
     panel.onDraftInput('/subagent');
@@ -3401,5 +3406,82 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
     expect(ws.queuedChatMessages('__draft__')).toHaveLength(0);
     expect(ws.queuedChatMessages('chat-A')).toHaveLength(1);
     panel.ngOnDestroy();
+  });
+
+  it('enables /viz cards, viz: Refine chips (library off), and grading-safe CiteModal in manuscript mode', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), 'http://localhost').pathname;
+      if (url === '/api/synthesis/viz/ms-flow') {
+        return jsonResponse({ meta: { id: 'viz-1', slug: 'ms-flow', title: 'Method Flow', scope: 'grading' }, spec: { kind: 'graph' }, layout: { kind: 'graph', nodes: [], edges: [] } });
+      }
+      if (url === '/api/sources/student-draft') {
+        return jsonResponse({ id: 'src-ms', slug: 'student-draft', title: 'Student Draft', kind: 'manuscript', pages: 0 });
+      }
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+    const { injector } = makeSharedInjector(fetchMock);
+    const panel = runInInjectionContext(injector, () => new ChatPanelComponent());
+    const modeSig = signal<'reader' | 'synth' | 'manuscript'>('manuscript');
+    const searchLibSig = signal(false);
+    const linkedSig = signal<string[]>(['viz:ms-flow', 'smith-2024']);
+    const chatSig = signal<Record<string, unknown> | null>({
+      id: 'chat-ms-1',
+      kind: 'manuscript',
+      messages: [
+        { role: 'user', content: '/viz Map the student method' },
+        { role: 'assistant', content: 'See [[viz:ms-flow]].', viz_events: [{ slug: 'ms-flow', title: 'Method Flow', action: 'created' }] },
+      ],
+    });
+    Object.defineProperty(panel, 'mode', { value: modeSig });
+    Object.defineProperty(panel, 'searchLibrary', { value: searchLibSig });
+    Object.defineProperty(panel, 'linkedRefs', { value: linkedSig });
+    Object.defineProperty(panel, 'chat', { value: chatSig });
+
+    expect(panel.messageVizByIndex()[1].events.map((e) => e.slug)).toEqual(['ms-flow']);
+    expect(panel.visibleLinkedRefs()).toEqual(['viz:ms-flow']);
+
+    const sent: unknown[] = [];
+    panel.send.subscribe((ev) => sent.push(ev));
+    panel.draft.set('/viz Refine method flow');
+    panel.submit();
+    expect(sent).toHaveLength(1);
+    expect((sent[0] as { content: string; linkedRefs: string[] }).content).toBe('/viz Refine method flow');
+    expect((sent[0] as { content: string; linkedRefs: string[] }).linkedRefs).toEqual(['viz:ms-flow']);
+    panel.ngOnDestroy();
+
+    // CiteModalComponent opens grading viz directly via /api/synthesis/viz/{slug} and hides Synth/Reader jumps for grading
+    const { CiteModalComponent } = await import('../shared/cite-modal.component');
+    const cite = new CiteModalService();
+    const { effectScheduler, flushEffects } = createTestEffectScheduler();
+    const modalInjector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef, { effectScheduler }),
+        { provide: CiteModalService, useValue: cite },
+        { provide: ApiService, useFactory: () => new ApiService() },
+        { provide: Router, useValue: { navigate: vi.fn() } },
+        { provide: WorkspaceStateService, useValue: { customClaimTypes: () => [] } },
+      ],
+    });
+    const modal = runInInjectionContext(modalInjector, () => new CiteModalComponent());
+    cite.openViz('ms-flow');
+    flushEffects();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(modal.activeKind()).toBe('viz');
+    expect(modal.vizSlug()).toBe('ms-flow');
+    expect(modal.vizScope()).toBe('grading');
+
+    cite.openSource('student-draft');
+    flushEffects();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(modal.activeKind()).toBe('source');
+    expect(modal.isManuscriptSource()).toBe(true);
+
+    // openVizRecord routes bare text-only manuscript/attachment slugs to direct source lookup in grading viz
+    cite.openVizRecord('interview-1', true);
+    expect(cite.state()).toEqual({ kind: 'source', sourceRef: 'interview-1', page: undefined, quote: undefined, blockId: undefined });
+    cite.openVizRecord('fn-123', true);
+    expect(cite.state()).toEqual({ kind: 'item', itemId: 'fn-123' });
+    cite.openVizRecord('interview-1', false);
+    expect(cite.state()).toEqual({ kind: 'resolve', target: 'interview-1' });
   });
 });

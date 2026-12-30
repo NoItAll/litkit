@@ -167,6 +167,7 @@ def _chat_permissions(
         rules: list[dict[str, str]] = [
             {"action": "*", "resource": "*", "effect": "deny"},
             *_allow_skills(_MANUSCRIPT_SKILLS),
+            {"action": "subagent", "resource": "visualizer", "effect": "allow"},
             *_allow_mcp(_MANUSCRIPT_CHAT_MCP),
         ]
         if propose:

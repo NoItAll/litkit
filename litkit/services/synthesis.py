@@ -5,7 +5,7 @@ import json
 import re
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import networkx as nx
 
@@ -273,6 +273,7 @@ def save_viz(
     title: str,
     spec: dict[str, Any],
     scope: dict[str, Any] | None = None,
+    viz_scope: Literal["research", "grading"] = "research",
     source_id: str | None = None,
     collection_id: str | None = None,
     prompt: str = "",
@@ -281,14 +282,25 @@ def save_viz(
     session_id: str | None = None,
 ) -> dict[str, Any]:
     clean_slug = valid_slug(slug)
-    if source_id:
-        source_id = str(get_source(ws, source_id)["id"])
-        require_non_manuscript(ws.db.conn, source_id, what="visualizations")
-    if collection_id:
-        col = ws.db.conn.execute("SELECT id FROM collections WHERE id = ? OR lower(name) = lower(?)", (collection_id, collection_id)).fetchone()
-        if col is None:
-            raise LookupError(f"collection not found: {collection_id}")
-        collection_id = str(col["id"])
+    if viz_scope not in ("research", "grading"):
+        raise ValueError(f"invalid visualization scope: {viz_scope!r}")
+    if viz_scope == "grading":
+        if collection_id:
+            raise ValueError("collection_id is not allowed for grading visualizations")
+        if source_id:
+            src = get_source(ws, source_id)
+            if src["kind"] != "manuscript":
+                raise ValueError("grading visualizations can only attach to manuscript sources")
+            source_id = str(src["id"])
+    else:
+        if source_id:
+            source_id = str(get_source(ws, source_id)["id"])
+            require_non_manuscript(ws.db.conn, source_id, what="visualizations")
+        if collection_id:
+            col = ws.db.conn.execute("SELECT id FROM collections WHERE id = ? OR lower(name) = lower(?)", (collection_id, collection_id)).fetchone()
+            if col is None:
+                raise LookupError(f"collection not found: {collection_id}")
+            collection_id = str(col["id"])
     if actor == "agent":
         forbid_user_keys(spec, "spec")
     validated = normalize_viz_spec(spec, title=title)
@@ -297,6 +309,9 @@ def save_viz(
         existing = tx.conn.execute("SELECT * FROM visualizations WHERE slug = ?", (clean_slug,)).fetchone()
         vid = existing["id"] if existing else short_id("viz", clean_slug)
         if existing:
+            existing_scope = str(existing["scope"] or "research")
+            if existing_scope != viz_scope:
+                raise AuthorityError(f"visualization {clean_slug} belongs to {existing_scope} scope")
             require_write_permission(dict(existing), actor, entity=f"visualization {clean_slug}")
             merged_scope = scope if scope is not None else json.loads(existing["scope_json"] or "{}")
             return tx.update_row(
@@ -314,9 +329,11 @@ def save_viz(
                     "approved_at": (existing["approved_at"] or prov.approved_at) if actor == "human" else existing["approved_at"],
                 },
             )
+        if viz_scope == "grading" and not source_id:
+            raise ValueError("grading visualizations require a manuscript source_id")
         return tx.insert_row(
             "visualizations",
-            {"id": vid, "slug": clean_slug, "title": validated["title"], "scope_json": dump_json(scope or {}), "source_id": source_id, "collection_id": collection_id, "prompt": prompt, "spec_json": dump_json(validated), "owner": prov.owner, "origin_actor": prov.origin_actor, "origin_model": prov.origin_model, "created_at": prov.created_at, "updated_at": prov.updated_at, "approved_at": prov.approved_at},
+            {"id": vid, "slug": clean_slug, "title": validated["title"], "scope": viz_scope, "scope_json": dump_json(scope or {}), "source_id": source_id, "collection_id": collection_id, "prompt": prompt, "spec_json": dump_json(validated), "owner": prov.owner, "origin_actor": prov.origin_actor, "origin_model": prov.origin_model, "created_at": prov.created_at, "updated_at": prov.updated_at, "approved_at": prov.approved_at},
             {"id": vid},
         )
 
@@ -387,14 +404,34 @@ def rename_viz(ws: Workspace, slug: str, title: str) -> dict[str, Any]:
 
 def delete_viz(ws: Workspace, slug: str) -> None:
     with ws.db.transaction(actor="human", tool="viz_delete", summary=f"delete viz {slug}") as tx:
-        tx.delete_row("visualizations", {"id": _viz_row(tx.conn, slug)["id"]})
+        row = _viz_row(tx.conn, slug)
+        for pr in tx.conn.execute(
+            "SELECT id FROM proposals WHERE target_type = 'viz' AND target_id IN (?, ?)",
+            (row["id"], row["slug"]),
+        ).fetchall():
+            tx.delete_row("proposals", {"id": pr["id"]})
+        tx.delete_row("visualizations", {"id": row["id"]})
 
 
 def viz_summary(row: dict[str, Any]) -> dict[str, Any]:
     """What an agent needs to know about a saved visualization, without its content."""
     spec = json.loads(row["spec_json"])
     size = {k: len(spec[k]) for k in ("nodes", "edges", "links", "series", "rows", "panels") if isinstance(spec.get(k), list)}
-    return {**{k: row[k] for k in ("slug", "title", "owner", "source_id", "collection_id", "prompt", "updated_at") if row[k]}, "kind": spec.get("kind"), **size}
+    return {**{k: row[k] for k in ("slug", "title", "scope", "owner", "source_id", "collection_id", "prompt", "updated_at") if row.get(k)}, "kind": spec.get("kind"), **size}
+
+
+def viz_dossier_ids(conn: Any, source_id: str | None) -> set[str]:
+    """Return the dossier root and attachment source IDs for a manuscript source_id, else empty set."""
+    if not source_id:
+        return set()
+    srow = conn.execute("SELECT id, kind, parent_source_id FROM sources WHERE id = ?", (source_id,)).fetchone()
+    if srow is None or srow["kind"] != "manuscript":
+        return set()
+    root_id = str(srow["parent_source_id"] or srow["id"])
+    return {
+        str(r["id"])
+        for r in conn.execute("SELECT id FROM sources WHERE id = ? OR parent_source_id = ?", (root_id, root_id)).fetchall()
+    }
 
 
 def viz_for_agent(ws: Workspace, slug: str) -> dict[str, Any]:
@@ -526,7 +563,13 @@ def _batch_lookup_labels(
     return out
 
 
-def resolve_viz_citation_labels(ws: Workspace, layout: dict[str, Any]) -> dict[str, str]:
+def resolve_viz_citation_labels(
+    ws: Workspace,
+    layout: dict[str, Any],
+    *,
+    viz_scope: str = "research",
+    dossier_ids: set[str] | None = None,
+) -> dict[str, str]:
     """Batch-resolve human-readable labels for citation strings in a computed viz layout."""
     collected: dict[str, None] = {}
     _collect_viz_citations(layout, collected)
@@ -575,6 +618,8 @@ def resolve_viz_citation_labels(ws: Workspace, layout: dict[str, Any]) -> dict[s
 
     src_by_id: dict[str, dict[str, Any]] = {}
     src_by_slug: dict[str, dict[str, Any]] = {}
+    dossier_src_by_id: dict[str, dict[str, Any]] = {}
+    dossier_src_by_slug: dict[str, dict[str, Any]] = {}
     if item_entries or quote_entries or src_entries:
         for srow in conn.execute(
             "SELECT id, slug, title, pages, page_labels_json, page_offset FROM sources WHERE kind != 'manuscript'"
@@ -588,6 +633,21 @@ def resolve_viz_citation_labels(ws: Workspace, layout: dict[str, Any]) -> dict[s
             }
             src_by_id[meta["id"]] = meta
             src_by_slug[meta["slug"]] = meta
+        if viz_scope == "grading" and dossier_ids:
+            for srow in conn.execute(
+                f"SELECT id, slug, title, pages, page_labels_json, page_offset FROM sources "
+                f"WHERE kind = 'manuscript' AND id IN ({JSON_EACH_SQL})",
+                (json_id_array(sorted(dossier_ids)),),
+            ).fetchall():
+                raw_name = str(srow["title"] or "").strip() or str(srow["slug"] or "").strip()
+                meta = {
+                    "id": str(srow["id"]),
+                    "slug": str(srow["slug"]),
+                    "name": _truncate_viz_label(raw_name, 55),
+                    "page_labels": resolve_source_page_labels(srow),
+                }
+                dossier_src_by_id[meta["id"]] = meta
+                dossier_src_by_slug[meta["slug"]] = meta
 
     if item_entries:
         item_ids_low = list(dict.fromkeys(iid.lower() for _, iid, _ in item_entries))
@@ -687,7 +747,12 @@ def resolve_viz_citation_labels(ws: Workspace, layout: dict[str, Any]) -> dict[s
             labels[raw] = f"{src['name']}, {loc}" if loc else f"{src['name']} (quote)"
 
     for raw, kind, ref, extra in src_entries:
-        src = src_by_id.get(ref) or src_by_slug.get(ref)
+        src = (
+            dossier_src_by_id.get(ref)
+            or dossier_src_by_slug.get(ref)
+            or src_by_id.get(ref)
+            or src_by_slug.get(ref)
+        )
         if src is None:
             continue
         if kind == "comma":
@@ -717,14 +782,33 @@ def resolve_viz_citation_labels(ws: Workspace, layout: dict[str, Any]) -> dict[s
         f"SELECT id, slug, title FROM reviews WHERE kind = 'review' AND (id IN ({JSON_EACH_SQL}) OR slug IN ({JSON_EACH_SQL}))",
         "Review",
     ))
-    labels.update(_batch_lookup_labels(
-        conn, viz_entries,
-        f"SELECT v.id, v.slug, v.title FROM visualizations v "
-        f"LEFT JOIN sources s ON s.id = v.source_id "
-        f"WHERE (v.id IN ({JSON_EACH_SQL}) OR v.slug IN ({JSON_EACH_SQL})) "
-        f"AND (v.source_id IS NULL OR s.kind != 'manuscript')",
-        "Figure",
-    ))
+    if viz_scope == "grading":
+        if viz_entries and dossier_ids:
+            refs = list(dict.fromkeys(ref for _, ref in viz_entries))
+            rj = json_id_array(refs)
+            dj = json_id_array(sorted(dossier_ids))
+            vlookup: dict[str, str] = {}
+            for vr in conn.execute(
+                f"SELECT id, slug, title FROM visualizations "
+                f"WHERE scope = 'grading' AND source_id IN ({JSON_EACH_SQL}) "
+                f"AND (id IN ({JSON_EACH_SQL}) OR slug IN ({JSON_EACH_SQL}))",
+                (dj, rj, rj),
+            ).fetchall():
+                vlabel = str(vr["title"] or "").strip() or str(vr["slug"] or "").strip()
+                vlookup[str(vr["id"])] = vlabel
+                vlookup[str(vr["slug"])] = vlabel
+            for raw, ref in viz_entries:
+                if val := vlookup.get(ref):
+                    labels[raw] = f"Figure: {val}"
+    else:
+        labels.update(_batch_lookup_labels(
+            conn, viz_entries,
+            f"SELECT v.id, v.slug, v.title FROM visualizations v "
+            f"LEFT JOIN sources s ON s.id = v.source_id "
+            f"WHERE (v.id IN ({JSON_EACH_SQL}) OR v.slug IN ({JSON_EACH_SQL})) "
+            f"AND v.scope = 'research' AND (v.source_id IS NULL OR s.kind != 'manuscript')",
+            "Figure",
+        ))
     return labels
 
 
@@ -738,7 +822,9 @@ def render_viz(ws: Workspace, slug: str, *, fmt: str = "layout") -> Any:
     if fmt == "graphml":
         return viz_export.export_graphml(computed)
     if fmt == "layout":
-        computed["citation_labels"] = resolve_viz_citation_labels(ws, computed)
+        vscope = str(row.get("scope") or "research")
+        dids = viz_dossier_ids(ws.db.conn, row.get("source_id")) if vscope == "grading" else None
+        computed["citation_labels"] = resolve_viz_citation_labels(ws, computed, viz_scope=vscope, dossier_ids=dids)
     return {"meta": row, "spec": spec, "layout": computed}
 
 

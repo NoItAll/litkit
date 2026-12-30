@@ -320,4 +320,77 @@ describe('markdown-ast safety and features', () => {
     expect(src).toContain('@for (target of figures(b.tokens); track $index)');
     expect(src).not.toContain('@for (target of figures(b.tokens); track target)');
   });
+
+  it('parses LaTeX \\(...\\), inline $$...$$, single/multi-line \\[...\\] math, table pipes in \\(...\\), and unclosed streaming fences', () => {
+    const inline = parseInline('Given \\( x^2 + y^2 = z^2 \\) and $$\\alpha + \\beta$$ with \\\\(not math).');
+    expect(inline).toEqual([
+      { kind: 'text', text: 'Given ' },
+      { kind: 'math_inline', tex: 'x^2 + y^2 = z^2' },
+      { kind: 'text', text: ' and ' },
+      { kind: 'math_inline', tex: '\\alpha + \\beta' },
+      { kind: 'text', text: ' with \\\\(not math).' },
+    ]);
+
+    const blocks = parseMarkdown([
+      '\\[ E = mc^2 \\]',
+      '',
+      '\\[',
+      '\\sum_{i=1}^{n} x_i',
+      '\\]',
+      '',
+      '| Expr | Value |',
+      '| --- | --- |',
+      '| \\( P(A|B) \\) | $$a|b$$ |',
+    ].join('\n'));
+    expect(blocks[0]).toEqual({ kind: 'math_block', tex: 'E = mc^2' });
+    expect(blocks[1]).toEqual({ kind: 'math_block', tex: '\\sum_{i=1}^{n} x_i' });
+    expect(blocks[2].kind).toBe('table');
+    if (blocks[2].kind === 'table') {
+      expect(blocks[2].rows[0]).toEqual([
+        [{ kind: 'math_inline', tex: 'P(A|B)' }],
+        [{ kind: 'math_inline', tex: 'a|b' }],
+      ]);
+    }
+
+    const streamingMermaid = parseMarkdown('```mermaid\ngraph TD\n  A --> B');
+    expect(streamingMermaid).toEqual([{ kind: 'mermaid', text: 'graph TD\n  A --> B', unclosed: true }]);
+
+    const closedMermaid = parseMarkdown('```mermaid\ngraph TD\n  A --> B\n```');
+    expect(closedMermaid).toEqual([{ kind: 'mermaid', text: 'graph TD\n  A --> B' }]);
+
+    const streamingMath = parseMarkdown('\\[\n\\int_0^1 x dx');
+    expect(streamingMath).toEqual([{ kind: 'math_block', tex: '\\int_0^1 x dx', unclosed: true }]);
+
+    // Multiple $$...$$ on a single line must parse as inline math tokens, not one broken math_block
+    const multiInline = parseMarkdown('$$x = 1$$ and $$y = 2$$');
+    expect(multiInline).toEqual([
+      {
+        kind: 'paragraph',
+        tokens: [
+          { kind: 'math_inline', tex: 'x = 1' },
+          { kind: 'text', text: ' and ' },
+          { kind: 'math_inline', tex: 'y = 2' },
+        ],
+      },
+    ]);
+
+    // Whitespace-only $$   $$ is preserved as plain text, not dropped
+    const blankMath = parseMarkdown('$$   $$');
+    expect(blankMath).toEqual([{ kind: 'paragraph', tokens: [{ kind: 'text', text: '$$   $$' }] }]);
+
+    // preserveLineBreaks keeps Shift+Enter newlines in user chat bubbles while still parsing Markdown
+    const multilineUser = parseMarkdown('Question 1: **a**\nQuestion 2: $x^2$', 0, { preserveLineBreaks: true });
+    expect(multilineUser).toEqual([
+      {
+        kind: 'paragraph',
+        tokens: [
+          { kind: 'text', text: 'Question 1: ' },
+          { kind: 'bold', text: 'a' },
+          { kind: 'br' },
+          { kind: 'text', text: 'Question 2: ' },
+          { kind: 'math_inline', tex: 'x^2' },
+        ],
+      },
+    ]);
+  });
 });

@@ -1,5 +1,5 @@
 import { Component, inject, input, output } from '@angular/core';
-import { type ChatVizEvent, formatMsgRotationNotice } from '../core/chat-panel-helpers';
+import { type ChatVizEvent, formatMsgRotationNotice, isVizCommandText, stripVizCommandText } from '../core/chat-panel-helpers';
 import { CiteModalService } from '../core/cite-modal.service';
 import { citedItems, shortModelName } from '../core/ui-utils';
 import type { ChatLiveTool } from '../core/workspace-state.service';
@@ -24,7 +24,7 @@ export interface MessageVizSlot {
           {{ emptyHint() || (mode() === 'reader'
             ? 'Discuss this source. Type / for modes, /viz subagent, or /compact.'
             : mode() === 'manuscript'
-              ? 'Ask about this manuscript, attached materials, or citations. Type / for modes or /compact.'
+              ? 'Ask about this manuscript, attached materials, or citations. Type / for modes, /viz subagent, or /compact.'
               : 'Discuss across your sources. Type / for modes, /viz subagent, or /compact.') }}
         </p>
       </div>
@@ -46,7 +46,13 @@ export interface MessageVizSlot {
                 }
               </div>
             }
-            <div class="user-text">{{ isVizMsg ? stripVizCommandText(userContent) : userContent }}</div>
+            <div class="user-text">
+              <lk-safe-markdown
+                [markdown]="isVizMsg ? stripVizCommandText(userContent) : userContent"
+                [renderMermaid]="true"
+                [preserveLineBreaks]="true"
+              />
+            </div>
           </div>
         } @else if (m['role'] === 'notice') {
           <div class="notice-line muted">{{ m['content'] }}</div>
@@ -59,7 +65,7 @@ export interface MessageVizSlot {
               <div class="brief-warn-banner" role="alert">⚠ {{ failText }}</div>
             }
             <lk-chat-tool-trace [tools]="msgTools(m)" [live]="false" />
-            <lk-safe-markdown [markdown]="String(m['content'] || '')" />
+            <lk-safe-markdown [markdown]="String(m['content'] || '')" [renderMermaid]="true" />
             @let vizSlot = messageVizByIndex()[$index];
             @if (vizSlot && vizSlot.events.length > 0) {
               @for (ve of vizSlot.events; track ve.proposal_id || (ve.action + ':' + ve.slug)) {
@@ -67,6 +73,7 @@ export interface MessageVizSlot {
                   [event]="ve"
                   [collapsedByDefault]="vizSlot.olderSlugs.has(ve.slug) && ve.action !== 'proposed'"
                   [showInsertInNote]="showInsertVizInNote()"
+                  [showCopyLink]="mode() !== 'manuscript'"
                   (openViz)="openChatViz.emit($event)"
                   (insertInNote)="insertVizInNote.emit($event)"
                   (linkToChat)="linkVizToChat.emit($event)"
@@ -137,7 +144,7 @@ export interface MessageVizSlot {
           </div>
           <lk-chat-tool-trace [tools]="streamTools()" [live]="true" />
           @if (streamText()) {
-            <lk-safe-markdown [markdown]="streamText()" />
+            <lk-safe-markdown [markdown]="streamText()" [renderMermaid]="true" [streaming]="true" />
           }
         </div>
       </article>
@@ -159,14 +166,16 @@ export interface MessageVizSlot {
     .msg.user { display: flex; justify-content: flex-end; }
     .user-bubble {
       max-width: 82%;
+      min-width: 0;
       padding: 0.55rem 0.85rem;
       border-radius: 12px 12px 3px 12px;
       background: var(--accent-soft);
       color: var(--text);
       border: 1px solid var(--border);
-      white-space: pre-wrap;
       word-break: break-word;
+      overflow-wrap: anywhere;
     }
+    .user-text { min-width: 0; }
     .user-bubble-tags {
       display: flex;
       flex-wrap: wrap;
@@ -266,6 +275,8 @@ export class ChatMessageListComponent {
   readonly citedItems = citedItems;
   readonly shortModel = shortModelName;
   readonly formatMsgRotationNotice = formatMsgRotationNotice;
+  readonly isVizCommandText = isVizCommandText;
+  readonly stripVizCommandText = stripVizCommandText;
 
   readonly chatId = input<string>('');
   readonly mode = input<'reader' | 'synth' | 'manuscript'>('synth');
@@ -290,17 +301,6 @@ export class ChatMessageListComponent {
   readonly openChatViz = output<string>();
   readonly insertVizInNote = output<string>();
   readonly linkVizToChat = output<string>();
-
-  isVizCommandText(text: string): boolean {
-    return this.mode() !== 'manuscript' && /^\/viz(?:\s+|$)/i.test(String(text || '').trimStart());
-  }
-
-  stripVizCommandText(text: string): string {
-    const raw = String(text || '');
-    if (!this.isVizCommandText(raw)) return raw;
-    const stripped = raw.trimStart().replace(/^\/viz\s+/i, '');
-    return stripped || raw;
-  }
 
   msgTools(m: Record<string, unknown>): Record<string, unknown>[] {
     return (m['tools'] as Record<string, unknown>[] | undefined) ?? [];

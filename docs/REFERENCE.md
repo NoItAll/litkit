@@ -117,7 +117,7 @@ tables/grids also offer formula-safe CSV via `csv_cell()`). All HTTP export down
 - **Removing a source**: `GET /api/sources/{ref}/delete-plan` previews items resting solely vs partly on the source
   before `DELETE /api/sources/{ref}`.
 - **Annotations, notes & sparring**: [NOTES.md](NOTES.md).
-- **Manuscripts**: stored under `sources/manuscripts/<id>/`, blocked from evidence/search/knowledge/reviews/viz, and
-  evaluated via `/verify --manuscript` or opt-in `manuscript-chat` (Review Notes & annotations) into
-  `evaluation_findings` / `annotations` with papers-only coverage.
+- **Manuscripts**: stored under `sources/manuscripts/<id>/`, blocked from Research evidence/search/knowledge/reviews/viz
+  (manuscript `/viz` figures stay segregated in `grading` scope per dossier), and evaluated via `/verify --manuscript`
+  or opt-in `manuscript-chat` (Review Notes & annotations) into `evaluation_findings` / `annotations` with papers-only coverage.
 - **Live updates**: `litdesk` subscribes to `GET /api/events` (bounded SSE) for real-time SQLite commit invalidations.

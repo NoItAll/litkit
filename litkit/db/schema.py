@@ -1,7 +1,7 @@
 """Versioned SQLite DDL for litkit (.litkit/litkit.db)."""
 from __future__ import annotations
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 _ACTOR_CHK = "IN ('human', 'agent')"
 _STATE_CHK = "IN ('unchecked', 'objection', 'checked', 'rejected', 'expired')"
@@ -467,6 +467,7 @@ CREATE TABLE IF NOT EXISTS visualizations (
   id            TEXT PRIMARY KEY,
   slug          TEXT NOT NULL UNIQUE,
   title         TEXT NOT NULL,
+  scope         TEXT NOT NULL DEFAULT 'research' CHECK (scope IN ('research', 'grading')),
   scope_json    TEXT NOT NULL DEFAULT '{{}}',
   source_id     TEXT REFERENCES sources(id) ON DELETE SET NULL,
   collection_id TEXT REFERENCES collections(id) ON DELETE SET NULL,

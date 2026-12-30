@@ -447,6 +447,7 @@ class Database:
             ("source_collections", "reason", "TEXT NOT NULL DEFAULT ''"),
             ("sources", "abstract_text", "TEXT NOT NULL DEFAULT ''"),
             ("sources", "abstract_status", "TEXT NOT NULL DEFAULT '' CHECK (abstract_status IN ('', 'found', 'none'))"),
+            ("visualizations", "scope", "TEXT NOT NULL DEFAULT 'research' CHECK (scope IN ('research', 'grading'))"),
         )
         for table, col, col_def in col_adds:
             cols = {r[1] for r in self._conn.execute(f'PRAGMA table_info("{table}")').fetchall()}

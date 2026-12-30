@@ -314,7 +314,6 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
         ("synth_projects", "projects", "Projects", "title", "slug", lambda w, i: export_synth_project(w, i, claim_type_labels=claim_type_labels)),
         ("codebooks", "codebooks", "Codebooks", "title", "slug", lambda w, i: export_codebook(w, i, labels_by_src=labels_by_src)),
         ("clusters", "clusters", "Clusters", "title", "slug", lambda w, i: export_cluster(w, i, claim_type_labels=claim_type_labels)),
-        ("visualizations", "visualizations", "Visualizations", "title", "slug", export_viz),
         ("collections", "collections", "Collections", "name", "id", export_collection),
         ("studies", "studies", "Studies", "name", "id", export_study),
         ("works", "works", "Cited Works", "title", "slug", export_work),
@@ -337,6 +336,25 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
                 links.append(f"- [{_esc_md_label(lbl)}]({md_path})")
         if links:
             section_links[heading] = links
+
+    viz_links: list[str] = []
+    grading_viz_links: list[str] = []
+    for r in ws.db.conn.execute("SELECT id, title, slug, scope FROM visualizations ORDER BY slug").fetchall():
+        is_grading = (r["scope"] or "research") == "grading"
+        folder = "manuscripts/visualizations" if is_grading else "visualizations"
+        try:
+            added = _merge(bundle, folder, export_viz(ws, r["id"]))
+        except LookupError:
+            continue
+        md_path = next((p for p in added if p.endswith(".md")), None)
+        if md_path:
+            entry = f"- [{_esc_md_label(str(r['title'] or r['slug'] or r['id']))}]({md_path})"
+            if is_grading:
+                grading_viz_links.append(entry)
+            else:
+                viz_links.append(entry)
+    if viz_links:
+        section_links["Visualizations"] = viz_links
 
     review_links: list[str] = []
     eval_links: list[str] = []
@@ -406,6 +424,8 @@ def export_workspace_bundle(ws: Workspace, *, include_text: bool = False) -> Exp
         index += ["## Grading Evaluations (Segregated)", "", *eval_links, ""]
     if grading_note_links:
         index += ["## Grading Notes (Segregated)", "", *grading_note_links, ""]
+    if grading_viz_links:
+        index += ["## Manuscript Visualizations (Segregated)", "", *grading_viz_links, ""]
     if ms_chat_links:
         index += ["## Manuscript Chats (Segregated)", "", *ms_chat_links, ""]
 

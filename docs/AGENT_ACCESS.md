@@ -40,14 +40,14 @@ Access is enforced in **two independent layers**:
 | `lint` | `/lint`: repairs faulty AI items & proposes fixes on human items | `sources/papers/*` | none | none |
 | `verify` | `/verify`: dispatches checkers & runs manuscript evaluations | `sources/papers/*` (manuscripts via `litkit_source_read` on `--manuscript` only) | `verifier`, `point-checker`, `second-reader`, `blind-auditor` | `lit-verify-manuscript` |
 | `verifier` | Judges agent-written claims against their verbatim quotes | `sources/papers/*` | none | `lit-verify-claims` |
-| `manuscript-chat` | Grading Mode chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate`/`litkit_eval_record` & library scope via `litkit_source_read`) | none (uses `litkit_source_read`) | none | `lit-manuscript-chat` |
+| `manuscript-chat` | Grading chat over active dossier + attachments (read-only by default; opt-in `litkit_annotate`/`litkit_eval_record` & library scope; `/viz` via subagent) | none (`litkit_source_read`) | `visualizer` | `lit-manuscript-chat` |
 | `point-checker` | `/verify --note`: marks note statements (`litkit_note_marks`) | `sources/papers/*` | none | `lit-verify-note` |
 | `second-reader` | `/verify --blind <review>`: blind extraction (`litkit_blind_write`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify-blind-grid` |
 | `blind-auditor` | `/verify --blind`: blind fact audit (`litkit_objection`) | `sources/papers/*` (`raw.md`, `tables/`, `source.pdf`) | none | `lit-verify-blind-audit` |
 | `litdesk-chat` | Single-paper Reader chat (read-only & local by default; live `Search library` & `Propose` gating; `/viz` via subagent) | none (uses `litkit_source_read`) | `visualizer` | `READER_SKILLS` |
 | `analyst` | Read-only cross-paper Q&A (`/query`) and discussion/sparring jobs (`/discuss`, `/brainstorm`, `/criticize`, `/counterfactual`, `/devil`) | `sources/papers/*` | none | `lit-ask` |
 | `analyst-propose` | Interactive Synth chat (read-only by default; live `Propose` gating via `chats.propose_enabled`; `/viz` via subagent) | `sources/papers/*` | `visualizer` | `SYNTH_SKILLS` |
-| `visualizer` | Subagent for Research chat `/viz`: builds & patches figures (`litkit_viz_*`) from parent chat's grounded brief | none (reads via `litkit_viz_*`) | none | `lit-viz` |
+| `visualizer` | Subagent for chat `/viz` (Synth, Reader, Grading/Manuscript): builds & patches scoped figures (`litkit_viz_*`) from parent chat's brief | none (reads via `litkit_viz_*`) | none | `lit-viz` |
 
 `READER_SKILLS`: `lit-ask`, `lit-read`, `lit-read-rq`, `lit-critique`, `lit-code`, `lit-propose-summary`. `SYNTH_SKILLS`: `lit-ask`, `lit-propose-synthesis`, `lit-propose-compare`, `lit-propose-clusters`, `lit-propose-summary`.
 
@@ -108,7 +108,7 @@ toggling `Search library`, scope, or `Allow proposals` / `Allow annotations & re
 `agent_app.py` without session resets. `agent_app.py` binds chat sessions 1-to-1 to `chats` (`agent <-> kind`), enforces
 turn-scoped `chats.propose_enabled` fail-closed across `MUTATING_TOOLS` (reset on turn end, `stop_chat`, startup), pins
 Reader writes (redacting out-of-scope `work_add`/`method_add` refs and rejecting out-of-scope `review_id`/`project_id`),
-enforces `visualizer` parent-chat scope (fail-closed, blocking Grading parents), auto-attaches Synth `project_id` in
+enforces `visualizer` parent-chat scope (fail-closed; Grading pins dossier-scoped `grading` figures), auto-attaches Synth `project_id` in
 `k_add`, and scopes Synth reads (unioning `linked_refs`; keeping workspace `rq-`/`sf-`/unlinked `mo-` visible), while
 `runner/prompt_context.py` filters `<attached-context>` `linked_refs`. Paginated list/grid tools (`review_grid`,
 `blind_claims`, `k_read`, `source_get`, `note_read`, `viz_read`, `workspace_list`) and `source_id`/`unit_types` filters

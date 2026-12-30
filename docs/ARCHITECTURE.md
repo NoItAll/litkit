@@ -35,7 +35,7 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 | Models | `models/common.py` | `StrictModel` (`extra="forbid"`, `allow_inf_nan=False`), `Actor` (`human\|agent`), UTC ISO-8601 `now_iso()`, `CheckInfo` (`○ ⚠ ✓ ✗ ↻`), `Provenance`, `GradeAssessment`, `forbid_user_keys()` |
 | Models | `models/entities.py` | single-source read/response models for all entities (sources, blocks, quotes, items, reviews, proposals, notes, chats, visualizations) |
 | Models | `models/agent_inputs.py` | strictly authority-free `Agent*Input` DTOs physically omitting `owner`, `origin_*`, `approved_at`, `check_*`, `retracted*` |
-| DB | `db/schema.py` | versioned SQLite DDL (`SCHEMA_VERSION = 17`): 50 relational tables (`meta_schema` + 49 domain tables: `collections` tree, `note_folders` tree, `synth_projects`, `codebooks`, `note_versions`) + `search_fts` FTS5 |
+| DB | `db/schema.py` | versioned SQLite DDL (`SCHEMA_VERSION = 18`): 50 relational tables (`meta_schema` + 49 domain tables: `collections` tree, `note_folders` tree, `synth_projects`, `codebooks`, `note_versions`) + `search_fts` FTS5 |
 | DB | `db/connection.py` | hardened WAL `Database` (`0600`, `foreign_keys=ON`, `trusted_schema=OFF`, no `enable_load_extension`), atomic `BEGIN IMMEDIATE` `Tx` logging row deltas to `revisions` + commit listeners |
 | DB | `db/guards.py` | `require_write_permission`, `require_quote_writable`, `require_non_manuscript`, atomic `promote_record_to_human` (cascading to backing quotes), `AuthorityError`/`ManuscriptError`/`UndoConflictError` |
 | DB | `db/revisions.py` | append-only `revisions` queries, chronological `entity_history()`, conflict-safe atomic `undo_session()` |
@@ -59,7 +59,7 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 |---|---|---|
 | `.litkit/litkit.db` (`-wal`, `-shm`) & `settings.json` | `litkit-docker` only | canonical SQLite DB (`0600`, WAL) + persisted settings (`0600`): sources, blocks, quotes, items, relations, checks, proposals, reviews, notes, chats, clusters, viz, FTS5, `embeddings`, `revisions` |
 | `sources/papers/<id>/` | `litkit-docker` rw; `sbx` `:ro` | immutable extracted media: `source.pdf`/`.txt`, `raw.md`, `tables/` |
-| `sources/manuscripts/<id>/` | `litkit-docker` rw (not mounted in `sbx`; MCP only for `verify`/`manuscript-chat`) | segregated manuscript bodies & attached materials (never enter evidence, search, knowledge, reviews, or visualizations) |
+| `sources/manuscripts/<id>/` | `litkit-docker` rw (not mounted in `sbx`; MCP only for `verify`/`manuscript-chat`) | segregated manuscript bodies & attached materials (never enter Research evidence, search, knowledge, reviews, or Research viz) |
 | `inbox/` | host / `litkit-docker` only (not mounted in `sbx`) | waiting PDFs/texts; `inbox` subagent reads capped page-1 excerpts via `litkit_inbox_list` and files via `litkit_inbox_file` |
 | `exports/` | `litkit-docker` | CLI/agent export output directory (ZIP-slip and symlink checked) |
 
@@ -74,7 +74,9 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
    preserving immutable `origin_actor` and `origin_model` for audit trails. Agents can
    never overwrite, unlink, or drop any `owner == "human"` record — even if `check_state == "expired"` (`↻`) — and must
    submit a proposal instead.
-4. **Manuscript isolation**: `require_non_manuscript()` blocks manuscripts from evidence, search, knowledge, collections, reviews, and visualizations; evaluated via `/verify --manuscript` and opt-in `manuscript-chat` into `evaluation_findings` / `annotations`.
+4. **Manuscript isolation**: `require_non_manuscript()` blocks manuscripts from Research evidence, search, knowledge,
+   collections, reviews, and Research visualizations; evaluated via `/verify --manuscript` and opt-in `manuscript-chat`
+   into `evaluation_findings` / `annotations` (with dossier-scoped `grading` visualizations).
 
 ## Safety, Undo & testing
 - Isolation, MCP boundary, HTTP, DB & Docker guards: [SAFETY.md](SAFETY.md); atomic SQLite Undo: [UNDO.md](UNDO.md).

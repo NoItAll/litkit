@@ -77,6 +77,23 @@ export class CiteModalService {
     this.push({ kind: 'viz', vizRef: clean });
   }
 
+  /** Open a citation chip clicked inside a visualization (supports text-only dossier sources in grading viz). */
+  openVizRecord(target: string, isGrading: boolean): void {
+    const clean = target.trim();
+    if (!clean) return;
+    if (
+      isGrading &&
+      !clean.includes(':') &&
+      !clean.includes('#') &&
+      !/^notes\//i.test(clean) &&
+      !/^(?:q|fn|fa|sf|mo|rq)-[a-z0-9_-]+$/i.test(clean)
+    ) {
+      this.openSource(clean);
+      return;
+    }
+    this.openTarget(clean);
+  }
+
   openTarget(target: string, opts?: { scope?: NoteScope }): void {
     const clean = target.trim();
     if (!clean) return;

@@ -570,9 +570,24 @@ def delete_source(ws: Workspace, ref: str, *, delete_item_ids: list[str] | None 
             (owned_json,),
         ).fetchall():
             tx.update_row("works", {"id": r["id"]}, {"matched_source_id": None})
-        for tbl in ("visualizations", "methods"):
-            for r in tx.conn.execute(f'SELECT id FROM "{tbl}" WHERE source_id IN ({JSON_EACH_SQL})', (owned_json,)).fetchall():
-                tx.update_row(tbl, {"id": r["id"]}, {"source_id": None})
+        for r in tx.conn.execute(
+            f"SELECT id, slug, scope FROM visualizations WHERE source_id IN ({JSON_EACH_SQL})",
+            (owned_json,),
+        ).fetchall():
+            if (r["scope"] or "research") == "grading":
+                if src["kind"] == "manuscript" and src.get("parent_source_id"):
+                    tx.update_row("visualizations", {"id": r["id"]}, {"source_id": src["parent_source_id"]})
+                else:
+                    for pr in tx.conn.execute(
+                        "SELECT id FROM proposals WHERE target_type = 'viz' AND target_id IN (?, ?)",
+                        (r["id"], r["slug"]),
+                    ).fetchall():
+                        tx.delete_row("proposals", {"id": pr["id"]})
+                    tx.delete_row("visualizations", {"id": r["id"]})
+            else:
+                tx.update_row("visualizations", {"id": r["id"]}, {"source_id": None})
+        for r in tx.conn.execute(f"SELECT id FROM methods WHERE source_id IN ({JSON_EACH_SQL})", (owned_json,)).fetchall():
+            tx.update_row("methods", {"id": r["id"]}, {"source_id": None})
         for r in tx.conn.execute(
             f"SELECT id FROM sources WHERE follows_source_id IN ({JSON_EACH_SQL}) AND id NOT IN ({JSON_EACH_SQL})",
             (owned_json, owned_json),

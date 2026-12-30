@@ -209,11 +209,11 @@ def chat_scope_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
 
 
 def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
-    """Resolve parent Research chat scope when `visualizer` is invoked as a chat subagent (fail-closed)."""
+    """Resolve parent chat scope when `visualizer` is invoked as a chat subagent (fail-closed)."""
     if info.agent != "visualizer":
         return None
     if not info.parent_id:
-        raise AuthorityError("visualizer subagent must be bound to an active Research chat")
+        raise AuthorityError("visualizer subagent must be bound to an active chat")
     cur_sid: str | None = info.parent_id
     seen: set[str] = set()
     row = None
@@ -231,11 +231,22 @@ def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
         ).fetchone()
         cur_sid = str(prow["parent_id"]) if prow is not None and prow["parent_id"] else None
     if row is None:
-        raise AuthorityError("visualizer subagent is not bound to an active Research chat")
-    if row["kind"] == "manuscript":
-        raise AuthorityError("visualizations are disabled in Grading / manuscript chats")
+        raise AuthorityError("visualizer subagent is not bound to an active chat")
     scope = json.loads(row["scope_json"] or "{}")
     own_sid = str(row["source_id"]) if row["source_id"] else None
+    if row["kind"] == "manuscript":
+        att_rows = sources.list_sources(ws, kind="manuscript", parent_source_id=own_sid) if own_sid else []
+        dossier_ids = {s for s in (own_sid, *(str(a["id"]) for a in att_rows)) if s}
+        lib = resolve_library_scope(ws, own_sid, scope, include_own=False)
+        return {
+            "kind": "manuscript",
+            "own_source_id": own_sid,
+            "project_id": None,
+            "search_library": lib.search_library,
+            "allowed_paper_ids": set(lib.allowed_paper_ids) if lib.allowed_paper_ids is not None else None,
+            "allowed_collection_ids": lib.allowed_collection_ids,
+            "dossier_ids": dossier_ids,
+        }
     if row["kind"] == "reader":
         lib = resolve_library_scope(ws, own_sid, scope, include_own=True)
         return {
@@ -254,6 +265,18 @@ def visualizer_parent_policy(ws: Workspace, info: Any) -> dict[str, Any] | None:
         "allowed_paper_ids": None,
         "allowed_collection_ids": None,
     }
+
+
+def active_manuscript_viz_dossier_ids(
+    policy: dict[str, Any] | None,
+    viz_parent: dict[str, Any] | None,
+) -> set[str] | None:
+    """Return active dossier IDs when caller is a manuscript chat or its visualizer subagent, else None."""
+    if viz_parent is not None and viz_parent["kind"] == "manuscript":
+        return set(viz_parent.get("dossier_ids") or ())
+    if policy is not None and policy["kind"] == "manuscript":
+        return set(policy.get("dossier_ids") or ())
+    return None
 
 
 def is_viz_reader_restricted(viz_parent: dict[str, Any] | None) -> bool:
@@ -686,6 +709,7 @@ def viz_propose_if_human(
         actor="agent",
         model=model,
         session_id=sid,
+        allow_grading_viz=((existing.get("scope") or "research") == "grading"),
     )
     if prop.get("already_dismissed"):
         return {

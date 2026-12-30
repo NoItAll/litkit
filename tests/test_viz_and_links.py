@@ -624,13 +624,113 @@ class ChatVisualizerSubagentAndProposalTests(WorkspaceCase):
             "edges": [],
         }
 
-        # 1. Manuscript-parent visualizer subagent is strictly refused (403)
-        r_ms = aclient.post(
+        # 1. Manuscript-parent visualizer subagent creates a dossier-scoped grading figure (propose_enabled=0)
+        #    and cannot target Research sources, collections, or Research figures.
+        ms_spec = {
+            "kind": "graph",
+            "title": "Student Method Flow",
+            "nodes": [{"id": "s1", "label": "Draft claim", "citations": [f"{self.ms['slug']}, p. 1"]}],
+            "edges": [],
+        }
+        r_ms_bad_src = aclient.post(
             "/agent-mcp/call",
-            json={"name": "viz_save", "arguments": {"slug": "bad-ms", "title": "Bad", "spec": base_spec}},
+            json={"name": "viz_save", "arguments": {"slug": "bad-ms-src", "title": "Bad", "source_id": self.src["id"], "spec": ms_spec}},
             headers={"X-OpenCode-Session": "ses-ms-viz"},
         )
-        self.assertEqual(r_ms.status_code, 403)
+        self.assertEqual(r_ms_bad_src.status_code, 403)
+        r_ms_bad_col = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_save", "arguments": {"slug": "bad-ms-col", "title": "Bad", "collection_id": "any", "spec": ms_spec}},
+            headers={"X-OpenCode-Session": "ses-ms-viz"},
+        )
+        self.assertEqual(r_ms_bad_col.status_code, 403)
+        r_ms = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_save", "arguments": {"slug": "ms-flow", "title": "Student Method Flow", "spec": ms_spec}},
+            headers={"X-OpenCode-Session": "ses-ms-viz"},
+        )
+        self.assertEqual(r_ms.status_code, 200, r_ms.text)
+        self.assertEqual(r_ms.json()["result"]["status"], "saved")
+        self.assertEqual(r_ms.json()["result"]["scope"], "grading")
+        self.assertEqual(r_ms.json()["result"]["source_id"], self.ms["id"])
+
+        # Grading figure stays strictly hidden from Research API, Research visualizer, and Research references
+        self.assertEqual([v["slug"] for v in hclient.get("/api/synthesis/viz").json()], [])
+        self.assertEqual([v["slug"] for v in hclient.get("/api/synthesis/viz", params={"scope": "grading", "source_id": self.ms["id"]}).json()], ["ms-flow"])
+        r_synth_list = aclient.post("/agent-mcp/call", json={"name": "viz_read", "arguments": {}}, headers={"X-OpenCode-Session": "ses-synth-viz"})
+        self.assertEqual(r_synth_list.status_code, 200)
+        synth_list_res = r_synth_list.json()["result"]
+        self.assertEqual(synth_list_res["items"] if isinstance(synth_list_res, dict) else synth_list_res, [])
+        r_synth_read_ms = aclient.post("/agent-mcp/call", json={"name": "viz_read", "arguments": {"slug": "ms-flow"}}, headers={"X-OpenCode-Session": "ses-synth-viz"})
+        self.assertEqual(r_synth_read_ms.status_code, 403)
+        r_synth_overwrite_ms = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_save", "arguments": {"slug": "ms-flow", "title": "Hijack", "spec": base_spec}},
+            headers={"X-OpenCode-Session": "ses-synth-viz"},
+        )
+        self.assertEqual(r_synth_overwrite_ms.status_code, 403)
+        self.assertNotIn("viz:ms-flow", {i["target"] for i in notes_chats.suggest_references(self.ws, "viz:")["items"]})
+        with self.assertRaises(LookupError):
+            notes_chats.resolve_reference(self.ws, "viz:ms-flow")
+
+        # Grading figure citation labels resolve its active dossier without leaking other manuscripts
+        ms_rendered = synthesis.render_viz(self.ws, "ms-flow", fmt="layout")
+        self.assertEqual(ms_rendered["meta"]["scope"], "grading")
+        self.assertEqual(ms_rendered["layout"]["citation_labels"].get(f"{self.ms['slug']}, p. 1"), "Student Draft, p. 1")
+
+        # Human-approved grading figure proposals stay off Research Desk and apply-copy preserves grading scope
+        self.assertEqual(hclient.post("/api/synthesis/viz/ms-flow/approve").status_code, 200)
+        r_ms_prop = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_save", "arguments": {"slug": "ms-flow", "patch": {"add_nodes": [{"id": "s2", "label": "Follow-up"}]}}},
+            headers={"X-OpenCode-Session": "ses-ms-viz"},
+        )
+        self.assertEqual(r_ms_prop.status_code, 200, r_ms_prop.text)
+        ms_pid = r_ms_prop.json()["result"]["proposal_id"]
+        self.assertEqual(r_ms_prop.json()["result"]["status"], "proposed")
+        self.assertEqual(proposals.count_open(self.ws), 0)
+        self.assertEqual(proposals.list_proposals(self.ws), [])
+        r_ms_prev = hclient.get(f"/api/proposals/{ms_pid}/preview")
+        self.assertEqual(r_ms_prev.status_code, 200, r_ms_prev.text)
+        self.assertEqual(r_ms_prev.json()["scope"], "grading")
+        r_ms_copy = hclient.post(f"/api/proposals/{ms_pid}/apply-copy", json={})
+        self.assertEqual(r_ms_copy.status_code, 200, r_ms_copy.text)
+        self.assertEqual(r_ms_copy.json()["viz"]["scope"], "grading")
+        self.assertEqual(r_ms_copy.json()["viz"]["source_id"], self.ms["id"])
+
+        # Research agents cannot submit litkit_propose against a grading visualization
+        with self.assertRaises(ManuscriptError):
+            proposals.create_proposal(
+                self.ws,
+                kind="edit",
+                target_type="viz",
+                target_id="ms-flow",
+                after={"title": "Hijacked"},
+                actor="agent",
+            )
+
+        # manuscript-chat can call litkit_viz_read directly even when search_library=False (dossier-only)
+        sessions["ses-ms"] = SessionInfo(session_id="ses-ms", agent="manuscript-chat", model="m/v")
+        r_mc_viz = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_read", "arguments": {}},
+            headers={"X-OpenCode-Session": "ses-ms"},
+        )
+        self.assertEqual(r_mc_viz.status_code, 200, r_mc_viz.text)
+        mc_res = r_mc_viz.json()["result"]
+        mc_items = mc_res["items"] if isinstance(mc_res, dict) else mc_res
+        self.assertEqual({i["slug"] for i in mc_items}, {"ms-flow", "ms-flow-2"})
+
+        # viz_export for grading figures segregates files under exports/manuscripts/visualizations/
+        r_ms_exp_ok = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_export", "arguments": {"slug": "ms-flow"}},
+            headers={"X-OpenCode-Session": "ses-ms-viz"},
+        )
+        self.assertEqual(r_ms_exp_ok.status_code, 200, r_ms_exp_ok.text)
+        exported_files = r_ms_exp_ok.json()["result"]["files"]
+        self.assertTrue(exported_files)
+        self.assertTrue(all(f.startswith("exports/manuscripts/visualizations/") for f in exported_files), exported_files)
 
         # 2. Synth chat visualizer works WITHOUT Allow proposals (propose_enabled=0)
         r_save = aclient.post(
@@ -774,7 +874,36 @@ class ChatVisualizerSubagentAndProposalTests(WorkspaceCase):
         self.assertEqual(r_rd_ok.status_code, 200, r_rd_ok.text)
         self.assertEqual(r_rd_ok.json()["result"]["source_id"], self.src["id"])
 
-        # 6. gate.py allows subagent: visualizer on analyst-propose & litdesk-chat, denies on manuscript-chat & analyst
+        # 5b. Manuscript visualizer cannot read, modify, or export Research figures (or other dossiers' figures)
+        r_ms_read_res = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_read", "arguments": {"slug": "sleep-mech"}},
+            headers={"X-OpenCode-Session": "ses-ms-viz"},
+        )
+        self.assertEqual(r_ms_read_res.status_code, 403)
+        r_ms_patch_res = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_save", "arguments": {"slug": "sleep-mech", "patch": {"add_nodes": [{"id": "x", "label": "X"}]}}},
+            headers={"X-OpenCode-Session": "ses-ms-viz"},
+        )
+        self.assertEqual(r_ms_patch_res.status_code, 403)
+        r_ms_exp_res = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_export", "arguments": {"slug": "sleep-mech"}},
+            headers={"X-OpenCode-Session": "ses-ms-viz"},
+        )
+        self.assertEqual(r_ms_exp_res.status_code, 403)
+        r_ms_list = aclient.post(
+            "/agent-mcp/call",
+            json={"name": "viz_read", "arguments": {}},
+            headers={"X-OpenCode-Session": "ses-ms-viz"},
+        )
+        self.assertEqual(r_ms_list.status_code, 200)
+        ms_list_res = r_ms_list.json()["result"]
+        ms_items = ms_list_res["items"] if isinstance(ms_list_res, dict) else ms_list_res
+        self.assertEqual({i["slug"] for i in ms_items}, {"ms-flow", "ms-flow-2"})
+
+        # 6. gate.py allows subagent: visualizer on analyst-propose, litdesk-chat & manuscript-chat; denies on analyst
         gate_spec = importlib.util.spec_from_file_location("litkit_gate_test", Path(__file__).resolve().parent.parent / "docker" / "gate.py")
         assert gate_spec and gate_spec.loader
         gate = importlib.util.module_from_spec(gate_spec)
@@ -782,8 +911,8 @@ class ChatVisualizerSubagentAndProposalTests(WorkspaceCase):
         self.assertTrue(gate._session({"agent": "analyst-propose", "permissions": _chat_permissions(kind="synth", propose=True)}))
         self.assertTrue(gate._session({"agent": "litdesk-chat", "permissions": _chat_permissions(kind="reader", propose=True)}))
         self.assertTrue(gate._session({"agent": "manuscript-chat", "permissions": _chat_permissions(kind="manuscript", propose=True)}))
-        ms_with_viz = [*_chat_permissions(kind="manuscript", propose=True), {"action": "subagent", "resource": "visualizer", "effect": "allow"}]
-        self.assertFalse(gate._session({"agent": "manuscript-chat", "permissions": ms_with_viz}))
+        ms_with_other_sub = [*_chat_permissions(kind="manuscript", propose=True), {"action": "subagent", "resource": "extractor", "effect": "allow"}]
+        self.assertFalse(gate._session({"agent": "manuscript-chat", "permissions": ms_with_other_sub}))
         an_with_viz = [*_chat_permissions(kind="synth", propose=False), {"action": "subagent", "resource": "visualizer", "effect": "allow"}]
         self.assertFalse(gate._session({"agent": "analyst", "permissions": an_with_viz}))
 
@@ -1488,6 +1617,151 @@ class VizCitationLabelsTests(WorkspaceCase):
         self.assertNotIn(fn_ms_rej["id"], labels)
         self.assertNotIn(f"viz:{ms_viz['slug']}", labels)
         self.assertNotIn("Private Manuscript", json.dumps(labels))
+
+    def test_grading_viz_export_cascade_linked_context_and_v18_migration(self) -> None:
+        import sqlite3
+        from litkit.api.runner.prompt_context import format_linked_context
+        from litkit.db import SCHEMA_VERSION
+        from litkit.export import export_workspace_bundle
+
+        self.assertGreaterEqual(SCHEMA_VERSION, 18)
+
+        # Create two separate manuscript dossiers (dossier A with an attachment, dossier B)
+        ms_a_txt = Path(self.ws.root) / "ms-a.txt"
+        ms_a_txt.write_text("Dossier A\n\nPrimary manuscript paragraph.\n", encoding="utf-8")
+        ms_a = ingest.ingest_transcript(self.ws, ms_a_txt, title="Dossier A", actor="human")
+        att_a_txt = Path(self.ws.root) / "att-a.txt"
+        att_a_txt.write_text("Interview A\n\nParticipant answer.\n", encoding="utf-8")
+        att_a = ingest.ingest_transcript(self.ws, att_a_txt, title="Interview A", actor="human")
+        ms_b_txt = Path(self.ws.root) / "ms-b.txt"
+        ms_b_txt.write_text("Dossier B\n\nOther student manuscript.\n", encoding="utf-8")
+        ms_b = ingest.ingest_transcript(self.ws, ms_b_txt, title="Dossier B", actor="human")
+        self.ws.db.conn.execute("UPDATE sources SET kind = 'manuscript' WHERE id IN (?, ?, ?)", (ms_a["id"], att_a["id"], ms_b["id"]))
+        self.ws.db.conn.execute("UPDATE sources SET parent_source_id = ? WHERE id = ?", (ms_a["id"], att_a["id"]))
+        self.ws.db.conn.commit()
+
+        spec_a = {"kind": "graph", "title": "Dossier A Map", "nodes": [{"id": "n1", "label": "Interview", "citations": [f"{att_a['slug']}, p. 1", f"{ms_b['slug']}, p. 1"]}], "edges": []}
+        spec_b = {"kind": "graph", "title": "Dossier B Map", "nodes": [{"id": "n1", "label": "B"}], "edges": []}
+        spec_r = {"kind": "graph", "title": "Research Map", "nodes": [{"id": "n1", "label": "R"}], "edges": []}
+        synthesis.save_viz(self.ws, "dos-a-fig", title="Dossier A Map", spec=spec_a, viz_scope="grading", source_id=att_a["id"], actor="agent")
+        synthesis.save_viz(self.ws, "dos-b-fig", title="Dossier B Map", spec=spec_b, viz_scope="grading", source_id=ms_b["id"], actor="agent")
+        synthesis.save_viz(self.ws, "res-fig", title="Research Map", spec=spec_r, viz_scope="research", source_id=self.src["id"], actor="agent")
+
+        # Unattached grading visualizations are refused at the service layer
+        with self.assertRaises(ValueError):
+            synthesis.save_viz(self.ws, "orphan-ms", title="Orphan", spec=spec_b, viz_scope="grading", actor="human")
+
+        # GET /api/synthesis/viz?scope=grading&source_id=<dossier_root> includes attachment-linked dossier figures
+        from litkit.api.human_app import create_human_app
+        from tests.asgi_client import TestClient
+
+        hclient = TestClient(create_human_app(self.ws, token="t"), base_url="http://127.0.0.1:8765")
+        hclient.get("/?token=t", follow_redirects=False)
+        self.assertEqual(
+            [v["slug"] for v in hclient.get("/api/synthesis/viz", params={"scope": "grading", "source_id": ms_a["id"]}).json()],
+            ["dos-a-fig"],
+        )
+
+        # delete_viz also cleans up proposals so resolved grading proposals never leak into /api/proposals
+        from litkit.services import proposals
+
+        synthesis.approve_viz(self.ws, "dos-b-fig")
+        prop_b = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="viz",
+            target_id="dos-b-fig",
+            after={"title": "Dossier B Map v2"},
+            actor="agent",
+            allow_grading_viz=True,
+        )
+        proposals.dismiss_proposal(self.ws, prop_b["id"], actor="human")
+        synthesis.delete_viz(self.ws, "dos-b-fig")
+        self.assertEqual(proposals.list_proposals(self.ws, status=None, include_manuscripts=False), [])
+        # Re-create dos-b-fig for remaining isolation checks
+        synthesis.save_viz(self.ws, "dos-b-fig", title="Dossier B Map", spec=spec_b, viz_scope="grading", source_id=ms_b["id"], actor="agent")
+
+        # Citation labels for grading viz resolve active dossier + attachment only, never other dossiers
+        labels_a = synthesis.render_viz(self.ws, "dos-a-fig", fmt="layout")["layout"]["citation_labels"]
+        self.assertEqual(labels_a.get(f"{att_a['slug']}, p. 1"), "Interview A, p. 1")
+        self.assertNotIn(f"{ms_b['slug']}, p. 1", labels_a)
+        self.assertNotIn("Dossier B", json.dumps(labels_a))
+
+        # Linked context in manuscript chat resolves active dossier grading viz only (blocks Research & other dossier)
+        ctx_a = format_linked_context(
+            self.ws,
+            ["viz:dos-a-fig", "viz:dos-b-fig", "viz:res-fig"],
+            skip_note_ids=set(),
+            chat_kind="manuscript",
+            allowed_paper_ids=set(),
+            dossier_ids={ms_a["id"], att_a["id"]},
+        )
+        self.assertIn("viz:dos-a-fig", ctx_a)
+        self.assertNotIn("viz:dos-b-fig", ctx_a)
+        self.assertNotIn("viz:res-fig", ctx_a)
+
+        # Workspace export segregates grading visualizations under manuscripts/visualizations/
+        bundle = export_workspace_bundle(self.ws)
+        self.assertIn("visualizations/res-fig.md", bundle.files)
+        self.assertIn("manuscripts/visualizations/dos-a-fig.md", bundle.files)
+        self.assertNotIn("visualizations/dos-a-fig.md", bundle.files)
+        idx_md = bundle.files["INDEX.md"].decode("utf-8")
+        self.assertIn("## Manuscript Visualizations (Segregated)", idx_md)
+        self.assertIn("manuscripts/visualizations/dos-a-fig.md", idx_md)
+
+        # Deleting attachment reparents grading viz to dossier root; deleting dossier root deletes grading viz
+        sources.delete_source(self.ws, att_a["id"], actor="human")
+        reparented = self.ws.db.conn.execute("SELECT scope, source_id FROM visualizations WHERE slug = 'dos-a-fig'").fetchone()
+        self.assertIsNotNone(reparented)
+        self.assertEqual(reparented["scope"], "grading")
+        self.assertEqual(reparented["source_id"], ms_a["id"])
+
+        sources.delete_source(self.ws, ms_a["id"], actor="human")
+        gone = self.ws.db.conn.execute("SELECT 1 FROM visualizations WHERE slug = 'dos-a-fig'").fetchone()
+        self.assertIsNone(gone)
+
+        # Migration from v17 (visualizations table without scope column) defaults existing rows to 'research'
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = Path(tmp) / "legacy_v17"
+            ws1 = Workspace(ws_dir)
+            ws1.close()
+            db_path = ws_dir / ".litkit" / "litkit.db"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("PRAGMA foreign_keys = OFF")
+                conn.execute("DROP TABLE visualizations")
+                conn.execute(
+                    """CREATE TABLE visualizations (
+                        id TEXT PRIMARY KEY,
+                        slug TEXT NOT NULL UNIQUE,
+                        title TEXT NOT NULL,
+                        scope_json TEXT NOT NULL DEFAULT '{}',
+                        source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+                        collection_id TEXT REFERENCES collections(id) ON DELETE SET NULL,
+                        prompt TEXT NOT NULL DEFAULT '',
+                        spec_json TEXT NOT NULL DEFAULT '{}',
+                        owner TEXT NOT NULL CHECK (owner IN ('human', 'agent')),
+                        origin_actor TEXT NOT NULL CHECK (origin_actor IN ('human', 'agent')),
+                        origin_model TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        approved_at TEXT
+                    )"""
+                )
+                conn.execute(
+                    "INSERT INTO visualizations (id, slug, title, spec_json, owner, origin_actor, created_at, updated_at) "
+                    "VALUES ('viz-leg', 'legacy-fig', 'Legacy', '{\"kind\":\"graph\",\"nodes\":[],\"edges\":[]}', 'human', 'human', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+                )
+                conn.execute("UPDATE meta_schema SET version = 17")
+                conn.commit()
+            finally:
+                conn.close()
+            ws2 = Workspace(ws_dir)
+            try:
+                row = ws2.db.conn.execute("SELECT scope FROM visualizations WHERE slug = 'legacy-fig'").fetchone()
+                self.assertEqual(row["scope"], "research")
+            finally:
+                ws2.close()
 
 
 if __name__ == "__main__":

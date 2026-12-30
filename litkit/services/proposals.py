@@ -46,6 +46,7 @@ from .synthesis import (
     normalize_viz_spec,
     resolve_viz_citation_labels,
     viz_diff_summary,
+    viz_dossier_ids,
 )
 from .workspace import CUSTOM_CLAIM_TYPE_SLUG_RE, Workspace, dump_json, refuse_remote, valid_slug
 
@@ -1366,11 +1367,21 @@ def create_proposal(
     actor: Actor = "agent",
     model: str | None = None,
     session_id: str | None = None,
+    allow_grading_viz: bool = False,
 ) -> dict[str, Any]:
     if actor == "agent":
         forbid_user_keys(after, "after")
         if msg := _find_manuscript_target_error(ws.db.conn, kind, target_type, target_id):
             raise ManuscriptError(msg)
+        if target_type == "viz" and not allow_grading_viz:
+            vhit = ws.db.conn.execute(
+                "SELECT v.slug, v.scope, s.kind AS source_kind FROM visualizations v "
+                "LEFT JOIN sources s ON s.id = v.source_id "
+                "WHERE v.slug = ? OR v.id = ? LIMIT 1",
+                (target_id, target_id),
+            ).fetchone()
+            if vhit is not None and ((vhit["scope"] or "research") == "grading" or vhit["source_kind"] == "manuscript"):
+                raise ManuscriptError(f"{vhit['slug']} is a grading visualization and cannot be targeted by Research proposals")
     _validate_proposal(kind, target_type, target_id, after)
     if (kind, target_type) == ("edit", "item") and after.get("about_source_id"):
         about_ref = str(after["about_source_id"]).strip()
@@ -1444,6 +1455,15 @@ def _proposal_targets_manuscript(ws: Workspace, row: dict[str, Any]) -> bool:
     tid = str(row.get("target_id") or "")
     if _find_manuscript_target_error(ws.db.conn, kind, ttype, tid) is not None:
         return True
+    if ttype == "viz" and tid:
+        vhit = ws.db.conn.execute(
+            "SELECT v.scope, s.kind AS source_kind FROM visualizations v "
+            "LEFT JOIN sources s ON s.id = v.source_id "
+            "WHERE v.slug = ? OR v.id = ? LIMIT 1",
+            (tid, tid),
+        ).fetchone()
+        if vhit is not None and ((vhit["scope"] or "research") == "grading" or vhit["source_kind"] == "manuscript"):
+            return True
     if ttype == "item" and tid:
         hit = ws.db.conn.execute(
             "SELECT 1 FROM items i JOIN sources s ON (s.id = i.source_id OR s.id = i.about_source_id) "
@@ -1637,11 +1657,14 @@ def preview_viz_proposal(ws: Workspace, proposal_id: str) -> dict[str, Any]:
         new_title=proposed_title,
     )
     computed = viz_engine.compute_viz(final_spec)
-    computed["citation_labels"] = resolve_viz_citation_labels(ws, computed)
+    vscope = str(vrow["scope"] or "research")
+    dids = viz_dossier_ids(ws.db.conn, vrow["source_id"]) if vscope == "grading" else None
+    computed["citation_labels"] = resolve_viz_citation_labels(ws, computed, viz_scope=vscope, dossier_ids=dids)
     return {
         "proposal_id": str(row["id"]),
         "status": str(row["status"]),
         "slug": str(vrow["slug"]),
+        "scope": vscope,
         "current_title": str(vrow["title"]),
         "proposed_title": proposed_title,
         "reason": str(row["reason"] or ""),
@@ -1691,6 +1714,7 @@ def apply_viz_proposal_as_copy(
                 "id": vid,
                 "slug": new_slug,
                 "title": proposed_title,
+                "scope": str(vrow["scope"] or "research"),
                 "scope_json": str(vrow["scope_json"] or "{}"),
                 "source_id": vrow["source_id"],
                 "collection_id": vrow["collection_id"],

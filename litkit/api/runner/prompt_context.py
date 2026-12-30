@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from ...db.revisions import session_tree
@@ -263,6 +264,9 @@ def _linked_ref_allowed(
     return False
 
 
+_LINKED_VIZ_RE = re.compile(r"^(?:viz|visualization):(.+)$", re.I)
+
+
 def format_linked_context(
     ws: Workspace,
     refs: list[str],
@@ -272,6 +276,7 @@ def format_linked_context(
     allowed_paper_ids: set[str] | None = None,
     allowed_note_ids: set[str] | None = None,
     allowed_collection_ids: set[str] | None = None,
+    dossier_ids: set[str] | None = None,
 ) -> str:
     """Resolve attached workspace references into a compact, grounded <attached-context> block."""
     lines: list[str] = []
@@ -282,22 +287,39 @@ def format_linked_context(
         if not ref or ref in seen or budget <= 0:
             continue
         seen.add(ref)
-        try:
-            res = notes_chats.resolve_reference(ws, ref)
-        except (LookupError, ValueError):
-            continue
-        rk = str(res.get("kind") or "")
-        data = res.get("data") or {}
-        if not _linked_ref_allowed(
-            ws,
-            rk,
-            data,
-            chat_kind=chat_kind,
-            allowed_paper_ids=allowed_paper_ids,
-            allowed_note_ids=allowed_note_ids,
-            allowed_collection_ids=allowed_collection_ids,
-        ):
-            continue
+        grading_viz_handled = False
+        if chat_kind == "manuscript" and (m_viz := _LINKED_VIZ_RE.match(ref)):
+            vref = m_viz.group(1).strip()
+            vrow = ws.db.conn.execute(
+                "SELECT id, slug, title, owner, prompt, spec_json, scope, source_id FROM visualizations WHERE id = ? OR slug = ?",
+                (vref, vref),
+            ).fetchone()
+            if vrow is not None and (vrow["scope"] or "research") == "grading":
+                if not dossier_ids or vrow["source_id"] not in dossier_ids:
+                    continue
+                try:
+                    spec = json.loads(vrow["spec_json"] or "{}")
+                except ValueError:
+                    spec = {}
+                rk, data = "viz", {"meta": dict(vrow), "spec": spec}
+                grading_viz_handled = True
+        if not grading_viz_handled:
+            try:
+                res = notes_chats.resolve_reference(ws, ref)
+            except (LookupError, ValueError):
+                continue
+            rk = str(res.get("kind") or "")
+            data = res.get("data") or {}
+            if not _linked_ref_allowed(
+                ws,
+                rk,
+                data,
+                chat_kind=chat_kind,
+                allowed_paper_ids=allowed_paper_ids,
+                allowed_note_ids=allowed_note_ids,
+                allowed_collection_ids=allowed_collection_ids,
+            ):
+                continue
         block = ""
         if rk == "note":
             if data.get("id") in skip_note_ids:

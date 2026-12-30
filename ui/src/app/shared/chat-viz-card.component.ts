@@ -11,7 +11,7 @@ import { VizViewComponent } from './viz-view.component';
 
 export type { ChatVizEvent } from '../core/chat-panel-helpers';
 
-/** Inline interactive visualization or proposal-review card inside a Research chat reply. */
+/** Inline interactive visualization or proposal-review card inside a chat reply. */
 @Component({
   selector: 'lk-chat-viz-card',
   standalone: true,
@@ -89,11 +89,11 @@ export type { ChatVizEvent } from '../core/chat-panel-helpers';
               type="button"
               class="ghost sm"
               (click)="openViz.emit(activeSlug())"
-              title="Open figure in Synth pane or modal"
+              title="Open figure"
             >
               Open
             </button>
-            @if (showInsertInNote()) {
+            @if (showInsertInNote() && vizScope() !== 'grading') {
               <button
                 type="button"
                 class="ghost sm"
@@ -103,14 +103,16 @@ export type { ChatVizEvent } from '../core/chat-panel-helpers';
                 → Note
               </button>
             }
-            <button
-              type="button"
-              class="ghost sm"
-              (click)="copyEmbed()"
-              title="Copy [[viz:slug]] for pasting into any note"
-            >
-              Copy link
-            </button>
+            @if (showCopyLink() && vizScope() !== 'grading') {
+              <button
+                type="button"
+                class="ghost sm"
+                (click)="copyEmbed()"
+                title="Copy [[viz:slug]] for pasting into any note"
+              >
+                Copy link
+              </button>
+            }
             @if (vizId()) {
               <lk-export-menu
                 kind="viz"
@@ -133,7 +135,7 @@ export type { ChatVizEvent } from '../core/chat-panel-helpers';
           @if (error()) {
             <p class="muted mb-0">{{ error() }}</p>
           } @else if (panels(); as p) {
-            <lk-viz-view [panels]="p" (openRecord)="cite.openTarget($event)" />
+            <lk-viz-view [panels]="p" (openRecord)="cite.openVizRecord($event, vizScope() === 'grading')" />
           } @else {
             <p class="muted mb-0">Loading figure…</p>
           }
@@ -224,6 +226,7 @@ export class ChatVizCardComponent {
   readonly event = input.required<ChatVizEvent>();
   readonly collapsedByDefault = input<boolean>(false);
   readonly showInsertInNote = input<boolean>(false);
+  readonly showCopyLink = input<boolean>(true);
 
   readonly openViz = output<string>();
   readonly insertInNote = output<string>();
@@ -240,6 +243,7 @@ export class ChatVizCardComponent {
   readonly loadedTitle = signal('');
   readonly vizId = signal('');
   readonly vizKind = signal('');
+  readonly vizScope = signal<'research' | 'grading'>('research');
   readonly owner = signal('');
   readonly proposalStatus = signal<'open' | 'accepted' | 'dismissed'>('open');
   readonly proposalSummary = signal('');
@@ -284,6 +288,7 @@ export class ChatVizCardComponent {
         this.loadedTitle.set('');
         this.vizId.set('');
         this.vizKind.set('');
+        this.vizScope.set('research');
         this.owner.set('');
         this.proposalStatus.set('open');
         this.proposalSummary.set('');
@@ -315,6 +320,7 @@ export class ChatVizCardComponent {
         this.error.set('');
         this.loadedTitle.set(String(data['proposed_title'] || data['current_title'] || ev.slug));
         this.vizKind.set(String(spec?.['kind'] || ''));
+        this.vizScope.set(String(data['scope'] || '') === 'grading' ? 'grading' : 'research');
         const st = String(data['status'] || 'open');
         const nextStatus = st === 'accepted' || st === 'dismissed' ? st : 'open';
         this.proposalStatus.set(nextStatus);
@@ -342,6 +348,7 @@ export class ChatVizCardComponent {
       this.error.set('');
       this.loadedTitle.set(String(meta['title'] || ev.slug));
       this.vizId.set(String(meta['id'] || ''));
+      this.vizScope.set(String(meta['scope'] || '') === 'grading' ? 'grading' : 'research');
       this.owner.set(String(meta['owner'] || ''));
       this.vizKind.set(String(spec['kind'] || ''));
       this.panels.set(layout ? toPanels(layout) : null);
@@ -362,6 +369,7 @@ export class ChatVizCardComponent {
       const meta = ((res.data as Record<string, unknown>)['meta'] as Record<string, unknown> | undefined) ?? {};
       const id = String(meta['id'] || '');
       if (id) this.vizId.set(id);
+      this.vizScope.set(String(meta['scope'] || '') === 'grading' ? 'grading' : 'research');
     } catch {
       // Non-fatal: Export menu stays hidden if metadata lookup fails
     }

@@ -9349,7 +9349,10 @@ export interface operations {
     };
     api_list_viz_api_synthesis_viz_get: {
         parameters: {
-            query?: never;
+            query?: {
+                scope?: "research" | "grading";
+                source_id?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -9365,6 +9368,15 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     }[];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -463,6 +463,7 @@ class ChatMixin:
         allowed_paper_ids: set[str] | None = None,
         allowed_note_ids: set[str] | None = None,
         allowed_collection_ids: set[str] | None = None,
+        dossier_ids: set[str] | None = None,
     ) -> str:
         return format_linked_context(
             self.ws,
@@ -472,6 +473,7 @@ class ChatMixin:
             allowed_paper_ids=allowed_paper_ids,
             allowed_note_ids=allowed_note_ids,
             allowed_collection_ids=allowed_collection_ids,
+            dossier_ids=dossier_ids,
         )
 
     @contextlib.contextmanager
@@ -1051,6 +1053,11 @@ class ChatMixin:
             if lr:
                 raw_linked.append(str(lr))
         allowed_paper_set = set(allowed_paper_ids) if allowed_paper_ids is not None else None
+        dossier_id_set = (
+            {s for s in (str(row["source_id"]) if row["source_id"] else "", *prep["attachment_ids"]) if s}
+            if kind == "manuscript"
+            else None
+        )
         if raw_linked:
             ctx_text = self._format_linked_context(
                 raw_linked,
@@ -1059,6 +1066,7 @@ class ChatMixin:
                 allowed_paper_ids=allowed_paper_set,
                 allowed_note_ids=set() if kind == "manuscript" else seen_nids,
                 allowed_collection_ids=allowed_col_ids if allowed_paper_set is not None else None,
+                dossier_ids=dossier_id_set,
             )
             if ctx_text:
                 linked_hash = canonical_digest(ctx_text)
@@ -1079,20 +1087,28 @@ class ChatMixin:
                     f'<propose-mode enabled="on">{opt_name} is ON: you may record grounded writes when explicitly requested by the user.</propose-mode>'
                 )
             else:
-                viz_note = "" if kind == "manuscript" else " (Invoking the `visualizer` subagent to create or refine figures is still allowed.)"
+                viz_note = " (Invoking the `visualizer` subagent to create or refine figures is still allowed.)"
                 blocks.append(
                     f'<propose-mode enabled="off">Read-only mode ({opt_name} is OFF): do not call knowledge/note/annotation write tools; if the user asks to save/annotate/propose, tell them to enable {opt_name} in chat options.{viz_note}</propose-mode>'
                 )
 
         prompt_content = content
-        viz_cmd_match = re.match(r"^/viz(?:\s+(.*))?$", content.strip(), re.I | re.S) if kind in ("synth", "reader") else None
+        viz_cmd_match = re.match(r"^/viz(?:\s+(.*))?$", content.strip(), re.I | re.S) if kind in ("synth", "reader", "manuscript") else None
         if viz_cmd_match is not None:
             viz_goal = (viz_cmd_match.group(1) or "").strip()
-            blocks.append(
-                "<viz-request>The user explicitly invoked /viz. Gather all relevant grounded evidence "
-                "(papers, notes, collections, knowledge items, exact citation IDs, verbatim numbers, and any linked viz:<slug> to refine) "
-                "and invoke the `visualizer` subagent to create or patch the figure. This does not require Allow proposals.</viz-request>"
-            )
+            if kind == "manuscript":
+                blocks.append(
+                    "<viz-request>The user explicitly invoked /viz. Gather all relevant grounded evidence from the active dossier, "
+                    "its attachments (and <library-scope> only if enabled), exact locators/numbers, and any linked viz:<slug> to refine, "
+                    "then invoke the `visualizer` subagent to create or patch the figure (passing the dossier source_id). "
+                    "This does not require Allow annotations & review notes.</viz-request>"
+                )
+            else:
+                blocks.append(
+                    "<viz-request>The user explicitly invoked /viz. Gather all relevant grounded evidence "
+                    "(papers, notes, collections, knowledge items, exact citation IDs, verbatim numbers, and any linked viz:<slug> to refine) "
+                    "and invoke the `visualizer` subagent to create or patch the figure. This does not require Allow proposals.</viz-request>"
+                )
             prompt_content = viz_goal or "Create an interactive visualization for the current context."
 
         if stance != prev_stance:
@@ -1356,7 +1372,7 @@ class ChatMixin:
             "rev_max": turn_end_rev,
             "ts": now_iso(),
         }
-        if kind in ("synth", "reader"):
+        if kind in ("synth", "reader", "manuscript"):
             viz_events = collect_turn_viz_events(self.ws, sid, turn_start_rev)
             if viz_events:
                 msg_extra["viz_events"] = viz_events

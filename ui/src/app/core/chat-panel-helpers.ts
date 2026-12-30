@@ -299,10 +299,20 @@ const COMMAND_ALIASES: Record<string, string> = {
   viz: 'viz',
 };
 
+export function isVizCommandText(text: string): boolean {
+  return /^\/viz(?:\s+|$)/i.test(String(text || '').trimStart());
+}
+
+export function stripVizCommandText(text: string): string {
+  const raw = String(text || '');
+  if (!isVizCommandText(raw)) return raw;
+  const stripped = raw.trimStart().replace(/^\/viz\s+/i, '');
+  return stripped || raw;
+}
+
 export function parseLeadingSlash(
   raw: string,
   slashModes: ReadonlyArray<SlashModeOption>,
-  chatMode: string,
 ): { mode: string | null; rest: string } {
   const m = raw.match(/^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i);
   if (!m) return { mode: null, rest: raw };
@@ -314,7 +324,7 @@ export function parseLeadingSlash(
     );
     mapped = dyn?.key;
   }
-  if (!mapped || (mapped === 'viz' && chatMode === 'manuscript')) return { mode: null, rest: raw };
+  if (!mapped) return { mode: null, rest: raw };
   return { mode: mapped, rest: (m[2] ?? '').trim() };
 }
 

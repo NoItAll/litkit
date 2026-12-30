@@ -296,7 +296,7 @@ export class GradingStore {
       };
     },
     quoteSelectionInContent: false,
-    linkedRefsWhenLibraryOff: 'null',
+    linkedRefsWhenLibraryOff: 'viz-only',
     contextPagesMode: 'byDoc',
     turnErrorFallback: 'Chat failed',
     onHistoryToggle: () => this.checkMenuOpen.set(false),

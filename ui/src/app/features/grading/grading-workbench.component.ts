@@ -388,7 +388,7 @@ import { GradingStore } from './grading.store';
                     [totalPages]="store.activeDoc() ? Number(store.activeDoc()!['pages'] || 0) : 0"
                     [pageLabels]="store.activeDocPageLabels()"
                     [annotations]="store.annotations()"
-                    emptyHint="Ask about this dossier and its attached materials (enable Allow annotations & review notes or Search library in chat options)."
+                    emptyHint="Ask about this dossier and its attached materials, or type / for modes, /viz (visualizer subagent), or /compact."
                     (saveFinding)="openReviewNoteFromChat($event)"
                   />
                 }

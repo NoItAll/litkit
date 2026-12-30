@@ -155,8 +155,30 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         return synthesis.open_questions(ws)
 
     @router.get("/api/synthesis/viz")
-    def api_list_viz() -> list[dict[str, Any]]:
-        return [dict(r) for r in ws.db.conn.execute("SELECT * FROM visualizations ORDER BY updated_at DESC").fetchall()]
+    def api_list_viz(
+        scope: Literal["research", "grading"] = "research",
+        source_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["scope = ?"]
+        params: list[Any] = [scope]
+        if source_id:
+            if scope == "grading":
+                dids = sorted(synthesis.viz_dossier_ids(ws.db.conn, source_id))
+                if not dids:
+                    return []
+                ph = ", ".join("?" for _ in dids)
+                clauses.append(f"source_id IN ({ph})")
+                params.extend(dids)
+            else:
+                clauses.append("source_id = ?")
+                params.append(source_id)
+        return [
+            dict(r)
+            for r in ws.db.conn.execute(
+                f"SELECT * FROM visualizations WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC",
+                params,
+            ).fetchall()
+        ]
 
     @router.get("/api/synthesis/viz/{slug}")
     def api_render_viz(slug: str) -> dict[str, Any]:

@@ -278,7 +278,7 @@ def suggest_references(
 
     if _want("viz"):
         for r in ws.db.conn.execute(
-            "SELECT id, slug, title, prompt, spec_json FROM visualizations ORDER BY updated_at DESC"
+            "SELECT id, slug, title, prompt, spec_json FROM visualizations WHERE scope = 'research' ORDER BY updated_at DESC"
         ).fetchall():
             label = r["title"] or r["slug"]
             spec = json.loads(r["spec_json"] or "{}")
@@ -398,7 +398,10 @@ def resolve_reference(
     m_viz = re.match(r"^(?:viz|visualization):(.+)$", clean, re.I)
     if m_viz:
         vref = m_viz.group(1).strip()
-        row = ws.db.conn.execute("SELECT slug FROM visualizations WHERE id = ? OR slug = ?", (vref, vref)).fetchone()
+        row = ws.db.conn.execute(
+            "SELECT slug FROM visualizations WHERE scope = 'research' AND (id = ? OR slug = ?)",
+            (vref, vref),
+        ).fetchone()
         if row is None:
             raise LookupError(f"visualization not found: {vref}")
         layout = synthesis_svc.render_viz(ws, row["slug"], fmt="layout")

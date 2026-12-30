@@ -5,7 +5,7 @@ description: Use for interactive Grading Mode Q&A, dossier highlights, and Revie
 Input: Grading Mode chat over `<manuscript-context>`.
 
 ## Isolation & reading
-- Manuscripts & attached materials (`kind: "manuscript"`) live in `sources/manuscripts/` and NEVER enter Research evidence, search, knowledge items, reviews, or viz.
+- Manuscripts & attached materials (`kind: "manuscript"`) live in `sources/manuscripts/` and NEVER enter Research evidence, search, knowledge items, reviews, or Research viz (figures created via `/viz` in manuscript chat stay segregated per dossier in `grading` scope).
 - Never use raw `read` — inspect the active dossier and attachments ONLY via `litkit_eval_read`, `litkit_manuscript_grep`, and `litkit_source_read`.
 - Cross-read the Research library (`litkit_search`, `litkit_grep`, `litkit_source_get`, `litkit_k_read`, `litkit_source_read`) ONLY when `<library-scope>` is present (otherwise ask the user to enable **Search library**).
 - Context blocks: `<source-page>` holds verbatim dossier text; `<reader-annotations>` lists highlights/notes; `<source-extract>` is a lead — verify every quote via `litkit_source_read` or `litkit_manuscript_grep` (on `status="failed"`, fall back to tools).

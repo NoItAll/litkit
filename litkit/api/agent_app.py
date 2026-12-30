@@ -92,6 +92,7 @@ from ..services import (
 )
 from ..services.workspace import safe_child
 from ._agent_policy import (
+    active_manuscript_viz_dossier_ids,
     chat_scope_policy,
     check_manuscript_dossier_access,
     check_reader_propose_target,
@@ -1062,8 +1063,16 @@ def _build_tool_handlers(
 
     # --- Visualizations ---
     def _h_viz_read(dto: AgentVizReadInput, ctx: _DispatchCtx) -> Any:
+        ms_dossiers = active_manuscript_viz_dossier_ids(ctx.policy, ctx.viz_parent)
         if dto.slug is not None:
             res = synthesis.viz_for_agent(ws, dto.slug)
+            vscope = str(res["meta"].get("scope") or "research")
+            if ms_dossiers is not None:
+                if vscope != "grading" or res["meta"].get("source_id") not in ms_dossiers:
+                    raise AuthorityError("visualization is outside the active manuscript dossier")
+                return res
+            if vscope != "research":
+                raise AuthorityError("grading visualizations are restricted to manuscript chats")
             check_viz_reader_scope(
                 ctx.viz_parent,
                 res["meta"].get("source_id"),
@@ -1071,13 +1080,26 @@ def _build_tool_handlers(
                 "visualization is outside the allowed scope for this Reader chat",
             )
             return res
-        rows = ws.db.conn.execute("SELECT * FROM visualizations ORDER BY updated_at DESC, id ASC").fetchall()
+        if ms_dossiers is not None:
+            rows = [
+                r
+                for r in ws.db.conn.execute(
+                    "SELECT * FROM visualizations WHERE scope = 'grading' ORDER BY updated_at DESC, id ASC"
+                ).fetchall()
+                if r["source_id"] in ms_dossiers
+            ]
+            return _paginate_list([synthesis.viz_summary(dict(r)) for r in rows], offset=dto.offset, limit=dto.limit)
+        rows = ws.db.conn.execute(
+            "SELECT * FROM visualizations WHERE scope = 'research' ORDER BY updated_at DESC, id ASC"
+        ).fetchall()
         if is_viz_reader_restricted(ctx.viz_parent):
             rows = [r for r in rows if viz_allowed_in_reader_scope(ctx.viz_parent, r["source_id"], r["collection_id"])]
         return _paginate_list([synthesis.viz_summary(dict(r)) for r in rows], offset=dto.offset, limit=dto.limit)
 
     def _h_viz_save(dto: AgentVizSaveInput, ctx: _DispatchCtx) -> Any:
         viz_parent = ctx.viz_parent
+        is_ms = viz_parent is not None and viz_parent["kind"] == "manuscript"
+        ms_dossiers = set(viz_parent.get("dossier_ids") or ()) if is_ms and viz_parent is not None else set()
         is_patch = dto.patch is not None
         eff_source_id = dto.source_id
         eff_collection_id = dto.collection_id
@@ -1090,7 +1112,17 @@ def _build_tool_handlers(
             assert dto.spec is not None and dto.title is not None
             clean_slug = synthesis.valid_slug(dto.slug)
             existing = ws.db.conn.execute("SELECT * FROM visualizations WHERE slug = ?", (clean_slug,)).fetchone()
-            if viz_parent is not None:
+            if is_ms and viz_parent is not None:
+                if eff_collection_id:
+                    raise AuthorityError("collection_id is not allowed for manuscript visualizations")
+                if eff_source_id:
+                    resolved_sid = str(sources.get_source(ws, eff_source_id)["id"])
+                    if resolved_sid not in ms_dossiers:
+                        raise AuthorityError("source_id is outside the active manuscript dossier")
+                    eff_source_id = resolved_sid
+                if existing is None and not eff_source_id:
+                    eff_source_id = viz_parent["own_source_id"]
+            elif viz_parent is not None:
                 if is_viz_reader_restricted(viz_parent):
                     own_sid = viz_parent["own_source_id"]
                     allowed_papers = viz_parent["allowed_paper_ids"]
@@ -1119,12 +1151,19 @@ def _build_tool_handlers(
                     eff_scope = {"project_id": viz_parent["project_id"]}
 
         if existing is not None:
-            check_viz_reader_scope(
-                viz_parent,
-                existing["source_id"],
-                existing["collection_id"],
-                "cannot modify a visualization outside the allowed scope for this Reader chat",
-            )
+            ex_scope = str(existing["scope"] or "research")
+            if is_ms:
+                if ex_scope != "grading" or existing["source_id"] not in ms_dossiers:
+                    raise AuthorityError("cannot modify a visualization outside the active manuscript dossier")
+            else:
+                if ex_scope != "research":
+                    raise AuthorityError("grading visualizations are restricted to manuscript chats")
+                check_viz_reader_scope(
+                    viz_parent,
+                    existing["source_id"],
+                    existing["collection_id"],
+                    "cannot modify a visualization outside the allowed scope for this Reader chat",
+                )
             if existing["owner"] == "human":
                 if is_patch:
                     assert dto.patch is not None
@@ -1170,6 +1209,7 @@ def _build_tool_handlers(
                 title=dto.title,
                 spec=dto.spec,
                 scope=eff_scope,
+                viz_scope="grading" if is_ms else "research",
                 source_id=eff_source_id,
                 collection_id=eff_collection_id,
                 prompt=dto.prompt,
@@ -1180,21 +1220,30 @@ def _build_tool_handlers(
         return {**synthesis.viz_summary(saved), "status": "saved"}
 
     def _h_viz_export(dto: AgentVizExportInput, ctx: _DispatchCtx) -> Any:
-        if is_viz_reader_restricted(ctx.viz_parent):
-            vrow = ws.db.conn.execute(
-                "SELECT source_id, collection_id FROM visualizations WHERE slug = ? OR id = ?",
-                (dto.slug, dto.slug),
-            ).fetchone()
-            if vrow is None:
-                raise LookupError(f"visualization not found: {dto.slug}")
-            check_viz_reader_scope(
-                ctx.viz_parent,
-                vrow["source_id"],
-                vrow["collection_id"],
-                "visualization is outside the allowed scope for this Reader chat",
-            )
+        vrow = ws.db.conn.execute(
+            "SELECT scope, source_id, collection_id FROM visualizations WHERE slug = ? OR id = ?",
+            (dto.slug, dto.slug),
+        ).fetchone()
+        if vrow is None:
+            raise LookupError(f"visualization not found: {dto.slug}")
+        vscope = str(vrow["scope"] or "research")
+        ms_dossiers = active_manuscript_viz_dossier_ids(ctx.policy, ctx.viz_parent)
+        if ms_dossiers is not None:
+            if vscope != "grading" or vrow["source_id"] not in ms_dossiers:
+                raise AuthorityError("visualization is outside the active manuscript dossier")
+        else:
+            if vscope != "research":
+                raise AuthorityError("grading visualizations are restricted to manuscript chats")
+            if is_viz_reader_restricted(ctx.viz_parent):
+                check_viz_reader_scope(
+                    ctx.viz_parent,
+                    vrow["source_id"],
+                    vrow["collection_id"],
+                    "visualization is outside the allowed scope for this Reader chat",
+                )
         bundle = export_artifact(ws, "viz", dto.slug)
-        written = bundle.write_to_dir(ws.exports_dir)
+        out_dir = (ws.exports_dir / "manuscripts" / "visualizations") if vscope == "grading" else ws.exports_dir
+        written = bundle.write_to_dir(out_dir)
         return {"files": [str(p.relative_to(ws.root)) for p in written]}
 
     # --- Notes & Annotations ---
@@ -1378,7 +1427,7 @@ def create_agent_app(
                 raise AuthorityError("AI annotations and review notes are disabled for this chat — ask the user to enable Allow annotations & review notes in chat options")
             raise AuthorityError("Proposals are disabled for this chat — ask the user to enable Allow proposals in chat options")
         if policy is not None and policy["kind"] == "manuscript" and not policy["search_library"]:
-            if name in ("search", "grep", "glob", "k_read") or name in _WORKSPACE_WIDE_TOOLS:
+            if name in ("search", "grep", "glob", "k_read") or (name in _WORKSPACE_WIDE_TOOLS and name != "viz_read"):
                 raise AuthorityError("library search is disabled for this manuscript chat")
         if policy is not None and policy["kind"] == "reader" and not policy["search_library"]:
             if name in _WORKSPACE_WIDE_TOOLS:
@@ -1391,7 +1440,9 @@ def create_agent_app(
             else None
         )
         synth_set: set[str] | None = set(synth_papers) if synth_papers is not None else None
-        if policy is not None and allowed_set is not None and name in _WORKSPACE_WIDE_TOOLS:
+        if policy is not None and allowed_set is not None and name in _WORKSPACE_WIDE_TOOLS and not (
+            policy["kind"] == "manuscript" and name == "viz_read"
+        ):
             raise AuthorityError(f"tool {name!r} is disabled when library scope is restricted")
         can_read_notes = "note_read" in AGENT_TOOL_ALLOWLIST.get(info.agent, frozenset())
 

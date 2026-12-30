@@ -17,6 +17,7 @@ import { TodoContainerComponent } from './todo-container.component';
     <ng-template #inlineTpl let-tokens="tokens" let-taskDone="taskDone">
       @for (t of tokens; track $index) {
         @switch (t.kind) {
+          @case ('br') { <br /> }
           @case ('code') { <code class="inline-code mono">{{ t.text }}</code> }
           @case ('math_inline') { <lk-safe-math [tex]="t.tex" [display]="false" /> }
           @case ('bold') {
@@ -118,10 +119,19 @@ import { TodoContainerComponent } from './todo-container.component';
             </blockquote>
           }
           @case ('math_block') {
-            <lk-safe-math [tex]="b.tex" [display]="true" />
+            @if (streaming() && b.unclosed) {
+              <div class="code-block">
+                <div class="code-head">
+                  <span class="mono">math</span>
+                </div>
+                <pre class="mono">{{ b.tex }}</pre>
+              </div>
+            } @else {
+              <lk-safe-math [tex]="b.tex" [display]="true" />
+            }
           }
           @case ('mermaid') {
-            @if (drawings()) {
+            @if ((drawings() || renderMermaid()) && !(streaming() && b.unclosed)) {
               <lk-safe-mermaid [source]="b.text" />
             } @else {
               <div class="code-block">
@@ -365,13 +375,21 @@ export class SafeMarkdownComponent {
 
   readonly Boolean = Boolean;
   readonly markdown = input<string>('');
-  /** Draw Mermaid diagrams, maps, comparisons and visualizations in place; notes do, chats show links. */
+  /** Draw Mermaid diagrams, TODO containers, maps, comparisons and visualizations in place (notes). */
   readonly drawings = input<boolean>(false);
+  /** Draw Mermaid diagrams in place without enabling note-only TODO or record-figure embeds (chats). */
+  readonly renderMermaid = input<boolean>(false);
+  /** Defer rendering unclosed Mermaid/math blocks while a reply is actively streaming. */
+  readonly streaming = input<boolean>(false);
+  /** Preserve single newlines within paragraphs as `<br />` (user chat messages). */
+  readonly preserveLineBreaks = input<boolean>(false);
   readonly noteScope = input<'research' | 'grading'>('research');
   readonly beforeTodoToggle = input<((slug: string) => Promise<void>) | null>(null);
   readonly afterTodoToggle = input<((slug: string) => Promise<void>) | null>(null);
   readonly todoBlockChange = output<{ index: number; config: string }>();
-  readonly blocks = computed<BlockNode[]>(() => parseMarkdown(this.markdown()));
+  readonly blocks = computed<BlockNode[]>(() =>
+    parseMarkdown(this.markdown(), 0, this.preserveLineBreaks() ? { preserveLineBreaks: true } : undefined),
+  );
   readonly copiedIdx = signal<number | null>(null);
 
   dueBadge(dateStr: string, done = false) {
