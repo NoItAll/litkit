@@ -30,7 +30,7 @@ class TestWave5B3Backend(unittest.TestCase):
         headers = {"X-Litdesk": "1", "Origin": "http://127.0.0.1:8765"}
         return client, headers
 
-    def test_u5_24_cluster_rename_and_delete(self) -> None:
+    def test_cluster_rename_and_delete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -61,7 +61,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_u6_13_delete_review_preserves_findings_and_refuses_evaluations(self) -> None:
+    def test_delete_review_preserves_findings_and_refuses_evaluations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -99,7 +99,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_u7_25_u7_7_u7_4_evaluation_meta_notes_and_empty_rubric_mark(self) -> None:
+    def test_evaluation_meta_notes_and_empty_rubric_mark(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -186,7 +186,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_u5_8_u5_9_grade_clear_and_rejected_item_not_promoted(self) -> None:
+    def test_grade_clear_and_rejected_item_not_promoted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -233,7 +233,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_u1_9_jobs_open_revisions_and_humanized_undo_conflict(self) -> None:
+    def test_jobs_open_revisions_and_humanized_undo_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -343,7 +343,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b2_24_u6_19_u7_24_export_polish(self) -> None:
+    def test_export_wikilinks_reviews_and_evaluations_polish(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -442,7 +442,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_m3_verify_claims_clean_refuses_non_seeded_paper(self) -> None:
+    def test_verify_claims_clean_refuses_non_seeded_paper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -479,7 +479,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b2_23_s2_16_proposal_dedup_and_dismissed_skip(self) -> None:
+    def test_proposal_dedup_and_dismissed_skip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -521,7 +521,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_s2_17_model_attribution_updated_on_agent_statement_rewrite_and_frozen_on_approval(self) -> None:
+    def test_model_attribution_updated_on_agent_statement_rewrite_and_frozen_on_approval(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -679,7 +679,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_api8_viz_removed_from_jobs_and_api9_assets_static_serving(self) -> None:
+    def test_viz_removed_from_jobs_and_assets_static_serving(self) -> None:
         import json
 
         with tempfile.TemporaryDirectory() as tmp:

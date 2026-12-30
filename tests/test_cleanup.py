@@ -109,7 +109,7 @@ class Hyphens(unittest.TestCase):
     def test_only_whole_words(self):
         self.check("GPT-\nbased, and GPTbased2", "GPTbased, and GPTbased2", "GPT-based, and GPTbased2")
 
-    def test_s1_1_linear_break_and_huge_digit_run(self):
+    def test_linear_break_and_huge_digit_run(self):
         import time
 
         long_run = "a" * 100_000

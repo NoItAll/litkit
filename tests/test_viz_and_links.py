@@ -171,7 +171,7 @@ class VizSaveTests(WorkspaceCase):
             self.assertEqual(G.nodes[nid]["color"], rendered["group_colors"][layout_by_id[nid]["group"]])
         self.assertNotEqual(G.nodes["a"]["color"], G.nodes["b"]["color"])
 
-    def test_viz1_safe_str_rejects_xml_nonchars_and_surrogates(self) -> None:
+    def test_safe_str_rejects_xml_nonchars_and_surrogates(self) -> None:
         for bad in ("bad\ufffe", "bad\uffff", "bad\ud800", "bad\udfff"):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 viz_spec.safe_str(bad, "title")
@@ -209,7 +209,7 @@ class VizSaveTests(WorkspaceCase):
                     with self.assertRaisesRegex(ValueError, "forbidden authority key"):
                         forbid_user_keys({"nested": [{key: True}]})
 
-    def test_auth1_and_syn1_viz_approved_at_immutable_and_copy_slug_max_80(self) -> None:
+    def test_viz_approved_at_immutable_and_copy_slug_max_80(self) -> None:
         old_ts = "2020-01-01T00:00:00Z"
         saved = synthesis.save_viz(self.ws, "auth-viz", title="Auth Viz", spec=self.SPEC, actor="human")
         self.ws.db.conn.execute("UPDATE visualizations SET approved_at = ? WHERE id = ?", (old_ts, saved["id"]))

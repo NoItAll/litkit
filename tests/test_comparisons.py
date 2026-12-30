@@ -295,7 +295,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(proposals.count_open(self.ws), 0)
         self.assertEqual(comparisons.comparison_counts(self.ws, self.rq), {"candidates": 0, "capabilities": 1, "cells": 0})
 
-    def test_comp1_signature_tracks_synthesis_backing_and_check_cell_preserves_accept_note(self) -> None:
+    def test_signature_tracks_synthesis_backing_and_check_cell_preserves_accept_note(self) -> None:
         synth = self._item("synthesized", "Sleep replay aids recall.", supports=[self.fn_doe])
         ids = self._agent(self.replay, value="yes", evidence=[{"id": synth}])
         pair = ids["row_id"], ids["column_id"]
@@ -313,7 +313,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual((cell_after["basis"], cell_after["by"]), ("stated", ""))
         self.assertEqual(cell_after["check_state"], "expired")
 
-    def test_know2_comparison_refuses_mixed_case_critique_quote(self) -> None:
+    def test_comparison_refuses_mixed_case_critique_quote(self) -> None:
         q = knowledge.add_quote(self.ws, self.doe, "a second sample", actor="human")
         with self.ws.db.transaction(actor="human", record_revision=False) as tx:
             tx.update_row("quotes", {"id": q["id"]}, {"label": "Critique", "note": "Small N"})

@@ -130,7 +130,7 @@ def _make_zero_page_pdf(path: Path) -> Path:
 class TestWave1DossierCollision(unittest.TestCase):
     """U7-1: Dossiers sharing a title with an existing literature review must never collide on read/write/delete."""
 
-    def test_u7_1_same_titled_dossiers_with_existing_review_never_collide(self) -> None:
+    def test_same_titled_dossiers_with_existing_review_never_collide(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -228,7 +228,7 @@ class TestWave1DossierCollision(unittest.TestCase):
 class TestWave1IngestConcurrency(unittest.TestCase):
     """B1-1: Concurrent duplicate ingests must never delete committed files or raise raw IntegrityError."""
 
-    def test_b1_1_concurrent_same_pdf_preserves_winner_files(self) -> None:
+    def test_concurrent_same_pdf_preserves_winner_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -263,7 +263,7 @@ class TestWave1IngestConcurrency(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_1_concurrent_same_transcript_and_attachments(self) -> None:
+    def test_concurrent_same_transcript_and_attachments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -310,7 +310,7 @@ class TestWave1IngestConcurrency(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_1_concurrent_different_pdfs_same_title_get_distinct_slugs(self) -> None:
+    def test_concurrent_different_pdfs_same_title_get_distinct_slugs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -331,7 +331,7 @@ class TestWave1IngestConcurrency(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_1_preexisting_dir_not_deleted_on_db_error(self) -> None:
+    def test_preexisting_dir_not_deleted_on_db_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -353,7 +353,7 @@ class TestWave1IngestConcurrency(unittest.TestCase):
 class TestWave1HostilePdfSafety(unittest.TestCase):
     """S1-1, B1-2, S1-5, S1-6, S1-8: Regex DoS, PDF bomb timeout, memory cap, inbox unreadable persistence, damaged/0-page PDFs."""
 
-    def test_s1_1_cleanup_and_sanitize_gfm_linear_time(self) -> None:
+    def test_cleanup_and_sanitize_gfm_linear_time(self) -> None:
         # 1. cleanup.pages quadratic BREAK regex fix
         long_word = "x" * 100_000
         t0 = time.monotonic()
@@ -375,7 +375,7 @@ class TestWave1HostilePdfSafety(unittest.TestCase):
         self.assertEqual(grounding.sanitize_gfm("!!![ok](img/a.png)"), "![ok](img/a.png)")
         self.assertEqual(grounding.sanitize_gfm("!!![bad](https://evil.example/a.png)"), "[bad](https://evil.example/a.png)")
 
-    def test_b1_2_nested_xobject_bomb_times_out_without_blocking_other_threads(self) -> None:
+    def test_nested_xobject_bomb_times_out_without_blocking_other_threads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -407,7 +407,7 @@ class TestWave1HostilePdfSafety(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_s1_5_memory_or_text_cap_and_inbox_unreadable_persistence(self) -> None:
+    def test_memory_or_text_cap_and_inbox_unreadable_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -451,7 +451,7 @@ class TestWave1HostilePdfSafety(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_s1_6_damaged_pdf_and_s1_8_zero_page_pdf(self) -> None:
+    def test_damaged_pdf_and_zero_page_pdf(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -639,7 +639,7 @@ class TestPdfCsvAndCitationRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_core3_agent_inbox_link_works_undoes_cleanly(self) -> None:
+    def test_agent_inbox_link_works_undoes_cleanly(self) -> None:
         from litkit.db import undo_session
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -689,7 +689,7 @@ class TestPdfCsvAndCitationRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_core5_verify_printed_on_page1_unicode_footnotes_and_doi(self) -> None:
+    def test_verify_printed_on_page1_unicode_footnotes_and_doi(self) -> None:
         # Unicode scripts preserved (CJK, Cyrillic, Greek, Arabic)
         cjk_p1 = "深度学习在临床诊断中的应用\n张三1,2\n2025"
         self.assertTrue(ingest._verify_printed_on_page1("深度学习在临床诊断中的应用", cjk_p1))
@@ -719,7 +719,7 @@ class TestPdfCsvAndCitationRegressions(unittest.TestCase):
         self.assertTrue(ingest._verify_printed_on_page1("10.1000/abc-123", "DOI: 10.1000/abc-\n123"))
         self.assertTrue(ingest._verify_printed_on_page1("10.1000/abc-123", "DOI: 10.1000/abc\u2010\n123"))
 
-    def test_core6_ingest_transcript_rejects_manuscript_parent(self) -> None:
+    def test_ingest_transcript_rejects_manuscript_parent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -737,7 +737,7 @@ class TestPdfCsvAndCitationRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_core10_search_source_ignores_invisible_only_queries(self) -> None:
+    def test_search_source_ignores_invisible_only_queries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:

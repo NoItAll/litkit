@@ -2392,7 +2392,7 @@ class TestPhase2Services(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_core2_db1_core7_core8_core9_regressions(self) -> None:
+    def test_sqlite_core_service_and_db_regressions(self) -> None:
         import threading
         from litkit.services.workspace import escape_prompt_tags, safe_child
 
@@ -2531,7 +2531,7 @@ class TestPhase2Services(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_src1_src4_rename_source_preserves_viz_schema_and_updates_note_marks(self) -> None:
+    def test_rename_source_preserves_viz_schema_and_updates_note_marks(self) -> None:
         import json as _json
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2607,7 +2607,7 @@ class TestPhase2Services(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_src2_src3_rejected_source_quotes_and_rq_coverage_validation(self) -> None:
+    def test_rejected_source_quotes_and_rq_coverage_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -2660,7 +2660,7 @@ class TestPhase2Services(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_srch1_resolve_scope_codebook_excludes_rejected_nodes_ancestors_and_quotes(self) -> None:
+    def test_resolve_scope_codebook_excludes_rejected_nodes_ancestors_and_quotes(self) -> None:
         from litkit.services import coding
 
         with tempfile.TemporaryDirectory() as tmp:

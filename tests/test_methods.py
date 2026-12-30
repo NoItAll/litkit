@@ -220,7 +220,7 @@ class TestMethods(unittest.TestCase):
         with self.assertRaises(ValueError):
             methods.add_method(self.ws, self.p1["id"], q["id"], "Spacing", **AGENT)
 
-    def test_kn2_update_and_merge_methods_cascade_quote_promotion_for_active_only(self) -> None:
+    def test_update_and_merge_methods_cascade_quote_promotion_for_active_only(self) -> None:
         q_active = knowledge.add_quote(self.ws, self.p1["id"], RESULT, page=1, actor="agent", model="m/1")
         q_removed = knowledge.add_quote(self.ws, self.p1["id"], SIDE, page=1, actor="agent", model="m/1")
         m1 = methods.add_method(self.ws, self.p1["id"], q_active["id"], "Spaced practice", **AGENT)
@@ -245,7 +245,7 @@ class TestMethods(unittest.TestCase):
         self.assertEqual((qo_row["owner"], qo_row["check_state"]), ("human", "checked"))
         self.assertEqual((qor_row["owner"], qor_row["check_state"]), ("agent", "unchecked"))
 
-    def test_db1_update_method_missing_source_id_raises_lookup_error(self) -> None:
+    def test_update_method_missing_source_id_raises_lookup_error(self) -> None:
         m = self._add(self.p1, "Spaced practice")
         with self.assertRaises(LookupError):
             methods.update_method(self.ws, m["id"], {"source_id": "src-does-not-exist"})

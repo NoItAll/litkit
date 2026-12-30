@@ -639,7 +639,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
 
     # --- PROP-1: Partial edit/card proposal acceptance merges with existing card ---
 
-    def test_prop1_partial_card_edit_preserves_untouched_fields(self) -> None:
+    def test_partial_card_edit_preserves_untouched_fields(self) -> None:
         src, _ = self._transcript("cardsrc", "Sleep boosts consolidation of procedural skills.")
         sources.set_card(
             self.ws,
@@ -672,7 +672,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
 
     # --- PROP-2: Manuscript isolation in create_proposal, _proposal_targets_manuscript, upsert_collection_proposal ---
 
-    def test_prop2_manuscript_evaluation_and_slug_isolation(self) -> None:
+    def test_manuscript_evaluation_and_slug_isolation(self) -> None:
         src, _ = self._transcript("normal", "Regular study finding.")
         dossier = ingest.create_manuscript_dossier(self.ws, "Draft Paper", actor="human")
         ms = dossier["source"]
@@ -716,7 +716,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
 
     # --- PROP-3: Payload type validation & about_source_id manuscript check ---
 
-    def test_prop3_item_and_code_node_payload_type_and_manuscript_validation(self) -> None:
+    def test_item_and_code_node_payload_type_and_manuscript_validation(self) -> None:
         src, (q1,) = self._transcript("typesrc", "Controlled trial reduced errors.")
         fn = knowledge.create_item(
             self.ws, kind="finding", statement="Trial reduced errors.", source_id=src["id"], quote_ids=[q1["id"]], actor="human"
@@ -794,7 +794,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
 
     # --- PROP-4: refinement/source_block expires item-backed compare_cells & opens basis objection downstream ---
 
-    def test_prop4_block_refinement_expires_item_compare_cell_and_flags_downstream_synthesis(self) -> None:
+    def test_block_refinement_expires_item_compare_cell_and_flags_downstream_synthesis(self) -> None:
         src, (q1,) = self._transcript("prop4", "Spindles strongly predict declarative memory retention.")
         rq = knowledge.create_item(self.ws, kind="question", statement="Do spindles predict retention?", actor="human")
         fn = knowledge.create_item(
@@ -844,7 +844,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
 
     # --- PROP-5: inclusion preserves row["reason"]; _target_exists hides deleted targets ---
 
-    def test_prop5_inclusion_reason_fallback_and_target_exists_deleted_targets(self) -> None:
+    def test_inclusion_reason_fallback_and_target_exists_deleted_targets(self) -> None:
         src, (q1,) = self._transcript("prop5", "Randomized crossover trial of shift scheduling.")
         rev = reviews.create_review(self.ws, "shift-rev", title="Shift Review")
         # 1. Inclusion proposal carries reason only in top-level row["reason"]
@@ -919,7 +919,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
             tx.delete_row("source_blocks", {"source_id": src["id"], "block_id": blk["block_id"]})
         self.assertNotIn(p_blk["id"], [p["id"] for p in proposals.list_proposals(self.ws, status="open")])
 
-    def test_prop1_refinement_meta_and_card_validation_plus_venue_normalization(self) -> None:
+    def test_refinement_meta_and_card_validation_plus_venue_normalization(self) -> None:
         src, _ = self._transcript("meta_prop", "Sleep loss increased reaction errors.")
         other, _ = self._transcript("other_venue", "Control group stayed stable.")
         sources.update_meta(self.ws, other["id"], venue="Nature Medicine", actor="human")
@@ -1182,7 +1182,7 @@ class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
             with self.assertRaises(LookupError):
                 proposals.accept_proposal(self.ws, p_cl["id"], actor="human")
 
-    def test_prop2_upsert_collection_proposal_handles_pid_collision(self) -> None:
+    def test_upsert_collection_proposal_handles_pid_collision(self) -> None:
         from unittest import mock
 
         src, _ = self._transcript("col_pid", "Baseline memory performance.")

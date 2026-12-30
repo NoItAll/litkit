@@ -717,7 +717,7 @@ class TestHierarchicalCoding(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_r2_rejected_quote_coding_views_merge_and_unicode_new_path(self) -> None:
+    def test_rejected_quote_coding_views_merge_and_unicode_new_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:

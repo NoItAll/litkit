@@ -177,6 +177,10 @@ EOF
         if [ "${{2:-}}" = "-lc" ]; then
           case "${{3:-}}" in
             *is_opencode_v2*) exit "${{MOCK_REMOTE_RC:-0}}" ;;
+            *--prepare-config*)
+              printf '%s\\n' "$3" > "$STATE/prepare-config.argv"
+              printf '%s\\n' "$STATE/litkit/serve-config-00000001"
+              exit 0 ;;
             *) printf 'REMOTE_EXEC:%s\\n' "$3"; exit 0 ;;
           esac
         fi
@@ -241,7 +245,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         return [c.strip("\n").split("\n") for c in p.read_text().split("---\n") if c.strip()]
 
     # --- S3-2: Workspace mismatch detection in bin/litkit-sbx ---
-    def test_s3_2_sbx_detects_workspace_change_across_setup_serve_tui_check(self) -> None:
+    def test_sbx_detects_workspace_change_across_setup_serve_tui_check(self) -> None:
         ws_a = self.tmp / "ws-a"
         ws_b = self.tmp / "ws-b"
         ws_a.mkdir()
@@ -277,7 +281,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertIn("no recorded workspace path", r_old.stderr)
 
     # --- S3-3: Consistent LITKIT_WORKSPACE vs LITKIT_VAULT handling ---
-    def test_s3_3_both_launchers_prefer_workspace_and_reject_conflict(self) -> None:
+    def test_both_launchers_prefer_workspace_and_reject_conflict(self) -> None:
         ws_a = self.tmp / "ws-a"
         ws_b = self.tmp / "ws-b"
         ws_a.mkdir()
@@ -299,7 +303,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertEqual(r_sbx_ok.returncode, 0, r_sbx_ok.stderr)
 
     # --- S3-4: CLI export/ingest/openapi path handling ---
-    def test_s3_4_cli_export_and_ingest_from_exports_and_readonly_cwd(self) -> None:
+    def test_cli_export_and_ingest_from_exports_and_readonly_cwd(self) -> None:
         ws_dir = self.tmp / "cli-ws"
         (ws_dir / "exports").mkdir(parents=True)
         (ws_dir / "inbox").mkdir(parents=True)
@@ -357,7 +361,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertEqual(pwd_out.stdout.strip(), str((fresh_ws / "exports").resolve()))
 
     # --- S3-6: Host-side bridge secrets go to litkit-gate only (never litkit-docker) ---
-    def test_s3_6_docker_loads_host_bridge_secrets_to_gate_only(self) -> None:
+    def test_docker_loads_host_bridge_secrets_to_gate_only(self) -> None:
         ws = self.tmp / "ws-s36"
         ws.mkdir()
         self.assertEqual(self.run_sbx("setup", LITKIT_WORKSPACE=str(ws)).returncode, 0)
@@ -381,7 +385,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertNotIn(tok, everything)
 
     # --- S3-8: .env quotes+comments and refusal of relative/$HOME paths ---
-    def test_s3_8_env_quotes_with_comments_and_non_absolute_workspace_refused(self) -> None:
+    def test_env_quotes_with_comments_and_non_absolute_workspace_refused(self) -> None:
         my_papers = self.home / "My #1 Papers"
         my_papers.mkdir()
         env_file = self.tmp / "quoted.env"
@@ -414,7 +418,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
             self.assertIn("LITKIT_VAULT must be a full path or start with ~/", rd_v.stderr)
 
     # --- S3-11 & S3-15: Surface real sbx/docker errors, dual-stack ports, /Volumes ---
-    def test_s3_11_and_s3_15_real_error_messages_and_dual_stack_ports(self) -> None:
+    def test_real_error_messages_and_dual_stack_ports(self) -> None:
         ws = self.tmp / "ws-s311"
         ws.mkdir()
         # S3-11: real sbx error is surfaced on serve/check/shell/setup
@@ -456,7 +460,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertNotIn("system directory", r_vol.stderr)
 
     # --- S3-12: Cloud sync warnings & ~/Library refusal ---
-    def test_s3_12_cloud_sync_warning_on_dropbox_and_icloud_darwin(self) -> None:
+    def test_cloud_sync_warning_on_dropbox_and_icloud_darwin(self) -> None:
         darwin_bin = self.tmp / "darwinbin"
         darwin_bin.mkdir()
         for f in self.fakebin.iterdir():
@@ -485,7 +489,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertNotIn("iCloud Drive is allowed", r_lib.stderr)
 
     # --- S3-13 & S3-16: Configurable OpenCode port & LITKIT_OLLAMA_URL in sbx ---
-    def test_s3_13_and_s3_16_custom_opencode_and_ollama_ports(self) -> None:
+    def test_custom_opencode_and_ollama_ports(self) -> None:
         ws = self.tmp / "ws-ports"
         ws.mkdir()
         # Publish failure gives actionable workaround
@@ -513,7 +517,8 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
             MOCK_OLLAMA_PORT="11435",
         )
         self.assertEqual(r_serve.returncode, 0, r_serve.stderr)
-        self.assertIn("LITKIT_OLLAMA_URL='http://host.docker.internal:11435'", r_serve.stdout)
+        prepare = (self.sbx_state / "prepare-config.argv").read_text(encoding="utf-8")
+        self.assertIn("LITKIT_OLLAMA_URL='http://host.docker.internal:11435'", prepare)
 
         # bin/litkit-docker respects LITKIT_OPENCODE_PORT too
         r_doc = self.run_docker("up", LITKIT_WORKSPACE=str(ws), LITKIT_OPENCODE_PORT="4097", LITKIT_OLLAMA_URL="http://127.0.0.1:11435")
@@ -523,7 +528,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertIn("ollama:11435:host.docker.internal:11435", gate_run)
 
     # --- S1-13: CLI socket does not time out during long-running commands ---
-    def test_s1_13_cli_socket_clears_timeout_after_connect(self) -> None:
+    def test_cli_socket_clears_timeout_after_connect(self) -> None:
         sock_path = self.tmp / "cli.sock"
 
         def slow_dispatch(argv: list[str], stdin: str) -> dict:
@@ -542,7 +547,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertEqual(resp["stdout"], "ok:['index']")
 
     # --- S1-15: POST /api/search/index returns 503 with clear message when Ollama is unreachable ---
-    def test_s1_15_search_index_returns_503_when_ollama_unreachable(self) -> None:
+    def test_search_index_returns_503_when_ollama_unreachable(self) -> None:
         ws = Workspace(self.tmp / "idx-ws")
         self.addCleanup(ws.close)
         app = create_human_app(ws, token="tok-s1-15")
@@ -622,7 +627,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         self.assertIn("Sleep Memory Review", target.read_text(encoding="utf-8"))
         self.assertIn("exported 1 file(s)", out.getvalue())
 
-    def test_api1_serve_dual_shared_signal_and_hub_close(self) -> None:
+    def test_serve_dual_shared_signal_and_hub_close(self) -> None:
         import asyncio
         import signal
         import sys
@@ -708,7 +713,7 @@ class TestWave2LaunchersAndCLI(unittest.TestCase):
         asyncio.run(_run_case())
         self.assertEqual(order, ["hub.close", "sock.stop", "ws.close"])
 
-    def test_api7_cli_socket_threading_timeout_and_delete_undo_coherence(self) -> None:
+    def test_cli_socket_threading_timeout_and_delete_undo_coherence(self) -> None:
         import socket as _socket
         from litkit.db import UndoConflictError
         from litkit.services import ingest, knowledge, notes_chats

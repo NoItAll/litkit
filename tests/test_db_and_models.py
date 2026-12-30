@@ -1140,7 +1140,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         finally:
             db.close()
 
-    def test_db1_embedding_store_no_lock_order_inversion(self) -> None:
+    def test_embedding_store_no_lock_order_inversion(self) -> None:
         db = Database(":memory:")
         try:
             store = EmbeddingStore(db)
@@ -1189,7 +1189,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         finally:
             db.close()
 
-    def test_db2_embedding_store_in_tx_visibility_and_no_rollback_poisoning(self) -> None:
+    def test_embedding_store_in_tx_visibility_and_no_rollback_poisoning(self) -> None:
         db = Database(":memory:")
         try:
             _seed_source(db, sid="src-1", slug="p1", kind="paper")
@@ -1243,7 +1243,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         finally:
             db.close()
 
-    def test_db3_nested_transaction_revision_dedup_identity_and_listener_rev_id(self) -> None:
+    def test_nested_transaction_revision_dedup_identity_and_listener_rev_id(self) -> None:
         db = Database(":memory:")
         try:
             ts = now_iso()
@@ -1337,7 +1337,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         finally:
             db.close()
 
-    def test_db4_float32_norm_overflow_underflow_and_zero_vector(self) -> None:
+    def test_float32_norm_overflow_underflow_and_zero_vector(self) -> None:
         db = Database(":memory:")
         try:
             _seed_source(db, sid="src-1", slug="p1", kind="paper")
@@ -1401,7 +1401,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         finally:
             db.close()
 
-    def test_auth1_require_quote_writable_covers_rq_coverage_and_rejected_retracted(self) -> None:
+    def test_require_quote_writable_covers_rq_coverage_and_rejected_retracted(self) -> None:
         db = Database(":memory:")
         try:
             _seed_source(db)
@@ -1527,7 +1527,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         finally:
             db.close()
 
-    def test_mdl1_forbid_user_keys_card_keys_mapping_tuple_and_non_finite_floats(self) -> None:
+    def test_forbid_user_keys_card_keys_mapping_tuple_and_non_finite_floats(self) -> None:
         for key in ("card_owner", "card_origin_actor", "card_origin_model", "card_approved_at"):
             with self.assertRaises(ValueError, msg=f"should reject {key}"):
                 forbid_user_keys({key: "human"})
@@ -1550,7 +1550,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         # Valid nested Mapping/tuple/finite floats pass
         forbid_user_keys(MappingProxyType({"title": "ok", "vals": (1, 2.5, True, {"k": "v"})}))
 
-    def test_mdl2_promote_to_human_preserves_existing_approved_at(self) -> None:
+    def test_promote_to_human_preserves_existing_approved_at(self) -> None:
         p = new_provenance("agent", "openai/gpt-5", ts="2026-01-01T00:00:00Z")
         p_first = promote_to_human(p, ts="2026-01-02T00:00:00Z")
         self.assertEqual(p_first.approved_at, "2026-01-02T00:00:00Z")
@@ -1562,7 +1562,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         self.assertEqual(p_second.origin_actor, "agent")
         self.assertEqual(p_second.origin_model, "openai/gpt-5")
 
-    def test_kn1_require_quote_writable_blocks_removed_method_quote_and_sole_delete_targets(self) -> None:
+    def test_require_quote_writable_blocks_removed_method_quote_and_sole_delete_targets(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         db = Database(Path(tmp.name) / "test.db")
@@ -1707,7 +1707,7 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
         finally:
             db.close()
 
-    def test_sse1_pos_int_rejects_unicode_superscript_digits(self) -> None:
+    def test_pos_int_rejects_unicode_superscript_digits(self) -> None:
         from litkit import model_spec
 
         self.assertIsNone(model_spec._pos_int("²"))

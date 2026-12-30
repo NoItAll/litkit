@@ -53,7 +53,7 @@ def _authed_client(ws: Workspace, token: str = "tok-w3a") -> tuple[TestClient, d
 
 
 class TestWave3AGateAndErrors(unittest.TestCase):
-    def test_b3_2_gate_raw_idle_timeout_and_active_endpoint(self) -> None:
+    def test_gate_raw_idle_timeout_and_active_endpoint(self) -> None:
         gate = _load_gate()
         self.assertGreaterEqual(gate.RAW_IDLE_TIMEOUT, 3600.0)
         self.assertEqual(gate.HEAD_DEADLINE, 30.0)
@@ -63,7 +63,7 @@ class TestWave3AGateAndErrors(unittest.TestCase):
         self.assertIsNone(mode)
         self.assertTrue(any(m == "GET" and rx.match("/api/session/active") for m, rx in gate.OPENCODE_ALLOW))
 
-    def test_b3_31_format_agent_error_and_question_answer_limit(self) -> None:
+    def test_format_agent_error_and_question_answer_limit(self) -> None:
         e404 = AgentHTTPError("POST", "/api/session/ses_1/prompt", 404, '{"_tag":"SessionNotFoundError","message":"missing"}')
         self.assertEqual(format_agent_error(e404), "The agent server no longer knows this session.")
         self.assertNotIn("_tag", format_agent_error(e404))
@@ -155,7 +155,7 @@ class TestWave3AGateAndErrors(unittest.TestCase):
 
 
 class TestWave3AHubAndEvents(unittest.TestCase):
-    def test_b3_4_thinking_heartbeat_throttled_and_no_reasoning_text(self) -> None:
+    def test_thinking_heartbeat_throttled_and_no_reasoning_text(self) -> None:
         oc = mock.MagicMock()
         oc.session.return_value = {}
         hub = Hub(oc)
@@ -178,7 +178,7 @@ class TestWave3AHubAndEvents(unittest.TestCase):
         self.assertEqual(len(tool_evs), 1)
         self.assertEqual(tool_evs[0]["tool"], "litkit_search")
 
-    def test_b3_15_b3_16_reconcile_drop_active_check_and_failed_outcome(self) -> None:
+    def test_reconcile_drop_active_check_and_failed_outcome(self) -> None:
         # Case 1: server restarted mid-run; /api/session/active is empty and messages lack idle -> error + idle
         oc = mock.MagicMock()
         oc.active_sessions.return_value = {}
@@ -224,7 +224,7 @@ class TestWave3AHubAndEvents(unittest.TestCase):
         self.assertIn("Connection to the agent server was lost", evs3[0]["message"])
         self.assertEqual(evs3[1]["t"], "idle")
 
-    def test_b3_29_and_b3_33_question_settlement_and_stop_grace(self) -> None:
+    def test_question_settlement_and_stop_grace(self) -> None:
         oc = mock.MagicMock()
         oc.session.return_value = {}
         oc.interrupt.return_value = {"interrupted": False}
@@ -253,7 +253,7 @@ class TestWave3AHubAndEvents(unittest.TestCase):
         time.sleep(0.05)
         self.assertGreaterEqual(oc.interrupt.call_count, 2)
 
-    def test_b3_5_event_bus_coalescing_and_trailing_flush(self) -> None:
+    def test_event_bus_coalescing_and_trailing_flush(self) -> None:
         async def _scenario():
             bus = EventBus(coalesce_seconds=0.04)
             gen = bus.subscribe()
@@ -431,7 +431,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
         _make_pdf(p, f"{name}\n{body}")
         return ingest.ingest_pdf(self.ws, p, title=name, actor="human")
 
-    def test_b3_1_and_b3_3_session_history_preservation_and_404_recovery(self) -> None:
+    def test_session_history_preservation_and_404_recovery(self) -> None:
         src = self._paper("Alpha")
         prompts: list[tuple[str, str]] = []
         created: list[str] = []
@@ -490,7 +490,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
             self.assertIn("Record it.", prompts[-1][1])
             self.assertEqual(res3["messages"][-1]["session_rotated"]["carried"], 4)
 
-    def test_b3_17_partial_text_plus_provider_error_stored(self) -> None:
+    def test_partial_text_plus_provider_error_stored(self) -> None:
         src = self._paper("Partial")
         fake_oc = mock.MagicMock(url="http://127.0.0.1:4096", model="m1")
         fake_oc.create_session.return_value = "ses-part"
@@ -512,7 +512,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
         self.assertIn("Error: Rate limit reached", last["content"])
         self.assertTrue(last.get("error"))
 
-    def test_b3_28_deleting_chat_mid_turn_wakes_immediately(self) -> None:
+    def test_deleting_chat_mid_turn_wakes_immediately(self) -> None:
         src = self._paper("DeleteMid")
         fake_oc = mock.MagicMock(url="http://127.0.0.1:4096", model="m1")
         fake_oc.session.return_value = {}
@@ -699,7 +699,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
         self.assertGreaterEqual(fake_oc_c.interrupt.call_count, 2)
         self.assertNotIn(ch_c["id"], runner_c.active_chat_ids())
 
-    def test_b3_6_zombie_recovery_aborts_sessions(self) -> None:
+    def test_zombie_recovery_aborts_sessions(self) -> None:
         with self.ws.db.transaction(actor="human", record_revision=False) as tx:
             tx.insert_row(
                 "jobs",
@@ -726,7 +726,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
         row = self.ws.db.conn.execute("SELECT status FROM jobs WHERE id = 'job-z-1'").fetchone()
         self.assertEqual(row["status"], "stopped")
 
-    def test_b3_7_b3_8_b3_14_subagent_error_verify_batching_and_waiting_timeout(self) -> None:
+    def test_subagent_error_verify_batching_and_waiting_timeout(self) -> None:
         src = self._paper("BigPaper", "\n".join(f"Sentence number {i} shows clear effect {i}." for i in range(55)))
         commands: list[tuple[str, str]] = []
         created_sids: list[str] = []
@@ -779,7 +779,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
         # Undo of read covers all batched verify sessions
         undo_session(self.ws.db, [job["session_id"]])
 
-    def test_b3_12_b3_19_b3_20_u8_6_auto_name_extract_on_add_and_inbox_coalesce(self) -> None:
+    def test_auto_name_extract_on_add_and_inbox_coalesce(self) -> None:
         # B3-12: user edits title while auto_name_source runs -> user title & owner="human" preserved!
         src = self._paper("Original Title", "Model Extracted Title\nAlice Novak\n2025\nNeurIPS")
         sources.update_meta(self.ws, src["id"], authors=[], venue="", actor="human")
@@ -880,7 +880,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
             time.sleep(0.15)
         self.assertEqual(len(inb_launches), 1)
 
-    def test_b3_21_b3_22_b3_30_b3_32_b3_35_stop_dedup_undo_and_corrupt_settings(self) -> None:
+    def test_stop_dedup_undo_and_corrupt_settings(self) -> None:
         src = self._paper("GuardPaper")
         client, hdr, app = _authed_client(self.ws)
         oc = mock.MagicMock(url="http://127.0.0.1:4096", model="m1")
@@ -938,7 +938,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
         self.assertIn("syntax error", r_set.json()["error"])
         self.assertEqual(self.ws.settings_path().read_text(encoding="utf-8"), corrupt_text)
 
-    def test_b3_13_b3_23_b3_24_s2_14_status_truncation_failed_brief_and_summary_injection(self) -> None:
+    def test_status_truncation_failed_brief_and_summary_injection(self) -> None:
         src = self._paper("LongPaper", "Intro text. " * 20)
         # Write >80,000 char raw.md for B3-23 full-source truncation test
         raw_path = self.ws.source_dir(src["id"], src["kind"]) / "raw.md"
@@ -1168,7 +1168,7 @@ class TestWave3AAgentMCPBoundary(unittest.TestCase):
         self.ws = Workspace(self.tmp / "ws")
         self.addCleanup(self.ws.close)
 
-    def test_s2_8_s2_10_s2_11_s2_13_pagination_note_scope_objection_and_critique(self) -> None:
+    def test_pagination_note_scope_objection_and_critique(self) -> None:
         p1_pdf = self.tmp / "p1.pdf"
         p2_pdf = self.tmp / "p2.pdf"
         _make_pdf(p1_pdf, "Alpha evidence passage for clinical study. Critique passage about bias.")
@@ -1938,7 +1938,7 @@ class TestLiveProposeGatingBriefCarryoverAndContextUsage(unittest.TestCase):
                 self.assertIn("Dossier body text", p_ms)
                 self.assertNotIn("Other secret text", p_ms)
 
-    def test_api5_api6_api10_api11_regressions(self) -> None:
+    def test_event_bus_and_runner_api_regressions(self) -> None:
         import urllib.parse
         from litkit.agent import OpenCode, validate_dismiss_message
         import litkit.api.runner.jobs as runner_jobs

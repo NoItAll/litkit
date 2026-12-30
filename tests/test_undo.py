@@ -294,7 +294,7 @@ class TestUndoDependents(unittest.TestCase):
         ).fetchone()
         self.assertEqual(dict(after_su), dict(before_su))
 
-    def test_rev1_items_written_excludes_dropped_items_and_is_read_only(self) -> None:
+    def test_items_written_excludes_dropped_items_and_is_read_only(self) -> None:
         f1 = self._finding("read-drop", ERRORS)
         f2 = self._finding("read-drop", FATIGUE)
         # Drop f1 within the same session
@@ -313,7 +313,7 @@ class TestUndoDependents(unittest.TestCase):
             f"items_written must be read-only, saw SQL: {traced_sql}",
         )
 
-    def test_rev2_undo_session_blocks_on_json_references(self) -> None:
+    def test_undo_session_blocks_on_json_references(self) -> None:
         # (a) Another session's source_rq_coverage referencing an agent quote via quote_ids_json blocks Undo
         rq_h = knowledge.create_item(self.ws, kind="question", statement="Human RQ?", actor="human")
         q = knowledge.add_quote(self.ws, self.src["id"], ERRORS, actor="agent", session_id="s-quote")

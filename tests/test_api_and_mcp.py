@@ -5660,7 +5660,7 @@ class TestPhase4APIAndMCP(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_priority2_mcp_tools_collections_grid_project_blind_synth_scope_and_pagination(self) -> None:
+    def test_mcp_tools_collections_grid_project_blind_synth_scope_and_pagination(self) -> None:
         """AG-H1..AG-H4 + AG-M1..AG-M2: collections list, review_grid views/critiques/pagination, project_id auto-attach, blind_claims, synth scope & filters, k_read/viz_read pagination."""
         from litkit.services import synthesis
 
@@ -6135,7 +6135,7 @@ class TestPhase4APIAndMCP(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_api2_viz_reader_restricted_scope_and_api12_turn_note_ids(self) -> None:
+    def test_viz_reader_restricted_scope_and_turn_note_ids(self) -> None:
         import queue as _q
         from unittest import mock
 

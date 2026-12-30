@@ -922,7 +922,7 @@ class TestDomainRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_ws3_ws7_ws12_ws13_ws14_workflow_regressions(self) -> None:
+    def test_workflow_rubric_citation_and_review_regressions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -1022,7 +1022,7 @@ class TestDomainRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_nc1_nc2_note_marks_grounding_live_marks_and_nested_figure_refs(self) -> None:
+    def test_note_marks_grounding_live_marks_and_nested_figure_refs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -1110,7 +1110,7 @@ class TestDomainRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_rev1_rev2_rev3_and_auth1_reviews_invariants(self) -> None:
+    def test_reviews_blind_write_and_authority_invariants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -1196,7 +1196,7 @@ class TestDomainRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_sse1_logged_set_null_deletes_and_ascii_digit_guards(self) -> None:
+    def test_logged_set_null_deletes_and_ascii_digit_guards(self) -> None:
         from litkit.db import undo_session
         from litkit.services import synthesis
 

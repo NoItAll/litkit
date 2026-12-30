@@ -61,7 +61,7 @@ class _WsTestCase(unittest.TestCase):
 
 
 class TestExportsWave2C(_WsTestCase):
-    def test_b2_2_s1_10_large_workspace_export_and_concurrent_deletion(self) -> None:
+    def test_large_workspace_export_and_concurrent_deletion(self) -> None:
         self.assertGreaterEqual(MAX_BUNDLE_FILES, 100_000)
         # Workspace bundle has no 5,000-file cap (test 5,050 files in ExportBundle + workspace bundle)
         b = ExportBundle()
@@ -95,7 +95,7 @@ class TestExportsWave2C(_WsTestCase):
             wb2 = export_workspace_bundle(self.ws)
         self.assertIn("INDEX.md", wb2.files)
 
-    def test_s1_9_agent_multiline_text_cannot_forge_verified_quote_heading(self) -> None:
+    def test_agent_multiline_text_cannot_forge_verified_quote_heading(self) -> None:
         paper = self._paper("Nap Study", "Short naps improved alertness by 20 percent.")
         q = knowledge.add_quote(self.ws, paper["id"], "Short naps improved alertness by 20 percent.", page=1, actor="human")
         forged = (
@@ -138,7 +138,7 @@ class TestExportsWave2C(_WsTestCase):
         self.assertIsNone(re.search(r"^## Verified Quotes$", item_md, re.M))
         self.assertIsNone(re.search(r"^> — `q-0a1b2c3d`", item_md, re.M))
 
-    def test_s1_11_export_methods_and_all_supported_kinds(self) -> None:
+    def test_export_methods_and_all_supported_kinds(self) -> None:
         paper = self._paper("Method Paper", "We applied Transformer attention to sequence modeling.")
         q = knowledge.add_quote(self.ws, paper["id"], "Transformer attention", page=1, actor="human")
         methods.add_method(self.ws, paper["id"], q["id"], "Transformer", description="Self-attention model.")
@@ -204,7 +204,7 @@ class TestExportsWave2C(_WsTestCase):
             bundle = export_artifact(self.ws, kind, eid)
             self.assertTrue(bundle.files, f"empty export for {kind}")
 
-    def test_b2_4_critiques_rejected_passages_and_rejection_reasons_preserved(self) -> None:
+    def test_critiques_rejected_passages_and_rejection_reasons_preserved(self) -> None:
         paper = self._paper(
             "Small Sample Paper",
             "Treatment lowered error rates by 30 percent. Only 12 participants enrolled. Subgroup trend was weak.",
@@ -247,7 +247,7 @@ class TestExportsWave2C(_WsTestCase):
         item_md = next(iter(export_artifact(self.ws, "item", fn["id"]).files.values())).decode("utf-8")
         self.assertIn("| Rejection Reason | Overstated effect size |", item_md)
 
-    def test_u6_4_review_export_includes_review_id_syntheses_for_text_questions(self) -> None:
+    def test_review_export_includes_review_id_syntheses_for_text_questions(self) -> None:
         rev = reviews.create_review(
             self.ws,
             "sleep-rev",
@@ -268,7 +268,7 @@ class TestExportsWave2C(_WsTestCase):
         self.assertIn("Sleep quality improves across trials.", rev_md)
         self.assertIn(sf["id"], rev_md)
 
-    def test_u7_3_u7_4_evaluation_export_only_bound_rubric_marks_and_not_marked(self) -> None:
+    def test_evaluation_export_only_bound_rubric_marks_and_not_marked(self) -> None:
         ms = ingest.ingest_pdf(self.ws, _make_pdf(self.tmp / "thesis.pdf", "Thesis text."), title="Thesis", kind="manuscript", actor="human")
         r_thesis = reviews.upsert_rubric(
             self.ws,
@@ -305,7 +305,7 @@ class TestExportsWave2C(_WsTestCase):
 
 
 class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
-    def test_b2_5_undo_handles_deleted_project_and_deleted_paper(self) -> None:
+    def test_undo_handles_deleted_project_and_deleted_paper(self) -> None:
         # Case (a): agent edits question inside a project, user deletes project -> undo succeeds with project_id=NULL
         proj = notes_chats.create_synth_project(self.ws, title="Temp Project")
         rq = knowledge.create_item(self.ws, kind="question", statement="Original question?", project_id=proj["id"], actor="agent", session_id="ses-create")
@@ -340,7 +340,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
         with self.assertRaisesRegex(UndoConflictError, "no longer exists"):
             undo_session(self.ws.db, ["s-move"])
 
-    def test_b2_8_concurrent_note_appends_and_cluster_edits_never_lose_updates(self) -> None:
+    def test_concurrent_note_appends_and_cluster_edits_never_lose_updates(self) -> None:
         note = notes_chats.upsert_note(self.ws, "shared-note", title="Shared Note", body_md="Start")
         barrier = threading.Barrier(8)
 
@@ -378,7 +378,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
             for i in range(5):
                 self.assertIn(f"Grp-{t}-{i}", names)
 
-    def test_b2_7_u4_3_note_create_only_long_titles_and_expected_hash(self) -> None:
+    def test_note_create_only_long_titles_and_expected_hash(self) -> None:
         long_title = "Weekly supervision meeting with Professor X on sleep"
         created = []
         for idx in range(12):
@@ -408,7 +408,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
         n0_v3 = notes_chats.upsert_note(self.ws, n0["slug"], title=n0["title"], body_md="Merged text", expected_hash=n0_v2["body_hash"])
         self.assertEqual(n0_v3["body_md"], "Merged text")
 
-    def test_b2_10_b2_11_coding_reaccept_non_leaf_and_merge_preserves_memos_and_approvals(self) -> None:
+    def test_coding_reaccept_non_leaf_and_merge_preserves_memos_and_approvals(self) -> None:
         tr = self._transcript("Coding Interview", "Anna: Ironic tone here.\nAnna: Very clear example.")
         q1 = knowledge.add_quote(self.ws, tr["id"], "Ironic tone here.", actor="human")
         q2 = knowledge.add_quote(self.ws, tr["id"], "Very clear example.", actor="human")
@@ -439,7 +439,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
         self.assertEqual(by_q[q2["id"]]["check_state"], "checked")
         self.assertIn("approved in A", by_q[q2["id"]]["note"])
 
-    def test_b2_12_merging_two_methods_in_same_comparison_deduplicates_rows(self) -> None:
+    def test_merging_two_methods_in_same_comparison_deduplicates_rows(self) -> None:
         paper = self._paper("NLP Bench", "BERT is fast at inference. RoBERTa is slower but accurate on GLUE.")
         q_bert = knowledge.add_quote(self.ws, paper["id"], "BERT is fast at inference.", page=1, actor="human")
         q_rob = knowledge.add_quote(self.ws, paper["id"], "RoBERTa is slower but accurate on GLUE.", page=1, actor="human")
@@ -473,7 +473,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
             deleted = comparisons.delete_comparison_rows(tx, rq)
         self.assertEqual(deleted, {"candidates": 1, "capabilities": 2, "cells": 2})
 
-    def test_b2_13_settled_blind_objection_does_not_reappear_until_stance_changes(self) -> None:
+    def test_settled_blind_objection_does_not_reappear_until_stance_changes(self) -> None:
         paper = self._paper("Trial X", "Exercise reduced blood pressure by 8 mmHg.")
         q = knowledge.add_quote(self.ws, paper["id"], "Exercise reduced blood pressure by 8 mmHg.", page=1, actor="human")
         rev = reviews.create_review(self.ws, "bp-rev", title="BP Review", columns=[{"key": "effect", "kind": "effect"}])
@@ -503,7 +503,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
         self.assertEqual(it_changed["effective_check_state"], "objection")
         self.assertEqual(len(it_changed["objections"]), 2)
 
-    def test_b2_14_rejected_answer_does_not_close_gap_or_count_as_answering(self) -> None:
+    def test_rejected_answer_does_not_close_gap_or_count_as_answering(self) -> None:
         paper = self._paper("Gap Paper", "Sample result observed in lab.")
         q = knowledge.add_quote(self.ws, paper["id"], "Sample result observed in lab.", page=1, actor="human")
         rq = knowledge.create_item(self.ws, kind="question", statement="Does it generalize?", actor="human")
@@ -532,7 +532,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
         rq_entry = next(e for e in synthesis.rq_tracking_summary(self.ws)["mode_a_vault_rqs"] if e["rq"]["id"] == rq["id"])
         self.assertEqual(rq_entry["answering_items"], [])
 
-    def test_b2_16_u5_2_cluster_collision_preserves_manual_edits(self) -> None:
+    def test_cluster_collision_preserves_manual_edits(self) -> None:
         knowledge.create_item(self.ws, kind="synthesized", statement="Sleep consolidates memory.", actor="human")
         cl = synthesis.build_cluster(self.ws, "themes", title="Themes")
         synthesis.edit_cluster(self.ws, cl["id"], "rename_group", {"group_id": "g-1", "name": "My careful theme"})
@@ -543,7 +543,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
         rebuilt = synthesis.build_cluster(self.ws, "themes", title="Themes Rebuilt", replace=True)
         self.assertEqual(rebuilt["title"], "Themes Rebuilt")
 
-    def test_s2_7_note_marks_and_eval_findings_verify_verbatim_quotes(self) -> None:
+    def test_note_marks_and_eval_findings_verify_verbatim_quotes(self) -> None:
         paper = self._paper("Real Study", "Naps improved recall by 15 percent in 40 adults.")
         note = notes_chats.upsert_note(self.ws, "check-me", title="Check Me", body_md="Naps cure insomnia in all patients.")
 
@@ -616,7 +616,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
 
 
 class TestVizExportWave2C(unittest.TestCase):
-    def test_b2_17_large_matrix_no_clipping_and_chart_legend_annotations_30_cats(self) -> None:
+    def test_large_matrix_no_clipping_and_chart_legend_annotations_30_cats(self) -> None:
         # 60x90 matrix: all 5,400 cells must lie strictly inside SVG width x height
         rows = [{"id": f"r{i}", "label": f"Row {i}"} for i in range(60)]
         cols = [{"id": f"c{j}", "label": f"Col {j}"} for j in range(90)]
@@ -656,7 +656,7 @@ class TestVizExportWave2C(unittest.TestCase):
         for c in cats:
             self.assertIn(c, chart_svg)
 
-    def test_b2_18_missing_none_distinguished_from_zero_in_svg(self) -> None:
+    def test_missing_none_distinguished_from_zero_in_svg(self) -> None:
         # Matrix: explicit 0 rendered with data color and "0.0", missing (None) rendered as faint #94a3b8 without "0"
         mat_svg = viz_export.export_svg({
             "kind": "matrix",
@@ -698,7 +698,7 @@ class TestVizExportWave2C(unittest.TestCase):
 
 
 class TestSearchSafety(_WsTestCase):
-    def test_srch1_grep_worker_surrogates_limit_zero_and_cleanup(self) -> None:
+    def test_grep_worker_surrogates_limit_zero_and_cleanup(self) -> None:
         unit = {
             "unit_id": "u1",
             "unit_type": "block",
@@ -738,7 +738,7 @@ class TestSearchSafety(_WsTestCase):
         fake_proc.stdout.close.assert_called_once()
         fake_proc.stderr.close.assert_called_once()
 
-    def test_srch2_glob_sources_rejects_redos_patterns_allows_valid(self) -> None:
+    def test_glob_sources_rejects_redos_patterns_allows_valid(self) -> None:
         self._paper("sleep-study-2024", "Sleep helps memory.")
         # Valid patterns continue to work
         self.assertTrue(search.glob_sources(self.ws, "**/*"))

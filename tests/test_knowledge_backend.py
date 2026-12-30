@@ -30,7 +30,7 @@ def _make_pdf(path: Path, pages: str | list[str], *, rotate: int = 0) -> Path:
 
 
 class TestWave2BIngestAndGrounding(unittest.TestCase):
-    def test_b1_3_docling_branch_runs_cleanup_pages(self) -> None:
+    def test_docling_branch_runs_cleanup_pages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -58,7 +58,7 @@ class TestWave2BIngestAndGrounding(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_4_hyphenated_line_break_quote_verification(self) -> None:
+    def test_hyphenated_line_break_quote_verification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -83,7 +83,7 @@ class TestWave2BIngestAndGrounding(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_5_repeated_passage_distinct_ids_by_place(self) -> None:
+    def test_repeated_passage_distinct_ids_by_place(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -131,7 +131,7 @@ class TestWave2BIngestAndGrounding(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_10_b2_6_b1_11_grounding_place_derivation_and_min_length(self) -> None:
+    def test_grounding_place_derivation_and_min_length(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -178,7 +178,7 @@ class TestWave2BIngestAndGrounding(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_20_rotated_page_words_and_rects(self) -> None:
+    def test_rotated_page_words_and_rects(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -202,7 +202,7 @@ class TestWave2BIngestAndGrounding(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_18_b1_21_b1_24_s1_14_b1_25_b1_27_ingest_fixes(self) -> None:
+    def test_ingest_encoding_long_filename_and_attachment_fixes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -301,7 +301,7 @@ class TestWave2BIngestAndGrounding(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_13_b1_14_page1_heuristic_year_title_authors_and_slug(self) -> None:
+    def test_page1_heuristic_year_title_authors_and_slug(self) -> None:
         # B1-13: arXiv IDs, received vs accepted, citations vs copyright, title year
         m1 = ingest.extract_page1_heuristic("arXiv:2010.11929v2 [cs.CV] 3 Jun 2021\nAn Image Is Worth 16x16 Words\nAlexey Dosovitskiy")
         self.assertEqual(m1["year"], 2021)
@@ -343,7 +343,7 @@ class TestWave2BIngestAndGrounding(unittest.TestCase):
 
 
 class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
-    def test_b1_7_b1_12_venues_normalization_and_title_filtering(self) -> None:
+    def test_venues_normalization_and_title_filtering(self) -> None:
         # B1-7: word boundaries on "In" and "p"
         self.assertEqual(venues_svc.normalize_venue("International Journal of Nursing Studies"), "International Journal of Nursing Studies")
         self.assertEqual(venues_svc.normalize_venue("Information Systems Research"), "Information Systems Research")
@@ -391,7 +391,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_8_b1_9_b1_15_b1_16_b1_17_citations(self) -> None:
+    def test_citation_extraction_and_matching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -493,7 +493,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_19_b1_22_b1_28_b1_29_search_and_refinements(self) -> None:
+    def test_search_and_refinements(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -553,7 +553,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b1_6_delete_source_plan_and_basis_flagging(self) -> None:
+    def test_delete_source_plan_and_basis_flagging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -580,7 +580,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_b2_3_list_items_batched_sql_no_n_plus_1(self) -> None:
+    def test_list_items_batched_sql_no_n_plus_1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -608,7 +608,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_s2_3_s2_4_s2_5_b2_20_b2_21_b2_25_knowledge_guards(self) -> None:
+    def test_knowledge_rejected_quote_and_stale_check_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -780,7 +780,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_know1_transcript_short_turn_exemption_checks_chosen_block(self) -> None:
+    def test_transcript_short_turn_exemption_checks_chosen_block(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -817,7 +817,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_know2_case_insensitive_critique_label_canonicalization_and_guards(self) -> None:
+    def test_case_insensitive_critique_label_canonicalization_and_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -857,7 +857,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_kn2_add_quote_agent_respects_require_quote_writable(self) -> None:
+    def test_add_quote_agent_respects_require_quote_writable(self) -> None:
         from litkit.services import methods
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -890,7 +890,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_db1_knowledge_fk_and_enum_validation(self) -> None:
+    def test_knowledge_fk_and_enum_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
@@ -929,7 +929,7 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_kn3_unlink_items_enforces_grounding_for_agent_derived_items(self) -> None:
+    def test_unlink_items_enforces_grounding_for_agent_derived_items(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:
