@@ -46,8 +46,6 @@ import { OwnerBadgeComponent } from './owner-badge.component';
         </div>
       </div>
 
-      <p class="ann-pop-quote prose">“{{ ann['text'] }}”</p>
-
       <textarea
         #annNoteTextarea
         [ngModel]="note()"
@@ -58,6 +56,10 @@ import { OwnerBadgeComponent } from './owner-badge.component';
         placeholder="Write a note for this annotation… (Cmd/Ctrl+Enter to save, Esc to close)"
         (keydown)="onKeydown($event)"
       ></textarea>
+
+      <div class="lk-quote-box ann-pop-quote">
+        <p class="ann-pop-quote-text prose">“{{ ann['text'] }}”</p>
+      </div>
 
       <div class="row between ann-pop-foot">
         <div class="row">
@@ -125,11 +127,12 @@ import { OwnerBadgeComponent } from './owner-badge.component';
     .dot-green { background: #34c269; }
     .dot-red { background: #e85555; }
     .dot-blue { background: #4a8df0; }
-    .ann-pop-quote {
+    .ann-pop-quote { margin: 0; }
+    .ann-pop-quote-text {
       margin: 0;
       font-size: 0.82rem;
       line-height: 1.42;
-      color: var(--muted);
+      color: var(--text);
       display: -webkit-box;
       -webkit-line-clamp: 2;
       -webkit-box-orient: vertical;

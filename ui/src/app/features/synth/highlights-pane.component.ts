@@ -61,8 +61,36 @@ const VALID_COLORS: ReadonlyArray<'yellow' | 'green' | 'red' | 'blue'> = ['yello
             <div class="hl-list">
               @for (ann of grp.items; track ann['id']) {
                 <article class="hl-card" [attr.data-color]="annColor(ann)">
-                  <div class="hl-quote-head">
-                    <div class="hl-quote prose">“{{ ann['text'] }}”</div>
+                  <div class="hl-note-head">
+                    @if (editingAnnId() === String(ann['id'])) {
+                      <form class="hl-note-form" (ngSubmit)="saveAnnotationNote(String(ann['id']))">
+                        <textarea
+                          [(ngModel)]="editingAnnNote"
+                          name="editAnnNote"
+                          rows="2"
+                          placeholder="Write a personal note on this annotation…"
+                        ></textarea>
+                        <div class="row between">
+                          <button type="button" class="ghost sm" (click)="cancelEditAnnotation()">Cancel</button>
+                          <button type="submit" class="primary sm" [disabled]="savingAnnId() === String(ann['id'])">
+                            {{ savingAnnId() === String(ann['id']) ? 'Saving…' : 'Save note' }}
+                          </button>
+                        </div>
+                      </form>
+                    } @else {
+                      <button
+                        type="button"
+                        class="hl-note-trigger"
+                        (click)="startEditAnnotation(ann)"
+                        title="Click to edit note"
+                      >
+                        @if (String(ann['note'] || '').trim()) {
+                          <span class="hl-note-text">{{ ann['note'] }}</span>
+                        } @else {
+                          <span class="muted">+ Add note…</span>
+                        }
+                      </button>
+                    }
                     @if (ann['owner'] === 'agent') {
                       <lk-owner-badge
                         owner="agent"
@@ -72,35 +100,7 @@ const VALID_COLORS: ReadonlyArray<'yellow' | 'green' | 'red' | 'blue'> = ['yello
                     }
                   </div>
 
-                  @if (editingAnnId() === String(ann['id'])) {
-                    <form class="hl-note-form" (ngSubmit)="saveAnnotationNote(String(ann['id']))">
-                      <textarea
-                        [(ngModel)]="editingAnnNote"
-                        name="editAnnNote"
-                        rows="2"
-                        placeholder="Write a personal note on this annotation…"
-                      ></textarea>
-                      <div class="row between">
-                        <button type="button" class="ghost sm" (click)="cancelEditAnnotation()">Cancel</button>
-                        <button type="submit" class="primary sm" [disabled]="savingAnnId() === String(ann['id'])">
-                          {{ savingAnnId() === String(ann['id']) ? 'Saving…' : 'Save note' }}
-                        </button>
-                      </div>
-                    </form>
-                  } @else {
-                    <button
-                      type="button"
-                      class="hl-note-trigger"
-                      (click)="startEditAnnotation(ann)"
-                      title="Click to edit note"
-                    >
-                      @if (String(ann['note'] || '').trim()) {
-                        <span class="hl-note-text">{{ ann['note'] }}</span>
-                      } @else {
-                        <span class="muted">+ Add note…</span>
-                      }
-                    </button>
-                  }
+                  <div class="hl-quote lk-quote-box">“{{ ann['text'] }}”</div>
 
                   <div class="hl-foot">
                     <div class="row">
@@ -290,25 +290,27 @@ const VALID_COLORS: ReadonlyArray<'yellow' | 'green' | 'red' | 'blue'> = ['yello
     .hl-card[data-color='green'] { border-left-color: #2aa358; }
     .hl-card[data-color='red'] { border-left-color: #d64545; }
     .hl-card[data-color='blue'] { border-left-color: #3b7dd8; }
-    .hl-quote { font-size: 0.96rem; line-height: 1.62; color: var(--text); }
+    .hl-note-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.6rem; }
+    .hl-note-head .hl-note-trigger,
+    .hl-note-head .hl-note-form { flex: 1 1 0; min-width: 0; }
     .hl-note-trigger {
       display: block;
       width: 100%;
       min-height: 0;
-      padding: 0.35rem 0.55rem;
+      padding: 0.15rem 0.25rem;
       border: 1px solid transparent;
       border-radius: var(--radius-sm);
-      background: var(--bg);
+      background: transparent;
       text-align: left;
       white-space: normal;
-      font-size: 0.86rem;
+      font-size: 0.88rem;
       font-weight: 400;
+      line-height: 1.48;
     }
-    .hl-note-trigger:hover { border-color: var(--border); background: var(--surface-2); }
+    .hl-note-trigger:hover { border-color: var(--border); background: var(--hover); }
     .hl-note-text { color: var(--text); }
-    .hl-quote-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.6rem; }
-    .hl-quote-head .hl-quote { flex: 1 1 0; min-width: 0; }
     .hl-note-form { display: flex; flex-direction: column; gap: 0.45rem; }
+    .hl-quote { font-size: 0.92rem; line-height: 1.56; }
     .hl-foot {
       display: flex;
       align-items: center;

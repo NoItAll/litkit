@@ -92,10 +92,10 @@ import { PapersStore } from './papers.store';
                 <span class="chip">{{ ca['codebook_title'] }}</span>
                 <span class="code-path-lbl">{{ ca['path'] }}</span>
               </div>
-              <p class="ann-quote prose">“{{ ca['quote_text'] }}”</p>
               @if (ca['note']) {
-                <div class="muted cov-note">Memo: {{ ca['note'] }}</div>
+                <div class="cov-note"><span class="muted">Memo:</span> {{ ca['note'] }}</div>
               }
+              <p class="ann-quote lk-quote-box">“{{ ca['quote_text'] }}”</p>
               <div class="row ann-actions">
                 @let codeKey = String(ca['code_id']) + ':' + String(ca['quote_id']);
                 @if (ca['owner'] !== 'human' || ca['check_state'] !== 'checked') {
@@ -148,8 +148,8 @@ import { PapersStore } from './papers.store';
     .page-jump { font-size: 0.78rem; color: var(--accent); }
     .code-path-row { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; margin-bottom: 0.25rem; }
     .code-path-lbl { font-size: 0.8rem; font-weight: 600; color: var(--accent); }
-    .ann-quote { margin: 0; font-size: 0.88rem; line-height: 1.5; }
-    .cov-note { font-size: 0.8rem; margin-top: 0.2rem; }
+    .ann-quote { margin: 0; }
+    .cov-note { font-size: 0.84rem; line-height: 1.44; color: var(--text); }
     .ann-actions { gap: 0.3rem; padding-top: 0.2rem; border-top: 1px solid var(--border); }
   `],
 })

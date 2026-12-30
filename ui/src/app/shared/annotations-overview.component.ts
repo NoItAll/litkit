@@ -275,7 +275,7 @@ export function filterAnnotationsOverview(
                 </form>
                 <button
                   type="button"
-                  class="ann-quote-btn prose"
+                  class="ann-quote-btn lk-quote-box lk-quote-box-btn"
                   (click)="jump.emit(a)"
                   title="Jump to this passage in the document"
                 >
@@ -294,21 +294,13 @@ export function filterAnnotationsOverview(
                 </button>
                 <button
                   type="button"
-                  class="ann-quote-btn prose"
+                  class="ann-quote-btn lk-quote-box lk-quote-box-btn"
                   (click)="jump.emit(a)"
                   title="Jump to this passage in the document"
                 >
                   “{{ a['text'] }}”
                 </button>
               } @else {
-                <button
-                  type="button"
-                  class="ann-quote-btn prose"
-                  (click)="jump.emit(a)"
-                  title="Jump to this passage in the document"
-                >
-                  “{{ a['text'] }}”
-                </button>
                 <div class="ann-note-row">
                   <button
                     type="button"
@@ -319,6 +311,14 @@ export function filterAnnotationsOverview(
                     + Add comment…
                   </button>
                 </div>
+                <button
+                  type="button"
+                  class="ann-quote-btn lk-quote-box lk-quote-box-btn"
+                  (click)="jump.emit(a)"
+                  title="Jump to this passage in the document"
+                >
+                  “{{ a['text'] }}”
+                </button>
               }
 
               <div class="row ann-actions">
@@ -422,11 +422,10 @@ export function filterAnnotationsOverview(
       gap: 0.14rem;
       width: 100%;
       min-height: 0;
-      padding: 0.42rem 0.58rem;
-      border: 1px solid var(--border);
-      border-left: 2.5px solid var(--accent);
+      padding: 0.12rem 0.2rem;
+      border: 1px solid transparent;
       border-radius: var(--radius-sm);
-      background: var(--surface-2);
+      background: transparent;
       color: var(--text);
       text-align: left;
       white-space: pre-wrap;
@@ -436,8 +435,7 @@ export function filterAnnotationsOverview(
     }
     .ann-comment-box:hover:not(:disabled) {
       background: var(--hover);
-      border-color: var(--border-strong);
-      border-left-color: var(--accent);
+      border-color: var(--border);
     }
     .ann-comment-lbl {
       font-size: 0.72rem;
@@ -448,28 +446,6 @@ export function filterAnnotationsOverview(
     }
     .ann-comment-body {
       font-size: 0.84rem;
-      color: var(--text);
-    }
-    .ann-quote-btn {
-      display: block;
-      width: 100%;
-      min-height: 0;
-      margin: 0;
-      padding: 0.12rem 0.2rem;
-      border: 0;
-      border-radius: 3px;
-      background: transparent;
-      text-align: left;
-      white-space: normal;
-      font-size: 0.84rem;
-      font-weight: 400;
-      line-height: 1.46;
-      color: var(--muted);
-      overflow-wrap: anywhere;
-    }
-    .ann-quote-btn:hover:not(:disabled) {
-      background: var(--surface-2);
-      border-color: transparent;
       color: var(--text);
     }
     .ann-note-row { display: flex; }

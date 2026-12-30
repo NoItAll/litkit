@@ -298,13 +298,13 @@ import type { AssignFilter } from './coding-helpers';
                   </div>
                 </div>
 
-                <p class="pass-quote prose">“{{ a['quote_text'] }}”</p>
                 @if (a['note']) {
-                  <div class="pass-memo muted">Memo: {{ a['note'] }}</div>
+                  <div class="pass-memo"><span class="muted">Memo:</span> {{ a['note'] }}</div>
                 }
                 @if (a['check_note']) {
                   <div class="pass-memo reject-note">Note: {{ a['check_note'] }}</div>
                 }
+                <p class="pass-quote lk-quote-box">“{{ a['quote_text'] }}”</p>
 
                 @if (rejectingKey() === key) {
                   <form class="row mt-xs" (ngSubmit)="confirmRejectAssignment.emit({ codeId: String(a['code_id']), quoteId: String(a['quote_id']) })">
@@ -432,8 +432,8 @@ import type { AssignFilter } from './coding-helpers';
     .chip-row { gap: 4px; }
     .pass-list { display: flex; flex-direction: column; gap: 0.55rem; }
     .pass-card { padding: 0.7rem 0.85rem; }
-    .pass-quote { margin: 0.25rem 0 0.35rem; font-size: 0.9rem; line-height: 1.5; }
-    .pass-memo { font-size: 0.8rem; margin-bottom: 0.3rem; }
+    .pass-quote { margin: 0.2rem 0 0.35rem; font-size: 0.88rem; line-height: 1.5; }
+    .pass-memo { font-size: 0.84rem; line-height: 1.44; color: var(--text); margin-bottom: 0.25rem; }
     .reject-note { color: var(--danger-fg); }
     .pass-actions { margin-top: 0.4rem; padding-top: 0.4rem; border-top: 1px solid var(--border); gap: 0.4rem; }
     .compact-sel { max-width: 185px; font-size: 0.78rem; }

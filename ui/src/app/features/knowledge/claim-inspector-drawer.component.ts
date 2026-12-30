@@ -260,7 +260,7 @@ import { isUngroundedHumanItem } from './knowledge-helpers';
           } @else {
             <div class="stack">
               @for (q of claimQuotes(claim()); track q['id']) {
-                <div class="quote-card">
+                <div class="quote-card lk-quote-box">
                   <div class="prose-sm">“{{ q['text'] }}”</div>
                   <div class="row between mt-xs">
                     <span class="muted mono sub-meta">
@@ -441,7 +441,7 @@ import { isUngroundedHumanItem } from './knowledge-helpers';
     .quote-card {
       padding: 0.6rem 0.8rem;
       border-left: 2px solid var(--border-strong);
-      background: var(--bg);
+      background: var(--surface-2);
       border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
     }
     .quote-link { font-size: 0.8rem; color: var(--accent); }

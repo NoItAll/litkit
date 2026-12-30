@@ -157,7 +157,11 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
                 }
               </div>
 
-              <div class="quote-card">
+              @if (q['note']) {
+                <p class="quote-note">{{ q['note'] }}</p>
+              }
+
+              <div class="quote-card lk-quote-box">
                 <p class="prose">“{{ q['text'] }}”</p>
                 <div class="row between quote-meta">
                   <span class="mono muted">
@@ -167,10 +171,6 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
                   </span>
                 </div>
               </div>
-
-              @if (q['note']) {
-                <p class="muted quote-note">{{ q['note'] }}</p>
-              }
 
               <div class="row">
                 @if (q['source_id']) {
@@ -359,7 +359,7 @@ type ResolvedKind = 'source' | 'item' | 'quote' | 'note' | 'collection' | 'revie
     }
     .quote-card p { margin: 0 0 0.45rem; }
     .quote-meta { font-size: var(--text-xs, 0.79rem); }
-    .quote-note { margin: 0; font-size: 0.88rem; }
+    .quote-note { margin: 0; font-size: 0.9rem; line-height: 1.5; color: var(--text); background: transparent; }
   `],
 })
 export class CiteModalComponent {

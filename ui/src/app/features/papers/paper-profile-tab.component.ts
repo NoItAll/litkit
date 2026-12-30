@@ -77,7 +77,7 @@ import { PapersStore } from './papers.store';
               </div>
               @if (store.profileField(sel, f.key)) {
                 @if (store.profileFieldQuote(sel, f.key); as pq) {
-                  <button type="button" class="claim-quote" title="Show in the text" (click)="store.jumpToQuote(sel, pq)">
+                  <button type="button" class="lk-quote-box lk-quote-box-btn" title="Show in the text" (click)="store.jumpToQuote(sel, pq)">
                     “{{ store.truncate(String(pq['text'] || ''), 160) }}”
                     @if (store.quoteLocLabel(pq); as qLoc) { <span class="mono muted"> · {{ qLoc }}</span> }
                   </button>
@@ -211,20 +211,6 @@ import { PapersStore } from './papers.store';
     .cov-row { padding: 0.45rem 0.6rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
     .cov-note { font-size: 0.8rem; margin-top: 0.2rem; }
     .claim-actions { gap: 0.3rem; }
-    .claim-quote {
-      display: block;
-      width: 100%;
-      padding: 0.35rem 0.55rem;
-      border: 0;
-      border-left: 2px solid var(--border-strong);
-      border-radius: 0 4px 4px 0;
-      background: var(--surface-2);
-      font-family: var(--font-read);
-      font-size: 0.82rem;
-      font-weight: 400;
-      text-align: left;
-      white-space: normal;
-    }
     .tiny-hint { font-size: 0.75rem; }
   `],
 })

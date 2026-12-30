@@ -228,13 +228,16 @@ import { GradingStore } from './grading.store';
                     }
                   </div>
                 </div>
+                @if (o['finding_comment']) {
+                  <div class="finding-note-text">{{ o['finding_comment'] }}</div>
+                }
                 <button
                   type="button"
-                  class="quote-snippet quote-jump-btn"
+                  class="lk-quote-box lk-quote-box-btn quote-snippet"
                   (click)="store.jumpToLocation(String(ms['id']), o['page'], o['line_no'], o['citing_text'])"
                   title="Jump to this citation passage in text"
                 >
-                  <span class="prose-xs">“{{ o['citing_text'] }}”</span>
+                  “{{ o['citing_text'] }}”
                 </button>
                 <div class="row between tiny-meta">
                   <div class="row">
@@ -248,9 +251,6 @@ import { GradingStore } from './grading.store';
                     </button>
                   }
                 </div>
-                @if (o['finding_comment']) {
-                  <div class="finding-note-box">{{ o['finding_comment'] }}</div>
-                }
               </article>
             }
           </div>
@@ -307,25 +307,8 @@ import { GradingStore } from './grading.store';
     .tiny-note { font-size: 0.8rem; }
     .tiny-meta { font-size: 0.74rem; }
     .tiny-link { font-size: 0.78rem; color: var(--accent); }
-    .prose-xs { font-family: var(--font-read); font-size: 0.86rem; line-height: 1.48; }
-    .finding-note-box { padding: 0.35rem 0.55rem; background: var(--surface-2); border-radius: var(--radius-sm); font-size: 0.82rem; }
-    .quote-snippet {
-      padding: 0.42rem 0.6rem;
-      border: 0;
-      border-left: 2px solid var(--border-strong);
-      border-radius: 0 4px 4px 0;
-      background: var(--surface-2);
-      font-family: var(--font-read);
-      font-size: 0.82rem;
-      display: flex;
-      flex-direction: column;
-      gap: 0.18rem;
-      text-align: left;
-      white-space: normal;
-      width: 100%;
-    }
-    .quote-jump-btn { cursor: pointer; color: var(--text); min-height: 0; font-weight: 400; transition: border-color 110ms ease, background-color 110ms ease; }
-    .quote-jump-btn:hover, .quote-jump-btn:focus-visible { border-left-color: var(--accent); background: var(--hover); }
+    .finding-note-text { background: transparent; font-size: 0.84rem; line-height: 1.46; color: var(--text); }
+    .quote-snippet { display: block; }
   `],
 })
 export class GradingCitationsTabComponent {

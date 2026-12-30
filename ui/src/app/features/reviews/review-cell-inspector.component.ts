@@ -340,7 +340,7 @@ type StanceValue = 'supports' | 'contests' | 'mixed' | '';
     }
 
     <ng-template #quoteSnippet let-text="text" let-page="page" let-pageRef="pageRef" let-quoteObj="quoteObj" let-slug="slug">
-      <div class="quote-snippet">
+      <div class="lk-quote-box quote-snippet">
         <span class="prose-sm">“{{ text }}”</span>
         <button
           type="button"
@@ -425,7 +425,7 @@ type StanceValue = 'supports' | 'contests' | 'mixed' | '';
       .edit-box { padding: 0.65rem 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
       .blind-box { padding: 0.65rem 0.8rem; border: 1px solid var(--warn-fg); border-radius: var(--radius-sm); background: var(--warn-bg); }
       .finding-box { padding: 0.75rem 0.9rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); }
-      .quote-snippet { margin-top: 0.4rem; padding: 0.4rem 0.65rem; border-left: 2px solid var(--border-strong); background: var(--surface); font-size: 0.86rem; display: flex; flex-direction: column; gap: 0.2rem; }
+      .quote-snippet { margin-top: 0.4rem; font-size: 0.86rem; display: flex; flex-direction: column; gap: 0.2rem; }
       .quote-snippet-wrap { display: flex; align-items: flex-start; gap: 0.25rem; }
       .quote-snippet-wrap > .quote-snippet { flex: 1 1 auto; min-width: 0; }
       .quote-rm-btn { margin-top: 0.4rem; flex: 0 0 auto; min-height: 22px; padding: 0 0.35rem; font-size: 0.72rem; color: var(--muted); }

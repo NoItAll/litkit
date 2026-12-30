@@ -752,6 +752,38 @@ button.tiny-pill,
   margin-bottom: 0;
 }
 
+.lk-quote-box {
+  padding: 0.42rem 0.62rem;
+  border: 0;
+  border-left: 2px solid var(--border-strong);
+  border-radius: 0 4px 4px 0;
+  background: var(--surface-2);
+  font-family: var(--font-read);
+  font-size: 0.84rem;
+  line-height: 1.48;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.lk-quote-box-btn {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  text-align: left;
+  white-space: normal;
+  font-weight: 400;
+  cursor: pointer;
+  transition: border-color 110ms ease, background-color 110ms ease;
+}
+
+.lk-quote-box-btn:hover:not(:disabled),
+.lk-quote-box-btn:focus-visible {
+  border-left-color: var(--accent);
+  background: var(--hover);
+  color: var(--text);
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
