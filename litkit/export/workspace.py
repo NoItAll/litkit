@@ -246,7 +246,7 @@ def export_synth_project(
     items = [
         dict(x)
         for x in ws.db.conn.execute(
-            "SELECT id, kind, claim_type, statement, owner FROM items WHERE project_id = ? ORDER BY created_at",
+            "SELECT id, kind, claim_type, synthesized, statement, owner FROM items WHERE project_id = ? ORDER BY created_at",
             (proj["id"],),
         ).fetchall()
     ]

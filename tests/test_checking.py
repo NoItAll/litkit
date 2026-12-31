@@ -92,7 +92,7 @@ class TestCheckQueue(unittest.TestCase):
         self.assertEqual(
             set(syn_by_id[sf_unlinked["id"]].keys()),
             {
-                "id", "kind", "model_type", "claim_type", "statement",
+                "id", "kind", "model_type", "claim_type", "synthesized", "statement",
                 "effective_check_state", "created_at", "review_id", "project_id",
                 "support_count", "collection_ids",
             },

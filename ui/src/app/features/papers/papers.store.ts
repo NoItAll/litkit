@@ -5,9 +5,13 @@ import { ApiService, UploadError } from '../../core/api.service';
 import { CheckService } from '../../core/check.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { ClaimSubmissionService } from '../../core/claim-submission.service';
-import { runSuggestCollectionsBatch } from '../../core/collection-filter';
+import {
+  findRunningCollectionJob,
+  startSuggestCollectionsJob,
+  stopCollectionJob,
+} from '../../core/collection-filter';
 import { DocChatController, toDocChatTarget } from '../../core/doc-chat';
-import { EventsService, watchEventsTables } from '../../core/events.service';
+import { EventsService, watchEventsJobEvents, watchEventsTables } from '../../core/events.service';
 import {
   DEFAULT_EXTRACT_ONLY,
   SOURCE_EXTRACT_ENTRIES,
@@ -169,9 +173,13 @@ export class PapersStore {
   readonly chatFocusTick = signal(0);
   readonly newAimFocusTick = signal(0);
   readonly standardizingVenues = signal(false);
-  readonly bulkSuggestingCols = signal(false);
+  readonly startingBulkSuggest = signal(false);
+  readonly localBulkSuggestJobId = signal('');
   readonly bulkMatchProgress = signal<{ current: number; total: number } | null>(null);
-  private cancelBulkSuggest = false;
+  readonly activeBulkSuggestJob = computed(() => findRunningCollectionJob(this.ws.runningJobs?.() ?? [], 'suggest_collections'));
+  readonly bulkSuggestingCols = computed(
+    () => this.startingBulkSuggest() || this.activeBulkSuggestJob() !== null || Boolean(this.localBulkSuggestJobId()),
+  );
   private destroyed = false;
   readonly autoNameInspectMore = signal(false);
   readonly addColOpen = signal(false);
@@ -631,6 +639,12 @@ export class PapersStore {
           if (oldest) this.completedJobIds.delete(oldest);
         }
       }
+      const activeBulkId = this.activeBulkSuggestJob()?.id || this.localBulkSuggestJobId();
+      if (activeBulkId && je.job_id === activeBulkId && isTerminal) {
+        this.localBulkSuggestJobId.set('');
+        this.bulkMatchProgress.set(null);
+        void this.ws.refresh();
+      }
       if (!this.autoNamingActive()) return;
       if (this.autoNamingJobId && je.job_id !== this.autoNamingJobId) return;
       if (isTerminal) {
@@ -640,9 +654,37 @@ export class PapersStore {
         void this.invokeLoadLibrary(true);
       }
     });
+    watchEventsJobEvents(this.events, (evWrap) => {
+      const ev = evWrap.event;
+      if (String(ev['t'] ?? '') !== 'progress') return;
+      const cur = Number(ev['current'] ?? 0);
+      const tot = Number(ev['total'] ?? 0);
+      if (!Number.isFinite(cur) || !Number.isFinite(tot) || tot <= 0) return;
+      const targetId = this.activeBulkSuggestJob()?.id || this.localBulkSuggestJobId();
+      if (targetId && evWrap.job_id === targetId) {
+        this.bulkMatchProgress.set({ current: cur, total: tot });
+        if (!this.localBulkSuggestJobId()) this.localBulkSuggestJobId.set(evWrap.job_id);
+      }
+    });
+    effect(() => {
+      const jobs = this.ws.jobs?.() ?? [];
+      const activeBulk = this.activeBulkSuggestJob();
+      if (activeBulk && !untracked(() => this.localBulkSuggestJobId())) {
+        this.localBulkSuggestJobId.set(activeBulk.id);
+      }
+      const localId = this.localBulkSuggestJobId();
+      if (localId) {
+        const row = jobs.find((j) => String(j['id'] ?? '') === localId);
+        if (row && String(row['status'] ?? '') !== 'running') {
+          this.localBulkSuggestJobId.set('');
+          this.bulkMatchProgress.set(null);
+        }
+      } else if (!activeBulk && !untracked(() => this.startingBulkSuggest())) {
+        if (untracked(() => this.bulkMatchProgress())) this.bulkMatchProgress.set(null);
+      }
+    });
     this.destroyRef.onDestroy(() => {
       this.destroyed = true;
-      this.cancelBulkSuggest = true;
       if (typeof document !== 'undefined') {
         document.removeEventListener('scroll', onScroll, { capture: true });
       }
@@ -1402,29 +1444,37 @@ export class PapersStore {
   }
 
   stopBulkSuggestCollections(): void {
-    this.cancelBulkSuggest = true;
+    const jobId = this.activeBulkSuggestJob()?.id || this.localBulkSuggestJobId();
+    if (!jobId) return;
+    void stopCollectionJob(this.api, this.toast, jobId, () => this.ws.refreshJobs()).then((ok) => {
+      if (ok) {
+        this.localBulkSuggestJobId.set('');
+        this.bulkMatchProgress.set(null);
+      }
+    });
   }
 
   async runBulkSuggestCollections(): Promise<void> {
     const ids = this.visibleSelectedIds();
     if (ids.length === 0 || this.bulkSuggestingCols()) return;
-    this.bulkSuggestingCols.set(true);
-    this.cancelBulkSuggest = false;
+    this.startingBulkSuggest.set(true);
     try {
-      await runSuggestCollectionsBatch({
+      await startSuggestCollectionsJob({
         api: this.api,
         toast: this.toast,
         sourceIds: ids,
-        isCancelled: () => this.cancelBulkSuggest,
         isDestroyed: () => this.destroyed,
-        onProgress: (p) => this.bulkMatchProgress.set(p),
-        onRefreshWorkspace: () => this.ws.refresh(),
+        onStarted: (jobId, alreadyRunning) => {
+          this.localBulkSuggestJobId.set(jobId);
+          if (!alreadyRunning && !this.bulkMatchProgress()) {
+            this.bulkMatchProgress.set({ current: 0, total: ids.length });
+          }
+        },
+        onRefreshJobs: () => this.ws.refreshJobs?.() ?? Promise.resolve(),
         errorFallback: 'Could not suggest collections',
       });
     } finally {
-      this.bulkSuggestingCols.set(false);
-      this.bulkMatchProgress.set(null);
-      this.cancelBulkSuggest = false;
+      this.startingBulkSuggest.set(false);
     }
   }
 

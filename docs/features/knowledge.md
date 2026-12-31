@@ -4,12 +4,12 @@ Detail for [FEATURES.md](../FEATURES.md). Quote/number rules: [GROUNDING.md](../
 
 ## Knowledge
 - 5 item kinds (`cited`, `finding`, `synthesized`, `model` — explanation or process, never an AI model — `question`) plus
-  user-defined workspace custom claim types (`items.claim_type` across Extract, `+Claim`, Annotations, Knowledge,
-  Clusters, Comparisons, and Exports), multi-quote findings (editable in Reader and Claim Inspector), 4 relations
-  (`supports`, `contests`, `answers`, `about`, with back-to-front link reversal in Claims), GRADE ratings, impact
-  graphs, and shared scoping.
-- Compact 5-tab Knowledge view (`Claims` with all claim types + RQs, `Future Work & Open Questions`, `Methods`,
-  `Clusters`, `Evidence Map`).
+  attachable `synthesized` label across types (`synthesized` finding, open question, `future-work`, `limitation`,
+  `assumption`, `definition`, or custom claim types via `items.claim_type`), multi-quote findings (editable in Reader
+  and Claim Inspector), 4 relations (`supports`, `contests`, `answers`, `about`, with back-to-front link reversal in
+  Claims), GRADE ratings, impact graphs, and shared scoping.
+- Compact 5-tab Knowledge view (`Claims` with all claim types + attachable `Synthesized` filter/label, `Future Work &
+  Open Questions`, `Methods`, `Clusters`, `Evidence Map`).
 - Unified `proposals` (`edit|link|drop|inclusion|refinement|cluster_label`) with provenance and human accept/dismiss.
 - Desk surfaces upcoming/overdue note TODO deadlines, claims your own work rests on plus all unlinked objected claims
   (including derived syntheses/models), claim-kind breakdowns (`kind_counts`), involved collection tags, pending AI

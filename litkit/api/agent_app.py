@@ -234,7 +234,7 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     # Knowledge & Quotes
     ToolSpec(
         "k_read",
-        "Read knowledge items: omit item_id to list (optional kind, claim_type, source_id, review_id, active_only, compact, offset, limit); pass item_id to show one item, or item_id with impact=true for downstream items resting on it",
+        "Read knowledge items: omit item_id to list (optional kind, claim_type, synthesized, source_id, review_id, active_only, compact, offset, limit); pass item_id to show one item, or item_id with impact=true for downstream items resting on it",
         AgentKReadInput,
     ),
     ToolSpec(
@@ -246,10 +246,10 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         "k_add",
-        "Create a grounded knowledge item: finding (this paper's own result; optional claim_type for a workspace custom claim type), cited (claim attributed to another work "
-        "via about_work_id), synthesized (cross-paper synthesis over >=2 items), model (with model_type: explanation = how "
+        "Create a grounded knowledge item: finding (this paper's own result; optional claim_type for a built-in/custom claim type), cited (claim attributed to another work "
+        "via about_work_id), synthesized (cross-paper synthesis over >=2 items; attach optional claim_type such as future-work, limitation, assumption, definition, or custom slug), model (with model_type: explanation = how "
         "things relate and why, or process = what to do in which order — NEVER an AI/ML model or architecture like "
-        "GPT-4, BERT, or a Transformer), or question (workspace-level open RQ — never a paper's own RQ; use paper_rq_add for that). "
+        "GPT-4, BERT, or a Transformer), or question (workspace-level open RQ — never a paper's own RQ; use paper_rq_add for that; set synthesized=true for a synthesized open question). "
         "Ground paper claims and syntheses in the paper body (Results, Discussion, Methods, tables) or pre-extracted claims of an appropriate category — never the Abstract.",
         AgentItemCreateInput,
         mutating=True,
@@ -749,6 +749,7 @@ def _build_tool_handlers(
             ws,
             kind=dto.kind,
             claim_type=dto.claim_type,
+            synthesized=dto.synthesized,
             source_id=resolved_sid,
             review_id=resolved_rev_id,
             active_only=bool(dto.active_only) if dto.active_only is not None else False,
@@ -833,6 +834,7 @@ def _build_tool_handlers(
             predicts=dto.predicts,
             model_type=dto.model_type or "",
             claim_type=dto.claim_type,
+            synthesized=dto.synthesized,
             expected_answer=dto.expected_answer,
             study_id=dto.study_id,
             review_id=dto.review_id,

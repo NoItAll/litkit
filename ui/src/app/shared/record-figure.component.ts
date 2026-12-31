@@ -11,7 +11,7 @@ import { CheckBadgeComponent } from './check-badge.component';
 import { EvidenceMapComponent } from './evidence-map.component';
 import { VizViewComponent } from './viz-view.component';
 
-const PAGES = { map: ['/knowledge', 'viz'], viz: ['/synth'], compare: ['/knowledge', 'rqs'] };
+const PAGES = { map: ['/knowledge', 'viz'], viz: ['/synth'], compare: ['/knowledge', 'claims'] };
 const WATCHED = {
   viz: ['visualizations'],
   compare: ['compare_rows', 'compare_columns', 'compare_cells', 'compare_evidence', 'items', 'quotes', 'item_relations', 'methods'],
@@ -186,9 +186,11 @@ export class RecordFigureComponent {
   }
 
   open(ref: string): void {
-    const route = this.knownKind() ? PAGES[this.kind()] : undefined;
+    const kind = this.kind();
+    const route = this.knownKind() ? PAGES[kind] : undefined;
     if (!route) return;
     this.cite.close();
-    void this.router.navigate(route, { queryParams: { [this.kind()]: ref } });
+    const paramKey = kind === 'compare' ? 'item' : kind;
+    void this.router.navigate(route, { queryParams: { [paramKey]: ref } });
   }
 }

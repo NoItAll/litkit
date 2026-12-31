@@ -21,10 +21,24 @@ def _needs_check(item: dict[str, Any]) -> bool:
     return item["kind"] in CLAIMS and item["effective_check_state"] != "checked"
 
 
+def _is_derived_or_synth(it: dict[str, Any]) -> bool:
+    return it["kind"] in DERIVED or bool(it.get("synthesized"))
+
+
 def _item_kind_key(it: dict[str, Any]) -> str:
     kind = str(it["kind"])
+    ct = str(it.get("claim_type") or "").strip()
+    is_synth = bool(it.get("synthesized")) or kind == "synthesized"
+    if is_synth:
+        if kind == "synthesized":
+            return f"synthesized:{ct}" if ct else "synthesized"
+        if kind == "finding":
+            return f"synthesized:{ct}" if ct else "synthesized"
+        if kind == "model":
+            mt = str(it.get("model_type") or "").strip()
+            return f"synthesized:model:{mt}" if mt else "synthesized:model"
+        return f"synthesized:{kind}"
     if kind == "finding":
-        ct = str(it.get("claim_type") or "").strip()
         return f"custom:{ct}" if ct else "finding"
     if kind == "model":
         mt = str(it.get("model_type") or "").strip()
@@ -75,7 +89,7 @@ def _item_collection_ids(
             qsid = q.get("source_id")
             if qsid and q.get("check_state") != "rejected" and (allowed_sources is None or qsid in allowed_sources):
                 cols.update(source_cols.get(qsid, ()))
-        if it["kind"] in DERIVED:
+        if _is_derived_or_synth(it):
             stack.extend(below.get(cur, ()))
     res = frozenset(cols)
     if use_cache:
@@ -148,7 +162,7 @@ def _collect_to_check(
         it = items[iid]
         if allowed is not None and not allowed(it):
             continue
-        if not traverse_derived_only or it["kind"] in DERIVED:
+        if not traverse_derived_only or _is_derived_or_synth(it):
             todo += below[iid]
         if _needs_check(it):
             hits.append(it)
@@ -253,8 +267,8 @@ def _recent_syntheses_summary(
             it
             for it in items.values()
             if it["origin_actor"] == "agent"
-            and it["kind"] in DERIVED
-            and _needs_check(it)
+            and _is_derived_or_synth(it)
+            and it["effective_check_state"] != "checked"
             and it["id"] not in queued_ids
         ),
         key=lambda it: it["id"],
@@ -266,6 +280,7 @@ def _recent_syntheses_summary(
             "kind": it["kind"],
             "model_type": it.get("model_type") or "",
             "claim_type": it.get("claim_type") or "",
+            "synthesized": bool(it.get("synthesized") or it["kind"] == "synthesized"),
             "statement": it["statement"],
             "effective_check_state": it["effective_check_state"],
             "created_at": it["created_at"],
@@ -293,7 +308,7 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
 
     groups: list[dict[str, Any]] = []
     for it in items.values():
-        if it["owner"] == "human" and it["kind"] in DERIVED:
+        if it["owner"] == "human" and _is_derived_or_synth(it):
             if hits := _collect_to_check(items, below, below[it["id"]]):
                 hits.sort(key=_hit_sort_key)
                 groups.append(
@@ -352,10 +367,11 @@ def check_queue(ws: Workspace, *, include_recent: bool = True) -> dict[str, Any]
         }
     grouped_sources = {items[iid]["source_id"] for iid in queued_ids if items[iid].get("source_id")}
     recent_syntheses, recent_syntheses_total = _recent_syntheses_summary(items, below, queued_ids, _cols)
+    synth_ids = {s["id"] for s in recent_syntheses}
     recent, recent_total = _recent_readings(
         ws,
         limit=_RECENT_LIMIT,
-        exclude_item_ids=queued_ids,
+        exclude_item_ids=queued_ids | synth_ids,
         grouped_source_ids=grouped_sources,
         items=items,
         source_cols=source_cols,

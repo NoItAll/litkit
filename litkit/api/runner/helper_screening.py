@@ -4,14 +4,17 @@ from __future__ import annotations
 import json
 import queue
 import re
+import threading
+import uuid
 from collections import Counter
 from typing import Any
 
 from ...agent import AgentDown, AgentHTTPError, NotSandboxed
 from ...db import AuthorityError
 from ...model_spec import parse_model_spec
+from ...models import now_iso, short_id
 from ...services import ingest, proposals, reviews, screening, search, sources
-from ...services.workspace import escape_prompt_tags, refuse_remote
+from ...services.workspace import dump_json, escape_prompt_tags, refuse_remote
 from .prompt_context import _escape_chat_tags, _one_line_prompt_text
 
 _COL_STOP = frozenset({
@@ -220,11 +223,286 @@ class ScreeningHelperMixin:
                 return leaf_hits[0]
         return None
 
+    def _track_local_job_session(self, job_id: str | None, oc_sid: str | None) -> None:
+        if not job_id:
+            return
+        with self._state_lock:
+            if oc_sid:
+                self._local_job_sessions[job_id] = oc_sid
+            else:
+                self._local_job_sessions.pop(job_id, None)
+
+    def _publish_collection_job_progress(
+        self,
+        job_id: str | None,
+        *,
+        current: int,
+        total: int,
+        matched: int,
+        message: str,
+        collection_id: str | None = None,
+        collection_name: str | None = None,
+    ) -> None:
+        if not job_id:
+            return
+        ev: dict[str, Any] = {
+            "t": "progress",
+            "current": current,
+            "total": total,
+            "matched": matched,
+            "message": message,
+        }
+        if collection_id:
+            ev["collection_id"] = collection_id
+        if collection_name:
+            ev["collection_name"] = collection_name
+        self.bus.publish({"t": "job_event", "job_id": job_id, "event": ev})
+
+    def _finalize_local_job(self, job_id: str, cmd: str, status: str, output_md: str) -> str:
+        with self._state_lock:
+            self._local_job_sessions.pop(job_id, None)
+            was_stopped = job_id in self._stopped_jobs
+            self._stopped_jobs.discard(job_id)
+        if was_stopped:
+            status = "stopped"
+        already_stopped_in_db = False
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            cur = tx.fetch_one("jobs", {"id": job_id})
+            if cur is not None and cur["status"] == "stopped":
+                status = "stopped"
+                already_stopped_in_db = True
+            tx.update_row(
+                "jobs",
+                {"id": job_id},
+                {"status": status, "ended_at": now_iso(), "output_md": output_md},
+            )
+        with self._state_lock:
+            self._stopped_jobs.discard(job_id)
+        if status == "error":
+            ev_payload: dict[str, Any] = {"t": "error", "message": (output_md or "Error").splitlines()[0][:200]}
+        else:
+            ev_payload = {"t": "done" if status == "done" else "stopped"}
+        self.bus.publish({"t": "job_event", "job_id": job_id, "event": ev_payload})
+        if not already_stopped_in_db:
+            pub_ev: dict[str, Any] = {"t": "job", "id": job_id, "status": status, "cmd": cmd}
+            if status == "error" and output_md:
+                pub_ev["error"] = output_md.splitlines()[0][:200]
+            self.bus.publish(pub_ev)
+        return status
+
+    def _find_running_collection_job(self, match_key: str, *, conn: Any = None) -> dict[str, Any] | None:
+        db_conn = conn if conn is not None else self.ws.db.conn
+        rows = db_conn.execute(
+            "SELECT * FROM jobs WHERE cmd = 'assign-collections' AND status = 'running' ORDER BY started_at DESC"
+        ).fetchall()
+        for r in rows:
+            d = dict(r)
+            try:
+                tools = json.loads(d.get("tools_json") or "[]")
+            except (TypeError, ValueError):
+                tools = []
+            if isinstance(tools, list):
+                for entry in tools:
+                    if isinstance(entry, dict) and entry.get("match_key") == match_key:
+                        d["tools"] = tools
+                        d["total"] = int(entry.get("total") or 0)
+                        return d
+        return None
+
+    def _resolve_non_manuscript_source_ids(self, refs: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in refs:
+            clean = str(raw or "").strip()
+            if not clean:
+                continue
+            try:
+                src = sources.get_source(self.ws, clean)
+            except LookupError:
+                continue
+            if src["kind"] == "manuscript":
+                continue
+            sid = str(src["id"])
+            if sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+        return out
+
+    def start_suggest_collections_job(
+        self,
+        source_ids: list[str],
+        *,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a tracked background job on Desk matching selected sources to existing collections."""
+        all_cols = sources.list_collections(self.ws)
+        if not all_cols:
+            raise ValueError("No collections exist yet.")
+        clean_ids = self._resolve_non_manuscript_source_ids(source_ids)
+        if not clean_ids:
+            raise ValueError("Select at least one non-manuscript source to match to collections.")
+        match_key = f"suggest:{','.join(sorted(clean_ids))}"
+        eff_model, _ = self._helper_model_and_status(model, check_opencode=False)
+        total = len(clean_ids)
+        args_text = f"Match {total} {'source' if total == 1 else 'sources'} to collections"
+        ts = now_iso()
+        jid = short_id("job", {"cmd": "assign-collections", "match_key": match_key, "ts": ts, "nonce": uuid.uuid4().hex})
+        job_sid = f"coljob-{jid}"
+        meta = [{"kind": "suggest_collections", "match_key": match_key, "total": total}]
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            existing = self._find_running_collection_job(match_key, conn=tx.conn)
+            if existing is not None:
+                return {**existing, "already_running": True, "message": "Already running"}
+            row = tx.insert_row(
+                "jobs",
+                {
+                    "id": jid,
+                    "cmd": "assign-collections",
+                    "args_text": args_text,
+                    "status": "running",
+                    "session_id": job_sid,
+                    "model": eff_model or "heuristic",
+                    "started_at": ts,
+                    "ended_at": None,
+                    "output_md": "",
+                    "tools_json": dump_json(meta),
+                },
+                {"id": jid},
+            )
+        self.bus.publish({"t": "job", "id": jid, "status": "running", "cmd": "assign-collections"})
+
+        def _worker() -> None:
+            try:
+                res = self.suggest_collections_batch(
+                    clean_ids,
+                    model=model,
+                    job_id=jid,
+                    session_id=job_sid,
+                )
+                stopped = self._is_job_stopped(jid)
+                created_cnt = len(res.get("created") or [])
+                out_md = (
+                    f"Stopped after matching {created_cnt} collection suggestion(s)."
+                    if stopped
+                    else f"Queued {created_cnt} collection suggestion(s) on Desk across {total} source(s)."
+                )
+                self._finalize_local_job(jid, "assign-collections", "stopped" if stopped else "done", out_md)
+            except Exception as e:  # noqa: BLE001
+                stopped = self._is_job_stopped(jid)
+                self._finalize_local_job(
+                    jid,
+                    "assign-collections",
+                    "stopped" if stopped else "error",
+                    "Stopped." if stopped else str(e),
+                )
+
+        threading.Thread(target=_worker, name=f"litkit-coljob-{jid}", daemon=True).start()
+        return {**row, "tools": meta, "total": total}
+
+    def start_scan_collection_job(
+        self,
+        collection_ref: str,
+        *,
+        source_ids: list[str] | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a tracked background job on Desk scanning library sources for a specific collection."""
+        col = sources.get_collection_detail(self.ws, collection_ref, include_subcollections=True)
+        member_ids = {str(s["id"]) for s in (col.get("sources") or []) if s.get("id")}
+        if source_ids is None:
+            candidate_refs = [
+                str(s["id"])
+                for s in sources.list_sources(self.ws, include_manuscripts=False)
+                if str(s["id"]) not in member_ids
+            ]
+            if not candidate_refs:
+                raise ValueError(f"All library sources are already in {col['name']}.")
+            match_key = f"scan:{col['id']}:all"
+        else:
+            candidate_refs = [
+                sid for sid in self._resolve_non_manuscript_source_ids(source_ids) if sid not in member_ids
+            ]
+            if not candidate_refs:
+                raise ValueError(f"No eligible non-member sources to scan for {col['name']}.")
+            match_key = f"scan:{col['id']}:{short_id('s', sorted(candidate_refs))}"
+        eff_model, _ = self._helper_model_and_status(model, check_opencode=False)
+        total = len(candidate_refs)
+        args_text = f"Scan “{col['name']}” ({total} {'source' if total == 1 else 'sources'})"
+        ts = now_iso()
+        jid = short_id("job", {"cmd": "assign-collections", "match_key": match_key, "ts": ts, "nonce": uuid.uuid4().hex})
+        job_sid = f"coljob-{jid}"
+        meta = [{
+            "kind": "scan_collection",
+            "match_key": match_key,
+            "collection_id": col["id"],
+            "collection_name": col["name"],
+            "total": total,
+        }]
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            existing = self._find_running_collection_job(match_key, conn=tx.conn)
+            if existing is not None:
+                return {**existing, "already_running": True, "message": "Already running"}
+            row = tx.insert_row(
+                "jobs",
+                {
+                    "id": jid,
+                    "cmd": "assign-collections",
+                    "args_text": args_text,
+                    "status": "running",
+                    "session_id": job_sid,
+                    "model": eff_model or "heuristic",
+                    "started_at": ts,
+                    "ended_at": None,
+                    "output_md": "",
+                    "tools_json": dump_json(meta),
+                },
+                {"id": jid},
+            )
+        self.bus.publish({"t": "job", "id": jid, "status": "running", "cmd": "assign-collections"})
+
+        def _worker() -> None:
+            try:
+                res = self.scan_collection_sources(
+                    col["id"],
+                    source_ids=candidate_refs,
+                    model=model,
+                    job_id=jid,
+                    session_id=job_sid,
+                )
+                stopped = self._is_job_stopped(jid)
+                matched_cnt = int(res.get("matched") or 0)
+                scanned_cnt = int(res.get("scanned") or 0)
+                out_md = (
+                    f"Stopped after scanning {scanned_cnt} of {total} source(s) for “{col['name']}” ({matched_cnt} matched)."
+                    if stopped
+                    else f"Scanned {scanned_cnt} source(s) for “{col['name']}”; queued {matched_cnt} suggestion(s) on Desk."
+                )
+                self._finalize_local_job(jid, "assign-collections", "stopped" if stopped else "done", out_md)
+            except Exception as e:  # noqa: BLE001
+                stopped = self._is_job_stopped(jid)
+                self._finalize_local_job(
+                    jid,
+                    "assign-collections",
+                    "stopped" if stopped else "error",
+                    "Stopped." if stopped else str(e),
+                )
+
+        threading.Thread(target=_worker, name=f"litkit-coljob-{jid}", daemon=True).start()
+        return {
+            **row,
+            "tools": meta,
+            "collection_id": col["id"],
+            "collection_name": col["name"],
+            "total": total,
+        }
+
     def suggest_collections_batch(
         self,
         source_ids: list[str],
         *,
         model: str | None = None,
+        job_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Find suiting collections for one or more papers and create one Desk proposal per paper."""
         all_cols = sources.list_collections(self.ws)
@@ -252,7 +530,18 @@ class ScreeningHelperMixin:
             col_catalog_lines.append(line)
         col_catalog = "\n".join(col_catalog_lines)
 
-        for raw_ref in dict.fromkeys(str(s or "").strip() for s in source_ids if str(s or "").strip()):
+        unique_refs = list(dict.fromkeys(str(s or "").strip() for s in source_ids if str(s or "").strip()))
+        total_refs = len(unique_refs)
+        for idx, raw_ref in enumerate(unique_refs, start=1):
+            if job_id and self._is_job_stopped(job_id):
+                break
+            self._publish_collection_job_progress(
+                job_id,
+                current=idx,
+                total=total_refs,
+                matched=len(created),
+                message=f"Matching {idx}/{total_refs}" + (f" ({len(created)} matched)" if created else "") + "…",
+            )
             try:
                 src = sources.get_source(self.ws, raw_ref)
             except LookupError:
@@ -288,7 +577,16 @@ class ScreeningHelperMixin:
                         f"<collections>\n{escape_prompt_tags(col_catalog)}\n</collections>\n\n"
                         f"<paper>\n{paper_block}\n</paper>"
                     )
-                    parsed = self._run_oneshot_json(f"suggest-cols {src['slug']}", prompt, model=eff_model)
+                    parsed = self._run_oneshot_json(
+                        f"suggest-cols {src['slug']}",
+                        prompt,
+                        model=eff_model,
+                        on_session_created=(lambda oc_sid: self._track_local_job_session(job_id, oc_sid)) if job_id else None,
+                        on_session_finished=(lambda _oc_sid: self._track_local_job_session(job_id, None)) if job_id else None,
+                        is_cancelled=(lambda: self._is_job_stopped(job_id)) if job_id else None,
+                    )
+                    if job_id and self._is_job_stopped(job_id):
+                        break
                     raw_sugs = parsed.get("suggestions") if isinstance(parsed, dict) else None
                     if isinstance(raw_sugs, list):
                         for item in raw_sugs[:5]:
@@ -320,6 +618,9 @@ class ScreeningHelperMixin:
                     picks = []
                     reasons_map = {}
 
+            if job_id and self._is_job_stopped(job_id):
+                break
+
             if not picks and paper_method != "opencode":
                 heur = sources.suggest_collections(self.ws, src["id"])
                 for h in heur[:4]:
@@ -344,6 +645,8 @@ class ScreeningHelperMixin:
             if not picks:
                 skipped.append(src["id"])
                 continue
+            if job_id and self._is_job_stopped(job_id):
+                break
 
             summary_reason = "; ".join(f"{c}: {reasons_map[c]}" if c in reasons_map else c for c in picks)[:1000]
             try:
@@ -364,6 +667,7 @@ class ScreeningHelperMixin:
                     score=score,
                     actor="agent",
                     model=eff_model if paper_method == "opencode" else "heuristic",
+                    session_id=session_id,
                     skip_dismissed=True,
                 )
             except LookupError:
@@ -373,6 +677,13 @@ class ScreeningHelperMixin:
                 skipped.append(src["id"])
                 continue
             created.append(prop)
+            self._publish_collection_job_progress(
+                job_id,
+                current=idx,
+                total=total_refs,
+                matched=len(created),
+                message=f"Matching {idx}/{total_refs} ({len(created)} matched)…",
+            )
 
         return {"created": created, "skipped": skipped, "method": used_method}
 
@@ -382,6 +693,8 @@ class ScreeningHelperMixin:
         *,
         source_ids: list[str] | None = None,
         model: str | None = None,
+        job_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Screen existing non-member sources for whether they should be included in a specific collection."""
         col = sources.get_collection_detail(self.ws, collection_ref, include_subcollections=True)
@@ -426,7 +739,19 @@ class ScreeningHelperMixin:
         scanned = 0
         used_method = "heuristic"
 
-        for raw_ref in candidate_refs:
+        total_refs = len(candidate_refs)
+        for idx, raw_ref in enumerate(candidate_refs, start=1):
+            if job_id and self._is_job_stopped(job_id):
+                break
+            self._publish_collection_job_progress(
+                job_id,
+                current=idx,
+                total=total_refs,
+                matched=len(created),
+                collection_id=col["id"],
+                collection_name=col["name"],
+                message=f"Scanning {idx}/{total_refs}" + (f" ({len(created)} matched)" if created else "") + "…",
+            )
             try:
                 src = sources.get_source(self.ws, raw_ref)
             except LookupError:
@@ -459,7 +784,16 @@ class ScreeningHelperMixin:
                         f"<collection>\n{col_block}\n</collection>\n\n"
                         f"<paper>\n{paper_block}\n</paper>"
                     )
-                    parsed = self._run_oneshot_json(f"scan-col {src['slug']}", prompt, model=eff_model)
+                    parsed = self._run_oneshot_json(
+                        f"scan-col {src['slug']}",
+                        prompt,
+                        model=eff_model,
+                        on_session_created=(lambda oc_sid: self._track_local_job_session(job_id, oc_sid)) if job_id else None,
+                        on_session_finished=(lambda _oc_sid: self._track_local_job_session(job_id, None)) if job_id else None,
+                        is_cancelled=(lambda: self._is_job_stopped(job_id)) if job_id else None,
+                    )
+                    if job_id and self._is_job_stopped(job_id):
+                        break
                     if isinstance(parsed, dict):
                         raw_inc = parsed.get("include")
                         if isinstance(raw_inc, bool):
@@ -503,6 +837,9 @@ class ScreeningHelperMixin:
                     include = False
                     reason_txt = ""
 
+            if job_id and self._is_job_stopped(job_id):
+                break
+
             if not include and paper_method != "opencode":
                 heur = sources.suggest_collections(self.ws, src["id"], limit=None)
                 match = next((h for h in heur if h["id"] == col["id"] or h["name"] == col["name"]), None)
@@ -524,6 +861,8 @@ class ScreeningHelperMixin:
             if not include:
                 skipped.append(src["id"])
                 continue
+            if job_id and self._is_job_stopped(job_id):
+                break
 
             reasons_map = {col["name"]: reason_txt} if reason_txt else {}
             summary_reason = f"{col['name']}: {reason_txt}"[:1000] if reason_txt else col["name"]
@@ -541,6 +880,7 @@ class ScreeningHelperMixin:
                     score=score,
                     actor="agent",
                     model=eff_model if paper_method == "opencode" else "heuristic",
+                    session_id=session_id,
                     merge=True,
                     skip_dismissed=True,
                 )
@@ -551,6 +891,15 @@ class ScreeningHelperMixin:
                 skipped.append(src["id"])
                 continue
             created.append(prop)
+            self._publish_collection_job_progress(
+                job_id,
+                current=idx,
+                total=total_refs,
+                matched=len(created),
+                collection_id=col["id"],
+                collection_name=col["name"],
+                message=f"Scanning {idx}/{total_refs} ({len(created)} matched)…",
+            )
 
         return {
             "collection_id": col["id"],

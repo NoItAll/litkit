@@ -76,18 +76,49 @@ def rq_tracking_summary(ws: Workspace) -> dict[str, Any]:
 
 
 def open_questions(ws: Workspace) -> list[dict[str, Any]]:
-    """Aggregate open questions across human RQs, agent-proposed RQs, contested pairs, and future-work quotes."""
+    """Aggregate open questions across human RQs, agent-proposed RQs, contested pairs, and future-work items/quotes."""
     dismissed = {r["target_id"] for r in ws.db.conn.execute("SELECT target_id FROM dismissals WHERE kind = 'question'").fetchall()}
+    all_active_items = {it["id"]: it for it in list_items(ws, active_only=True)}
+
+    def _backing_source_ids(it: dict[str, Any]) -> list[str]:
+        sids: list[str] = []
+        seen_items: set[str] = set()
+        stack = [it["id"]]
+        while stack:
+            cur_id = stack.pop()
+            if cur_id in seen_items:
+                continue
+            seen_items.add(cur_id)
+            cur = all_active_items.get(cur_id)
+            if cur is None:
+                continue
+            if cur.get("source_id") and cur["source_id"] not in sids:
+                sids.append(str(cur["source_id"]))
+            for q in cur.get("quotes") or ():
+                if q.get("source_id") and q["source_id"] not in sids:
+                    sids.append(str(q["source_id"]))
+            for rel in cur.get("relations") or ():
+                if rel.get("rel") in ("supports", "contests") and rel.get("dst_item_id") in all_active_items:
+                    stack.append(str(rel["dst_item_id"]))
+        return sids
+
     out: list[dict[str, Any]] = []
-    for rq in list_items(ws, kind="question", active_only=True):
+    for rq in all_active_items.values():
+        if rq["kind"] != "question":
+            continue
         entry: dict[str, Any] = {
             "id": rq["id"],
             "type": "yours" if rq["owner"] == "human" else "proposed",
             "owner": rq["owner"],
             "text": rq["statement"],
+            "synthesized": bool(rq.get("synthesized")),
         }
         if rq.get("source_id"):
             entry["source_id"] = rq["source_id"]
+        else:
+            b_sids = _backing_source_ids(rq)
+            if b_sids:
+                entry["source_ids"] = b_sids
         if rq.get("quote_ids"):
             entry["quote_id"] = rq["quote_ids"][0]
         out.append(entry)
@@ -109,15 +140,40 @@ def open_questions(ws: Workspace) -> list[dict[str, Any]]:
                 "text": f"{c['src_item_id']} contests {c['dst_item_id']}: {c['src_stmt']} vs {c['dst_stmt']}",
                 "source_ids": [sid for sid in dict.fromkeys((c["a_source_id"], c["b_source_id"])) if sid],
             })
-    # Future-work quotes
+    # Future-work knowledge items (e.g. synthesized future work)
+    fw_items = [it for it in all_active_items.values() if str(it.get("claim_type") or "") == "future-work"]
+    fw_item_quote_ids = {qid for it in fw_items for qid in (it.get("quote_ids") or ())}
+    # Future-work quotes (skip quotes already wrapped by an active future-work knowledge item)
     for q in ws.db.conn.execute(
         "SELECT q.id, q.source_id, q.text, q.owner FROM quotes q "
         "JOIN sources s ON s.id = q.source_id "
         "WHERE s.kind != 'manuscript' AND LOWER(TRIM(q.label)) = 'future-work' AND q.check_state != 'rejected'"
     ).fetchall():
+        if q["id"] in fw_item_quote_ids:
+            continue
         qid = short_id("oq-fw", q["id"], length=8)
         if qid not in dismissed:
             out.append({"id": qid, "type": "future_work", "owner": q["owner"], "text": q["text"], "quote_id": q["id"], "source_id": q["source_id"]})
+    for fw_it in fw_items:
+        if fw_it["id"] in dismissed:
+            continue
+        fw_entry: dict[str, Any] = {
+            "id": fw_it["id"],
+            "item_id": fw_it["id"],
+            "type": "future_work",
+            "owner": fw_it["owner"],
+            "text": fw_it["statement"],
+            "synthesized": bool(fw_it.get("synthesized") or fw_it["kind"] == "synthesized"),
+        }
+        if fw_it.get("source_id"):
+            fw_entry["source_id"] = fw_it["source_id"]
+        else:
+            b_sids = _backing_source_ids(fw_it)
+            if b_sids:
+                fw_entry["source_ids"] = b_sids
+        if fw_it.get("quote_ids"):
+            fw_entry["quote_id"] = fw_it["quote_ids"][0]
+        out.append(fw_entry)
     # Sparse clusters (groups with <= 1 item)
     for cl in ws.db.conn.execute("SELECT id, slug, groups_json FROM clusters").fetchall():
         for g in json.loads(cl["groups_json"] or "[]"):
@@ -962,7 +1018,9 @@ def evidence_map(ws: Workspace, root: str, *, expand: list[str] | None = None, l
         else:
             it = hydrated_by_id[ref]
             node |= {
-                "kind": it["kind"], "model_type": it["model_type"], "claim_type": it.get("claim_type", ""), "text": it["statement"], "year": papers.get(it["source_id"], {}).get("year"), "owner": it["owner"],
+                "kind": it["kind"], "model_type": it["model_type"], "claim_type": it.get("claim_type", ""),
+                "synthesized": bool(it.get("synthesized") or it["kind"] == "synthesized"),
+                "text": it["statement"], "year": papers.get(it["source_id"], {}).get("year"), "owner": it["owner"],
                 "check_state": it["effective_check_state"], "retracted": it["retracted"], "quote_ids": it["quote_ids"],
                 "objections": [o["why"] for o in it["objections"] if not o["settled"]],
                 "weak": [e for e, rel in rests_on.get(ref, {}).items() if rel == "supports" and not usable(e)],

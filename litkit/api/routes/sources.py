@@ -121,6 +121,7 @@ class CollectionUpdateBody(StrictModel):
 class SuggestCollectionsBatchBody(StrictModel):
     source_ids: list[str]
     model: str | None = None
+    background: bool = False
 
 
 class SuggestNewCollectionsBody(StrictModel):
@@ -132,6 +133,7 @@ class SuggestNewCollectionsBody(StrictModel):
 class ScanCollectionSourcesBody(StrictModel):
     source_ids: list[str] | None = None
     model: str | None = None
+    background: bool = False
 
 
 class CollectionSourceReasonBody(StrictModel):
@@ -240,6 +242,8 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
 
     @router.post("/api/sources/suggest-collections-batch")
     async def api_suggest_collections_batch(body: SuggestCollectionsBatchBody) -> dict[str, Any]:
+        if body.background:
+            return await asyncio.to_thread(runner.start_suggest_collections_job, body.source_ids, model=body.model)
         return await asyncio.to_thread(runner.suggest_collections_batch, body.source_ids, model=body.model)
 
     @router.get("/api/sources/{ref}")
@@ -528,6 +532,13 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
     @router.post("/api/collections/{ref}/scan-sources")
     async def api_scan_collection_sources(ref: str, body: ScanCollectionSourcesBody | None = None) -> dict[str, Any]:
         b = body or ScanCollectionSourcesBody()
+        if b.background:
+            return await asyncio.to_thread(
+                runner.start_scan_collection_job,
+                ref,
+                source_ids=b.source_ids,
+                model=b.model,
+            )
         return await asyncio.to_thread(
             runner.scan_collection_sources,
             ref,

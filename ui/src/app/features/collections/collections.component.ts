@@ -8,13 +8,15 @@ import {
   CollectionSortBy,
   UploadDateFilter,
   UploadDatePreset,
+  findRunningCollectionJob,
   isUploadDateFilterActive,
   matchesUploadDateFilter,
-  runSuggestCollectionsBatch,
   sortCollectionSources,
+  startSuggestCollectionsJob,
+  stopCollectionJob,
 } from '../../core/collection-filter';
 import { formatDate, formatDateTime } from '../../core/date-format';
-import { EventsService, watchEventsTables } from '../../core/events.service';
+import { EventsService, watchEventsJobEvents, watchEventsTables } from '../../core/events.service';
 import { ToastService } from '../../core/toast.service';
 import { extractError, formatAuthorsShort } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
@@ -656,16 +658,23 @@ export class CollectionsComponent {
   readonly confirmDelete = signal(false);
   readonly saving = signal(false);
   readonly deleting = signal(false);
-  readonly suggestingBatch = signal(false);
+  readonly startingBatch = signal(false);
+  readonly localBatchJobId = signal('');
   readonly matchProgress = signal<{ current: number; total: number } | null>(null);
-  private cancelBatchMatch = false;
   private destroyed = false;
-  readonly scanningCollection = signal(false);
-  readonly scanningCollectionId = signal('');
-  readonly scanningCollectionName = signal('');
+  readonly startingScan = signal(false);
+  readonly localScanJobId = signal('');
+  readonly localScanningCollectionId = signal('');
+  readonly localScanningCollectionName = signal('');
   readonly scanProgress = signal<{ current: number; total: number; matched: number } | null>(null);
   readonly lastScanSummary = signal<ScanSummary | null>(null);
-  private cancelCollectionScan = false;
+
+  readonly activeScanJob = computed(() => findRunningCollectionJob(this.ws.runningJobs?.() ?? [], 'scan_collection'));
+  readonly activeMatchJob = computed(() => findRunningCollectionJob(this.ws.runningJobs?.() ?? [], 'suggest_collections'));
+  readonly scanningCollection = computed(() => this.startingScan() || this.activeScanJob() !== null || Boolean(this.localScanJobId()));
+  readonly scanningCollectionId = computed(() => this.activeScanJob()?.meta.collection_id || this.localScanningCollectionId());
+  readonly scanningCollectionName = computed(() => this.activeScanJob()?.meta.collection_name || this.localScanningCollectionName());
+  readonly suggestingBatch = computed(() => this.startingBatch() || this.activeMatchJob() !== null || Boolean(this.localBatchJobId()));
   readonly suggestingNew = signal(false);
   readonly applyingSuggested = signal(false);
   readonly suggestNewMethod = signal('');
@@ -872,8 +881,105 @@ export class CollectionsComponent {
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.destroyed = true;
-      this.cancelBatchMatch = true;
-      this.cancelCollectionScan = true;
+    });
+
+    watchEventsJobEvents(this.events, (evWrap) => {
+      const ev = evWrap.event;
+      const et = String(ev['t'] ?? '');
+      const scanId = this.activeScanJob()?.id || this.localScanJobId();
+      const batchId = this.activeMatchJob()?.id || this.localBatchJobId();
+      if (et === 'done' || et === 'stopped' || et === 'error') {
+        if (scanId && evWrap.job_id === scanId) {
+          const sp = this.scanProgress();
+          const colId = this.scanningCollectionId();
+          const colName = this.scanningCollectionName();
+          this.localScanJobId.set('');
+          this.localScanningCollectionId.set('');
+          this.localScanningCollectionName.set('');
+          this.scanProgress.set(null);
+          if (sp && sp.matched > 0 && colId) {
+            this.lastScanSummary.set({
+              collectionId: colId,
+              collectionName: colName,
+              matched: sp.matched,
+              scanned: sp.current,
+              stopped: et === 'stopped',
+            });
+          }
+          void this.ws.refresh();
+        } else if (batchId && evWrap.job_id === batchId) {
+          this.localBatchJobId.set('');
+          this.matchProgress.set(null);
+          void this.ws.refresh();
+        }
+        return;
+      }
+      if (et !== 'progress') return;
+      const cur = Number(ev['current'] ?? 0);
+      const tot = Number(ev['total'] ?? 0);
+      const matched = Number(ev['matched'] ?? 0);
+      if (!Number.isFinite(cur) || !Number.isFinite(tot) || tot <= 0) return;
+      if (evWrap.job_id === scanId || ev['collection_id']) {
+        this.scanProgress.set({ current: cur, total: tot, matched: Number.isFinite(matched) ? matched : 0 });
+        if (!this.localScanJobId()) this.localScanJobId.set(evWrap.job_id);
+        if (!this.localScanningCollectionId() && ev['collection_id']) {
+          this.localScanningCollectionId.set(String(ev['collection_id']));
+        }
+        if (!this.localScanningCollectionName() && ev['collection_name']) {
+          this.localScanningCollectionName.set(String(ev['collection_name']));
+        }
+      } else if (evWrap.job_id === batchId) {
+        this.matchProgress.set({ current: cur, total: tot });
+        if (!this.localBatchJobId()) this.localBatchJobId.set(evWrap.job_id);
+      }
+    });
+
+    effect(() => {
+      const jobs = this.ws.jobs?.() ?? [];
+      const activeScan = this.activeScanJob();
+      if (activeScan && !untracked(() => this.localScanJobId())) {
+        this.localScanJobId.set(activeScan.id);
+        if (activeScan.meta.collection_id) this.localScanningCollectionId.set(activeScan.meta.collection_id);
+        if (activeScan.meta.collection_name) this.localScanningCollectionName.set(activeScan.meta.collection_name);
+      }
+      const activeBatch = this.activeMatchJob();
+      if (activeBatch && !untracked(() => this.localBatchJobId())) {
+        this.localBatchJobId.set(activeBatch.id);
+      }
+      const scanId = this.localScanJobId();
+      if (scanId) {
+        const row = jobs.find((j) => String(j['id'] ?? '') === scanId);
+        if (row && String(row['status'] ?? '') !== 'running') {
+          const sp = untracked(() => this.scanProgress());
+          const colId = untracked(() => this.localScanningCollectionId());
+          const colName = untracked(() => this.localScanningCollectionName());
+          this.localScanJobId.set('');
+          this.localScanningCollectionId.set('');
+          this.localScanningCollectionName.set('');
+          this.scanProgress.set(null);
+          if (sp && sp.matched > 0 && colId) {
+            this.lastScanSummary.set({
+              collectionId: colId,
+              collectionName: colName,
+              matched: sp.matched,
+              scanned: sp.current,
+              stopped: String(row['status'] ?? '') === 'stopped',
+            });
+          }
+        }
+      } else if (!activeScan && !untracked(() => this.startingScan())) {
+        if (untracked(() => this.scanProgress())) this.scanProgress.set(null);
+      }
+      const batchId = this.localBatchJobId();
+      if (batchId) {
+        const row = jobs.find((j) => String(j['id'] ?? '') === batchId);
+        if (row && String(row['status'] ?? '') !== 'running') {
+          this.localBatchJobId.set('');
+          this.matchProgress.set(null);
+        }
+      } else if (!activeBatch && !untracked(() => this.startingBatch())) {
+        if (untracked(() => this.matchProgress())) this.matchProgress.set(null);
+      }
     });
 
     effect(() => {
@@ -1371,11 +1477,39 @@ export class CollectionsComponent {
   }
 
   stopBatchMatch(): void {
-    this.cancelBatchMatch = true;
+    const jobId = this.activeMatchJob()?.id || this.localBatchJobId();
+    if (!jobId) return;
+    void stopCollectionJob(this.api, this.toast, jobId, () => this.ws.refreshJobs()).then((ok) => {
+      if (ok) {
+        this.localBatchJobId.set('');
+        this.matchProgress.set(null);
+      }
+    });
   }
 
   stopCollectionScan(): void {
-    this.cancelCollectionScan = true;
+    const jobId = this.activeScanJob()?.id || this.localScanJobId();
+    if (!jobId) return;
+    const sp = this.scanProgress();
+    const colId = this.scanningCollectionId();
+    const colName = this.scanningCollectionName();
+    void stopCollectionJob(this.api, this.toast, jobId, () => this.ws.refreshJobs?.() ?? Promise.resolve()).then((ok) => {
+      if (ok) {
+        this.localScanJobId.set('');
+        this.localScanningCollectionId.set('');
+        this.localScanningCollectionName.set('');
+        this.scanProgress.set(null);
+        if (sp && sp.matched > 0 && colId) {
+          this.lastScanSummary.set({
+            collectionId: colId,
+            collectionName: colName,
+            matched: sp.matched,
+            scanned: sp.current,
+            stopped: true,
+          });
+        }
+      }
+    });
   }
 
   async scanLibraryForCollection(col: Record<string, unknown>): Promise<void> {
@@ -1383,101 +1517,68 @@ export class CollectionsComponent {
     const colName = String(col['name'] ?? '');
     const candidates = this.scannableSourcesForDetail().map((s) => String(s['id']));
     if (!colId || candidates.length === 0 || this.scanningCollection()) return;
-    this.scanningCollection.set(true);
-    this.scanningCollectionId.set(colId);
-    this.scanningCollectionName.set(colName);
-    this.cancelCollectionScan = false;
+    this.startingScan.set(true);
+    this.localScanningCollectionId.set(colId);
+    this.localScanningCollectionName.set(colName);
     this.lastScanSummary.set(null);
-    let totalMatched = 0;
-    let scanned = 0;
-    let attempted = 0;
-    let failed = 0;
-    let abortedNotFound = false;
-    let firstErr = '';
     try {
-      for (let i = 0; i < candidates.length; i++) {
-        if (this.cancelCollectionScan) break;
-        this.scanProgress.set({ current: i + 1, total: candidates.length, matched: totalMatched });
-        attempted += 1;
-        try {
-          const res = await this.api.client.POST('/api/collections/{ref}/scan-sources', {
-            params: { path: { ref: colId } },
-            body: { source_ids: [candidates[i]] },
-          });
-          if (res.error || !res.data) {
-            failed += 1;
-            if (!firstErr) firstErr = extractError(res.error, 'Scan failed');
-            if (res.response?.status === 404) {
-              abortedNotFound = true;
-              break;
-            }
-            continue;
-          }
-          const d = res.data as Record<string, unknown>;
-          scanned += Number(d['scanned'] ?? 1);
-          const added = Number(d['matched'] ?? ((d['created'] as unknown[] | undefined)?.length ?? 0));
-          totalMatched += added;
-          this.scanProgress.set({ current: i + 1, total: candidates.length, matched: totalMatched });
-        } catch (err) {
-          failed += 1;
-          if (!firstErr) firstErr = extractError(err, 'Scan failed');
-        }
-      }
+      const res = await this.api.client.POST('/api/collections/{ref}/scan-sources', {
+        params: { path: { ref: colId } },
+        body: { source_ids: candidates, background: true },
+      });
       if (this.destroyed) return;
-      if (totalMatched > 0) {
-        await this.ws.refresh();
+      if (res.error || !res.data) {
+        this.localScanningCollectionId.set('');
+        this.localScanningCollectionName.set('');
+        this.toast.show(extractError(res.error, 'Scan failed'), 'error');
+        return;
       }
+      const d = res.data as Record<string, unknown>;
+      const jid = String(d['id'] ?? '').trim();
+      const alreadyRunning = Boolean(d['already_running']);
+      if (jid) this.localScanJobId.set(jid);
+      if (!alreadyRunning && !this.scanProgress()) {
+        this.scanProgress.set({ current: 0, total: candidates.length, matched: 0 });
+      }
+      await (this.ws.refreshJobs?.() ?? Promise.resolve());
       if (this.destroyed) return;
-      const stopped = this.cancelCollectionScan && attempted < candidates.length;
-      const stoppedNote = stopped ? ` (stopped after ${attempted} of ${candidates.length})` : '';
-      const failNote = failed > 0 ? ` (${failed} failed)` : '';
-      if (abortedNotFound && totalMatched === 0) {
-        this.toast.show(firstErr || `Collection "${colName}" no longer exists`, 'error');
-      } else if (failed > 0 && totalMatched === 0) {
-        this.toast.show(`${firstErr || 'Scan failed'}${stoppedNote}`, 'error');
-      } else if (totalMatched > 0) {
-        this.lastScanSummary.set({
-          collectionId: colId,
-          collectionName: colName,
-          matched: totalMatched,
-          scanned,
-          stopped,
-        });
-        this.toast.show(
-          `Queued ${totalMatched} source suggestion(s) for "${colName}" on Desk${stoppedNote}${failNote}`,
-          failed > 0 ? 'info' : 'success',
-        );
-      } else {
-        this.toast.show(`No matching sources found for "${colName}"${stoppedNote}`, 'info');
+      this.toast.show(
+        alreadyRunning
+          ? `Already scanning “${colName}” — track progress on Desk`
+          : `Started scanning “${colName}” (${candidates.length} ${candidates.length === 1 ? 'source' : 'sources'}) — track progress on Desk`,
+        alreadyRunning ? 'info' : 'success',
+      );
+    } catch (err) {
+      if (!this.destroyed) {
+        this.localScanningCollectionId.set('');
+        this.localScanningCollectionName.set('');
+        this.toast.show(extractError(err, 'Scan failed'), 'error');
       }
     } finally {
-      this.scanningCollection.set(false);
-      this.scanningCollectionId.set('');
-      this.scanningCollectionName.set('');
-      this.scanProgress.set(null);
-      this.cancelCollectionScan = false;
+      this.startingScan.set(false);
     }
   }
 
   async suggestForSources(sourceIds: string[]): Promise<void> {
     if (sourceIds.length === 0 || this.suggestingBatch()) return;
-    this.suggestingBatch.set(true);
-    this.cancelBatchMatch = false;
+    this.startingBatch.set(true);
     try {
-      await runSuggestCollectionsBatch({
+      await startSuggestCollectionsJob({
         api: this.api,
         toast: this.toast,
         sourceIds,
-        isCancelled: () => this.cancelBatchMatch,
         isDestroyed: () => this.destroyed,
-        onProgress: (p) => this.matchProgress.set(p),
-        onRefreshWorkspace: () => this.ws.refresh(),
+        onStarted: (jobId, alreadyRunning) => {
+          this.localBatchJobId.set(jobId);
+          if (!alreadyRunning && !this.matchProgress()) {
+            this.matchProgress.set({ current: 0, total: sourceIds.length });
+          }
+        },
+        onRefreshJobs: () => this.ws.refreshJobs?.() ?? Promise.resolve(),
         errorFallback: 'Suggestion failed',
       });
     } finally {
-      this.suggestingBatch.set(false);
-      this.matchProgress.set(null);
-      this.cancelBatchMatch = false;
+      this.startingBatch.set(false);
     }
   }
 

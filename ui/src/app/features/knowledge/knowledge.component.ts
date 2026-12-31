@@ -1,4 +1,4 @@
-import { Component, HostListener, afterRenderEffect, computed, effect, inject, signal, untracked } from '@angular/core';
+import { Component, HostListener, computed, effect, inject, signal, untracked } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
@@ -16,11 +16,15 @@ import {
 } from '../../core/source-filter';
 import { ToastService } from '../../core/toast.service';
 import {
+  BUILTIN_CLAIM_TYPES,
+  BUILTIN_CLAIM_TYPE_SLUGS,
+  baseKindLabel,
+  capitalize,
   extractError,
   formatClaimTypeSlug,
+  isSynthesizedItem,
   kindLabel,
   runMutation,
-  scrollIntoViewRespectingMotion,
   truncateText,
 } from '../../core/ui-utils';
 import { type VizPanel, relationLabel, toPanels } from '../../core/viz-model';
@@ -40,7 +44,6 @@ import {
   type ClaimSortKey,
   KNOWLEDGE_SSE_TABLES,
   type KnowledgeTab,
-  type RqTrackingEntry,
   VALID_TABS,
   type VizPreset,
   computeItemSourceMap,
@@ -53,7 +56,6 @@ import {
 } from './knowledge-helpers';
 import { MethodsComponent } from './methods.component';
 import { OpenQuestionsTabComponent } from './open-questions-tab.component';
-import { RqTrackingPanelComponent } from './rq-tracking-panel.component';
 
 export {
   type KnowledgeTab,
@@ -90,7 +92,6 @@ interface ActiveVizState {
     SourceMetaFilterPanelComponent,
     InlineCustomTypeFormComponent,
     ClaimInspectorDrawerComponent,
-    RqTrackingPanelComponent,
     OpenQuestionsTabComponent,
   ],
   template: `
@@ -283,21 +284,37 @@ interface ActiveVizState {
             </div>
             <form class="stack" (ngSubmit)="createItem()">
               <div class="row">
-                <select [(ngModel)]="newKind" name="ikind" aria-label="New claim kind">
-                  <option value="synthesized">Synthesized Finding (sf-)</option>
-                  <option value="question">Research Question (rq-)</option>
+                <select [(ngModel)]="newType" (ngModelChange)="onNewTypeChange($event)" name="ikind" aria-label="New claim type">
+                  <option value="finding">Finding</option>
+                  <option value="question">Open Question (rq-)</option>
+                  @for (bt of builtinClaimTypes; track bt.slug) {
+                    <option [value]="bt.slug">{{ bt.label }}</option>
+                  }
+                  @for (ct of wsState.customClaimTypes(); track ct.slug) {
+                    <option [value]="'custom:' + ct.slug">{{ ct.label }}</option>
+                  }
                 </select>
+                <label class="check-inline synth-toggle" [title]="newType === 'question' ? 'Attach the Synthesized label to this question' : 'Items created in Knowledge without a single source carry the Synthesized label'">
+                  <input
+                    type="checkbox"
+                    [checked]="newType === 'question' ? newSynthesized : true"
+                    [disabled]="newType !== 'question'"
+                    (change)="newSynthesized = $any($event.target).checked"
+                    name="isynth"
+                  />
+                  <span>Synthesized</span>
+                </label>
                 <input
                   type="text"
                   [(ngModel)]="newStatement"
                   name="istmt"
-                  [placeholder]="newKind === 'question' ? 'State your research question…' : 'Clear, verifiable statement…'"
+                  [placeholder]="newType === 'question' ? 'State your research question…' : 'Clear, verifiable statement…'"
                   class="grow"
                   required
                 />
                 <button type="submit" class="primary" [disabled]="!newStatement.trim() || mutating()">Create</button>
               </div>
-              @if (newKind === 'question') {
+              @if (newType === 'question') {
                 <input
                   type="text"
                   [(ngModel)]="newExpectedAnswer"
@@ -330,22 +347,34 @@ interface ActiveVizState {
             <button type="button" class="pill" [class.active]="claimCheck() === 'retracted'" [attr.aria-pressed]="claimCheck() === 'retracted'" (click)="setClaimCheck('retracted')">Retracted {{ counts.retracted }}</button>
           </div>
           <select [ngModel]="claimKind()" (ngModelChange)="setClaimKind($event)" name="ckind" aria-label="Kind filter">
-            <option value="all">All kinds</option>
+            <option value="all">All types</option>
             <option value="finding">Finding</option>
             <option value="cited">Cited claim</option>
-            <option value="synthesized">Synthesized</option>
+            @for (bt of builtinClaimTypes; track bt.slug) {
+              <option [value]="bt.slug">{{ bt.label }}</option>
+            }
             @for (ct of wsState.customClaimTypes(); track ct.slug) {
               <option [value]="'custom:' + ct.slug">{{ ct.label }}</option>
             }
             @for (rt of removedCustomTypes(); track rt.slug) {
               <option [value]="'custom:' + rt.slug">{{ rt.label }} (removed)</option>
             }
-            <option value="question">Research Question</option>
+            <option value="question">Open Question</option>
             @if (hasLegacyModels()) {
               <option value="explanation">Explanation</option>
               <option value="process">Process</option>
             }
           </select>
+          <button
+            type="button"
+            class="pill"
+            [class.active]="claimSynthesizedOnly()"
+            [attr.aria-pressed]="claimSynthesizedOnly()"
+            title="Show only items with the Synthesized label"
+            (click)="toggleClaimSynthesizedOnly()"
+          >
+            Synthesized
+          </button>
           <select [ngModel]="claimOwner()" (ngModelChange)="setClaimOwner($event)" name="cowner" aria-label="Owner filter">
             <option value="all">All owners</option>
             <option value="human">Yours (human)</option>
@@ -371,31 +400,6 @@ interface ActiveVizState {
               (cancelled)="newCustomTypeOpen.set(false)"
             />
           </div>
-        }
-
-        @if (rqModeA().length > 0 || rqModeB().length > 0) {
-          <lk-rq-tracking-panel
-            [expanded]="showRqTracking()"
-            [claimKind]="claimKind()"
-            [mutating]="mutating()"
-            [compareRq]="compareRq()"
-            [rqModeA]="rqModeA()"
-            [rqModeB]="rqModeB()"
-            [matchingSources]="matchingSources()"
-            [items]="items()"
-            [methods]="methods()"
-            [answerGroupsFn]="answerGroupsBound"
-            [displayKindFn]="displayKindBound"
-            [sourceSlugFn]="sourceSlugBound"
-            [aimTextFn]="aimTextBound"
-            (toggleExpanded)="toggleRqPanel()"
-            (filterRqs)="setClaimKind('question')"
-            (openClaim)="openClaimInspector($event)"
-            (findAnswers)="findAnswers($event)"
-            (toggleCompare)="toggleCompareRq($event)"
-            (openMap)="startMap($event)"
-            (openPaper)="openPaper($event)"
-          />
         }
 
         @if (!loading() && items().length > 0) {
@@ -452,7 +456,14 @@ interface ActiveVizState {
                       </button>
                       <div class="muted mono sub-meta">{{ it['id'] }}</div>
                     </td>
-                    <td><span class="chip">{{ displayKind(it) }}</span></td>
+                    <td>
+                      <div class="row kind-badges">
+                        @if (isSynthesized(it)) {
+                          <span class="chip synth-chip">Synthesized</span>
+                        }
+                        <span class="chip">{{ displayBaseKind(it) }}</span>
+                      </div>
+                    </td>
                     <td>
                       <lk-owner-badge
                         [owner]="String(it['owner'])"
@@ -490,6 +501,7 @@ interface ActiveVizState {
         <lk-open-questions-tab
           [newQuestionOpen]="newQuestionOpen()"
           [newOqText]="newOqText"
+          [newOqSynthesized]="newOqSynthesized"
           [mutating]="mutating()"
           [loading]="loading()"
           [oqSearch]="oqSearch()"
@@ -501,6 +513,7 @@ interface ActiveVizState {
           [sourceTitleYearFn]="sourceTitleYearBound"
           (closeNewQuestion)="newQuestionOpen.set(false)"
           (newOqTextChange)="newOqText = $event"
+          (newOqSynthesizedChange)="newOqSynthesized = $event"
           (createQuestion)="createOpenQuestion()"
           (oqSearchChange)="oqSearch.set($event)"
           (oqTypeChange)="oqType.set($event)"
@@ -619,6 +632,7 @@ interface ActiveVizState {
         (editStatementTextChange)="editStatementText = $event"
         (saveStatement)="saveStatement($event)"
         (setClaimType)="setClaimType($event.itemId, $event.claimType)"
+        (setSynthesized)="setSynthesized($event.itemId, $event.synthesized, $event.checkbox)"
         (setModelType)="setModelType($event.itemId, $event.modelType)"
         (approveClaim)="approveClaim($event)"
         (openAction)="openInspectorAction($event)"
@@ -629,7 +643,6 @@ interface ActiveVizState {
         (unretractClaim)="unretractClaim($event)"
         (confirmDelete)="confirmDeleteClaim($event)"
         (findAnswers)="findAnswers($event)"
-        (openComparison)="openComparisonForRq($event)"
         (verifyClaim)="launchJob('verify', $event, 'Verification job started')"
         (blindAuditClaim)="launchJob('verify', '--blind ' + $event, 'Blind audit job started')"
         (startMap)="startMap($event)"
@@ -706,6 +719,9 @@ interface ActiveVizState {
     .chip-group { gap: 0.26rem; flex-wrap: wrap; }
     .col-actions { width: 1%; white-space: nowrap; text-align: right; }
     .stmt-preview { line-height: 1.4; }
+    .kind-badges { gap: 0.25rem; flex-wrap: wrap; }
+    .synth-chip { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 550; }
+    .synth-toggle { font-size: 0.82rem; gap: 0.3rem; cursor: pointer; white-space: nowrap; }
     .row-selected td { background: var(--accent-soft); }
 
     .sort-btn {
@@ -754,13 +770,14 @@ export class KnowledgeComponent {
   readonly truncate = truncateText;
   readonly relationLabel = relationLabel;
   readonly isUngroundedHuman = isUngroundedHumanItem;
+  readonly isSynthesized = isSynthesizedItem;
+  readonly builtinClaimTypes = BUILTIN_CLAIM_TYPES;
 
   private readonly routeTab = toSignal(
     this.route.paramMap.pipe(map((pm) => pm.get('tab') ?? 'claims')),
     { initialValue: 'claims' },
   );
   private readonly routeMap = toSignal(this.route.queryParamMap.pipe(map((q) => q.get('map') ?? '')), { initialValue: '' });
-  private readonly routeCompare = toSignal(this.route.queryParamMap.pipe(map((q) => q.get('compare') ?? '')), { initialValue: '' });
   private readonly routeItem = toSignal(this.route.queryParamMap.pipe(map((q) => q.get('item') ?? '')), { initialValue: '' });
   private openedRouteItem = '';
   private readonly routeViz = toSignal(this.route.queryParamMap.pipe(map((q) => q.get('viz') ?? '')), { initialValue: '' });
@@ -781,13 +798,11 @@ export class KnowledgeComponent {
   readonly methods = signal<Record<string, unknown>[]>([]);
   readonly methodScope = computed(() => (this.hasMetaScope() ? new Set(this.matchingSources().map((x) => String(x['id']))) : null));
   readonly items = signal<Record<string, unknown>[]>([]);
-  readonly compareRq = signal('');
   readonly sources = signal<Record<string, unknown>[]>([]);
   readonly allCollections = signal<Record<string, unknown>[]>([]);
   readonly allStudies = signal<Record<string, unknown>[]>([]);
   readonly reviews = signal<Record<string, unknown>[]>([]);
   readonly clusters = signal<Record<string, unknown>[]>([]);
-  readonly rqTracking = signal<Record<string, unknown> | null>(null);
   readonly openQuestions = signal<Record<string, unknown>[]>([]);
 
   // Shared Collection & Metadata Filter State
@@ -806,12 +821,13 @@ export class KnowledgeComponent {
 
   // Claims tab state
   readonly newClaimOpen = signal(false);
-  newKind: 'synthesized' | 'question' = 'synthesized';
+  newType = 'finding';
+  newSynthesized = true;
   readonly hasLegacyModels = computed(() => this.items().some((it) => String(it['kind']) === 'model'));
   readonly removedCustomTypes = computed<Array<{ slug: string; label: string }>>(() => {
     const customTypes = this.wsState.customClaimTypes();
     const configured = new Set(customTypes.map((ct) => ct.slug));
-    const builtin = new Set(['finding', 'cited', 'synthesized', 'question', 'model']);
+    const builtin = new Set(['finding', 'cited', 'synthesized', 'question', 'model', ...BUILTIN_CLAIM_TYPE_SLUGS]);
     const slugs = new Set<string>();
     for (const it of this.items()) {
       const raw = String(it['claim_type'] ?? '').trim().toLowerCase();
@@ -832,14 +848,13 @@ export class KnowledgeComponent {
   readonly newCustomTypeOpen = signal(false);
   newCustomTypeLabel = '';
   newCustomTypeDesc = '';
-  readonly rqPanelOpen = signal(false);
   readonly claimSearch = signal('');
   readonly claimCheck = signal<CheckFilter>('all');
   readonly claimKind = signal<string>('all');
+  readonly claimSynthesizedOnly = signal(false);
   readonly claimOwner = signal<string>('all');
   readonly claimSortBy = signal<ClaimSortKey>('updated');
   readonly claimSortDir = signal<'asc' | 'desc'>('desc');
-  readonly showRqTracking = computed(() => this.rqPanelOpen());
 
   // Slide-over Claim Inspector controller
   readonly inspector = new ClaimInspectorController({
@@ -898,6 +913,7 @@ export class KnowledgeComponent {
   // Future Work & Open Questions tab state
   readonly newQuestionOpen = signal(false);
   newOqText = '';
+  newOqSynthesized = false;
   readonly oqSearch = signal('');
   readonly oqType = signal('all');
   readonly questionTypes = [
@@ -921,7 +937,18 @@ export class KnowledgeComponent {
     });
     const papers = this.matchingSources().map((s) => ({ id: String(s['id']), text: this.truncate(String(s['title'] || s['slug']), 80) }));
     const hasModels = items.some((it) => String(it['kind']) === 'model');
-    const groups = [of('Questions', ['question']), of(hasModels ? 'Syntheses, explanations and processes' : 'Syntheses', ['synthesized', 'model']), { label: 'Sources', options: papers }];
+    const synthItems = items.filter((it) => {
+      const k = String(it['kind'] ?? '');
+      return k === 'synthesized' || k === 'model' || (k !== 'question' && isSynthesizedItem(it));
+    });
+    const groups = [
+      of('Questions', ['question']),
+      {
+        label: hasModels ? 'Syntheses, explanations and processes' : 'Syntheses',
+        options: synthItems.map((it) => ({ id: String(it['id']), text: this.truncate(String(it['statement']), 80) })),
+      },
+      { label: 'Sources', options: papers },
+    ];
     const root = this.mapRoot();
     if (root && !groups.some((g) => g.options.some((o) => o.id === root))) {
       groups.unshift({ label: 'Current', options: [{ id: root, text: this.truncate(this.itemStatementById(root), 80) }] });
@@ -933,13 +960,10 @@ export class KnowledgeComponent {
   );
 
   private loadSeq = 0;
-  private readonly compareScrollTick = signal(0);
 
-  readonly answerGroupsBound = (entry: RqTrackingEntry) => this.answerGroups(entry);
   readonly displayKindBound = (it: Record<string, unknown>) => this.displayKind(it);
   readonly sourceSlugBound = (id: string) => this.sourceSlug(id);
   readonly sourceTitleYearBound = (id: string) => this.sourceTitleYear(id);
-  readonly aimTextBound = (it: Record<string, unknown>) => this.aimText(it);
   readonly normalizedClaimTypeBound = (claim: Record<string, unknown>) => this.normalizedClaimType(claim);
   readonly claimTypeLabelBound = (slug: string) => this.wsState.claimTypeLabel(slug);
   readonly itemStatementByIdBound = (id: string) => this.itemStatementById(id);
@@ -975,7 +999,7 @@ export class KnowledgeComponent {
 
   readonly matchingSourceIds = computed(() => new Set(this.matchingSources().map((s) => String(s['id']))));
 
-  private readonly itemSourceMap = computed(() => computeItemSourceMap(this.items(), this.rqTracking()));
+  private readonly itemSourceMap = computed(() => computeItemSourceMap(this.items()));
 
   readonly scopedItems = computed(() => {
     if (!this.hasMetaScope()) return this.items();
@@ -991,57 +1015,6 @@ export class KnowledgeComponent {
       return false;
     });
   });
-
-  readonly rqModeA = computed<RqTrackingEntry[]>(() => {
-    const list = (this.rqTracking()?.['mode_a_vault_rqs'] as Record<string, unknown>[] | undefined) ?? [];
-    const scoped = this.hasMetaScope();
-    const allowedSources = this.matchingSourceIds();
-    const allowedItemIds = new Set(this.scopedItems().map((it) => String(it['id'])));
-    const incGlobal = this.includeUnattached();
-    const mapped = list.map((e) => {
-      const rq = (e['rq'] as Record<string, unknown>) ?? {};
-      const rawAns = ((e['answering_items'] as unknown[]) ?? []).map(String);
-      const rawCov = (e['paper_coverage'] as Record<string, unknown>[]) ?? [];
-      return {
-        id: String(rq['id'] ?? ''),
-        statement: String(rq['statement'] ?? ''),
-        owner: String(rq['owner'] ?? 'human'),
-        answeringIds: scoped ? rawAns.filter((aid) => allowedItemIds.has(aid)) : rawAns,
-        coverage: scoped ? rawCov.filter((c) => allowedSources.has(String(c['source_id'] ?? ''))) : rawCov,
-        hasAnyRaw: rawAns.length > 0 || rawCov.length > 0,
-      };
-    });
-    const kept = scoped
-      ? mapped.filter((m) => m.answeringIds.length > 0 || m.coverage.length > 0 || (!m.hasAnyRaw && incGlobal))
-      : mapped;
-    return kept.map(({ id, statement, owner, answeringIds, coverage }) => ({
-      id,
-      statement,
-      owner,
-      answeringIds,
-      coverage,
-      passages: coverage.flatMap((c) => (c['passages'] as Record<string, unknown>[] | undefined) ?? []),
-    }));
-  });
-
-  answerGroups(entry: { answeringIds: string[] }): Array<{ title: string; items: Record<string, unknown>[] }> {
-    const ids = new Set(entry.answeringIds);
-    const items = this.items().filter((it) => ids.has(String(it['id'])) && !it['retracted'] && it['check_state'] !== 'rejected');
-    const of = (...kinds: string[]) => items.filter((it) => kinds.includes(String(it['kind'])));
-    const aims = (it: Record<string, unknown>) => ((it['paper_questions'] as unknown[] | undefined) ?? []).length;
-    const synthItems = of('synthesized', 'model');
-    const hasModels = synthItems.some((it) => String(it['kind']) === 'model');
-    return [
-      { title: 'Findings', items: of('finding').sort((a, b) => Number(aims(b) > 0) - Number(aims(a) > 0)) },
-      { title: 'Cited claims', items: of('cited') },
-      { title: hasModels ? 'Syntheses and explanations' : 'Syntheses', items: synthItems },
-    ].filter((g) => g.items.length > 0);
-  }
-
-  aimText(it: Record<string, unknown>): string {
-    const aims = (it['paper_questions'] as Record<string, unknown>[] | undefined) ?? [];
-    return aims.length > 0 ? `Paper’s aim: ${aims.map((a) => a['question']).join('; ')}` : 'No stated aim linked';
-  }
 
   async findAnswers(rqId: string): Promise<void> {
     const res = await this.api.client.POST('/api/jobs', { body: { cmd: 'propose', text: `answers ${rqId}` } });
@@ -1067,6 +1040,7 @@ export class KnowledgeComponent {
     const q = this.claimSearch();
     const chk = this.claimCheck();
     const kind = this.claimKind();
+    const synthOnly = this.claimSynthesizedOnly();
     const owner = this.claimOwner();
     const customTypes = this.wsState.customClaimTypes();
     const matched = this.scopedItems().filter((it) => {
@@ -1078,6 +1052,7 @@ export class KnowledgeComponent {
         if (retracted || eff !== chk) return false;
       }
       if (!matchesClaimKindFilter(it, kind)) return false;
+      if (synthOnly && !isSynthesizedItem(it)) return false;
       if (owner !== 'all' && String(it['owner']) !== owner) return false;
       if (q.trim()) {
         const srcSlug = it['source_id'] ? this.sourceSlug(String(it['source_id'])) : '';
@@ -1092,10 +1067,14 @@ export class KnowledgeComponent {
   readonly dedupedOpenQuestions = computed(() => deduplicateOpenQuestions(this.openQuestions()));
 
   readonly visibleQuestionTypes = computed(() => {
-    const hasSparse = this.dedupedOpenQuestions().some((q) => String(q['type'] ?? '') === 'sparse_cluster');
-    return hasSparse
-      ? [...this.questionTypes, { value: 'sparse_cluster', label: 'Sparse clusters' }]
-      : this.questionTypes;
+    const list = this.dedupedOpenQuestions();
+    const hasSparse = list.some((q) => String(q['type'] ?? '') === 'sparse_cluster');
+    const hasSynth = list.some((q) => Boolean(q['synthesized']));
+    return [
+      ...this.questionTypes,
+      ...(hasSynth ? [{ value: 'synthesized', label: 'Synthesized' }] : []),
+      ...(hasSparse ? [{ value: 'sparse_cluster', label: 'Sparse clusters' }] : []),
+    ];
   });
 
   readonly filteredOpenQuestions = computed(() => {
@@ -1105,7 +1084,9 @@ export class KnowledgeComponent {
     const allowed = this.matchingSourceIds();
     const incGlobal = this.includeUnattached();
     return this.dedupedOpenQuestions().filter((item) => {
-      if (t === 'unanswered_rq') {
+      if (t === 'synthesized') {
+        if (!item['synthesized']) return false;
+      } else if (t === 'unanswered_rq') {
         if (!item['unanswered'] && String(item['type'] ?? '') !== 'unanswered_rq') return false;
       } else if (t !== 'all' && String(item['type'] ?? '') !== t) {
         return false;
@@ -1172,29 +1153,16 @@ export class KnowledgeComponent {
   }
 
   constructor() {
-    let lastCompareTick = 0;
-    afterRenderEffect(() => {
-      const tick = this.compareScrollTick();
-      const rq = this.compareRq();
-      if (!rq || tick === lastCompareTick || typeof document === 'undefined') return;
-      const card = Array.from(document.querySelectorAll<HTMLElement>('[data-rq-card]')).find(
-        (el) => el.getAttribute('data-rq-card') === rq,
-      );
-      if (!card) return;
-      lastCompareTick = tick;
-      scrollIntoViewRespectingMotion(card, { block: 'start' });
-    });
-
     effect(() => {
       const raw = this.routeTab();
       if (raw === 'maps') {
         untracked(() => void this.router.navigate(['/knowledge', 'viz'], { replaceUrl: true }));
       } else if (raw === 'rqs') {
         untracked(() => {
+          const cmp = this.routeQuery().get('compare');
           this.claimKind.set('question');
-          this.rqPanelOpen.set(true);
           void this.router.navigate(['/knowledge', 'claims'], {
-            queryParams: { kind: 'question' },
+            queryParams: cmp ? { kind: 'question', item: cmp, compare: null } : { kind: 'question' },
             queryParamsHandling: 'merge',
             replaceUrl: true,
           });
@@ -1210,7 +1178,9 @@ export class KnowledgeComponent {
       const pm = this.routeQuery();
       const q = pm.get('q') ?? '';
       const chk = (pm.get('check') ?? 'all') as CheckFilter;
-      const kind = pm.get('kind') ?? 'all';
+      const rawKind = pm.get('kind') ?? 'all';
+      const synthParam = pm.get('synthesized') === '1' || pm.get('synthesized') === 'true' || rawKind === 'synthesized';
+      const kind = rawKind === 'synthesized' ? 'all' : rawKind;
       const owner = pm.get('owner') ?? 'all';
       const sort = (pm.get('sort') ?? 'updated') as ClaimSortKey;
       const dir = pm.get('dir') === 'asc' ? 'asc' : 'desc';
@@ -1220,10 +1190,8 @@ export class KnowledgeComponent {
         if (this.claimSearch().trim() !== q.trim()) this.claimSearch.set(q);
         const nextChk: CheckFilter = validChecks.includes(chk) ? chk : 'all';
         if (this.claimCheck() !== nextChk) this.claimCheck.set(nextChk);
-        if (this.claimKind() !== kind) {
-          this.claimKind.set(kind);
-          if (kind === 'question') this.rqPanelOpen.set(true);
-        }
+        if (this.claimKind() !== kind) this.claimKind.set(kind);
+        if (this.claimSynthesizedOnly() !== synthParam) this.claimSynthesizedOnly.set(synthParam);
         if (this.claimOwner() !== owner) this.claimOwner.set(owner);
         const nextSort: ClaimSortKey = validSorts.includes(sort) ? sort : 'updated';
         if (this.claimSortBy() !== nextSort) this.claimSortBy.set(nextSort);
@@ -1253,18 +1221,6 @@ export class KnowledgeComponent {
       }
     });
     effect(() => {
-      const rq = this.routeCompare();
-      untracked(() => {
-        if (rq) {
-          if (this.compareRq() !== rq) this.compareRq.set(rq);
-          this.rqPanelOpen.set(true);
-          this.compareScrollTick.update((n) => n + 1);
-        } else if (this.compareRq()) {
-          this.compareRq.set('');
-        }
-      });
-    });
-    effect(() => {
       const root = this.routeMap();
       untracked(() => {
         if (root) {
@@ -1279,7 +1235,6 @@ export class KnowledgeComponent {
     effect(() => {
       this.matchingSources();
       this.scopedItems();
-      this.rqTracking();
       const preset = untracked(() => this.activePreset());
       if (preset) {
         untracked(() => this.buildPreset(preset));
@@ -1299,24 +1254,11 @@ export class KnowledgeComponent {
     void this.router.navigate(['/knowledge', t]);
   }
 
-  toggleRqPanel(): void {
-    this.rqPanelOpen.update((v) => !v);
-  }
-
-  openComparisonForRq(rqId: string): void {
-    this.closeClaimInspector(false);
-    this.rqPanelOpen.set(true);
-    if (this.compareRq() !== rqId) {
-      this.toggleCompareRq(rqId);
-    } else {
-      this.compareScrollTick.update((n) => n + 1);
-    }
-  }
-
   private syncClaimFilterQueryParams(): void {
     const q = this.claimSearch().trim();
     const check = this.claimCheck();
     const kind = this.claimKind();
+    const synthOnly = this.claimSynthesizedOnly();
     const owner = this.claimOwner();
     const sort = this.claimSortBy();
     const dir = this.claimSortDir();
@@ -1325,6 +1267,7 @@ export class KnowledgeComponent {
         q: q || null,
         check: check === 'all' ? null : check,
         kind: kind === 'all' ? null : kind,
+        synthesized: synthOnly ? '1' : null,
         owner: owner === 'all' ? null : owner,
         sort: sort === 'updated' ? null : sort,
         dir: sort === 'updated' && dir === 'desc' ? null : dir,
@@ -1338,7 +1281,10 @@ export class KnowledgeComponent {
   setClaimCheck(v: CheckFilter): void { this.claimCheck.set(v); this.syncClaimFilterQueryParams(); }
   setClaimKind(v: string): void {
     this.claimKind.set(v);
-    if (v === 'question') this.rqPanelOpen.set(true);
+    this.syncClaimFilterQueryParams();
+  }
+  toggleClaimSynthesizedOnly(): void {
+    this.claimSynthesizedOnly.update((v) => !v);
     this.syncClaimFilterQueryParams();
   }
   setClaimOwner(v: string): void { this.claimOwner.set(v); this.syncClaimFilterQueryParams(); }
@@ -1363,24 +1309,10 @@ export class KnowledgeComponent {
     return this.claimSortDir() === 'asc' ? ' ↑' : ' ↓';
   }
 
-  toggleCompareRq(rqId: string): void {
-    const next = this.compareRq() === rqId ? '' : rqId;
-    this.compareRq.set(next);
-    if (next) {
-      this.rqPanelOpen.set(true);
-      this.compareScrollTick.update((n) => n + 1);
-    }
-    void this.router.navigate([], {
-      queryParams: { compare: next || null },
-      queryParamsHandling: 'merge',
-      replaceUrl: true,
-    });
-  }
-
   async load(): Promise<void> {
     const seq = ++this.loadSeq;
     try {
-      const [its, srcs, cols, sts, cls, revs, rev, rqt, oqs, mts] = await Promise.all([
+      const [its, srcs, cols, sts, cls, revs, rev, oqs, mts] = await Promise.all([
         this.api.client.GET('/api/knowledge/items'),
         this.api.client.GET('/api/sources', { params: { query: { include_manuscripts: false } } }),
         this.api.client.GET('/api/collections'),
@@ -1388,12 +1320,11 @@ export class KnowledgeComponent {
         this.api.client.GET('/api/synthesis/clusters'),
         this.api.client.GET('/api/reviews'),
         this.api.client.GET('/api/knowledge/links/reversed'),
-        this.api.client.GET('/api/synthesis/rq-tracking'),
         this.api.client.GET('/api/synthesis/questions'),
         this.api.client.GET('/api/methods'),
       ]);
       if (seq !== this.loadSeq) return;
-      const firstErr = [its, srcs, cols, sts, cls, revs, rev, rqt, oqs, mts].find((r) => r.error)?.error;
+      const firstErr = [its, srcs, cols, sts, cls, revs, rev, oqs, mts].find((r) => r.error)?.error;
       if (firstErr) {
         this.loadFailed.set(true);
         this.error.set(extractError(firstErr, 'Could not load knowledge data'));
@@ -1413,10 +1344,8 @@ export class KnowledgeComponent {
         this.reviews.set(list);
       }
       if (rev.data) this.reversedLinks.set(rev.data as Record<string, unknown>[]);
-      if (rqt.data) this.rqTracking.set(rqt.data as Record<string, unknown>);
       if (oqs.data) this.openQuestions.set(oqs.data as Record<string, unknown>[]);
       if (mts.data) this.methods.set(mts.data as Record<string, unknown>[]);
-      if (this.compareRq()) this.compareScrollTick.update((n) => n + 1);
     } catch {
       if (seq !== this.loadSeq) return;
       const msg = 'Could not load knowledge data — network error';
@@ -1432,11 +1361,19 @@ export class KnowledgeComponent {
     return kindLabel(it, this.wsState.customClaimTypes());
   }
 
+  displayBaseKind(it: Record<string, unknown>): string {
+    return capitalize(baseKindLabel(it, this.wsState.customClaimTypes()));
+  }
+
   normalizedClaimType(claim: Record<string, unknown>): string {
     const raw = String(claim['claim_type'] ?? '').trim().toLowerCase();
     const clean = raw.startsWith('custom:') ? raw.slice(7) : raw;
     if (!clean || clean === 'finding') return '';
     return clean;
+  }
+
+  onNewTypeChange(val: string): void {
+    this.newSynthesized = val !== 'question';
   }
 
   async addCustomClaimType(): Promise<void> {
@@ -1457,11 +1394,18 @@ export class KnowledgeComponent {
   }
 
   setClaimType(itemId: string, claimType: string): Promise<void> { return this.inspector.setClaimType(itemId, claimType); }
+  setSynthesized(itemId: string, synthesized: boolean, checkbox?: HTMLInputElement): Promise<void> { return this.inspector.setSynthesized(itemId, synthesized, checkbox); }
 
   async createItem(): Promise<void> {
     const stmt = this.newStatement.trim();
     if (!stmt || this.mutating()) return;
-    const kind = this.newKind;
+    const selType = this.newType;
+    const isQuestion = selType === 'question';
+    const kind: 'synthesized' | 'question' = isQuestion ? 'question' : 'synthesized';
+    const claimType = isQuestion || selType === 'finding'
+      ? ''
+      : (selType.startsWith('custom:') ? selType.slice(7) : selType);
+    const synthesized = isQuestion ? this.newSynthesized : true;
     this.error.set('');
     await runMutation({
       busy: this.mutating,
@@ -1471,15 +1415,19 @@ export class KnowledgeComponent {
           body: {
             kind,
             model_type: '',
+            claim_type: claimType,
+            synthesized,
             statement: stmt,
-            expected_answer: kind === 'question' ? this.newExpectedAnswer.trim() : '',
+            expected_answer: isQuestion ? this.newExpectedAnswer.trim() : '',
             quote_ids: [],
             supports: [],
             contests: [],
             answers: [],
           },
         }),
-      okMsg: kind === 'question' ? 'Research question created' : 'Item created',
+      okMsg: isQuestion
+        ? (synthesized ? 'Synthesized open question created' : 'Open question created')
+        : 'Item created',
       errMsg: 'Create failed',
       onSuccess: async () => {
         this.newStatement = '';
@@ -1541,6 +1489,7 @@ export class KnowledgeComponent {
   async createOpenQuestion(): Promise<void> {
     const stmt = this.newOqText.trim();
     if (!stmt || this.mutating()) return;
+    const synthesized = this.newOqSynthesized;
     await runMutation({
       busy: this.mutating,
       toast: this.toast,
@@ -1548,6 +1497,7 @@ export class KnowledgeComponent {
         this.api.client.POST('/api/knowledge/items', {
           body: {
             kind: 'question',
+            synthesized,
             statement: stmt,
             quote_ids: [],
             supports: [],
@@ -1555,10 +1505,11 @@ export class KnowledgeComponent {
             answers: [],
           },
         }),
-      okMsg: 'Question added',
+      okMsg: synthesized ? 'Synthesized open question added' : 'Question added',
       errMsg: 'Create question failed',
       onSuccess: async () => {
         this.newOqText = '';
+        this.newOqSynthesized = false;
         this.newQuestionOpen.set(false);
         await this.load();
       },
@@ -1567,13 +1518,6 @@ export class KnowledgeComponent {
 
   askInSynth(text: string): void {
     void this.router.navigate(['/synth'], { queryParams: { prefill: text } });
-  }
-
-  rqModeB(): Record<string, unknown>[] {
-    const all = (this.rqTracking()?.['mode_b_paper_rqs'] as Record<string, unknown>[] | undefined) ?? [];
-    if (!this.hasMetaScope()) return all;
-    const allowed = this.matchingSourceIds();
-    return all.filter((pq) => allowed.has(String(pq['source_id'] ?? '')));
   }
 
   openPaper(slug: string): void {

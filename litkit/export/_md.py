@@ -49,10 +49,12 @@ def _item_kind_label(
 ) -> str:
     kind = str(item["kind"])
     ct = str(item.get("claim_type") or "").strip()
-    if not ct or ct == kind:
-        return kind
-    ct_lbl = _claim_type_label(ws, ct, claim_type_labels=claim_type_labels)
-    return f"{kind} ({ct_lbl})" if ct_lbl else kind
+    is_synth = bool(item.get("synthesized")) or kind == "synthesized"
+    ct_lbl = _claim_type_label(ws, ct, claim_type_labels=claim_type_labels) if (ct and ct != kind) else ""
+    if kind == "synthesized":
+        return f"synthesized ({ct_lbl})" if ct_lbl else "synthesized"
+    base = f"{kind} ({ct_lbl})" if ct_lbl else kind
+    return f"synthesized {base}" if is_synth else base
 
 
 def _check_badge(state: str, retracted: bool = False) -> str:

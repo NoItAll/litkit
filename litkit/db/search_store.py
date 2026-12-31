@@ -271,10 +271,12 @@ def reindex_source_title(tx: Tx, source_id: str, new_title: str) -> None:
 def index_item(tx: Tx, item: dict[str, Any]) -> None:
     """Make an item's current statement and structured fields searchable."""
     iid = str(item["id"])
+    is_synth = bool(item.get("synthesized")) or str(item.get("kind") or "") == "synthesized"
     text = " | ".join(
         p
         for p in (
             item["statement"],
+            "synthesized" if is_synth else "",
             item.get("claim_type", ""),
             item.get("design", ""),
             item.get("scope_text", ""),

@@ -14,7 +14,7 @@ import { WorkspaceStateService } from '../core/workspace-state.service';
         <span class="mono small-val">{{ ws.customClaimTypes().length }} / 25</span>
       </div>
       <p class="field-hint muted">
-        Extra claim types available in Extract, + Claim, Annotations, Knowledge, Clusters, and Comparisons.
+        Extra claim types available in Extract, + Claim, Annotations, Knowledge, and Clusters.
       </p>
 
       @if (ws.customClaimTypes().length === 0) {

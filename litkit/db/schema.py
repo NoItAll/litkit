@@ -1,7 +1,7 @@
 """Versioned SQLite DDL for litkit (.litkit/litkit.db)."""
 from __future__ import annotations
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 _ACTOR_CHK = "IN ('human', 'agent')"
 _STATE_CHK = "IN ('unchecked', 'objection', 'checked', 'rejected', 'expired')"
@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS items (
   predicts         TEXT NOT NULL DEFAULT '',
   model_type       TEXT NOT NULL DEFAULT '' CHECK (model_type IN ('', 'explanation', 'process')),
   claim_type       TEXT NOT NULL DEFAULT '',
+  synthesized      INTEGER NOT NULL DEFAULT 0 CHECK (synthesized IN (0, 1)),
   expected_answer  TEXT NOT NULL DEFAULT '',
   study_id         TEXT REFERENCES studies(id) ON DELETE SET NULL,
   review_id        TEXT REFERENCES reviews(id) ON DELETE SET NULL,

@@ -1,7 +1,15 @@
 import { Component, ElementRef, input, output, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { FocusTrapDirective } from '../../core/focus-trap';
-import { type CustomClaimType, truncateText } from '../../core/ui-utils';
+import {
+  BUILTIN_CLAIM_TYPES,
+  BUILTIN_CLAIM_TYPE_SLUGS,
+  type CustomClaimType,
+  baseKindLabel,
+  capitalize,
+  isSynthesizedItem,
+  truncateText,
+} from '../../core/ui-utils';
 import { relationLabel } from '../../core/viz-model';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { ExportMenuComponent } from '../../shared/export-menu.component';
@@ -18,7 +26,10 @@ import { isUngroundedHumanItem } from './knowledge-helpers';
       <header class="drawer-head row between">
         <div class="row">
           <span class="mono muted">{{ claim()['id'] }}</span>
-          <span class="chip">{{ displayKindFn()(claim()) }}</span>
+          @if (isSynthesized(claim())) {
+            <span class="chip synth-chip">Synthesized</span>
+          }
+          <span class="chip">{{ displayBaseKind(claim()) }}</span>
         </div>
         <div class="row">
           <lk-export-menu kind="item" [entityId]="String(claim()['id'])" [compact]="true" />
@@ -65,20 +76,23 @@ import { isUngroundedHumanItem } from './knowledge-helpers';
             [approvedAt]="claim()['approved_at'] ? String(claim()['approved_at']) : null"
             [showAudit]="true"
           />
-          @if (claim()['kind'] === 'finding') {
+          @if (claim()['kind'] === 'finding' || claim()['kind'] === 'synthesized') {
             @let ct = normalizedClaimTypeFn()(claim());
             <select
-              aria-label="Finding claim type"
+              aria-label="Claim type"
               [disabled]="mutating()"
               [ngModel]="ct"
               (ngModelChange)="setClaimType.emit({ itemId: String(claim()['id']), claimType: $event })"
               name="inspectorClaimType"
             >
-              <option value="">Standard Finding</option>
+              <option value="">Finding</option>
+              @for (bt of builtinClaimTypes; track bt.slug) {
+                <option [value]="bt.slug">{{ bt.label }}</option>
+              }
               @for (opt of customClaimTypes(); track opt.slug) {
                 <option [value]="opt.slug">{{ opt.label }}</option>
               }
-              @if (ct && !hasCustomClaimType(ct)) {
+              @if (ct && !isBuiltinClaimType(ct) && !hasCustomClaimType(ct)) {
                 <option [value]="ct">{{ claimTypeLabelFn()(ct) }} (removed)</option>
               }
             </select>
@@ -89,6 +103,17 @@ import { isUngroundedHumanItem } from './knowledge-helpers';
               <option value="explanation" [selected]="claim()['model_type'] === 'explanation'">Explanation: how and why</option>
               <option value="process" [selected]="claim()['model_type'] === 'process'">Process: what to do, in order</option>
             </select>
+          }
+          @if (claim()['kind'] !== 'synthesized') {
+            <label class="check-inline synth-toggle" title="Attach or remove the Synthesized label on this item">
+              <input
+                type="checkbox"
+                [checked]="isSynthesized(claim())"
+                [disabled]="mutating()"
+                (change)="setSynthesized.emit({ itemId: String(claim()['id']), synthesized: $any($event.target).checked, checkbox: $any($event.target) })"
+              />
+              <span>Synthesized</span>
+            </label>
           }
           <lk-check-badge
             [state]="String(claim()['effective_check_state'] || claim()['check_state'])"
@@ -124,7 +149,6 @@ import { isUngroundedHumanItem } from './knowledge-helpers';
             }
             @if (claim()['kind'] === 'question') {
               <button type="button" class="sm" [disabled]="mutating()" (click)="findAnswers.emit(String(claim()['id']))">Find answers</button>
-              <button type="button" class="sm" (click)="openComparison.emit(String(claim()['id']))">Compare candidates</button>
             }
             <button type="button" class="sm" (click)="verifyClaim.emit(String(claim()['id']))" [disabled]="!online()">Verify</button>
             <button type="button" class="sm" (click)="blindAuditClaim.emit(String(claim()['id']))" [disabled]="!online()">Blind audit</button>
@@ -447,6 +471,8 @@ import { isUngroundedHumanItem } from './knowledge-helpers';
     .quote-link { font-size: 0.8rem; color: var(--accent); }
     .prose-sm { font-family: var(--font-read); font-size: 0.94rem; line-height: 1.55; }
     .link-target-select { min-width: 0; max-width: 100%; }
+    .synth-chip { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 550; }
+    .synth-toggle { font-size: 0.82rem; gap: 0.3rem; cursor: pointer; }
     .link-row { display: flex; align-items: baseline; gap: 0.5rem; padding: 0.3rem 0; border-top: 1px solid var(--border); }
     .link-row:first-child { border-top: 0; padding-top: 0; }
     .dep-warn { font-size: 0.84rem; color: var(--warn-fg); }
@@ -503,6 +529,7 @@ export class ClaimInspectorDrawerComponent {
   readonly editStatementTextChange = output<string>();
   readonly saveStatement = output<string>();
   readonly setClaimType = output<{ itemId: string; claimType: string }>();
+  readonly setSynthesized = output<{ itemId: string; synthesized: boolean; checkbox?: HTMLInputElement }>();
   readonly setModelType = output<{ itemId: string; modelType: 'explanation' | 'process' }>();
   readonly approveClaim = output<string>();
   readonly openAction = output<'reject' | 'retract' | 'delete'>();
@@ -513,7 +540,6 @@ export class ClaimInspectorDrawerComponent {
   readonly unretractClaim = output<string>();
   readonly confirmDelete = output<string>();
   readonly findAnswers = output<string>();
-  readonly openComparison = output<string>();
   readonly verifyClaim = output<string>();
   readonly blindAuditClaim = output<string>();
   readonly startMap = output<string>();
@@ -533,6 +559,20 @@ export class ClaimInspectorDrawerComponent {
   readonly gradeLevelDraftChange = output<string>();
   readonly gradeBasisDraftChange = output<string>();
   readonly saveGrade = output<string>();
+
+  readonly builtinClaimTypes = BUILTIN_CLAIM_TYPES;
+
+  isSynthesized(claim: Record<string, unknown>): boolean {
+    return isSynthesizedItem(claim);
+  }
+
+  displayBaseKind(claim: Record<string, unknown>): string {
+    return capitalize(baseKindLabel(claim, this.customClaimTypes()));
+  }
+
+  isBuiltinClaimType(slug: string): boolean {
+    return BUILTIN_CLAIM_TYPE_SLUGS.has(slug);
+  }
 
   hasCustomClaimType(slug: string): boolean {
     return this.customClaimTypes().some((t) => t.slug === slug);

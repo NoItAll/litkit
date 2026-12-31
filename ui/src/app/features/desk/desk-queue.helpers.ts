@@ -1,4 +1,4 @@
-import { capitalize, type CustomClaimType, kindLabel } from '../../core/ui-utils';
+import { capitalize, type CustomClaimType, isSynthesizedItem, kindLabel } from '../../core/ui-utils';
 
 export interface QueueCollection {
   id: string;
@@ -50,7 +50,17 @@ export function claimKindKeyLabel(
 ): string {
   if (key === 'finding') return 'Finding';
   if (key === 'cited') return 'Cited claim';
-  if (key === 'synthesized') return 'Synthesis';
+  if (key === 'synthesized') return 'Synthesized finding';
+  if (key.startsWith('synthesized:')) {
+    const sub = key.slice('synthesized:'.length);
+    if (sub === 'question') return 'Synthesized open question';
+    if (sub === 'cited') return 'Synthesized cited claim';
+    if (sub === 'model:explanation') return 'Synthesized explanation';
+    if (sub === 'model:process') return 'Synthesized process';
+    if (sub === 'model') return 'Synthesized explanation or process';
+    const raw = kindLabel({ kind: 'synthesized', claim_type: sub, synthesized: true }, customTypes);
+    return capitalize(raw || sub);
+  }
   if (key === 'model:explanation') return 'Explanation';
   if (key === 'model:process') return 'Process';
   if (key === 'model') return 'Explanation or process';
@@ -71,11 +81,21 @@ export function formatClaimKindCount(
   switch (key) {
     case 'finding': return `${count} ${plural ? 'findings' : 'finding'}`;
     case 'cited': return `${count} ${plural ? 'cited claims' : 'cited claim'}`;
-    case 'synthesized': return `${count} ${plural ? 'syntheses' : 'synthesis'}`;
+    case 'synthesized': return `${count} ${plural ? 'synthesized findings' : 'synthesized finding'}`;
     case 'model:explanation': return `${count} ${plural ? 'explanations' : 'explanation'}`;
     case 'model:process': return `${count} ${plural ? 'processes' : 'process'}`;
     case 'model': return `${count} ${plural ? 'explanations or processes' : 'explanation or process'}`;
     default: {
+      if (key.startsWith('synthesized:')) {
+        const sub = key.slice('synthesized:'.length);
+        if (sub === 'question') return `${count} ${plural ? 'synthesized open questions' : 'synthesized open question'}`;
+        if (sub === 'cited') return `${count} ${plural ? 'synthesized cited claims' : 'synthesized cited claim'}`;
+        if (sub === 'model:explanation') return `${count} ${plural ? 'synthesized explanations' : 'synthesized explanation'}`;
+        if (sub === 'model:process') return `${count} ${plural ? 'synthesized processes' : 'synthesized process'}`;
+        if (sub === 'model') return `${count} ${plural ? 'synthesized explanations or processes' : 'synthesized explanation or process'}`;
+        const lbl = kindLabel({ kind: 'synthesized', claim_type: sub, synthesized: true }, customTypes) || sub;
+        return `${count} ${lbl}`;
+      }
       if (key.startsWith('custom:')) {
         const slug = key.slice(7);
         const lbl = kindLabel({ claim_type: slug }, customTypes) || slug;
@@ -191,9 +211,18 @@ export function comparisonCheckSummary(c: Record<string, unknown>): string {
 
 export function synthesisKindKey(s: Record<string, unknown>): string {
   const ct = String(s['claim_type'] ?? '').trim().toLowerCase();
-  if (ct) return `custom:${ct}`;
   const kind = String(s['kind'] ?? '').trim();
-  if (kind === 'synthesized') return 'synthesized';
+  const isSynth = isSynthesizedItem(s);
+  if (isSynth) {
+    if (kind === 'synthesized' || kind === 'finding') return ct ? `synthesized:${ct}` : 'synthesized';
+    if (kind === 'model') {
+      const mt = String(s['model_type'] ?? '').trim().toLowerCase();
+      if (mt === 'explanation' || mt === 'process') return `synthesized:model:${mt}`;
+      return 'synthesized:model';
+    }
+    return `synthesized:${kind}`;
+  }
+  if (ct) return `custom:${ct}`;
   if (kind === 'model') {
     const mt = String(s['model_type'] ?? '').trim().toLowerCase();
     if (mt === 'explanation' || mt === 'process') return `model:${mt}`;

@@ -337,7 +337,7 @@ const DESK_SSE_TABLES = new Set([
               <a
                 class="prop-link"
                 [routerLink]="['/knowledge', 'claims']"
-                [queryParams]="{ compare: String(c['rq_id']), kind: 'question' }"
+                [queryParams]="{ item: String(c['rq_id']) }"
               >{{ c['question'] || c['rq_id'] }}</a>
               @if (comparisonCheckSummary(c); as summary) {
                 <div class="muted check-why">{{ summary }}</div>
@@ -353,7 +353,7 @@ const DESK_SSE_TABLES = new Set([
             <a
               class="btn primary sm"
               [routerLink]="['/knowledge', 'claims']"
-              [queryParams]="{ compare: String(c['rq_id']), kind: 'question' }"
+              [queryParams]="{ item: String(c['rq_id']) }"
             >Review</a>
           </div>
         }
@@ -931,9 +931,29 @@ export class DeskComponent {
     if (activeKind !== 'all') {
       if (activeKind === 'model:explanation') query['kind'] = 'explanation';
       else if (activeKind === 'model:process') query['kind'] = 'process';
-      else query['kind'] = activeKind;
+      else if (activeKind === 'synthesized') {
+        query['synthesized'] = '1';
+        query['kind'] = 'finding';
+      } else if (activeKind.startsWith('synthesized:')) {
+        const sub = activeKind.slice('synthesized:'.length);
+        query['synthesized'] = '1';
+        if (sub === 'question' || sub === 'cited' || sub === 'finding') {
+          query['kind'] = sub;
+        } else if (sub === 'model:explanation') {
+          query['kind'] = 'explanation';
+        } else if (sub === 'model:process') {
+          query['kind'] = 'process';
+        } else if (sub === 'model') {
+          query['kind'] = 'model';
+        } else if (['future-work', 'limitation', 'assumption', 'definition'].includes(sub)) {
+          query['kind'] = sub;
+        } else {
+          query['kind'] = `custom:${sub}`;
+        }
+      } else query['kind'] = activeKind;
     } else if (sharedKind) {
-      query['kind'] = sharedKind;
+      if (sharedKind === 'synthesized') query['synthesized'] = '1';
+      else query['kind'] = sharedKind;
     }
     const label =
       sharedKind === 'synthesized'
@@ -1332,7 +1352,12 @@ export class DeskComponent {
   }
 
   onJobsChanged(): void {
-    void Promise.all([this.loadJobs(), this.loadWorkspaceData(), this.ws.refresh()]);
+    void Promise.all([
+      this.loadJobs(),
+      this.loadWorkspaceData(),
+      this.ws.refresh(),
+      this.ws.refreshJobs?.() ?? Promise.resolve(),
+    ]);
   }
 
   // --- Proposals ---

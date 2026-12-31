@@ -164,6 +164,8 @@ def export_item(
     ]
     if ct:
         meta.append(["Claim Type", _claim_type_label(ws, ct, claim_type_labels=claim_type_labels)])
+    if bool(it.get("synthesized")) and it["kind"] != "synthesized":
+        meta.append(["Synthesized", "Yes"])
     if it.get("source_id"):
         s_entry = source_map.get(it["source_id"]) if source_map is not None else None
         if s_entry is None:

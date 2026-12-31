@@ -3013,6 +3013,124 @@ class TestContextUsagePermissionAuditAndNoAbstract(unittest.TestCase):
         self.assertEqual(c_pol["dossier_ids"], {ms1["id"], att1["id"]})
         self.assertEqual(v_pol["dossier_ids"], {ms1["id"], att1["id"]})
 
+    def test_collection_assignment_background_jobs_appear_on_desk_and_support_stop(self) -> None:
+        import threading
+        import time
+
+        col = sources.upsert_collection(self.ws, "Sleep", "Sleep consolidation studies", actor="human")
+        p1 = self._paper("Sleep Memory Study", "Sleep consolidation improves memory recall.")
+        p2 = self._paper("Sleep Recall Study", "Sleep consolidation strengthens memory traces.")
+        app = create_human_app(self.ws, token="tok-coljob")
+        client = TestClient(app, base_url="http://127.0.0.1:8765")
+        client.get("/?token=tok-coljob", follow_redirects=False)
+        hdr = {"X-Litdesk": "1"}
+
+        started_ev = threading.Event()
+        release_ev = threading.Event()
+
+        def _slow_heur(ws_arg, src_ref, *, limit=10):
+            started_ev.set()
+            release_ev.wait(timeout=5.0)
+            return [{"id": col["id"], "name": col["name"], "path": col["name"], "description": col["description"], "score": 0.9, "matched_terms": ["sleep"], "reason": "Matched sleep"}]
+
+        with mock.patch.object(app.state.runner, "_helper_model_and_status", return_value=(None, False)):
+            with mock.patch.object(sources, "suggest_collections", side_effect=_slow_heur):
+                r_start = client.post(
+                    f"/api/collections/{col['id']}/scan-sources",
+                    json={"source_ids": [p1["id"], p2["id"]], "background": True},
+                    headers=hdr,
+                )
+                self.assertEqual(r_start.status_code, 200, r_start.text)
+                job = r_start.json()
+                self.assertEqual(job["cmd"], "assign-collections")
+                self.assertEqual(job["status"], "running")
+                self.assertTrue(started_ev.wait(timeout=3.0))
+
+                # Visible as a running job in Desk's research jobs endpoint
+                r_jobs = client.get("/api/jobs?limit=15&scope=research")
+                self.assertEqual(r_jobs.status_code, 200)
+                running_rows = [j for j in r_jobs.json() if j["id"] == job["id"]]
+                self.assertEqual(len(running_rows), 1)
+                self.assertEqual(running_rows[0]["status"], "running")
+                self.assertEqual(running_rows[0]["cmd"], "assign-collections")
+
+                # Duplicate launch deduplicates while running
+                r_dup = client.post(
+                    f"/api/collections/{col['id']}/scan-sources",
+                    json={"source_ids": [p1["id"], p2["id"]], "background": True},
+                    headers=hdr,
+                )
+                self.assertEqual(r_dup.status_code, 200)
+                self.assertTrue(r_dup.json().get("already_running"))
+                self.assertEqual(r_dup.json()["id"], job["id"])
+
+                # Release and wait for completion + proposals created on Desk
+                release_ev.set()
+                deadline = time.monotonic() + 5.0
+                final_job = None
+                while time.monotonic() < deadline:
+                    rows = [j for j in client.get("/api/jobs?limit=15&scope=research").json() if j["id"] == job["id"]]
+                    if rows and rows[0]["status"] != "running":
+                        final_job = rows[0]
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(final_job)
+                self.assertEqual(final_job["status"], "done")
+                self.assertGreater(final_job["open_revisions"], 0)
+
+                props = client.get("/api/proposals?status=open").json()
+                self.assertEqual(len([p for p in props if p["target_type"] == "collections"]), 2)
+
+            # Test stopping a running suggest-collections-batch job via POST /api/jobs/{id}/stop
+            stop_started = threading.Event()
+            stop_release = threading.Event()
+
+            def _blocking_heur(ws_arg, src_ref, *, limit=10):
+                stop_started.set()
+                stop_release.wait(timeout=5.0)
+                return []
+
+            with mock.patch.object(sources, "suggest_collections", side_effect=_blocking_heur):
+                r_b = client.post(
+                    "/api/sources/suggest-collections-batch",
+                    json={"source_ids": [p1["id"], p2["id"]], "background": True},
+                    headers=hdr,
+                )
+                self.assertEqual(r_b.status_code, 200, r_b.text)
+                bjob = r_b.json()
+                self.assertEqual(bjob["status"], "running")
+                self.assertTrue(stop_started.wait(timeout=3.0))
+
+                r_stop = client.post(f"/api/jobs/{bjob['id']}/stop", headers=hdr)
+                self.assertEqual(r_stop.status_code, 200)
+                self.assertEqual(r_stop.json()["status"], "stopped")
+                stop_release.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    rows = [j for j in client.get("/api/jobs?limit=15&scope=research").json() if j["id"] == bjob["id"]]
+                    if rows and rows[0]["status"] == "stopped":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(rows[0]["status"], "stopped")
+
+                # Rapid restart within the same second succeeds with a distinct job ID (no IntegrityError)
+                r_b2 = client.post(
+                    "/api/sources/suggest-collections-batch",
+                    json={"source_ids": [p1["id"], p2["id"]], "background": True},
+                    headers=hdr,
+                )
+                self.assertEqual(r_b2.status_code, 200, r_b2.text)
+                bjob2 = r_b2.json()
+                self.assertNotEqual(bjob2["id"], bjob["id"])
+                client.post(f"/api/jobs/{bjob2['id']}/stop", headers=hdr)
+                stop_release.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    rows = [j for j in client.get("/api/jobs?limit=15&scope=research").json() if j["id"] == bjob2["id"]]
+                    if rows and rows[0]["status"] != "running":
+                        break
+                    time.sleep(0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

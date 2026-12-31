@@ -25,6 +25,14 @@ import { formatQuestionType } from './knowledge-helpers';
             class="grow"
             required
           />
+          <label class="check-inline synth-toggle" title="Attach the Synthesized label to this question">
+            <input
+              type="checkbox"
+              [checked]="newOqSynthesized()"
+              (change)="newOqSynthesizedChange.emit($any($event.target).checked)"
+            />
+            <span>Synthesized</span>
+          </label>
           <button type="submit" class="primary" [disabled]="!newOqText().trim() || mutating()">Add Question</button>
         </form>
       </section>
@@ -64,6 +72,9 @@ import { formatQuestionType } from './knowledge-helpers';
             <div class="row between">
               <div class="grow">
                 <div class="row mb-xs">
+                  @if (q['synthesized']) {
+                    <span class="chip synth-chip">Synthesized</span>
+                  }
                   <span class="chip">{{ formatQuestionType(String(q['type'] || '')) }}</span>
                   @if (q['unanswered']) {
                     <span class="chip unanswered-chip">No answer yet</span>
@@ -84,8 +95,8 @@ import { formatQuestionType } from './knowledge-helpers';
                 <div class="prose-sm">{{ q['text'] }}</div>
               </div>
               <div class="row nowrap">
-                @if (q['type'] === 'yours' || q['type'] === 'proposed') {
-                  <button type="button" class="ghost sm" (click)="jumpToClaim.emit(String(q['id']))">
+                @if (q['type'] === 'yours' || q['type'] === 'proposed' || q['item_id']) {
+                  <button type="button" class="ghost sm" (click)="jumpToClaim.emit(String(q['item_id'] || q['id']))">
                     Inspect
                   </button>
                 }
@@ -109,6 +120,8 @@ import { formatQuestionType } from './knowledge-helpers';
     .search-input { width: 205px; min-height: 30px; }
     .chip-group { gap: 0.26rem; flex-wrap: wrap; }
     .oq-card { padding: 0.8rem 1rem; margin-bottom: 0; }
+    .synth-chip { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 550; }
+    .synth-toggle { font-size: 0.82rem; gap: 0.3rem; cursor: pointer; white-space: nowrap; }
     .unanswered-chip { background: var(--warn-bg); color: var(--warn-fg); }
     .tiny-hint { font-size: 0.78rem; }
     .prose-sm { font-family: var(--font-read); font-size: 0.94rem; line-height: 1.55; }
@@ -121,6 +134,7 @@ export class OpenQuestionsTabComponent {
 
   readonly newQuestionOpen = input<boolean>(false);
   readonly newOqText = input<string>('');
+  readonly newOqSynthesized = input<boolean>(false);
   readonly mutating = input<boolean>(false);
   readonly loading = input<boolean>(false);
   readonly oqSearch = input<string>('');
@@ -133,6 +147,7 @@ export class OpenQuestionsTabComponent {
 
   readonly closeNewQuestion = output<void>();
   readonly newOqTextChange = output<string>();
+  readonly newOqSynthesizedChange = output<boolean>();
   readonly createQuestion = output<void>();
   readonly oqSearchChange = output<string>();
   readonly oqTypeChange = output<string>();

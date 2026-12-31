@@ -110,75 +110,120 @@ export function sortCollectionSources<T extends Record<string, unknown>>(
   return out;
 }
 
-export interface SuggestCollectionsBatchOptions {
+export interface CollectionJobMeta {
+  kind: 'scan_collection' | 'suggest_collections';
+  collection_id?: string;
+  collection_name?: string;
+  total?: number;
+}
+
+export interface RunningCollectionJob {
+  id: string;
+  meta: CollectionJobMeta;
+}
+
+export function parseCollectionJobMeta(job: Record<string, unknown>): CollectionJobMeta | null {
+  if (String(job['cmd'] ?? '') !== 'assign-collections') return null;
+  const tools = job['tools'];
+  if (!Array.isArray(tools) || tools.length === 0) return null;
+  const first = tools[0];
+  if (!first || typeof first !== 'object') return null;
+  const rec = first as Record<string, unknown>;
+  const kind = String(rec['kind'] ?? '');
+  if (kind !== 'scan_collection' && kind !== 'suggest_collections') return null;
+  const total = Number(rec['total']);
+  return {
+    kind,
+    collection_id: rec['collection_id'] ? String(rec['collection_id']) : undefined,
+    collection_name: rec['collection_name'] ? String(rec['collection_name']) : undefined,
+    total: Number.isFinite(total) && total > 0 ? total : undefined,
+  };
+}
+
+export function findRunningCollectionJob(
+  jobs: ReadonlyArray<Record<string, unknown>>,
+  kind: 'scan_collection' | 'suggest_collections',
+): RunningCollectionJob | null {
+  for (const j of jobs) {
+    if (String(j['status'] ?? '') !== 'running') continue;
+    const meta = parseCollectionJobMeta(j);
+    if (meta && meta.kind === kind) {
+      const id = String(j['id'] ?? '').trim();
+      if (id) return { id, meta };
+    }
+  }
+  return null;
+}
+
+export interface StartSuggestCollectionsJobOptions {
   api: Pick<ApiService, 'client'>;
   toast: Pick<ToastService, 'show'>;
   sourceIds: readonly string[];
-  isCancelled: () => boolean;
   isDestroyed?: () => boolean;
-  onProgress: (progress: { current: number; total: number } | null) => void;
-  onRefreshWorkspace?: () => Promise<void>;
+  onStarted?: (jobId: string, alreadyRunning: boolean) => void;
+  onRefreshJobs?: () => Promise<unknown>;
   errorFallback?: string;
 }
 
 /**
- * Runs `/api/sources/suggest-collections-batch` sequentially per source with cancellation,
- * per-item error isolation, progress reporting, workspace refresh, and summary toast.
+ * Starts a tracked background collection-matching job (`cmd='assign-collections'`) visible on Desk.
  */
-export async function runSuggestCollectionsBatch(opts: SuggestCollectionsBatchOptions): Promise<{
-  totalCreated: number;
-  processed: number;
-  failed: number;
-}> {
-  const {
-    api,
-    toast,
-    sourceIds,
-    isCancelled,
-    isDestroyed,
-    onProgress,
-    onRefreshWorkspace,
-    errorFallback = 'Could not suggest collections',
-  } = opts;
-  let totalCreated = 0;
-  let processed = 0;
-  let failed = 0;
-  let firstErr = '';
-  for (let i = 0; i < sourceIds.length; i++) {
-    if (isCancelled()) break;
-    onProgress({ current: i + 1, total: sourceIds.length });
-    try {
-      const res = await api.client.POST('/api/sources/suggest-collections-batch', {
-        body: { source_ids: [sourceIds[i]] },
-      });
-      processed += 1;
-      if (res.error || !res.data) {
-        failed += 1;
-        if (!firstErr) firstErr = extractError(res.error, errorFallback);
-        continue;
-      }
-      const d = res.data as Record<string, unknown>;
-      totalCreated += (d['created'] as unknown[] | undefined)?.length ?? 0;
-    } catch (err) {
-      processed += 1;
-      failed += 1;
-      if (!firstErr) firstErr = extractError(err, errorFallback);
+export async function startSuggestCollectionsJob(opts: StartSuggestCollectionsJobOptions): Promise<{
+  jobId: string;
+  alreadyRunning: boolean;
+} | null> {
+  const { api, toast, sourceIds, isDestroyed, onStarted, onRefreshJobs, errorFallback = 'Could not suggest collections' } = opts;
+  if (sourceIds.length === 0) return null;
+  try {
+    const res = await api.client.POST('/api/sources/suggest-collections-batch', {
+      body: { source_ids: [...sourceIds], background: true },
+    });
+    if (isDestroyed?.()) return null;
+    if (res.error || !res.data) {
+      toast.show(extractError(res.error, errorFallback), 'error');
+      return null;
     }
-  }
-  if (totalCreated > 0 && onRefreshWorkspace) {
-    await onRefreshWorkspace();
-  }
-  if (!isDestroyed?.()) {
-    const stoppedNote = isCancelled() ? ` (stopped after ${processed} of ${sourceIds.length})` : '';
-    if (failed > 0 && totalCreated === 0) {
-      toast.show(`${firstErr || errorFallback}${stoppedNote}`, 'error');
-    } else if (totalCreated > 0 && failed > 0) {
-      toast.show(`Queued ${totalCreated} collection suggestion(s) on Desk (${failed} failed)${stoppedNote}`, 'info');
-    } else if (totalCreated > 0) {
-      toast.show(`Queued ${totalCreated} collection suggestion(s) on Desk${stoppedNote}`, 'success');
-    } else {
-      toast.show(`No new matching collections found${stoppedNote}`, 'info');
+    const d = res.data as Record<string, unknown>;
+    const jobId = String(d['id'] ?? '').trim();
+    const alreadyRunning = Boolean(d['already_running']);
+    if (jobId && onStarted) onStarted(jobId, alreadyRunning);
+    if (onRefreshJobs) await onRefreshJobs();
+    if (isDestroyed?.()) return { jobId, alreadyRunning };
+    toast.show(
+      alreadyRunning
+        ? 'Collection matching is already running — track progress on Desk'
+        : `Started matching ${sourceIds.length} ${sourceIds.length === 1 ? 'source' : 'sources'} to collections — track progress on Desk`,
+      alreadyRunning ? 'info' : 'success',
+    );
+    return { jobId, alreadyRunning };
+  } catch (err) {
+    if (!isDestroyed?.()) {
+      toast.show(extractError(err, errorFallback), 'error');
     }
+    return null;
   }
-  return { totalCreated, processed, failed };
+}
+
+export async function stopCollectionJob(
+  api: Pick<ApiService, 'client'>,
+  toast: Pick<ToastService, 'show'>,
+  jobId: string,
+  onRefreshJobs?: () => Promise<unknown>,
+): Promise<boolean> {
+  if (!jobId) return false;
+  try {
+    const res = await api.client.POST('/api/jobs/{job_id}/stop', {
+      params: { path: { job_id: jobId } },
+    });
+    if (res.error) {
+      toast.show(extractError(res.error, 'Could not stop job'), 'error');
+      return false;
+    }
+    if (onRefreshJobs) await onRefreshJobs();
+    toast.show('Collection assignment job stopped', 'info');
+    return true;
+  } catch (err) {
+    toast.show(extractError(err, 'Could not stop job'), 'error');
+    return false;
+  }
 }

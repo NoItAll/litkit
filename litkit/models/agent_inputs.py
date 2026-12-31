@@ -130,7 +130,20 @@ class AgentItemCreateInput(StrictModel):
         default=None, description="Required for kind=model: explanation (how things relate, and why) | process (what to do, in which order)"
     )
     claim_type: str = Field(
-        default="", description="Optional workspace custom claim type slug (kind=finding only; discover via workspace_list(kind='claim_types'))"
+        default="",
+        description=(
+            "Optional claim subtype slug on kind=finding or kind=synthesized: built-in "
+            "(future-work | limitation | assumption | definition) or workspace custom claim type "
+            "(discover via workspace_list(kind='claim_types'))"
+        ),
+    )
+    synthesized: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Attach the 'Synthesized' label to this item (defaults to true for kind=synthesized; "
+            "set true on kind=question for a synthesized open question, or combine kind=synthesized with claim_type "
+            "for synthesized future-work, limitation, assumption, definition, or custom types)"
+        ),
     )
     expected_answer: str = ""
     study_id: _NonBlankOptStr = None
@@ -167,6 +180,7 @@ class AgentItemUpdateInput(StrictModel):
     predicts: str | None = None
     model_type: ModelType | None = None
     claim_type: str | None = None
+    synthesized: StrictBool | None = None
     expected_answer: str | None = None
     quote_ids: list[str] | None = None
     paper_rq_ids: list[str] | None = Field(default=None, description="finding only: replaces the agent-made pq- links")
@@ -423,7 +437,8 @@ class AgentKReadInput(_PaginatedInput):
     item_id: _NonBlankOptStr = Field(default=None, description="Knowledge item id to show; omit to list items")
     impact: StrictBool = Field(default=False, description="When true (requires item_id), return downstream items resting on it")
     kind: _NonBlankOptStr = Field(default=None, description="Filter by item kind when listing")
-    claim_type: _NonBlankOptStr = Field(default=None, description="Filter by custom claim type slug when listing")
+    claim_type: _NonBlankOptStr = Field(default=None, description="Filter by claim subtype / custom claim type slug when listing")
+    synthesized: StrictBool | None = Field(default=None, description="Filter by synthesized label when listing")
     source_id: _NonBlankOptStr = Field(default=None, description="Filter by source id or slug when listing")
     review_id: _NonBlankOptStr = Field(default=None, description="Filter by review id or slug when listing")
     active_only: StrictBool | None = Field(default=None, description="When true, exclude retracted and rejected items when listing")
@@ -432,8 +447,8 @@ class AgentKReadInput(_PaginatedInput):
     @model_validator(mode="after")
     def _check_mode(self) -> "AgentKReadInput":
         if self.item_id is not None:
-            if any(v is not None for v in (self.kind, self.claim_type, self.source_id, self.review_id, self.active_only, self.offset, self.limit)) or self.compact:
-                raise ValueError("kind/claim_type/source_id/review_id/active_only/compact/offset/limit are only valid when listing items (omit item_id)")
+            if any(v is not None for v in (self.kind, self.claim_type, self.synthesized, self.source_id, self.review_id, self.active_only, self.offset, self.limit)) or self.compact:
+                raise ValueError("kind/claim_type/synthesized/source_id/review_id/active_only/compact/offset/limit are only valid when listing items (omit item_id)")
         elif self.impact:
             raise ValueError("impact=true requires item_id")
         return self

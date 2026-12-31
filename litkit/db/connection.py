@@ -419,6 +419,7 @@ class Database:
             ("sources", "page_offset", "INTEGER"),
             ("items", "model_type", "TEXT NOT NULL DEFAULT '' CHECK (model_type IN ('', 'explanation', 'process'))"),
             ("items", "claim_type", "TEXT NOT NULL DEFAULT ''"),
+            ("items", "synthesized", "INTEGER NOT NULL DEFAULT 0 CHECK (synthesized IN (0, 1))"),
             ("clusters", "item_type", "TEXT NOT NULL DEFAULT ''"),
             ("source_rq_coverage", "quote_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("collections", "parent_id", "TEXT REFERENCES collections(id) ON DELETE SET NULL"),
@@ -537,6 +538,7 @@ class Database:
         self._conn.execute("DROP TABLE IF EXISTS paper_maps")  # paper maps removed in schema v16
         self._conn.execute("DELETE FROM dismissals WHERE kind = 'question' AND target_id LIKE 'oq-rg-%'")
         self._add_missing_columns()
+        self._conn.execute("UPDATE items SET synthesized = 1 WHERE kind = 'synthesized' AND synthesized = 0")
 
         # Earlier, a cited work could be matched to the very source that cites it.
         self._conn.execute(

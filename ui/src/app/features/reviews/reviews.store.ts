@@ -8,7 +8,7 @@ import { CiteModalService } from '../../core/cite-modal.service';
 import { ClaimSubmissionService } from '../../core/claim-submission.service';
 import { EventsService, watchEventsTables } from '../../core/events.service';
 import { ToastService } from '../../core/toast.service';
-import { asRecord, asStringList, downloadTextFile, extractError } from '../../core/ui-utils';
+import { asRecord, asStringList, downloadTextFile, extractError, isSynthesizedItem } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import {
   BatchConfirmKind,
@@ -302,7 +302,7 @@ export class ReviewsStore {
     const revId = this.activeReviewId();
     const fromGrid = (g['syntheses'] as Record<string, unknown>[] | undefined) ?? [];
     const fromItems = this.vaultItems().filter(
-      (it) => it['kind'] === 'synthesized' && !it['retracted'] && String(it['review_id'] ?? '') === revId,
+      (it) => isSynthesizedItem(it) && !it['retracted'] && String(it['review_id'] ?? '') === revId,
     );
     const seen = new Set<string>();
     const merged: Record<string, unknown>[] = [];

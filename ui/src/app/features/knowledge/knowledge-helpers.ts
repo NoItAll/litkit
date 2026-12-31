@@ -1,18 +1,9 @@
-import { type CustomClaimType, kindLabel } from '../../core/ui-utils';
+import { BUILTIN_CLAIM_TYPE_SLUGS, type CustomClaimType, isSynthesizedItem, kindLabel } from '../../core/ui-utils';
 
 export type KnowledgeTab = 'claims' | 'questions' | 'methods' | 'clusters' | 'viz';
 export type CheckFilter = 'all' | 'unchecked' | 'objection' | 'expired' | 'checked' | 'rejected' | 'retracted';
 export type ClaimSortKey = 'statement' | 'kind' | 'owner' | 'check' | 'source' | 'updated';
 export type VizPreset = 'timeline';
-
-export interface RqTrackingEntry {
-  id: string;
-  statement: string;
-  owner: string;
-  answeringIds: string[];
-  coverage: Record<string, unknown>[];
-  passages: Record<string, unknown>[];
-}
 
 export const VALID_TABS: readonly KnowledgeTab[] = ['claims', 'questions', 'methods', 'clusters', 'viz'];
 
@@ -30,7 +21,6 @@ export const KNOWLEDGE_SSE_TABLES = new Set([
   'methods',
   'method_quotes',
   'source_summaries',
-  'source_rq_coverage',
   'collections',
   'source_collections',
   'studies',
@@ -156,19 +146,24 @@ export function sortClaims(
   });
 }
 
-/** Matches a claim record against the Claims tab kind filter (`all`, standard kinds, `explanation`, `process`, `custom:<slug>`, `question`). */
+/** Matches a claim record against the Claims tab kind filter (`all`, standard kinds, built-in subtypes, `explanation`, `process`, `custom:<slug>`, `question`, `synthesized`). */
 export function matchesClaimKindFilter(item: Record<string, unknown>, filter: string): boolean {
   if (!filter || filter === 'all') return true;
   const ikind = String(item['kind'] ?? '');
   const rawCt = String(item['claim_type'] ?? '').trim().toLowerCase();
   const cleanCt = rawCt.startsWith('custom:') ? rawCt.slice(7) : rawCt;
+  if (filter === 'synthesized') return isSynthesizedItem(item);
   if (filter.startsWith('custom:')) {
     const slug = filter.slice(7).toLowerCase();
     return Boolean(slug) && cleanCt === slug;
   }
-  if (filter === 'finding') return ikind === 'finding' && (!cleanCt || cleanCt === 'finding');
+  if (BUILTIN_CLAIM_TYPE_SLUGS.has(filter)) {
+    return cleanCt === filter;
+  }
+  if (filter === 'finding') {
+    return (ikind === 'finding' || ikind === 'synthesized') && (!cleanCt || cleanCt === 'finding');
+  }
   if (filter === 'cited') return ikind === 'cited' && (!cleanCt || cleanCt === 'cited');
-  if (filter === 'synthesized') return ikind === 'synthesized' && (!cleanCt || cleanCt === 'synthesized');
   if (filter === 'explanation' || filter === 'model:explanation') {
     return ikind === 'model' && String(item['model_type'] ?? '') === 'explanation';
   }
@@ -186,7 +181,6 @@ export function matchesClaimKindFilter(item: Record<string, unknown>, filter: st
  */
 export function computeItemSourceMap(
   all: readonly Record<string, unknown>[],
-  rqTracking: Record<string, unknown> | null,
 ): Map<string, Set<string>> {
   const aggregateKinds = new Set(['question', 'synthesized', 'model']);
   const tier1Kinds = new Set(['synthesized', 'model']);
@@ -254,19 +248,6 @@ export function computeItemSourceMap(
       }
     }
     if (!changed) break;
-  }
-  const rqs = (rqTracking?.['mode_a_vault_rqs'] as Record<string, unknown>[] | undefined) ?? [];
-  for (const entry of rqs) {
-    const rqId = String((entry['rq'] as Record<string, unknown> | undefined)?.['id'] ?? '');
-    const set = out.get(rqId);
-    if (!set) continue;
-    for (const cov of (entry['paper_coverage'] as Record<string, unknown>[] | undefined) ?? []) {
-      if (cov['source_id']) set.add(String(cov['source_id']));
-    }
-    for (const aid of (entry['answering_items'] as unknown[] | undefined) ?? []) {
-      const aset = out.get(String(aid));
-      if (aset) addAll(set, aset);
-    }
   }
   return out;
 }

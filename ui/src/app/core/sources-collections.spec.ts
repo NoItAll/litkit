@@ -271,8 +271,15 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
       if (url.includes('/scan-sources') && method === 'POST') {
         scanCalls.push({ url, body });
         const sids = (body?.['source_ids'] as string[] | undefined) ?? [];
-        const matched = sids.includes('s3') ? 1 : 0;
-        return jsonResponse({ collection_id: 'c1', collection_name: 'Teamwork', scanned: sids.length, matched, created: matched ? [{ id: 'prop-1' }] : [], skipped: [], method: 'opencode' });
+        return jsonResponse({
+          id: 'job-scan-1',
+          cmd: 'assign-collections',
+          status: 'running',
+          collection_id: 'c1',
+          collection_name: 'Teamwork',
+          total: sids.length,
+          tools: [{ kind: 'scan_collection', collection_id: 'c1', collection_name: 'Teamwork', total: sids.length }],
+        });
       }
       return jsonResponse([]);
     });
@@ -296,19 +303,16 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
     expect(col.scannableSourcesForDetail().map((s) => s['id'])).toEqual(['s3', 's4']);
 
     await col.scanLibraryForCollection(detail);
-    expect(scanCalls.map((c) => c.body?.['source_ids'])).toEqual([['s3'], ['s4']]);
-    expect(scanCalls.every((c) => c.url.includes('/api/collections/c1/scan-sources'))).toBe(true);
-    expect(col.lastScanSummary()).toEqual({
-      collectionId: 'c1',
-      collectionName: 'Teamwork',
-      matched: 1,
-      scanned: 2,
-      stopped: false,
-    });
+    expect(scanCalls).toHaveLength(1);
+    expect(scanCalls[0].url).toContain('/api/collections/c1/scan-sources');
+    expect(scanCalls[0].body).toEqual({ source_ids: ['s3', 's4'], background: true });
+    expect(col.scanningCollection()).toBe(true);
+    expect(col.scanningCollectionId()).toBe('c1');
+    expect(col.scanningCollectionName()).toBe('Teamwork');
 
-    // Supports stopping mid-scan and aborts cleanly on 404 (e.g. collection deleted concurrently)
-    let mode: 'stop' | '404' = 'stop';
-    let c2Calls = 0;
+    // Supports stopping the background scan job via POST /api/jobs/{id}/stop and surfaces 404 errors cleanly
+    const stoppedJobIds: string[] = [];
+    let mode: 'run' | '404' = 'run';
     let nfCalls = 0;
     let col2!: CollectionsComponent;
     const { injector: inj2 } = makePapersInjector(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -316,15 +320,22 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
       const url = req ? req.url : typeof input === 'string' ? input : String(input);
       const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
       if (url.includes('/scan-sources') && method === 'POST') {
-        if (mode === 'stop') {
-          c2Calls += 1;
-          expect(col2.scanningCollectionId()).toBe('c1');
-          expect(col2.scanningCollectionName()).toBe('Teamwork');
-          col2.stopCollectionScan();
-          return jsonResponse({ collection_id: 'c1', collection_name: 'Teamwork', scanned: 1, matched: 1, created: [{ id: 'p1' }], skipped: [], method: 'opencode' });
+        if (mode === 'run') {
+          return jsonResponse({
+            id: 'job-scan-2',
+            cmd: 'assign-collections',
+            status: 'running',
+            collection_id: 'c1',
+            collection_name: 'Teamwork',
+            total: 2,
+          });
         }
         nfCalls += 1;
         return jsonResponse({ detail: 'collection not found' }, 404);
+      }
+      if (url.includes('/api/jobs/job-scan-2/stop') && method === 'POST') {
+        stoppedJobIds.push('job-scan-2');
+        return jsonResponse({ id: 'job-scan-2', status: 'stopped' });
       }
       return jsonResponse([]);
     }) as unknown as typeof fetch);
@@ -336,11 +347,13 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
     ]);
     col2.detail.set({ id: 'c1', name: 'Teamwork', sources: [] });
     await col2.scanLibraryForCollection({ id: 'c1', name: 'Teamwork' });
-    expect(c2Calls).toBe(1);
-    expect(col2.lastScanSummary()?.stopped).toBe(true);
+    expect(col2.scanningCollectionId()).toBe('c1');
+    col2.stopCollectionScan();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(stoppedJobIds).toEqual(['job-scan-2']);
     expect(col2.scanningCollectionId()).toBe('');
 
-    // 404 aborts immediately without scanning remaining sources
+    // 404 surfaces error cleanly without leaving scan state stuck
     mode = '404';
     await col2.scanLibraryForCollection({ id: 'c1', name: 'Teamwork' });
     expect(nfCalls).toBe(1);
@@ -585,21 +598,18 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
     expect(comp.viewerJump()?.page).toBeUndefined();
   });
 
-  it('cancels in-flight runBulkSuggestCollections loop and suppresses post-destroy toasts on destroy (FF-10)', async () => {
-    const requestedIds: string[] = [];
+  it('launches background job for runBulkSuggestCollections and suppresses post-destroy toasts on destroy (FF-10)', async () => {
+    const requestedBodies: Array<{ source_ids: string[]; background?: boolean }> = [];
     let releaseFirst: ((res: Response) => void) | null = null;
     const { injector } = makePapersInjector(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : null;
       const url = req ? req.url : typeof input === 'string' ? input : String(input);
       if (url.includes('/suggest-collections-batch')) {
-        const body = req ? (await req.clone().json()) as { source_ids: string[] } : JSON.parse(String(init?.body ?? '{}'));
-        requestedIds.push(...body.source_ids);
-        if (requestedIds.length === 1) {
-          return new Promise<Response>((resolve) => {
-            releaseFirst = resolve;
-          });
-        }
-        return jsonResponse({ created: [] });
+        const body = req ? (await req.clone().json()) as { source_ids: string[]; background?: boolean } : JSON.parse(String(init?.body ?? '{}'));
+        requestedBodies.push(body);
+        return new Promise<Response>((resolve) => {
+          releaseFirst = resolve;
+        });
       }
       return jsonResponse([]);
     }) as unknown as typeof fetch);
@@ -616,14 +626,13 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
 
     const runPromise = comp.runBulkSuggestCollections();
     await new Promise((r) => setTimeout(r, 0));
-    expect(requestedIds).toEqual(['s1']);
+    expect(requestedBodies).toEqual([{ source_ids: ['s1', 's2', 's3'], background: true }]);
 
-    // Destroy component injector while first item is in flight
+    // Destroy component injector while request is in flight
     (injector as unknown as { destroy(): void }).destroy();
-    releaseFirst?.(jsonResponse({ created: [] }));
+    releaseFirst?.(jsonResponse({ id: 'job-bg-1', cmd: 'assign-collections', status: 'running' }));
     await runPromise;
 
-    expect(requestedIds).toEqual(['s1']);
     expect(toastSpy).not.toHaveBeenCalled();
   });
 
@@ -778,22 +787,20 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
   it('UI2-10: PapersComponent cancels runBulkSuggestCollections on destroy and catches per-item network rejections', async () => {
     const requested: string[] = [];
     let callIdx = 0;
-    let resolveFirst!: (res: Response) => void;
+    const stopped: string[] = [];
     const { injector } = makePapersInjector(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init);
       const url = new URL(req.url).pathname;
       if (url === '/api/sources/suggest-collections-batch') {
-        const body = (await req.json()) as { source_ids: string[] };
-        requested.push(body.source_ids[0]);
+        const body = (await req.json()) as { source_ids: string[]; background?: boolean };
+        requested.push(...body.source_ids);
         callIdx++;
         if (callIdx === 1) throw new TypeError('NetworkError');
-        if (callIdx === 2) return jsonResponse({ created: [{ id: 'p1' }] });
-        if (callIdx === 3) {
-          return await new Promise<Response>((resolve) => {
-            resolveFirst = resolve;
-          });
-        }
-        return jsonResponse({ created: [] });
+        return jsonResponse({ id: 'job-col-2', cmd: 'assign-collections', status: 'running' });
+      }
+      if (url === '/api/jobs/job-col-2/stop') {
+        stopped.push('job-col-2');
+        return jsonResponse({ id: 'job-col-2', status: 'stopped' });
       }
       return jsonResponse([]);
     }) as unknown as typeof fetch);
@@ -801,7 +808,7 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
     const papers = runInInjectionContext(injector, () => new PapersComponent());
     const toast = injector.get(ToastService);
     const ws = injector.get(WorkspaceStateService);
-    vi.spyOn(ws, 'refresh').mockResolvedValue();
+    vi.spyOn(ws, 'refreshJobs').mockResolvedValue([]);
     papers.sources.set([
       { id: 's1', slug: 'a', title: 'A', kind: 'paper' },
       { id: 's2', slug: 'b', title: 'B', kind: 'paper' },
@@ -810,24 +817,23 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
     ]);
     papers.selectedIds.set(new Set(['s1', 's2']));
 
-    // 1. Per-item throw on s1 does not abort s2 and surfaces partial failure in toast
+    // 1. Network error surfaces error toast and resets busy state
     await papers.runBulkSuggestCollections();
     expect(requested).toEqual(['s1', 's2']);
-    expect(
-      toast.toasts().some((t) => t.kind === 'info' && t.message.includes('Queued 1 collection suggestion(s) on Desk (1 failed)')),
-    ).toBe(true);
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('NetworkError'))).toBe(true);
+    expect(papers.store.bulkSuggestingCols()).toBe(false);
 
-    // 2. destroyRef.onDestroy sets cancelBulkSuggest so loop stops after in-flight item (never requests s4)
+    // 2. Starting background job marks running and Stop sends POST /api/jobs/{id}/stop
     requested.length = 0;
     papers.selectedIds.set(new Set(['s3', 's4']));
-    const run = papers.runBulkSuggestCollections();
+    await papers.runBulkSuggestCollections();
+    expect(requested).toEqual(['s3', 's4']);
+    expect(papers.store.bulkSuggestingCols()).toBe(true);
+    papers.store.stopBulkSuggestCollections();
     await new Promise((r) => setTimeout(r, 0));
-    const injectedDestroy = injector.get(DestroyRef) as unknown as { destroy?: () => void };
-    if (typeof injectedDestroy.destroy === 'function') injectedDestroy.destroy();
+    expect(stopped).toEqual(['job-col-2']);
+    expect(papers.store.bulkSuggestingCols()).toBe(false);
     destroyRef.destroy();
-    resolveFirst(jsonResponse({ created: [] }));
-    await run;
-    expect(requested).toEqual(['s3']);
   });
 
   it('UI2-10: SourceViewerComponent.refreshAnnotationsOnly drops stale responses via annRefreshSeq and loadSourceContent bumps it', async () => {

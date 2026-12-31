@@ -17,13 +17,12 @@ Detail for [FEATURES.md](../FEATURES.md). Hybrid search settings: [REFERENCE.md]
   `Auto-note` / `Auto-code` selection modes, `+ Code` popover, `Codes` tab) plus `/code` AI agent (`deductive`,
   `style-guided`, or `hybrid`).
 
-## Clusters, RQs & Comparisons
+## Clusters & Open Questions
 - **Dendrogram Clusters**: multi-way hierarchical clustering for any single claim type (including custom types) or Future
   Work & Open Questions, seeded from selected papers, collections, or literature reviews (*Sync seeds* pulls new matches);
   manual grouping/merging (with ancestor-descendant guards) plus LLM-assisted next-level merges and custom-prompt
   alternative groupings (defaulting to Primary LLM with per-run model picker and offline TF-IDF fallback).
-- Focus summaries, RQ tracking & comparisons (what each explanation, process, or method can do; every cell cites stated
-  or tested evidence), and Future Work & Open Questions.
+- Focus summaries and Future Work & Open Questions (with attachable `Synthesized` labels across open questions and future work).
 
 ## Visualizations
 - **Evidence map** (Knowledge, no agent): claim/RQ/source support graph + Timeline overview.

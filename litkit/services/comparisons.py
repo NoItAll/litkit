@@ -22,7 +22,7 @@ from ..models import Actor, canonical_digest, compute_check_state, new_provenanc
 from ._cascades import delete_compare_rows_and_cols
 from ._passage import require_usable_quote
 from .collections import source_collection_map
-from .knowledge import CRITIQUE, DERIVED, get_item
+from .knowledge import BUILTIN_CLAIM_TYPES, CRITIQUE, DERIVED, get_item
 from .methods import _resolve, get_method
 from .sources import get_source
 from .workspace import CUSTOM_CLAIM_TYPE_SLUG_RE, Workspace, dump_json
@@ -57,14 +57,19 @@ def _is_valid_compare_type(kind: str) -> bool:
     return kind in TYPES or (kind.startswith("custom:") and bool(CUSTOM_CLAIM_TYPE_SLUG_RE.fullmatch(kind[7:])))
 
 
+def _custom_claim_compare_type(item: Any) -> str:
+    ct = str(item["claim_type"] or "").strip() if item else ""
+    if item["kind"] in ("finding", "synthesized") and ct and ct not in BUILTIN_CLAIM_TYPES:
+        return f"custom:{ct}"
+    return ""
+
+
 def _candidate_type(conn: Any, row: Any) -> str:
     """The table a candidate belongs to; an untyped explanation/process or plain finding belongs to none."""
     if row["method_id"]:
         return "method"
     it = conn.execute("SELECT kind, model_type, claim_type FROM items WHERE id = ?", (row["item_id"],)).fetchone()
-    if it["kind"] == "finding" and it["claim_type"]:
-        return f"custom:{it['claim_type']}"
-    return str(it["model_type"])
+    return _custom_claim_compare_type(it) or str(it["model_type"])
 
 
 def _usable(row: Any) -> bool:
@@ -130,7 +135,7 @@ def _candidate(ws: Workspace, row: Any) -> dict[str, Any]:
         it = get_item(ws, row["item_id"])
         cited = {q["source_id"] for q in it["quotes"]}
         origin = it["source_id"] or (next(iter(cited)) if len(cited) == 1 else None)
-        cand_type = f"custom:{it['claim_type']}" if (it["kind"] == "finding" and it.get("claim_type")) else it["model_type"]
+        cand_type = _custom_claim_compare_type(it) or it["model_type"]
         out = {"ref": it["id"], "type": cand_type, "name": it["statement"], "text": it["statement"], "withdrawn": not _usable(it),
                "critiques": it["critiques"], "quote_ids": it["quote_ids"], "source_ids": sorted(cited | ({origin} if origin else set()))}
     src = conn.execute("SELECT slug, title FROM sources WHERE id = ?", (origin,)).fetchone() if origin else None
@@ -199,8 +204,8 @@ def _add_row(tx: Any, rq_id: str, ref: str, actor: Actor, model: str | None) -> 
     _question(tx.conn, rq_id)
     item = tx.fetch_one("items", {"id": ref})
     if item is not None:
-        is_custom_finding = item["kind"] == "finding" and bool(item.get("claim_type"))
-        if item["kind"] != "model" and not is_custom_finding:
+        is_custom_claim = bool(_custom_claim_compare_type(item))
+        if item["kind"] != "model" and not is_custom_claim:
             raise ValueError("only explanations, processes (mo-), custom claim types, and methods (mt-) can be compared")
         if item["kind"] == "model" and not item["model_type"]:
             raise ValueError(f"choose first whether {ref} is an explanation or a process")
@@ -688,7 +693,7 @@ class _PendingComparisonLoader:
                 if it is None:
                     out[rid] = (None, set(), None)
                 else:
-                    ctype = f"custom:{it['claim_type']}" if (it["kind"] == "finding" and it["claim_type"]) else str(it["model_type"])
+                    ctype = _custom_claim_compare_type(it) or str(it["model_type"])
                     out[rid] = (ctype, item_srcs.get(it["id"], set()), it["id"])
         return out
 

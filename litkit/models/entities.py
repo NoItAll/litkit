@@ -247,6 +247,7 @@ class KnowledgeItem(StrictModel):
     predicts: str = ""
     model_type: ModelType | Literal[""] = ""
     claim_type: str = ""
+    synthesized: bool = False
     expected_answer: str = ""
     study_id: str | None = None
     review_id: str | None = None

@@ -1208,6 +1208,154 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_synthesized_label_attachable_across_types_migration_api_and_exports(self) -> None:
+        from litkit.api.human_app import create_human_app
+        from litkit.export.renderers import export_item
+        from litkit.services import synthesis
+        from tests.asgi_client import TestClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                ws.update_settings({"custom_claim_types": [{"slug": "benchmark", "label": "Benchmark", "description": "Benchmark"}]})
+                pdf = _make_pdf(Path(tmp) / "syn.pdf", "Results show 12% gain across trials.\nFuture work should test long horizons.")
+                src = ingest.ingest_pdf(ws, pdf, title="Synth Source", actor="human")
+                q1 = knowledge.add_quote(ws, src["id"], "Results show 12% gain across trials.", page=1, actor="human")
+                fn = knowledge.create_item(ws, kind="finding", statement="Trials gained 12%.", source_id=src["id"], quote_ids=[q1["id"]], actor="human")
+                self.assertFalse(fn["synthesized"])
+
+                # Synthesized finding, future work, limitation, custom type, and open question
+                sf_find = knowledge.create_item(ws, kind="synthesized", statement="Consistent 12% gains across studies.", supports=[fn["id"]], actor="human")
+                sf_fw = knowledge.create_item(ws, kind="synthesized", claim_type="future-work", statement="Longitudinal trials are needed next.", supports=[fn["id"]], actor="human")
+                sf_lim = knowledge.create_item(ws, kind="synthesized", claim_type="limitation", statement="Most cohorts remain underpowered.", supports=[fn["id"]], actor="human")
+                sf_bm = knowledge.create_item(ws, kind="synthesized", claim_type="benchmark", statement="Cross-benchmark accuracy plateaus at 88%.", supports=[fn["id"]], actor="human")
+                rq_plain = knowledge.create_item(ws, kind="question", statement="Does duration matter?", actor="human")
+                rq_synth = knowledge.create_item(ws, kind="question", synthesized=True, statement="What mechanisms explain cross-cohort variance?", actor="human")
+
+                self.assertTrue(sf_find["synthesized"])
+                self.assertTrue(sf_fw["synthesized"])
+                self.assertEqual(sf_fw["claim_type"], "future-work")
+                self.assertEqual(sf_lim["claim_type"], "limitation")
+                self.assertEqual(sf_bm["claim_type"], "benchmark")
+                self.assertFalse(rq_plain["synthesized"])
+                self.assertTrue(rq_synth["synthesized"])
+
+                # Reject clearing synthesized on kind='synthesized'
+                with self.assertRaisesRegex(ValueError, "synthesized"):
+                    knowledge.create_item(ws, kind="synthesized", synthesized=False, statement="Invalid", actor="human")
+                with self.assertRaisesRegex(ValueError, "synthesized"):
+                    knowledge.update_item(ws, sf_fw["id"], {"synthesized": False}, actor="human")
+
+                # Existing checked sf- items stay checked (not expired) across synthesized backfill
+                self.assertEqual(knowledge.get_item(ws, sf_find["id"])["effective_check_state"], "checked")
+
+                # Attach and detach synthesized label on question & finding (editing fn opens basis objection on dependents)
+                rq_toggled = knowledge.update_item(ws, rq_plain["id"], {"synthesized": True}, actor="human")
+                self.assertTrue(rq_toggled["synthesized"])
+                rq_back = knowledge.update_item(ws, rq_plain["id"], {"synthesized": False}, actor="human")
+                self.assertFalse(rq_back["synthesized"])
+                fn_toggled = knowledge.update_item(ws, fn["id"], {"synthesized": True}, actor="human")
+                self.assertTrue(fn_toggled["synthesized"])
+                fn_back = knowledge.update_item(ws, fn["id"], {"synthesized": False}, actor="human")
+                self.assertFalse(fn_back["synthesized"])
+
+                # Filter list_items by synthesized flag
+                synth_ids = {it["id"] for it in knowledge.list_items(ws, synthesized=True)}
+                self.assertEqual(synth_ids, {sf_find["id"], sf_fw["id"], sf_lim["id"], sf_bm["id"], rq_synth["id"]})
+                non_synth_ids = {it["id"] for it in knowledge.list_items(ws, synthesized=False)}
+                self.assertEqual(non_synth_ids, {fn["id"], rq_plain["id"]})
+
+                # open_questions includes synthesized open questions AND synthesized future-work items
+                oqs = {o["id"]: o for o in synthesis.open_questions(ws)}
+                self.assertTrue(oqs[rq_synth["id"]]["synthesized"])
+                self.assertFalse(oqs[rq_plain["id"]]["synthesized"])
+                self.assertIn(sf_fw["id"], oqs)
+                self.assertEqual(oqs[sf_fw["id"]]["type"], "future_work")
+                self.assertTrue(oqs[sf_fw["id"]]["synthesized"])
+                self.assertEqual(oqs[sf_fw["id"]]["item_id"], sf_fw["id"])
+                # Relation-backed synthesized future work inherits source_ids from supporting findings
+                self.assertEqual(oqs[sf_fw["id"]]["source_ids"], [src["id"]])
+
+                # Evidence map propagates synthesized flag
+                emap = synthesis.evidence_map(ws, sf_fw["id"])
+                emap_nodes = {n["id"]: n for n in emap["nodes"]}
+                self.assertTrue(emap_nodes[sf_fw["id"]]["synthesized"])
+                self.assertFalse(emap_nodes[fn["id"]]["synthesized"])
+
+                # Proposals reject invalid claim_type on question and accept valid synthesized/claim_type edits
+                with self.assertRaisesRegex(ValueError, "claim_type"):
+                    proposals.create_proposal(
+                        ws,
+                        kind="edit",
+                        target_type="item",
+                        target_id=rq_plain["id"],
+                        after={"claim_type": "limitation"},
+                        actor="agent",
+                        model="m/1",
+                    )
+                prop_ok = proposals.create_proposal(
+                    ws,
+                    kind="edit",
+                    target_type="item",
+                    target_id=rq_plain["id"],
+                    after={"synthesized": True},
+                    actor="agent",
+                    model="m/1",
+                )
+                self.assertEqual(prop_ok["status"], "open")
+
+                # Checking summary includes agent synthesized questions and deduplicates them from recent_readings
+                from litkit.services import checking
+
+                with self.assertRaisesRegex(ValueError, "synthesized question"):
+                    knowledge.create_item(
+                        ws,
+                        kind="question",
+                        synthesized=True,
+                        statement="Ungrounded agent synthesized question?",
+                        supports=[fn["id"]],
+                        actor="agent",
+                        model="m/1",
+                        session_id="ses-synth-q",
+                    )
+                rq_agent_synth = knowledge.create_item(
+                    ws,
+                    kind="question",
+                    synthesized=True,
+                    statement="Agent-synthesized cross-study question?",
+                    supports=[fn["id"], sf_find["id"]],
+                    actor="agent",
+                    model="m/1",
+                    session_id="ses-synth-q",
+                )
+                chk = checking.check_queue(ws)
+                synth_summary_ids = {s["id"] for s in chk["recent_syntheses"]}
+                self.assertIn(rq_agent_synth["id"], synth_summary_ids)
+                for reading in chk["recent"]:
+                    self.assertNotIn(rq_agent_synth["id"], set(reading["item_ids"]))
+                synth_ids.add(rq_agent_synth["id"])
+
+                # Exports reflect synthesized subtypes cleanly
+                fw_md = export_item(ws, sf_fw["id"]).files[f"{sf_fw['id']}.md"].decode("utf-8")
+                self.assertIn("synthesized (Future Work)", fw_md)
+                rq_md = export_item(ws, rq_synth["id"]).files[f"{rq_synth['id']}.md"].decode("utf-8")
+                self.assertIn("synthesized question", rq_md)
+                self.assertIn("| Synthesized | Yes |", rq_md)
+
+                # HTTP API supports creating, filtering, and toggling synthesized across types
+                app = create_human_app(ws, token="tok-syn")
+                client = TestClient(app, base_url="http://127.0.0.1:8765")
+                client.get("/?token=tok-syn", follow_redirects=False)
+                hdr = {"X-Litdesk": "1"}
+                r_list = client.get("/api/knowledge/items?synthesized=true")
+                self.assertEqual(r_list.status_code, 200)
+                self.assertEqual({x["id"] for x in r_list.json()}, synth_ids)
+                r_patch = client.patch(f"/api/knowledge/items/{rq_plain['id']}", json={"synthesized": True}, headers=hdr)
+                self.assertEqual(r_patch.status_code, 200, r_patch.text)
+                self.assertTrue(r_patch.json()["synthesized"])
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

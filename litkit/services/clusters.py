@@ -240,9 +240,9 @@ def resolve_cluster_seeds(
             if src_set is not None and not ((sid and sid in src_set) or (not sid and closure_ids is not None and iid in closure_ids)):
                 continue
         elif resolved_type == "synthesized":
-            if ikind != "synthesized" or raw_ct not in ("", "synthesized"):
+            if not (ikind == "synthesized" or bool(it.get("synthesized"))):
                 continue
-            if closure_ids is not None and iid not in closure_ids:
+            if src_set is not None and not ((sid and sid in src_set) or (not sid and closure_ids is not None and iid in closure_ids)):
                 continue
         elif resolved_type == "model:explanation":
             if ikind != "model" or mtype != "explanation":
@@ -254,10 +254,15 @@ def resolve_cluster_seeds(
                 continue
             if closure_ids is not None and iid not in closure_ids:
                 continue
-        elif resolved_type in ("question", "future_work_questions"):
+        elif resolved_type == "question":
             if ikind != "question":
                 continue
             if closure_ids is not None and iid not in closure_ids:
+                continue
+        elif resolved_type == "future_work_questions":
+            if ikind != "question" and raw_ct != "future-work":
+                continue
+            if src_set is not None and not ((sid and sid in src_set) or (not sid and closure_ids is not None and iid in closure_ids)):
                 continue
         elif resolved_type == "rqs":
             if ikind != "question" or it.get("owner") != "human":
@@ -283,6 +288,7 @@ def resolve_cluster_seeds(
             "text": str(it["statement"] or ""),
             "kind": str(it["kind"]),
             "claim_type": _effective_item_claim_type(it),
+            "synthesized": bool(it.get("synthesized") or it["kind"] == "synthesized"),
             "source_id": sid,
             "source_title": sm["title"] if sm else "",
             "year": sm["year"] if sm else None,
@@ -735,10 +741,12 @@ def _hydrate_cluster_entries(ws: Workspace, ids: list[str]) -> tuple[dict[str, d
         d = dict(ir)
         iid = str(d["id"])
         ctype = _effective_item_claim_type(d)
+        is_synth = bool(d.get("synthesized") or d["kind"] == "synthesized")
         lookup[iid] = {
             "id": iid,
             "kind": d["kind"],
             "claim_type": ctype,
+            "synthesized": is_synth,
             "statement": d["statement"],
             "text": d["statement"],
             "source_id": d["source_id"],
@@ -752,6 +760,7 @@ def _hydrate_cluster_entries(ws: Workspace, ids: list[str]) -> tuple[dict[str, d
             "text": str(d["statement"] or ""),
             "kind": str(d["kind"]),
             "claim_type": ctype,
+            "synthesized": is_synth,
             "source_id": d["source_id"],
             "source_title": str(d["source_title"] or ""),
             "year": d["source_year"],

@@ -2471,7 +2471,7 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
     expect(desk.recentSyntheses()).toHaveLength(2);
     expect(desk.recentSynthesesTotal()).toBe(24);
     expect(desk.recentSynthesisIds()).toEqual(['sf-1', 'mo-2']);
-    expect(desk.synthesisKindLabel(desk.recentSyntheses()[0])).toBe('Synthesis');
+    expect(desk.synthesisKindLabel(desk.recentSyntheses()[0])).toBe('Synthesized finding');
     expect(desk.synthesisKindLabel(desk.recentSyntheses()[1])).toBe('Explanation or process');
     desk.ws.settings.set({
       custom_claim_types: [{ slug: 'architecture', label: 'System Architecture', description: '' }],
@@ -2549,7 +2549,7 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
     expect(desk.summarySubtitle()).toBe('1 source · 1 claim · 0 open proposals · 0 claims to check · 1 new synthesis · 0 reviews');
 
     // UX-3: overflow queryParams & label adapt dynamically to kinds and check states
-    expect(desk.recentSynthesesOverflowQuery()).toEqual({ check: 'unchecked', kind: 'synthesized' });
+    expect(desk.recentSynthesesOverflowQuery()).toEqual({ check: 'unchecked', synthesized: '1' });
     expect(desk.recentSynthesesOverflowLabel()).toBe('unchecked syntheses');
 
     desk.recentSyntheses.set([
@@ -2569,7 +2569,7 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
       { id: 'sf-1', kind: 'synthesized', effective_check_state: 'objection' },
       { id: 'sf-2', kind: 'synthesized', effective_check_state: 'unchecked' },
     ]);
-    expect(desk.recentSynthesesOverflowQuery()).toEqual({ owner: 'agent', sort: 'check', dir: 'asc', kind: 'synthesized' });
+    expect(desk.recentSynthesesOverflowQuery()).toEqual({ owner: 'agent', sort: 'check', dir: 'asc', synthesized: '1' });
     expect(desk.recentSynthesesOverflowLabel()).toBe('syntheses to check');
 
     desk.recentSyntheses.set([
@@ -3184,7 +3184,7 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
     // Pure claimKindKeyLabel helper
     expect(claimKindKeyLabel('finding')).toBe('Finding');
     expect(claimKindKeyLabel('cited')).toBe('Cited claim');
-    expect(claimKindKeyLabel('synthesized')).toBe('Synthesis');
+    expect(claimKindKeyLabel('synthesized')).toBe('Synthesized finding');
     expect(claimKindKeyLabel('model:explanation')).toBe('Explanation');
     expect(claimKindKeyLabel('model:process')).toBe('Process');
     expect(claimKindKeyLabel('model')).toBe('Explanation or process');
@@ -3222,7 +3222,7 @@ describe('CheckService & DeskComponent — queue titles, paper counts, and New f
     // New from synthesis: kind options, filtering, and filteredRecentSynthesisIds
     expect(desk.synthesisKindOptions()).toEqual([
       { key: 'all', label: 'All', count: 3 },
-      { key: 'synthesized', label: 'Synthesis', count: 1 },
+      { key: 'synthesized', label: 'Synthesized finding', count: 1 },
       { key: 'model:explanation', label: 'Explanation', count: 1 },
       { key: 'model:process', label: 'Process', count: 1 },
     ]);

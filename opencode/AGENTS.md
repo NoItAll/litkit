@@ -19,7 +19,7 @@ Commands: `/read`, `/code`, `/query`, `/discuss`, `/brainstorm`, `/criticize`, `
 |---|---|---|---|
 | **Finding** | `finding` (`fn-`) | This source's own result/conclusion (optional workspace `claim_type` via `custom:<slug>`) | Cited background (`fa-`), cross-paper claims (`sf-`) |
 | **Cited claim** | `cited` (`fa-`) | Claim attributed to another work (`about_work_id`) | This source's own result (`fn-`) |
-| **Synthesis** | `synthesized` (`sf-`) | Cross-paper claim resting on ≥2 items | Single-paper results (`fn-`) |
+| **Synthesis** | `synthesized` (`sf-`, or `synthesized: true` label) | Cross-paper synthesized item resting on ≥2 items (finding, `future-work`, `limitation`, `assumption`, `definition`, custom `claim_type`, or `synthesized: true` on `question`) | Single-paper results (`fn-`) |
 | **Model** | `model` (`mo-`) | `model_type`: `explanation` (how/why) or `process` (steps/order) | **AI/ML models or architectures** (GPT-4, BERT, Transformer → `mt-`) |
 | **Method** | `method_add` (`mt-`) | Shared technique, algorithm, architecture, or AI model | Study design (`profile`), explanations (`mo-`) |
 | **Workspace RQ** | `question` (`rq-`) | Open research question across papers | A single paper's stated RQ/aim (`pq-`) |

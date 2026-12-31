@@ -869,12 +869,12 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator('form button[type="submit"]', has_text="Create").click()
         expect(page.locator("tbody")).to_contain_text("Graph inductive biases improve contact prediction.", timeout=10000)
 
-        # 2. RQs tab: create Research Question via UI
-        page.locator("nav.subnav button.subnav-tab", has_text="RQs").click()
-        page.locator("button.primary", has_text="+ New RQ").click()
-        page.locator('input[name="rqstmt"]').fill("Do GNNs outperform sequence models on contact prediction?")
-        page.locator('button[type="submit"]', has_text="Add RQ").click()
-        expect(page.locator("section.card").first).to_contain_text("Do GNNs outperform sequence models", timeout=10000)
+        # 2. Open Questions tab: create question via UI
+        page.locator("nav.subnav button.subnav-tab", has_text="Open Questions").click()
+        page.locator("button.primary", has_text="+ New Question").click()
+        page.locator('input[name="oqtext"]').fill("Do GNNs outperform sequence models on contact prediction?")
+        page.locator('button[type="submit"]', has_text="Add Question").click()
+        expect(page.locator("section.card.oq-card").first).to_contain_text("Do GNNs outperform sequence models", timeout=10000)
 
         # 3. Claim Inspector: inline Edit, Link item (answers RQ), and Retract with reason
         page.locator("nav.subnav button.subnav-tab", has_text="Claims").click()
@@ -955,69 +955,139 @@ class TestBrowserE2E(unittest.TestCase):
 
         self._assert_clean_browser(page, page_errors, console_errors, external_requests)
 
-    def test_comparison_is_filled_in_by_hand(self) -> None:
+    def test_collection_jobs_on_desk_synthesized_labels_and_knowledge_cleanup(self) -> None:
+        import threading
+        from unittest import mock
         from playwright.sync_api import expect
 
-        path = self.tmp_path / "Doe.txt"
-        path.write_text("Doe\n\nReplay predicted recall in a second sample.\n", encoding="utf-8")
-        doe = ingest.ingest_transcript(self.ws, path, title="Doe", actor="human")["id"]
-        quote = knowledge.add_quote(self.ws, doe, "Replay predicted recall in a second sample.", actor="human")["id"]
-        make = lambda kind, statement, **kw: knowledge.create_item(self.ws, kind=kind, statement=statement, actor="human", **kw)["id"]
-        rq = make("question", "Why does sleep help memory?")
-        replay = make("model", "Replay explains the benefit.", model_type="explanation")
-        make("model", "Not typed yet.")
-        finding = make("finding", "Replay predicts recall.", source_id=doe, quote_ids=[quote])
+        # 1. Seed a collection + two unassigned sources for background collection assignment job on Desk
+        col = sources.upsert_collection(self.ws, "Sleep", "Sleep consolidation studies", actor="human")
+        p1_path = self.tmp_path / "SleepA.txt"
+        p1_path.write_text("Sleep A\n\nSleep consolidation improves recall across cohorts.\n", encoding="utf-8")
+        p2_path = self.tmp_path / "SleepB.txt"
+        p2_path.write_text("Sleep B\n\nSleep replay protects long-term memory.\n", encoding="utf-8")
+        ingest.ingest_transcript(self.ws, p1_path, title="Sleep A", actor="human")
+        ingest.ingest_transcript(self.ws, p2_path, title="Sleep B", actor="human")
+
+        started_ev = threading.Event()
+        release_ev = threading.Event()
+
+        def _slow_suggest(ws_arg, src_ref, *, limit=10):
+            started_ev.set()
+            release_ev.wait(timeout=15.0)
+            return [{
+                "id": col["id"],
+                "name": col["name"],
+                "path": col["name"],
+                "description": col["description"],
+                "score": 0.9,
+                "matched_terms": ["sleep"],
+                "reason": "Matched sleep consolidation scope.",
+            }]
+
         _, page, *errs = self._open_authenticated_page()
+
+        with mock.patch.object(self.app.state.runner, "_helper_model_and_status", return_value=(None, False)):
+            with mock.patch.object(sources, "suggest_collections", side_effect=_slow_suggest):
+                page.goto(f"{self.base_url}/collections/{col['id']}", wait_until="domcontentloaded")
+                page.get_by_role("button", name="Scan library (2)").click()
+                self.assertTrue(started_ev.wait(timeout=10.0), "Background scan job should start")
+
+                # Navigate to Desk and verify the running collection assignment job appears live
+                page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
+                jobs_card = page.locator("lk-collapsible-card").filter(has_text="Active & Recent Jobs")
+                expect(jobs_card).to_contain_text("/assign-collections", timeout=10000)
+                expect(jobs_card).to_contain_text("running", timeout=10000)
+                expect(jobs_card.get_by_role("button", name="Stop")).to_be_visible(timeout=10000)
+
+                release_ev.set()
+                expect(jobs_card).to_contain_text("done", timeout=15000)
+                expect(page.locator("lk-desk-proposals-card")).to_contain_text("Sleep", timeout=15000)
+
+            # Also test Match existing from Unassigned Sources -> running job on Desk -> Stop from Desk
+            stop_started = threading.Event()
+            stop_release = threading.Event()
+
+            def _blocking_suggest(ws_arg, src_ref, *, limit=10):
+                stop_started.set()
+                stop_release.wait(timeout=15.0)
+                return []
+
+            with mock.patch.object(sources, "suggest_collections", side_effect=_blocking_suggest):
+                page.goto(f"{self.base_url}/collections?view=unassigned", wait_until="domcontentloaded")
+                page.get_by_role("button", name="Match existing for all").click()
+                self.assertTrue(stop_started.wait(timeout=10.0), "Background batch match job should start")
+
+                page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
+                jobs_card = page.locator("lk-collapsible-card").filter(has_text="Active & Recent Jobs")
+                expect(jobs_card).to_contain_text("Match 2 sources to collections", timeout=10000)
+                with page.expect_response(lambda r: "/api/jobs/" in r.url and r.url.endswith("/stop")):
+                    jobs_card.get_by_role("button", name="Stop").click()
+                stop_release.set()
+                expect(jobs_card).to_contain_text("stopped", timeout=10000)
+
+        # 2. Verify Knowledge removes RQ tracking & Comparisons and supports attachable Synthesized labels across types
+        page.goto(f"{self.base_url}/knowledge/claims", wait_until="domcontentloaded")
+        expect(page.locator("lk-rq-tracking-panel")).to_have_count(0)
+        expect(page.locator("lk-comparison")).to_have_count(0)
+
+        # Create a Synthesized Future Work item via + New Claim
+        page.get_by_role("button", name="+ New Claim").click()
+        page.get_by_label("New claim type").select_option("future-work")
+        page.locator('input[name="istmt"]').fill("Test multi-year sleep retention longitudinally.")
+        page.get_by_role("button", name="Create", exact=True).click()
+        expect(page.locator("table tbody")).to_contain_text("Test multi-year sleep retention longitudinally.", timeout=10000)
+        fw_row = page.locator("table tbody tr", has_text="Test multi-year sleep retention longitudinally.")
+        expect(fw_row).to_contain_text("Synthesized")
+        expect(fw_row).to_contain_text("Future work")
+
+        # Create a Synthesized Open Question via + New Claim
+        page.get_by_role("button", name="+ New Claim").click()
+        page.get_by_label("New claim type").select_option("question")
+        page.locator('input[name="isynth"]').check()
+        page.locator('input[name="istmt"]').fill("Why does replay vary across age groups?")
+        page.get_by_role("button", name="Create", exact=True).click()
+        rq_row = page.locator("table tbody tr", has_text="Why does replay vary across age groups?")
+        expect(rq_row).to_contain_text("Synthesized", timeout=10000)
+        expect(rq_row).to_contain_text("Open question")
+
+        # Create a non-synthesized Open Question and attach the Synthesized label in the Claim Inspector
+        page.get_by_role("button", name="+ New Claim").click()
+        page.get_by_label("New claim type").select_option("question")
+        page.locator('input[name="isynth"]').uncheck()
+        page.locator('input[name="istmt"]').fill("Does nap length affect recall?")
+        page.get_by_role("button", name="Create", exact=True).click()
+        plain_row = page.locator("table tbody tr", has_text="Does nap length affect recall?")
+        expect(plain_row).to_be_visible(timeout=10000)
+        expect(plain_row).not_to_contain_text("Synthesized")
+
+        # Open Claim Inspector: verify NO Compare candidates button, and attach Synthesized label
+        plain_row.get_by_role("button", name="Does nap length affect recall?").click()
+        drawer = page.locator('aside[aria-label="Claim Inspector"]')
+        expect(drawer).to_be_visible(timeout=10000)
+        expect(drawer.get_by_role("button", name="Compare candidates")).to_have_count(0)
+        drawer.locator("label.synth-toggle input[type='checkbox']").check()
+        expect(drawer.locator("header")).to_contain_text("Synthesized", timeout=10000)
+        page.keyboard.press("Escape")
+        expect(plain_row).to_contain_text("Synthesized", timeout=10000)
+
+        # Combine Synthesized pill + type filter in Knowledge Claims
+        page.get_by_role("button", name="Synthesized", exact=True).click()
+        page.get_by_label("Kind filter").select_option("future-work")
+        expect(page.locator("table tbody tr")).to_have_count(1, timeout=10000)
+        expect(page.locator("table tbody")).to_contain_text("Test multi-year sleep retention longitudinally.")
+
+        # Future Work & Open Questions tab shows Synthesized badges on both synthesized future work & synthesized open questions
+        page.get_by_role("button", name="Future Work & Open Questions").click()
+        expect(page.locator("lk-open-questions-tab")).to_contain_text("Test multi-year sleep retention longitudinally.", timeout=10000)
+        expect(page.locator("lk-open-questions-tab")).to_contain_text("Why does replay vary across age groups?", timeout=10000)
+        expect(page.locator("lk-open-questions-tab .synth-chip").first).to_be_visible(timeout=10000)
+
+        # Legacy /knowledge/rqs redirects cleanly to /knowledge/claims?kind=question with no RQ tracking panel
         page.goto(f"{self.base_url}/knowledge/rqs", wait_until="domcontentloaded")
-        page.get_by_role("button", name="Compare candidates").click()
-        table = page.locator("lk-comparison")
-        expect(table).to_contain_text("1 not listed", timeout=10000)
-        table.get_by_label("Add a candidate").select_option(replay)
-        table.get_by_label("New capability for Explanations").fill("Predicts recall")
-        table.get_by_role("button", name="Add capability").click()
-        table.get_by_role("button", name="+ Coherence").click()
-        expect(table.locator("thead th")).to_have_count(3, timeout=10000)
-
-        table.get_by_role("button", name="Replay explains the benefit., Predicts recall: empty").click()
-        table.get_by_label("Yes", exact=True).check()
-        save = table.get_by_role("button", name="Save")
-        expect(save).to_be_disabled()
-        table.get_by_label("Find evidence").fill("replay recall")
-        table.locator(".matches button", has_text="Replay predicts recall.").click()
-        save.click()
-        cell = table.get_by_role("button", name="Replay explains the benefit., Predicts recall: Yes")
-        expect(cell).to_contain_text("tested", timeout=10000)
-        expect(cell).to_contain_text("✓ checked")
-
-        table.get_by_role("button", name="Predicts recall is essential").click()
-        expect(table.get_by_role("status")).to_contain_text("Meets all: Replay explains the benefit.", timeout=10000)
-        other = make("model", "Less interference explains the benefit.", model_type="explanation")
-        row = comparisons.add_candidate(self.ws, rq, other)["tables"][0]["candidates"][1]["id"]
-        column = comparisons.get_comparison(self.ws, rq)["tables"][0]["capabilities"][0]["id"]
-        comparisons.set_cell(self.ws, row, column, "yes", evidence=[{"id": finding}])
-        expect(table.get_by_role("status")).to_contain_text("Meets all: Less interference explains the benefit.", timeout=10000)
-        self._capture_moment(
-            page,
-            "knowledge_comparison_matrix",
-            "Knowledge RQ candidate comparison matrix with two models, checked evidence cells, and summary status",
-            [
-                "Comparison table displaying candidate rows and capability columns cleanly aligned",
-                "Cells showing 'tested' and '✓ checked' badges plus 'Meets all' status bar",
-            ],
-        )
-        table.get_by_label("Only differences").check()
-        expect(table).to_contain_text("1 hidden: all agree")
-        expect(table.locator("thead th")).to_have_count(2)
-        table.get_by_label("Only differences").uncheck()
-
-        knowledge.retract_item(self.ws, finding, reason="Error in the paper", actor="human")
-        expect(cell).to_contain_text("no evidence left", timeout=10000)
-        expect(cell).to_contain_text("↻ expired")
-        cell.click()
-        table.get_by_role("button", name="Empty…").click()
-        table.get_by_role("button", name="Empty", exact=True).click()
-        expect(table.get_by_role("button", name="Replay explains the benefit., Predicts recall: empty")).to_be_visible(timeout=10000)
-        self.assertEqual(self.ws.db.conn.execute("SELECT COUNT(*) FROM compare_cells").fetchone()[0], 1)
+        expect(page).to_have_url(f"{self.base_url}/knowledge/claims?kind=question", timeout=10000)
+        expect(page.locator("lk-rq-tracking-panel")).to_have_count(0)
+        expect(page.locator("lk-comparison")).to_have_count(0)
         self._assert_clean_browser(page, *errs)
 
     def test_figures_in_notes_and_chat_and_saved_visualizations(self) -> None:
@@ -1066,10 +1136,11 @@ class TestBrowserE2E(unittest.TestCase):
         expect(page.get_by_role("heading", name="Renamed graph")).to_be_visible(timeout=10000)
         page.get_by_role("button", name="Delete…").click()
         page.get_by_role("button", name="Delete", exact=True).click()
-        expect(page.get_by_text("Type /viz in chat to generate a figure")).to_be_visible(timeout=10000)
+        expect(page.get_by_text("to generate a figure")).to_be_visible(timeout=10000)
         self.assertIsNone(self.ws.db.conn.execute("SELECT 1 FROM visualizations").fetchone())
-        page.goto(f"{self.base_url}/knowledge/rqs?compare={rq}", wait_until="domcontentloaded")
-        expect(page.locator("lk-comparison")).to_contain_text("Simple", timeout=10000)
+        page.goto(f"{self.base_url}/knowledge/claims?item={rq}", wait_until="domcontentloaded")
+        expect(page.locator('aside[aria-label="Claim Inspector"]')).to_contain_text("Why does sleep help memory?", timeout=10000)
+        expect(page.locator("lk-comparison")).to_have_count(0)
         errs[1][:] = [e for e in errs[1] if "404" not in e]  # the figure of a question that is gone
         self._assert_clean_browser(page, *errs)
 
@@ -1974,7 +2045,7 @@ class TestBrowserE2E(unittest.TestCase):
         page.locator('nav.rail-nav a[href="/desk"]').click()
         due = page.get_by_role("region", name="Your work rests on this")
         expect(due).to_contain_text("Dense retrieval wins.", timeout=10000)
-        due.get_by_role("button", name="Check 1").click()
+        due.get_by_role("button", name="Check 1", exact=True).click()
         expect(page.locator(".check-right .statement")).to_have_text("Alpha reached 91% recall.", timeout=10000)
         page.keyboard.press("a")
         expect(page.locator(".done")).to_contain_text("1 approved", timeout=10000)
@@ -1986,6 +2057,7 @@ class TestBrowserE2E(unittest.TestCase):
         # 3. Knowledge shared collection filter: filtering to Retrieval shows Alpha's claim and NOT Beta's (even though both answer the same RQ!)
         page.locator('nav.rail-nav a[href="/knowledge"]').click()
         scope_bar = page.locator('section.scope-bar[aria-label="Collection and metadata filters"]')
+        scope_bar.locator("button.pill", has_text="Scope & Filters").click()
         scope_bar.locator("button.pill", has_text="Retrieval").click()
         expect(page.locator("table tbody")).to_contain_text("Alpha reached 91% recall.", timeout=10000)
         expect(page.locator("table tbody")).not_to_contain_text("Beta reached 84% accuracy.")
@@ -2175,8 +2247,6 @@ class TestBrowserE2E(unittest.TestCase):
         expect(other.locator("article.method")).to_have_count(1, timeout=10000)
         expect(other.locator("article.method")).to_contain_text("also Spaced practice, Distributed practice")
         expect(other.locator("article.method")).to_contain_text("1 paper")
-        other.goto(f"{self.base_url}/knowledge/rqs", wait_until="domcontentloaded")
-        expect(other.locator(".rq-passage")).to_contain_text(aim_text, timeout=10000)
         other.close()
 
         # What to read next: from the reference list of the paper, reached from Sources
@@ -2223,11 +2293,8 @@ class TestBrowserE2E(unittest.TestCase):
             knowledge.link_items(self.ws, fid, "answers", rq["id"], **agent)
         sources.set_rq_coverage(self.ws, sid, rq["id"], "addressed", quote_ids=[aim_q["id"]], **agent)
         page.goto(f"{self.base_url}/knowledge/rqs", wait_until="domcontentloaded")
-        answers = page.locator(".sub-section", has=page.get_by_role("heading", name="Findings")).locator(".answer-row")
-        expect(answers).to_have_count(2, timeout=10000)
-        expect(answers.nth(0)).to_contain_text("Paper’s aim: Does spacing improve retention?")
-        expect(answers.nth(1)).to_contain_text("No stated aim linked")
-        expect(page.locator(".answer-row", has_text=aim_text)).to_have_count(1)
+        expect(page).to_have_url(re.compile(r"/knowledge/claims\?kind=question"), timeout=10000)
+        expect(page.locator("table tbody")).to_contain_text("Who drops out?", timeout=10000)
 
         # Before checking, Desk promotes the objected AI finding to "Claims to check" and summarizes remaining AI extractions
         page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
@@ -2267,7 +2334,7 @@ class TestBrowserE2E(unittest.TestCase):
         knowledge.update_item(self.ws, extra, {"scope_text": "adults"}, actor="human")
         page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
         expect(page.get_by_role("region", name="Recently extracted by AI")).to_have_count(0, timeout=10000)
-        page.get_by_role("region", name="Your work rests on this").get_by_role("button", name="Check 1").click()
+        page.get_by_role("region", name="Your work rests on this").get_by_role("button", name="Check 1", exact=True).click()
         expect(view.locator(".objection").first).to_contain_text("Not in the abstract", timeout=10000)
         self._assert_clean_browser(page, *errors)
 
@@ -3187,7 +3254,7 @@ class TestBrowserE2E(unittest.TestCase):
         # Return to Desk and launch Check 2 -> shows title, Paper 1 of 2, Queue popover navigation, and advances to Paper 2 of 2
         page.goto(f"{self.base_url}/desk", wait_until="domcontentloaded")
         expect(check_sec).to_contain_text("Recovery Review", timeout=10000)
-        check_sec.get_by_role("button", name="Check 2").click()
+        check_sec.get_by_role("button", name="Check 2", exact=True).click()
         expect(page).to_have_url(re.compile(r"/check"), timeout=10000)
         head = page.locator(".check-head")
         right = page.locator(".check-right")

@@ -5,7 +5,7 @@ import { ApiService } from '../core/api.service';
 import { CiteModalService, CiteModalState } from '../core/cite-modal.service';
 import { FocusTrapDirective } from '../core/focus-trap';
 import { formatPageRef, hasReferencePageLabels } from '../core/page-labels';
-import { capitalize, extractError, formatClaimTypeSlug, kindLabel, parseAuthors } from '../core/ui-utils';
+import { capitalize, extractError, formatClaimTypeSlug, isSynthesizedItem, kindLabel, parseAuthors } from '../core/ui-utils';
 import { type VizPanel, toPanels } from '../core/viz-model';
 import { WorkspaceStateService } from '../core/workspace-state.service';
 import { CiteItemViewComponent } from './cite-item-view.component';
@@ -693,7 +693,7 @@ export class CiteModalComponent {
   formatItemKind(itemOrKind: Record<string, unknown> | string): string {
     if (typeof itemOrKind === 'object' && itemOrKind !== null) {
       const ct = String(itemOrKind['claim_type'] ?? '').trim().toLowerCase();
-      if (ct) {
+      if (ct || isSynthesizedItem(itemOrKind)) {
         return capitalize(kindLabel(itemOrKind, this.ws?.customClaimTypes()));
       }
       const k = String(itemOrKind['kind'] ?? '');
@@ -718,6 +718,7 @@ export class CiteModalComponent {
       ? formatClaimTypeSlug(claimTypeRaw, this.ws?.customClaimTypes())
       : '';
     const fields: Array<[string, string]> = [
+      ['Synthesized', isSynthesizedItem(it) ? 'Yes' : ''],
       ['Claim type', claimTypeVal],
       ['Expected answer', String(it['expected_answer'] ?? '')],
       ['Design', String(it['design'] ?? '')],
@@ -810,11 +811,9 @@ export class CiteModalComponent {
   }
 
   openInKnowledge(): void {
-    const kind = String(this.item()?.['kind'] ?? '');
-    const tab = kind === 'question' ? 'rqs' : 'claims';
     const item = String(this.item()?.['id'] ?? '');
     this.close();
-    void this.router.navigate(['/knowledge', tab], { queryParams: item ? { item } : undefined });
+    void this.router.navigate(['/knowledge', 'claims'], { queryParams: item ? { item } : undefined });
   }
 
   openInNotes(): void {

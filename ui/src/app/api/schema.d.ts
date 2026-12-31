@@ -3552,6 +3552,8 @@ export interface components {
              * @default
              */
             claim_type: string;
+            /** Synthesized */
+            synthesized?: boolean | null;
             /**
              * Expected Answer
              * @default
@@ -3610,6 +3612,8 @@ export interface components {
             predicts?: string | null;
             /** Claim Type */
             claim_type?: string | null;
+            /** Synthesized */
+            synthesized?: boolean | null;
             /** Expected Answer */
             expected_answer?: string | null;
             /** Free Text */
@@ -4127,6 +4131,11 @@ export interface components {
             source_ids?: string[] | null;
             /** Model */
             model?: string | null;
+            /**
+             * Background
+             * @default false
+             */
+            background: boolean;
         };
         /** ScopeSpec */
         ScopeSpec: {
@@ -4232,6 +4241,11 @@ export interface components {
             source_ids: string[];
             /** Model */
             model?: string | null;
+            /**
+             * Background
+             * @default false
+             */
+            background: boolean;
         };
         /** SuggestNewCollectionsBody */
         SuggestNewCollectionsBody: {
@@ -7901,6 +7915,7 @@ export interface operations {
             query?: {
                 kind?: string | null;
                 claim_type?: string | null;
+                synthesized?: boolean | null;
                 source_id?: string | null;
                 project_id?: string | null;
                 owner?: ("human" | "agent") | null;

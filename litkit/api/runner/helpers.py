@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from ._oneshot import _run_oneshot_session
@@ -94,6 +95,9 @@ class HelpersMixin(NamingHelperMixin, ScreeningHelperMixin, BlindHelperMixin, Cl
         agent: str = "helper",
         permissions: list[dict[str, str]] | None = None,
         timeout: float = 120,
+        on_session_created: Callable[[str], None] | None = None,
+        on_session_finished: Callable[[str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any] | None:
         reply, _ = _run_oneshot_session(
             self,
@@ -104,5 +108,8 @@ class HelpersMixin(NamingHelperMixin, ScreeningHelperMixin, BlindHelperMixin, Cl
             permissions=permissions,
             timeout=timeout,
             require_sandbox=True,
+            on_session_created=on_session_created,
+            on_session_finished=on_session_finished,
+            is_cancelled=is_cancelled,
         )
         return _parse_json_object(reply)

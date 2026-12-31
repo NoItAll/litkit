@@ -20,6 +20,10 @@ export function formatJobLiveEvent(ev: Record<string, unknown>): { msg: string; 
       ['reject', 'rejected', 'deny', 'denied'].includes(decision) || Boolean(ev['permission_denied']);
     return rejected ? { msg: 'Permission denied', clear: false } : { msg: '', clear: true };
   }
+  if (t === 'progress') {
+    const msg = String(ev['message'] ?? '').trim();
+    return { msg, clear: false };
+  }
   if (t === 'retry') return { msg: `Retrying… ${String(ev['message'] ?? '')}`.trim(), clear: false };
   if (t === 'warn') return { msg: `⚠ ${String(ev['message'] ?? '')}`, clear: false };
   if (t === 'error') return { msg: String(ev['message'] ?? 'Error'), clear: false };

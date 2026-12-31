@@ -1,8 +1,10 @@
 import {
+  BUILTIN_CLAIM_TYPE_SLUGS,
   type CustomClaimType,
   computeViewportPopoverPos,
   formatAuthorsShort,
   formatClaimTypeSlug,
+  isSynthesizedItem,
   parseAuthors,
 } from '../../core/ui-utils';
 import { SOURCE_EXTRACT_ENTRIES, type SourceClaimKind } from '../../core/extraction-types';
@@ -163,7 +165,7 @@ export function buildSourceClaimsSubtabs(opts: {
     { id: 'all', label: 'All', count: totalAll, empty: totalAll === 0 },
   ];
 
-  const findingCount = claims.filter((it) => matchesClaimKindFilter(it, 'finding')).length;
+  const findingCount = claims.filter((it) => matchesClaimKindFilter(it, 'finding') && !isSynthesizedItem(it)).length;
   tabs.push({
     id: 'finding',
     label: 'Findings',
@@ -208,15 +210,34 @@ export function buildSourceClaimsSubtabs(opts: {
     });
   }
 
+  const builtinFindingSlugs: string[] = [];
+  const seenBuiltin = new Set<string>();
   const removedSlugs: string[] = [];
   const seenRemoved = new Set<string>();
   for (const it of claims) {
     if (String(it['kind'] ?? '') !== 'finding') continue;
     const rawCt = String(it['claim_type'] ?? '').trim().toLowerCase();
     const slug = rawCt.startsWith('custom:') ? rawCt.slice(7) : rawCt;
-    if (!slug || slug === 'finding' || configuredSlugs.has(slug) || seenRemoved.has(slug)) continue;
+    if (!slug || slug === 'finding' || configuredSlugs.has(slug)) continue;
+    if (BUILTIN_CLAIM_TYPE_SLUGS.has(slug)) {
+      if (!seenBuiltin.has(slug)) {
+        seenBuiltin.add(slug);
+        builtinFindingSlugs.push(slug);
+      }
+      continue;
+    }
+    if (seenRemoved.has(slug)) continue;
     seenRemoved.add(slug);
     removedSlugs.push(slug);
+  }
+  for (const slug of builtinFindingSlugs) {
+    const count = claims.filter((it) => matchesClaimKindFilter(it, slug) && !isSynthesizedItem(it)).length;
+    tabs.push({
+      id: `custom:${slug}`,
+      label: formatClaimTypeSlug(slug),
+      count,
+      empty: count === 0,
+    });
   }
   for (const slug of removedSlugs) {
     const id = `custom:${slug}`;

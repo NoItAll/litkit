@@ -5040,6 +5040,22 @@
             }
           },
           {
+            "name": "synthesized",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Synthesized"
+            }
+          },
+          {
             "name": "source_id",
             "in": "query",
             "required": false,
@@ -11882,6 +11898,17 @@
             "title": "Claim Type",
             "default": ""
           },
+          "synthesized": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synthesized"
+          },
           "expected_answer": {
             "type": "string",
             "title": "Expected Answer",
@@ -12081,6 +12108,17 @@
               }
             ],
             "title": "Claim Type"
+          },
+          "synthesized": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synthesized"
           },
           "expected_answer": {
             "anyOf": [
@@ -13507,6 +13545,11 @@
               }
             ],
             "title": "Model"
+          },
+          "background": {
+            "type": "boolean",
+            "title": "Background",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -14007,6 +14050,11 @@
               }
             ],
             "title": "Model"
+          },
+          "background": {
+            "type": "boolean",
+            "title": "Background",
+            "default": false
           }
         },
         "additionalProperties": false,

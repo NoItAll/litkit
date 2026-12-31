@@ -139,7 +139,7 @@ describe('Knowledge & visualization helpers', () => {
     expect(new Set(Object.values(IMPACT_COLORS)).size).toBe(4);
   });
 
-  it('shrinks Knowledge tabs to 5, redirects /knowledge/maps -> viz and /knowledge/rqs -> claims?kind=question, and keeps collapsible RQ panel independent', async () => {
+  it('keeps 5 Knowledge tabs, redirects /knowledge/maps -> viz and /knowledge/rqs -> claims?kind=question, and supports attachable Synthesized labels', async () => {
     expect(VALID_TABS).toEqual(['claims', 'questions', 'methods', 'clusters', 'viz']);
 
     await withMockBrowserEnv(
@@ -180,28 +180,40 @@ describe('Knowledge & visualization helpers', () => {
         flushEffects();
         expect(router.navigate).toHaveBeenCalledWith(['/knowledge', 'viz'], { replaceUrl: true });
 
-        // /knowledge/rqs gracefully resolves to claims with kind=question and expands RQ tracking
+        // /knowledge/rqs gracefully resolves to claims with kind=question
         router.navigate.mockClear();
         paramMap$.next(convertToParamMap({ tab: 'rqs' }));
         expect(comp.tab()).toBe('claims');
         flushEffects();
         expect(comp.claimKind()).toBe('question');
-        expect(comp.showRqTracking()).toBe(true);
         expect(router.navigate).toHaveBeenCalledWith(['/knowledge', 'claims'], {
           queryParams: { kind: 'question' },
           queryParamsHandling: 'merge',
           replaceUrl: true,
         });
 
-        // Collapsing RQ Tracking panel preserves claimKind() === 'question'
-        comp.toggleRqPanel();
-        expect(comp.showRqTracking()).toBe(false);
-        expect(comp.claimKind()).toBe('question');
-        flushEffects();
-        expect(comp.showRqTracking()).toBe(false);
-        expect(comp.claimKind()).toBe('question');
-        comp.toggleRqPanel();
-        expect(comp.showRqTracking()).toBe(true);
+        // Attachable Synthesized label filters across finding, open question, future work, and custom types
+        comp.items.set([
+          { id: 'fn-1', kind: 'finding', statement: 'Single-paper finding', owner: 'human', check_state: 'checked', synthesized: false },
+          { id: 'sf-1', kind: 'synthesized', statement: 'Cross-paper finding', owner: 'human', check_state: 'checked', synthesized: true },
+          { id: 'sf-fw', kind: 'synthesized', claim_type: 'future-work', statement: 'Cross-paper future work', owner: 'human', check_state: 'checked', synthesized: true },
+          { id: 'rq-1', kind: 'question', statement: 'Regular open question', owner: 'human', check_state: 'checked', synthesized: false },
+          { id: 'rq-2', kind: 'question', statement: 'Synthesized open question', owner: 'human', check_state: 'checked', synthesized: true },
+          { id: 'sf-bm', kind: 'synthesized', claim_type: 'benchmark', statement: 'Synthesized benchmark', owner: 'human', check_state: 'checked', synthesized: true },
+        ]);
+        comp.claimKind.set('all');
+        comp.claimSynthesizedOnly.set(true);
+        expect(comp.filteredClaims().map((i) => i['id']).sort()).toEqual(['rq-2', 'sf-1', 'sf-bm', 'sf-fw']);
+        comp.claimKind.set('future-work');
+        expect(comp.filteredClaims().map((i) => i['id'])).toEqual(['sf-fw']);
+        comp.claimKind.set('question');
+        expect(comp.filteredClaims().map((i) => i['id'])).toEqual(['rq-2']);
+        comp.claimSynthesizedOnly.set(false);
+        expect(comp.filteredClaims().map((i) => i['id']).sort()).toEqual(['rq-1', 'rq-2']);
+        expect(comp.displayKind(comp.items()[1])).toBe('synthesized finding');
+        expect(comp.displayKind(comp.items()[2])).toBe('synthesized future work');
+        expect(comp.displayKind(comp.items()[4])).toBe('synthesized open question');
+        expect(comp.displayKind(comp.items()[5])).toBe('synthesized Benchmark');
 
         // Future Work & Open Questions exposes only the active question types
         expect(comp.questionTypes.map((qt) => qt.value)).toEqual([
@@ -258,90 +270,6 @@ describe('Knowledge & visualization helpers', () => {
         ]);
       },
     );
-  });
-
-  it('UI-KNOW-1: safely locates compare RQ card when compare query param contains CSS selector characters', () => {
-    const origDoc = globalThis.document;
-    const origES = globalThis.EventSource;
-    const afterRenderHooks: Array<() => void> = [];
-    const scrollIntoView = vi.fn();
-    const maliciousRq = 'rq-1"][data-evil="x';
-    const matchingCard = {
-      getAttribute: (name: string) => (name === 'data-rq-card' ? maliciousRq : null),
-      scrollIntoView,
-    };
-    const otherCard = {
-      getAttribute: (name: string) => (name === 'data-rq-card' ? 'rq-other' : null),
-      scrollIntoView: vi.fn(),
-    };
-    const querySelector = vi.fn((sel: string) => {
-      throw new DOMException(`Failed to execute 'querySelector' on 'Document': '${sel}' is not a valid selector.`, 'SyntaxError');
-    });
-    const querySelectorAll = vi.fn((sel: string) => (sel === '[data-rq-card]' ? [otherCard, matchingCard] : []));
-
-    (globalThis as Record<string, unknown>)['EventSource'] = undefined;
-    (globalThis as Record<string, unknown>)['document'] = {
-      hidden: false,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      querySelector,
-      querySelectorAll,
-    };
-
-    try {
-      const paramMap$ = new BehaviorSubject(convertToParamMap({}));
-      const queryParamMap$ = new BehaviorSubject(convertToParamMap({ compare: maliciousRq }));
-      const { effectScheduler, flushEffects } = createTestEffectScheduler();
-      const afterRenderManager = {
-        impl: {
-          register: (seq: { hooks?: Array<() => void> }) => {
-            if (Array.isArray(seq?.hooks)) {
-              for (const h of seq.hooks) if (typeof h === 'function') afterRenderHooks.push(h);
-            }
-            return { destroy: () => {} };
-          },
-          unregister: () => {},
-        },
-        execute: () => {
-          for (const h of afterRenderHooks) h();
-        },
-      };
-      const injector = Injector.create({
-        providers: [
-          ...baseAngularProviders(undefined, { effectScheduler, afterRenderManager }),
-          ApiService,
-          EventsService,
-          ToastService,
-          CheckService,
-          WorkspaceStateService,
-          CiteModalService,
-          { provide: Router, useValue: { navigate: vi.fn(() => Promise.resolve(true)) } },
-          {
-            provide: ActivatedRoute,
-            useValue: {
-              snapshot: { paramMap: paramMap$.value, queryParamMap: queryParamMap$.value },
-              paramMap: paramMap$.asObservable(),
-              queryParamMap: queryParamMap$.asObservable(),
-            },
-          },
-        ],
-      });
-
-      const comp = runInInjectionContext(injector, () => new KnowledgeComponent());
-      vi.spyOn(comp, 'load').mockResolvedValue();
-      comp.compareRq.set(maliciousRq);
-      (comp as unknown as { compareScrollTick: { update: (fn: (n: number) => number) => void } }).compareScrollTick.update((n) => n + 1);
-
-      flushEffects();
-      for (const h of afterRenderHooks) h();
-
-      expect(querySelector).not.toHaveBeenCalled();
-      expect(scrollIntoView).toHaveBeenCalledTimes(1);
-    } finally {
-      (globalThis as Record<string, unknown>)['document'] = origDoc;
-      (globalThis as Record<string, unknown>)['EventSource'] = origES;
-      vi.restoreAllMocks();
-    }
   });
 
   it('UI2-6: CiteModalComponent produces unique detail track keys for items with multiple critiques', () => {
@@ -548,7 +476,6 @@ describe('ClusterDendrogramComponent workbench', () => {
         ]);
         expect(knowledge.hasLegacyModels()).toBe(false);
         expect(knowledge.mapStarts().find((g) => g.label === 'Syntheses')).toBeTruthy();
-        expect(knowledge.answerGroups({ answeringIds: ['sf-1'] }).map((g) => g.title)).toEqual(['Syntheses']);
 
         knowledge.items.set([
           { id: 'mo-1', kind: 'model', model_type: 'explanation', statement: 'Legacy explanation' },

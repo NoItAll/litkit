@@ -60,6 +60,7 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
         self._active_chat_sids: dict[str, str] = {}
         self._chat_locks: dict[str, threading.Lock] = {}
         self._stopped_jobs: set[str] = set()
+        self._local_job_sessions: dict[str, str] = {}
         self._cancelled_chats: set[str] = set()
         self._deleted_chats: set[str] = set()
         self._zombie_sids_to_interrupt: set[str] = set()
@@ -125,7 +126,11 @@ class AgentRunner(JobsMixin, ChatMixin, BriefsMixin, HelpersMixin):
         stale = self.ws.db.conn.execute("SELECT id, session_id, output_md FROM jobs WHERE status = 'running'").fetchall()
         if not stale:
             return
-        zombie_sids = [str(r["session_id"]) for r in stale if r["session_id"]]
+        zombie_sids = [
+            str(r["session_id"])
+            for r in stale
+            if r["session_id"] and not str(r["session_id"]).startswith("coljob-")
+        ]
         ts = now_iso()
         with self.ws.db.transaction(actor="human", record_revision=False) as tx:
             for r in stale:

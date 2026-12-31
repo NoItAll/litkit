@@ -5,6 +5,7 @@ import { RouterLink } from '@angular/router';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 import { SubtabBarComponent, type SubtabItem } from '../../shared/subtab-bar.component';
+import { isSynthesizedItem } from '../../core/ui-utils';
 import { matchesClaimKindFilter } from '../knowledge/knowledge-helpers';
 import {
   PASSAGE_GROUPS,
@@ -707,7 +708,10 @@ export class PaperClaimsTabComponent {
 
   readonly filteredClaims = computed<Record<string, unknown>[]>(() => {
     const active = this.activeSubtab();
-    return this.store.sourceClaims().filter((it) => matchesClaimKindFilter(it, active));
+    return this.store.sourceClaims().filter((it) => {
+      if (active === 'finding' && isSynthesizedItem(it)) return false;
+      return matchesClaimKindFilter(it, active);
+    });
   });
 
   readonly activePassageQuotes = computed<Record<string, unknown>[]>(() => {

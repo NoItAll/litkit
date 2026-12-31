@@ -720,13 +720,19 @@ class JobsMixin:
             return self._hydrate_job_row(row)
         with self._state_lock:
             self._stopped_jobs.add(job_id)
+            active_local_sid = self._local_job_sessions.get(job_id)
         if row["cmd"] == "inbox":
             with self._inbox_lock:
                 self._inbox_pending_rerun = False
                 self._inbox_pending_model = None
-        if row["session_id"]:
+        stop_sid = active_local_sid or (
+            str(row["session_id"])
+            if row["session_id"] and not str(row["session_id"]).startswith("coljob-")
+            else None
+        )
+        if stop_sid:
             try:
-                self.hub.stop(row["session_id"])
+                self.hub.stop(stop_sid)
             except (AgentDown, AgentHTTPError):
                 pass
         already_ended: dict[str, Any] | None = None

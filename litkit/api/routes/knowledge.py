@@ -102,6 +102,7 @@ class ItemCreateBody(StrictModel):
     predicts: str = ""
     model_type: Literal["", "explanation", "process"] = ""
     claim_type: str = ""
+    synthesized: bool | None = None
     expected_answer: str = ""
     review_id: str | None = None
     review_col: str = ""
@@ -124,6 +125,7 @@ class ItemUpdateBody(StrictModel):
     method: str | None = None
     predicts: str | None = None
     claim_type: str | None = None
+    synthesized: bool | None = None
     expected_answer: str | None = None
     free_text: str | None = None
     grade: dict[str, Any] | None = None
@@ -261,12 +263,13 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
     def api_list_items(
         kind: str | None = None,
         claim_type: str | None = None,
+        synthesized: bool | None = None,
         source_id: str | None = None,
         project_id: str | None = None,
         owner: Literal["human", "agent"] | None = None,
         active_only: bool = False,
     ) -> list[dict[str, Any]]:
-        return knowledge.list_items(ws, kind=kind, claim_type=claim_type, source_id=source_id, project_id=project_id, owner=owner, active_only=active_only)
+        return knowledge.list_items(ws, kind=kind, claim_type=claim_type, synthesized=synthesized, source_id=source_id, project_id=project_id, owner=owner, active_only=active_only)
 
     @router.get("/api/knowledge/items/{item_id}")
     def api_get_item(item_id: str) -> dict[str, Any]:
@@ -274,7 +277,7 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
 
     @router.post("/api/knowledge/items")
     def api_create_item(body: ItemCreateBody) -> dict[str, Any]:
-        return knowledge.create_item(ws, kind=body.kind, statement=body.statement, source_id=body.source_id, quote_ids=body.quote_ids, stance=body.stance, design=body.design, sample_n=body.sample_n, scope_text=body.scope_text, method=body.method, predicts=body.predicts, model_type=body.model_type, claim_type=body.claim_type, expected_answer=body.expected_answer, review_id=body.review_id, review_col=body.review_col, project_id=body.project_id, grade=body.grade, supports=body.supports, contests=body.contests, answers=body.answers, paper_rq_ids=body.paper_rq_ids or None, from_note_id=body.from_note_id, from_text=body.from_text or "", actor="human")
+        return knowledge.create_item(ws, kind=body.kind, statement=body.statement, source_id=body.source_id, quote_ids=body.quote_ids, stance=body.stance, design=body.design, sample_n=body.sample_n, scope_text=body.scope_text, method=body.method, predicts=body.predicts, model_type=body.model_type, claim_type=body.claim_type, synthesized=body.synthesized, expected_answer=body.expected_answer, review_id=body.review_id, review_col=body.review_col, project_id=body.project_id, grade=body.grade, supports=body.supports, contests=body.contests, answers=body.answers, paper_rq_ids=body.paper_rq_ids or None, from_note_id=body.from_note_id, from_text=body.from_text or "", actor="human")
 
     @router.patch("/api/knowledge/items/{item_id}")
     def api_update_item(item_id: str, body: ItemUpdateBody) -> dict[str, Any]:

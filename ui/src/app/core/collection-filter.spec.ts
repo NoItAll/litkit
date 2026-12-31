@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiService } from './api.service';
 import {
+  findRunningCollectionJob,
   isUploadDateFilterActive,
   matchesUploadDateFilter,
-  runSuggestCollectionsBatch,
   sortCollectionSources,
+  startSuggestCollectionsJob,
+  stopCollectionJob,
   UploadDateFilter,
 } from './collection-filter';
 
@@ -63,36 +65,51 @@ describe('collection upload-date filter & sort', () => {
     expect(sortCollectionSources(rows, 'default').map((r) => r.id)).toEqual(['1', '2', '3']);
   });
 
-  it('runSuggestCollectionsBatch isolates per-item network rejections and summarizes partial failures', async () => {
-    let call = 0;
+  it('starts, detects, and stops background collection assignment jobs on Desk', async () => {
+    const calls: Array<{ url: string; opts: unknown }> = [];
     const api = {
       client: {
-        POST: vi.fn(async () => {
-          call += 1;
-          if (call === 1) throw new TypeError('network blip');
-          return { data: { created: [{ id: 'p1' }, { id: 'p2' }] }, error: undefined };
+        POST: vi.fn(async (url: string, opts: unknown) => {
+          calls.push({ url, opts });
+          if (url === '/api/sources/suggest-collections-batch') {
+            return { data: { id: 'job-col1', cmd: 'assign-collections', status: 'running' }, error: undefined };
+          }
+          return { data: { id: 'job-col1', status: 'stopped' }, error: undefined };
         }),
       },
     } as unknown as Pick<ApiService, 'client'>;
     const toasts: Array<{ msg: string; kind?: string }> = [];
     const toast = { show: (msg: string, kind?: 'info' | 'success' | 'error') => toasts.push({ msg, kind }) };
-    const progress: Array<{ current: number; total: number } | null> = [];
     const refresh = vi.fn(async () => {});
 
-    const res = await runSuggestCollectionsBatch({
+    const started = await startSuggestCollectionsJob({
       api,
       toast,
       sourceIds: ['s1', 's2'],
-      isCancelled: () => false,
-      onProgress: (p) => progress.push(p),
-      onRefreshWorkspace: refresh,
+      onRefreshJobs: refresh,
     });
-    expect(res).toEqual({ totalCreated: 2, processed: 2, failed: 1 });
-    expect(progress).toEqual([
-      { current: 1, total: 2 },
-      { current: 2, total: 2 },
-    ]);
+    expect(started).toEqual({ jobId: 'job-col1', alreadyRunning: false });
+    expect(calls[0]).toEqual({
+      url: '/api/sources/suggest-collections-batch',
+      opts: { body: { source_ids: ['s1', 's2'], background: true } },
+    });
     expect(refresh).toHaveBeenCalledTimes(1);
-    expect(toasts).toEqual([{ msg: 'Queued 2 collection suggestion(s) on Desk (1 failed)', kind: 'info' }]);
+    expect(toasts[0]?.msg).toContain('track progress on Desk');
+
+    const running = findRunningCollectionJob(
+      [
+        { id: 'job-other', cmd: 'read', status: 'running', tools: [] },
+        { id: 'job-col1', cmd: 'assign-collections', status: 'running', tools: [{ kind: 'suggest_collections', total: 2 }] },
+      ],
+      'suggest_collections',
+    );
+    expect(running).toEqual({ id: 'job-col1', meta: { kind: 'suggest_collections', collection_id: undefined, collection_name: undefined, total: 2 } });
+
+    const stopped = await stopCollectionJob(api, toast, 'job-col1', refresh);
+    expect(stopped).toBe(true);
+    expect(calls[1]).toEqual({
+      url: '/api/jobs/{job_id}/stop',
+      opts: { params: { path: { job_id: 'job-col1' } } },
+    });
   });
 });

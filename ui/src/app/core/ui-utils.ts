@@ -89,6 +89,19 @@ export interface CustomClaimType {
   description: string;
 }
 
+export const BUILTIN_CLAIM_TYPES: ReadonlyArray<{ slug: string; label: string }> = [
+  { slug: 'future-work', label: 'Future work' },
+  { slug: 'limitation', label: 'Limitation' },
+  { slug: 'assumption', label: 'Assumption' },
+  { slug: 'definition', label: 'Definition' },
+];
+
+export const BUILTIN_CLAIM_TYPE_SLUGS: ReadonlySet<string> = new Set(BUILTIN_CLAIM_TYPES.map((t) => t.slug));
+
+export function isSynthesizedItem(item: Record<string, unknown>): boolean {
+  return Boolean(item['synthesized']) || String(item['kind'] ?? '') === 'synthesized';
+}
+
 export function slugifyClaimType(label: string): string {
   return (label || '')
     .toLowerCase()
@@ -105,20 +118,38 @@ export function formatClaimTypeSlug(
 ): string {
   const clean = (slug || '').trim().toLowerCase();
   if (!clean) return '';
+  const builtin = BUILTIN_CLAIM_TYPES.find((t) => t.slug === clean);
+  if (builtin) return builtin.label;
   const match = customTypes?.find((t) => t.slug === clean);
   if (match?.label) return match.label;
   return clean.replace(/-/g, ' ');
+}
+
+export function baseKindLabel(
+  item: Record<string, unknown>,
+  customTypes?: ReadonlyArray<CustomClaimType>,
+): string {
+  const ct = String(item['claim_type'] ?? '').trim().toLowerCase();
+  if (ct) {
+    const builtin = BUILTIN_CLAIM_TYPES.find((t) => t.slug === ct);
+    if (builtin) return builtin.label.toLowerCase();
+    return formatClaimTypeSlug(ct, customTypes);
+  }
+  const kind = String(item['kind'] ?? '');
+  if (kind === 'model') return { explanation: 'explanation', process: 'process' }[String(item['model_type'])] ?? 'explanation or process';
+  if (kind === 'synthesized') return 'finding';
+  if (kind === 'cited') return 'cited claim';
+  if (kind === 'question') return 'open question';
+  return kind;
 }
 
 export function kindLabel(
   item: Record<string, unknown>,
   customTypes?: ReadonlyArray<CustomClaimType>,
 ): string {
-  const ct = String(item['claim_type'] ?? '').trim().toLowerCase();
-  if (ct) return formatClaimTypeSlug(ct, customTypes);
-  const kind = String(item['kind'] ?? '');
-  if (kind === 'model') return { explanation: 'explanation', process: 'process' }[String(item['model_type'])] ?? 'explanation or process';
-  return { cited: 'cited claim', synthesized: 'synthesis' }[kind] ?? kind;
+  const base = baseKindLabel(item, customTypes);
+  if (isSynthesizedItem(item)) return base ? `synthesized ${base}` : 'synthesized';
+  return base;
 }
 
 export function shortModelName(id: string): string {

@@ -325,14 +325,39 @@ export class ClaimInspectorController {
           body: { claim_type: claimType || '' },
         }),
       okMsg: claimType
-        ? `Claim type set to ${this.cfg.claimTypeLabel(claimType)}`
-        : 'Claim type set to Standard Finding',
-      errMsg: 'Could not update claim type',
+        ? `Type set to ${this.cfg.claimTypeLabel(claimType)}`
+        : 'Type set to Finding',
+      errMsg: 'Could not update type',
       onSuccess: async () => {
         await this.cfg.reloadKnowledge();
         await this.loadMeta(itemId);
       },
     });
+  }
+
+  async setSynthesized(itemId: string, synthesized: boolean, checkbox?: HTMLInputElement): Promise<void> {
+    if (this.cfg.mutating()) {
+      if (checkbox) checkbox.checked = !synthesized;
+      return;
+    }
+    const ok = await runMutation({
+      busy: this.cfg.mutating,
+      toast: this.cfg.toast,
+      task: () =>
+        this.cfg.api.client.PATCH('/api/knowledge/items/{item_id}', {
+          params: { path: { item_id: itemId } },
+          body: { synthesized },
+        }),
+      okMsg: synthesized ? 'Attached “Synthesized” label' : 'Removed “Synthesized” label',
+      errMsg: 'Could not update synthesized label',
+      onSuccess: async () => {
+        await this.cfg.reloadKnowledge();
+        await this.loadMeta(itemId);
+      },
+    });
+    if (!ok && checkbox) {
+      checkbox.checked = !synthesized;
+    }
   }
 
   async saveStatement(itemId: string): Promise<void> {

@@ -1,5 +1,5 @@
 /** Turns `GET /api/knowledge/map` into a drawable graph. Arrows run from evidence to what rests on it. */
-import { type CustomClaimType, checkStateGlyph, kindLabel } from './ui-utils';
+import { type CustomClaimType, checkStateGlyph, isSynthesizedItem, kindLabel } from './ui-utils';
 import { type GraphEdge, type GraphNode, type VizPanel, relationLabel } from './viz-model';
 
 export interface MapNode {
@@ -18,6 +18,7 @@ export interface MapNode {
   quote_ids?: string[];
   model_type?: string;
   claim_type?: string;
+  synthesized?: boolean;
   /** Why a claim is marked ⚠. */
   objections?: string[];
   /** Retracted or rejected items this one still rests on. */
@@ -82,10 +83,11 @@ export function mapPanel(data: EvidenceMap, view: MapView, customTypes?: Readonl
   const nodes = shown.map((n): GraphNode => {
     const known = MAP_KINDS[n.kind] ?? { label: n.kind, color: FADED };
     const rawCt = (n.claim_type ?? '').trim().toLowerCase();
+    const isSynth = Boolean(n.synthesized) || isSynthesizedItem(n as unknown as Record<string, unknown>);
     const kind = rawCt
-      ? { label: capital(kindLabel({ ...n, claim_type: rawCt }, customTypes)), color: customClaimTypeColor(rawCt) }
-      : n.model_type
-        ? { ...known, label: capital(kindLabel({ ...n }, customTypes)) }
+      ? { label: capital(kindLabel({ ...n, claim_type: rawCt, synthesized: isSynth }, customTypes)), color: customClaimTypeColor(rawCt) }
+      : n.model_type || (isSynth && n.kind !== 'synthesized')
+        ? { ...known, label: capital(kindLabel({ ...n, synthesized: isSynth }, customTypes)) }
         : known;
     const mark = checkStateGlyph(n.check_state, '');
     const state = n.retracted ? 'retracted' : n.weak?.length ? `${mark} support withdrawn` : `${mark} ${kind.label}`.trim();

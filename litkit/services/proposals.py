@@ -21,6 +21,7 @@ from . import clusters
 from .coding import delete_code_node, move_assignment, unassign_code, update_code_node
 from .comparisons import VALUES as COMPARE_VALUES, describe_cell, set_cell
 from .knowledge import (
+    BUILTIN_CLAIM_TYPES,
     MODEL_TYPES,
     STANCES,
     _flag_basis_change,
@@ -76,6 +77,7 @@ _ITEM_EDIT_KEYS = frozenset({
     "predicts",
     "model_type",
     "claim_type",
+    "synthesized",
     "expected_answer",
     "free_text",
     "grade",
@@ -470,6 +472,8 @@ def _val_edit_item(_tid: str, after: dict[str, Any]) -> None:
         ct_clean = ct.strip().lower()
         if ct_clean and not CUSTOM_CLAIM_TYPE_SLUG_RE.fullmatch(ct_clean):
             raise ValueError("item edit proposal 'claim_type' must be a valid custom claim type slug or ''")
+    if "synthesized" in after and not isinstance(after["synthesized"], bool):
+        raise ValueError("item edit proposal 'synthesized' must be a boolean")
     if "grade" in after and after["grade"] is not None:
         if not isinstance(after["grade"], dict):
             raise ValueError("item edit proposal 'grade' must be an object or null")
@@ -508,6 +512,8 @@ def _enrich_edit_item(ws: Workspace, row: dict[str, Any], tid: str, before: Any,
                         (tid,),
                     ).fetchall()
                 ]
+            elif k == "synthesized":
+                cols["synthesized"] = bool(it["synthesized"] or it["kind"] == "synthesized")
             elif k in it.keys():
                 cols[k] = it[k]
         before = cols or {"statement": stmt}
@@ -1516,6 +1522,13 @@ def create_proposal(
     if (kind, target_type) == ("edit", "item") and "about_source_id" in after:
         resolved_about = _resolve_about_source_id(ws.db.conn, after["about_source_id"])
         after = {**after, "about_source_id": resolved_about}
+    if (kind, target_type) == ("edit", "item") and (after.get("claim_type") or "synthesized" in after):
+        irow = ws.db.conn.execute("SELECT kind FROM items WHERE id = ?", (target_id,)).fetchone()
+        if irow is not None:
+            if after.get("claim_type") and irow["kind"] not in ("finding", "synthesized"):
+                raise ValueError("claim_type is only valid on finding and synthesized items")
+            if "synthesized" in after and after["synthesized"] is False and irow["kind"] == "synthesized":
+                raise ValueError("cannot clear synthesized label on a synthesized (sf-) item")
     if (kind, target_type) == ("edit", "item") and after.get("claim_type"):
         ct_clean = str(after["claim_type"]).strip().lower()
         configured = {
@@ -1523,7 +1536,7 @@ def create_proposal(
             for ct in (ws.get_settings().get("custom_claim_types") or [])
             if isinstance(ct, dict)
         }
-        if ct_clean and ct_clean not in configured:
+        if ct_clean and ct_clean not in BUILTIN_CLAIM_TYPES and ct_clean not in configured:
             raise ValueError(f"unknown claim_type {ct_clean!r}; configure it in workspace custom_claim_types first")
     if (kind, target_type) == ("edit", "viz") and isinstance(after.get("patch"), dict):
         vrow = ws.db.conn.execute("SELECT spec_json FROM visualizations WHERE slug = ? OR id = ?", (target_id, target_id)).fetchone()

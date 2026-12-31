@@ -54,6 +54,7 @@ CLAIMS = frozenset({"cited", "finding", "synthesized", "model"})
 DERIVED = frozenset({"synthesized", "model"})
 STANCES = frozenset({"supports", "contests", "mixed"})
 MODEL_TYPES = frozenset({"", "explanation", "process"})
+BUILTIN_CLAIM_TYPES = frozenset({"future-work", "limitation", "assumption", "definition"})
 CRITIQUE = "critique"  # quote label; the criticism is in the note, the passage is what it is about
 _NOTE_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
 _NOTE_FIGURE_PREFIX_RE = re.compile(r"^(?:map|compare):\s*", re.I)
@@ -669,6 +670,11 @@ def _item_sig_from_parts(
     )
     if claim_type:
         payload["claim_type"] = claim_type
+    synthesized = bool(
+        (row.get("synthesized") if isinstance(row, dict) else (row["synthesized"] if "synthesized" in row.keys() else 0))
+    )
+    if synthesized and row["kind"] != "synthesized":
+        payload["synthesized"] = True
     return canonical_digest(payload)
 
 
@@ -846,6 +852,7 @@ def _hydrate_items(ws: Workspace, rows: list[dict[str, Any]]) -> list[dict[str, 
         )
         out.append({
             **row,
+            "synthesized": bool(row.get("synthesized") or row["kind"] == "synthesized"),
             "retracted": bool(row["retracted"]),
             "grade": json.loads(row["grade_json"]) if row.get("grade_json") else None,
             "quote_ids": qids,
@@ -876,6 +883,7 @@ def list_items(
     *,
     kind: str | None = None,
     claim_type: str | None = None,
+    synthesized: bool | None = None,
     source_id: str | None = None,
     review_id: str | None = None,
     project_id: str | None = None,
@@ -889,6 +897,11 @@ def list_items(
     if claim_type is not None:
         clauses.append("claim_type = ?")
         params.append(claim_type.strip().lower())
+    if synthesized is not None:
+        if synthesized:
+            clauses.append("(synthesized = 1 OR kind = 'synthesized')")
+        else:
+            clauses.append("synthesized = 0 AND kind != 'synthesized'")
     if source_id:
         clauses.append("source_id = ?")
         params.append(source_id)
@@ -954,9 +967,9 @@ def _validate_item_quotes(
             raise ValueError(f"{kind} item must include at least one quote from source {source_id}")
 
 
-def _require_grounded(tx: Any, kind: str, quote_ids: list[str], claim_ids: list[str]) -> None:
-    """An agent's synthesis rests on a quote or >= 2 live claims, its model on a quote or >= 1; a question is no claim."""
-    need = {"synthesized": 2, "model": 1}.get(kind, 0)
+def _require_grounded(tx: Any, kind: str, quote_ids: list[str], claim_ids: list[str], *, synthesized: bool = False) -> None:
+    """An agent's synthesis rests on a quote or >= 2 live claims, its model on a quote or >= 1; a plain question is no claim."""
+    need = 2 if (kind == "synthesized" or synthesized) else (1 if kind == "model" else 0)
     if quote_ids or not need:
         return
     ids = list(dict.fromkeys(claim_ids))
@@ -966,7 +979,8 @@ def _require_grounded(tx: Any, kind: str, quote_ids: list[str], claim_ids: list[
         (json_id_array(ids),),
     ).fetchone()[0]
     if live < need:
-        raise ValueError(f"{kind} items require a verified quote_id or at least {need} active claim(s) in supports/contests")
+        label = f"synthesized {kind}" if (synthesized and kind != "synthesized") else kind
+        raise ValueError(f"{label} items require a verified quote_id or at least {need} active claim(s) in supports/contests")
 
 
 def _write_paper_links(tx: Any, item: dict[str, Any], paper_rq_ids: list[str], *, actor: Actor, model: str | None = None) -> None:
@@ -1070,10 +1084,12 @@ def _normalize_claim_type(ws: Workspace, claim_type: str | None, *, kind: str) -
     clean = claim_type.strip().lower()
     if not clean:
         return ""
-    if kind != "finding":
-        raise ValueError("claim_type is only valid on finding items")
+    if kind not in ("finding", "synthesized"):
+        raise ValueError("claim_type is only valid on finding and synthesized items")
     if not CUSTOM_CLAIM_TYPE_SLUG_RE.fullmatch(clean):
         raise ValueError(f"invalid claim_type {claim_type!r}: use lowercase letters, digits, and hyphens")
+    if clean in BUILTIN_CLAIM_TYPES:
+        return clean
     configured = {
         str(ct.get("slug") or "")
         for ct in (ws.get_settings().get("custom_claim_types") or [])
@@ -1173,6 +1189,7 @@ def create_item(
     predicts: str = "",
     model_type: str = "",
     claim_type: str = "",
+    synthesized: bool | None = None,
     expected_answer: str = "",
     study_id: str | None = None,
     review_id: str | None = None,
@@ -1191,6 +1208,11 @@ def create_item(
 ) -> dict[str, Any]:
     if kind not in ITEM_PREFIX:
         raise ValueError(f"unknown item kind: {kind!r}")
+    if synthesized is not None and not isinstance(synthesized, bool):
+        raise ValueError("synthesized must be a boolean")
+    if kind == "synthesized" and synthesized is False:
+        raise ValueError("synthesized cannot be false for kind='synthesized'")
+    is_synthesized = True if kind == "synthesized" else bool(synthesized)
     clean_claim_type = _normalize_claim_type(ws, claim_type, kind=kind)
     if source_id:
         require_non_manuscript(ws.db.conn, source_id, what="knowledge items")
@@ -1227,7 +1249,7 @@ def create_item(
         iid = _allocate_item_id(tx, kind, id_payload, norm_clean, clean_claim_type)
         rel_pairs = _validate_item_relations(tx, supports, contests, answers)
         if actor == "agent":
-            _require_grounded(tx, kind, qids, [dst for rel, dst in rel_pairs if rel != "answers"])
+            _require_grounded(tx, kind, qids, [dst for rel, dst in rel_pairs if rel != "answers"], synthesized=is_synthesized)
         tx.insert_row(
             "items",
             {
@@ -1245,6 +1267,7 @@ def create_item(
                 "predicts": predicts,
                 "model_type": model_type if kind == "model" else "",
                 "claim_type": clean_claim_type,
+                "synthesized": 1 if is_synthesized else 0,
                 "expected_answer": expected_answer,
                 "study_id": study_id,
                 "review_id": resolved_review_id,
@@ -1335,7 +1358,7 @@ def update_item(
     model: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
-    allowed = {"statement", "about_work_id", "about_source_id", "stance", "design", "sample_n", "scope_text", "method", "predicts", "model_type", "claim_type", "expected_answer", "free_text", "grade"}
+    allowed = {"statement", "about_work_id", "about_source_id", "stance", "design", "sample_n", "scope_text", "method", "predicts", "model_type", "claim_type", "synthesized", "expected_answer", "free_text", "grade"}
     eff_fields = dict(fields)
     if claim_type is not None and "claim_type" not in eff_fields:
         eff_fields["claim_type"] = claim_type
@@ -1382,6 +1405,12 @@ def update_item(
                 updates["statement"] = clean_stmt
             elif k == "claim_type":
                 updates["claim_type"] = _normalize_claim_type(ws, v, kind=existing["kind"])
+            elif k == "synthesized":
+                if not isinstance(v, bool):
+                    raise ValueError("synthesized must be a boolean")
+                if existing["kind"] == "synthesized" and not v:
+                    raise ValueError("cannot clear synthesized label on a synthesized (sf-) item")
+                updates["synthesized"] = 1 if v else 0
             elif k == "grade":
                 grade_val = _normalize_grade(v, kind=existing["kind"])
                 updates["grade_json"] = dump_json(grade_val) if grade_val is not None else None
