@@ -156,6 +156,27 @@ class TestVisualEvalHelper(unittest.TestCase):
             manifest2 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(len(manifest2["captures"]), 3)
 
+    def test_refuses_to_overwrite_foreign_manifest_in_custom_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "foreign"
+            out_dir.mkdir()
+            foreign = out_dir / "manifest.json"
+            foreign_text = '{"name": "some-other-app"}'
+            foreign.write_text(foreign_text, encoding="utf-8")
+
+            page = _FakePage("/desk")
+            with self.assertRaisesRegex(ValueError, "non-litkit manifest.json"):
+                ve.capture_moment(
+                    page,
+                    "desk_home",
+                    test_name="test_example",
+                    moment="Desk view",
+                    expected_state=["Desk heading"],
+                    env={"LITKIT_E2E_SCREENSHOTS": str(out_dir)},
+                )
+            self.assertEqual(foreign.read_text(encoding="utf-8"), foreign_text)
+            self.assertEqual(page.screenshots, [])
+
 
 if __name__ == "__main__":
     unittest.main()

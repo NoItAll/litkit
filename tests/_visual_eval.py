@@ -184,6 +184,11 @@ class ScreenshotRecorder:
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
         existing = _read_litkit_manifest(self.manifest_path)
+        is_default_dir = self.out_dir.resolve() == DEFAULT_SCREENSHOT_DIR.resolve()
+        if not is_default_dir and (self.manifest_path.exists() or self.manifest_path.is_symlink()) and existing is None:
+            raise ValueError(
+                f"refusing to overwrite non-litkit manifest.json in {self.out_dir}; choose a dedicated screenshot directory"
+            )
         if append and existing is not None:
             for item in existing["captures"]:
                 if isinstance(item, dict):
@@ -199,7 +204,7 @@ class ScreenshotRecorder:
                         if safe_name:
                             (self.out_dir / safe_name).unlink(missing_ok=True)
                 self.manifest_path.unlink(missing_ok=True)
-            elif self.out_dir.resolve() == DEFAULT_SCREENSHOT_DIR.resolve():
+            elif is_default_dir:
                 for png in self.out_dir.glob("*.png"):
                     png.unlink(missing_ok=True)
 
