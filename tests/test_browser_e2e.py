@@ -3801,6 +3801,198 @@ class TestBrowserE2E(unittest.TestCase):
 
         self._assert_clean_browser(page, *errors)
 
+    def test_check_long_extraction_layout_and_split_resize(self) -> None:
+        from playwright.sync_api import expect
+
+        aim_quote = (
+            "In this work, we investigate the effect of actively used context files on the resolution "
+            "of real-world coding tasks. We evaluate agents both in popular and less-known repositories, "
+            "and, importantly, with context files committed by repository developers. For this purpose, "
+            "we construct a novel benchmark (Figure 1, left), CTXBEnch, comprising Python software "
+            "engineering tasks created specifically from real GitHub issues across 12 recent and niche "
+            "repositories, all featuring developer-committed context files alongside SWE-bench in three "
+            "settings: without any context file, with automatically generated files, and with developer files."
+        )
+        finding_quote = (
+            "To assess the usefulness of these overviews, we measure how quickly agents discover files "
+            "relevant to the described issue I. In particular, we measure the average number of steps "
+            "before the coding agent interacts with any file modified in the original PR patch X*. "
+            "We exclude the 3% of instances in which the agent never interacts with any file modified "
+            "in X*. Both on SWE-BENCH and CTXBEnch, and for all agents, the context files do not "
+            "meaningfully reduce the number of required steps, as shown in Figure 4."
+        )
+        pdf = make_pdf(
+            self.tmp_path / "context-files.pdf",
+            [
+                f"Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?\n{aim_quote}",
+                f"Section 4.3 Relevant File Discovery\n{finding_quote}",
+            ],
+        )
+        paper = ingest.ingest_pdf(
+            self.ws,
+            pdf,
+            kind="paper",
+            title="Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents?",
+            authors=["Thibaud Gloaguen", "Mark Mueller", "Martin Vechev"],
+            year=2026,
+            slug="agents-md-eval",
+            actor="human",
+        )
+        sid = paper["id"]
+        agent = {"actor": "agent", "model": "litellm/mock-strong"}
+        q_aim = knowledge.add_quote(self.ws, sid, aim_quote, page=1, **agent)
+        aim = sources.add_paper_rq(
+            self.ws,
+            sid,
+            "How do actively used context files—developer-committed and automatically generated—affect coding agents' resolution of real-world tasks, behavior, and cost across popular and less-known repositories?",
+            quote_id=q_aim["id"],
+            **agent,
+        )
+        q_first = knowledge.add_quote(self.ws, sid, aim_quote[:120], page=1, **agent)
+        f_first = knowledge.create_item(
+            self.ws,
+            kind="finding",
+            statement="Benchmark spans 12 repositories with developer-committed context files.",
+            source_id=sid,
+            quote_ids=[q_first["id"]],
+            paper_rq_ids=[aim["id"]],
+            **agent,
+        )
+        q_long = knowledge.add_quote(self.ws, sid, finding_quote, page=2, **agent)
+        f_long = knowledge.create_item(
+            self.ws,
+            kind="finding",
+            statement=(
+                "Context files did not meaningfully reduce the number of steps agents needed to first "
+                "interact with files changed by the task, so the repository-overview content did not "
+                "improve relevant-file discovery in the tested tasks."
+            ),
+            source_id=sid,
+            quote_ids=[q_long["id"]],
+            paper_rq_ids=[aim["id"]],
+            **agent,
+        )
+        knowledge.add_objection(
+            self.ws,
+            f_long["id"],
+            who="verifier",
+            why=(
+                "partly: The result is about steps to first interaction with a file in the original PR "
+                "patch, not relevant-file discovery in general. Section 4.3 says, \"We exclude the 3% "
+                "of instances in which the agent never interacts with any file modified in X*.\" The "
+                "Figure 4 comparison varies whole context files, not the overview content alone, so it "
+                "does not isolate the effect of that content. Limit the finding to the measured proxy "
+                "and analyzed runs."
+            ),
+            actor="agent",
+        )
+
+        ctx, page, *errors = self._open_authenticated_page()
+        try:
+            page.goto(
+                f"{self.base_url}/check?items={f_first['id']},{f_long['id']}&at=1&title=Check+extractions",
+                wait_until="domcontentloaded",
+            )
+            aside = page.locator("aside[aria-label='Claim to check']")
+            expect(aside.locator(".statement")).to_contain_text(
+                "Context files did not meaningfully reduce the number of steps",
+                timeout=10000,
+            )
+            expect(aside.locator(".objection")).to_contain_text("Limit the finding to the measured proxy", timeout=10000)
+            expect(aside.locator("button.passage")).to_contain_text("To assess the usefulness of these overviews", timeout=10000)
+            expect(aside.get_by_role("button", name="✓ Approve anyway")).to_be_visible(timeout=5000)
+            expect(aside.get_by_role("button", name="Previous")).to_be_visible(timeout=5000)
+
+            self._capture_moment(
+                page,
+                "check_long_extraction_top",
+                "Check view on a long extraction with aim, verifier objection, verbatim passage, and docked action bar (top scroll)",
+                [
+                    "Left PDF viewer and right claim panel separated by a vertical split handle",
+                    "Right panel displays badges, source link, bold claim, long aim, verifier objection, and docked Approve anyway / Reject / Edit / Skip / Previous buttons with zero overlap",
+                ],
+            )
+
+            # Scroll the claim pane to the bottom so verifier objection + full passage sit directly above the docked action bar
+            page.evaluate(
+                """() => {
+                  const sc = document.querySelector('.check-right-scroll');
+                  if (sc) sc.scrollTop = sc.scrollHeight;
+                }"""
+            )
+            page.wait_for_timeout(150)
+
+            geom = page.evaluate(
+                """() => {
+                  const scroll = document.querySelector('.check-right-scroll');
+                  const obj = document.querySelector('.check-right .objection');
+                  const passage = document.querySelector('.check-right button.passage');
+                  const pText = document.querySelector('.check-right .passage-text');
+                  const bar = document.querySelector('.check-actions-bar');
+                  const sr = scroll.getBoundingClientRect();
+                  const or_ = obj.getBoundingClientRect();
+                  const pr = passage.getBoundingClientRect();
+                  const tr = pText.getBoundingClientRect();
+                  const br = bar.getBoundingClientRect();
+                  return {
+                    scrollOverflowY: scroll.scrollHeight - scroll.clientHeight,
+                    scrollOverflowX: scroll.scrollWidth - scroll.clientWidth,
+                    scrollBottom: sr.bottom,
+                    barTop: br.top,
+                    objBottom: or_.bottom,
+                    passageTop: pr.top,
+                    passageBottom: pr.bottom,
+                    passageHeight: pr.height,
+                    textTop: tr.top,
+                    textBottom: tr.bottom,
+                    textHeight: tr.height,
+                  };
+                }"""
+            )
+            # Scroll container actually overflows vertically (does not crush children) and has no horizontal overflow
+            self.assertGreater(geom["scrollOverflowY"], 20, geom)
+            self.assertLessEqual(geom["scrollOverflowX"], 2, geom)
+            # Passage button expands to wrap all of its text (regression: previously shrunk to 32px)
+            self.assertGreaterEqual(geom["passageHeight"], geom["textHeight"], geom)
+            self.assertLessEqual(geom["passageTop"], geom["textTop"] + 1, geom)
+            self.assertGreaterEqual(geom["passageBottom"], geom["textBottom"] - 1, geom)
+            # Zero overlap between verifier objection, passage, and docked action bar
+            self.assertLessEqual(geom["objBottom"], geom["passageTop"] + 1, geom)
+            self.assertLessEqual(geom["scrollBottom"], geom["barTop"] + 1, geom)
+            self.assertLessEqual(geom["passageBottom"], geom["barTop"] + 1, geom)
+
+            self._capture_moment(
+                page,
+                "check_long_extraction_scrolled",
+                "Check view scrolled to bottom showing verifier objection and full verbatim passage cleanly above docked action buttons",
+                [
+                    "Amber verifier objection box cleanly separated above the full multi-line passage box with left border",
+                    "Docked action bar (Approve anyway, Reject, Edit, Skip, Previous) cleanly separated below the scrollable content with zero text overlap",
+                ],
+            )
+
+            # Dragging the vertical split handle resizes the PDF reader and claim panel, and double-click resets it
+            left_pane = page.locator(".check-left")
+            handle = page.locator(".split-handle")
+            before_w = left_pane.bounding_box()["width"]
+            hbox = handle.bounding_box()
+            cx = hbox["x"] + hbox["width"] / 2
+            cy = hbox["y"] + hbox["height"] / 2
+            page.mouse.move(cx, cy)
+            page.mouse.down()
+            page.mouse.move(cx - 140, cy, steps=6)
+            page.mouse.up()
+            after_w = left_pane.bounding_box()["width"]
+            self.assertLess(after_w, before_w - 80)
+            handle.dblclick()
+            expect(handle).to_have_attribute("aria-valuenow", "60", timeout=5000)
+            reset_w = left_pane.bounding_box()["width"]
+            self.assertAlmostEqual(reset_w, before_w, delta=15)
+
+            self._assert_clean_browser(page, *errors)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

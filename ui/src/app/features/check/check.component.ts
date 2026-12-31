@@ -5,11 +5,12 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService } from '../../core/api.service';
 import { CiteModalService } from '../../core/cite-modal.service';
 import { ToastService } from '../../core/toast.service';
-import { extractError, formatAuthorsShort, kindLabel, truncateText } from '../../core/ui-utils';
+import { extractError, formatAuthorsShort, kindLabel, readSplitPct, truncateText } from '../../core/ui-utils';
 import { WorkspaceStateService } from '../../core/workspace-state.service';
 import { CheckBadgeComponent } from '../../shared/check-badge.component';
 import { OwnerBadgeComponent } from '../../shared/owner-badge.component';
 import { type SourceJumpTarget, SourceViewerComponent } from '../../shared/source-viewer.component';
+import { SplitHandleComponent } from '../../shared/split-handle.component';
 
 type Rec = Record<string, unknown>;
 type Outcome = 'approved' | 'rejected' | 'edited' | 'skipped' | 'missing';
@@ -45,7 +46,7 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
 @Component({
   selector: 'lk-check',
   standalone: true,
-  imports: [FormsModule, RouterLink, SourceViewerComponent, OwnerBadgeComponent, CheckBadgeComponent],
+  imports: [FormsModule, RouterLink, SourceViewerComponent, SplitHandleComponent, OwnerBadgeComponent, CheckBadgeComponent],
   template: `
     <div class="check-page">
       <header class="check-head">
@@ -130,7 +131,11 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
           <button type="button" class="primary" (click)="leave()">Back</button>
         </div>
       } @else {
-        <div class="check-body">
+        <div
+          class="check-body"
+          [class.split-dragging]="splitDragging()"
+          [style.--check-left-pct]="leftPanePct() + '%'"
+        >
           <div class="check-left">
             @if (source(); as src) {
               <lk-source-viewer [source]="src" mode="paper" [jumpTarget]="jump()" />
@@ -139,158 +144,173 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
             }
           </div>
 
+          <lk-split-handle
+            [pct]="leftPanePct()"
+            [storageKey]="splitStorageKey"
+            [defaultPct]="splitDefaultPct"
+            ariaLabel="Resize source viewer and claim panel"
+            (pctChange)="leftPanePct.set($event)"
+            (draggingChange)="splitDragging.set($event)"
+          />
+
           <aside class="check-right" aria-label="Claim to check">
-            @if (loadError(); as err) {
-              <div class="load-err" role="alert">
-                <p>{{ err }}</p>
+            <div class="check-right-scroll">
+              @if (loadError(); as err) {
+                <div class="load-err" role="alert">
+                  <p>{{ err }}</p>
+                  <div class="row">
+                    <button type="button" class="primary sm" (click)="retryLoad()">Try again</button>
+                    <button type="button" class="ghost sm" (click)="next('skipped')">Skip</button>
+                  </div>
+                </div>
+              } @else if (item(); as it) {
                 <div class="row">
-                  <button type="button" class="primary sm" (click)="retryLoad()">Try again</button>
-                  <button type="button" class="ghost sm" (click)="next('skipped')">Skip</button>
+                  <span class="chip">{{ kindLabel(it, ws?.customClaimTypes()) }}</span>
+                  <lk-owner-badge
+                    [owner]="String(it['owner'] || 'agent')"
+                    [originActor]="it['origin_actor'] ? String(it['origin_actor']) : null"
+                    [originModel]="it['origin_model'] ? String(it['origin_model']) : null"
+                  />
+                  <lk-check-badge [state]="String(it['effective_check_state'])" [retracted]="Boolean(it['retracted'])" />
                 </div>
-              </div>
-            } @else if (item(); as it) {
-              <div class="row">
-                <span class="chip">{{ kindLabel(it, ws?.customClaimTypes()) }}</span>
-                <lk-owner-badge
-                  [owner]="String(it['owner'] || 'agent')"
-                  [originActor]="it['origin_actor'] ? String(it['origin_actor']) : null"
-                  [originModel]="it['origin_model'] ? String(it['origin_model']) : null"
-                />
-                <lk-check-badge [state]="String(it['effective_check_state'])" [retracted]="Boolean(it['retracted'])" />
-              </div>
 
-              @if (claimSource(); as src) {
-                <div class="source-meta">
-                  <a class="source-link" [routerLink]="['/sources', String(src['slug'] || src['id'])]">{{ String(src['title'] || src['slug']) }}</a>
-                  @if (sourceByline(src)) { <span class="muted"> · {{ sourceByline(src) }}</span> }
-                </div>
-              }
-
-              @if (mode() === 'edit') {
-                <form class="stack" (ngSubmit)="saveEdit()">
-                  <textarea [(ngModel)]="draft" name="draft" rows="4" aria-label="Claim"></textarea>
-                  <div class="row">
-                    <button type="submit" class="primary" [disabled]="busy() || !draft.trim()">Save and approve</button>
-                    <button type="button" class="ghost" (click)="mode.set('')">Cancel</button>
+                @if (claimSource(); as src) {
+                  <div class="source-meta">
+                    <a class="source-link" [routerLink]="['/sources', String(src['slug'] || src['id'])]">{{ String(src['title'] || src['slug']) }}</a>
+                    @if (sourceByline(src)) { <span class="muted"> · {{ sourceByline(src) }}</span> }
                   </div>
-                </form>
-              } @else {
-                <p class="statement">{{ it['statement'] }}</p>
-              }
-
-              @if (it['check_note']) {
-                <p class="check-note muted">Check note: {{ it['check_note'] }}</p>
-              }
-
-              @if (it['kind'] === 'finding' && !fromTranscript()) {
-                @for (aim of list(it, 'paper_questions'); track String(aim['id'])) {
-                  <p class="aim">Answers the paper’s aim: {{ aim['question'] }}
-                    @if (aim['quote_text']) { <span class="muted">“{{ aim['quote_text'] }}”@if (aim['quote_page']) { · p. {{ aim['quote_page'] }} }</span> }
-                  </p>
-                } @empty {
-                  <p class="aim muted">No stated aim linked: this may be a side result.</p>
                 }
-              }
 
-              @for (o of openObjections(); track String(o['id'])) {
-                <div class="objection">
-                  @if (objectionRefItem(o); as refIt) {
-                    @if (o['who'] === 'contests') {
-                      <span>⚠ Contested by: </span>
-                      <button type="button" class="inline-claim-btn" (click)="inspectClaim(refIt)">“{{ refIt['statement'] }}”</button>
-                    } @else {
-                      <span>⚠ {{ o['who'] }}: {{ o['why'] }} — </span>
-                      <button type="button" class="inline-claim-btn" (click)="inspectClaim(refIt)">“{{ refIt['statement'] }}”</button>
-                    }
-                  } @else {
-                    <span>⚠ {{ o['who'] }}: {{ o['why'] }}</span>
+                @if (mode() === 'edit') {
+                  <form class="stack" (ngSubmit)="saveEdit()">
+                    <textarea [(ngModel)]="draft" name="draft" rows="4" aria-label="Claim"></textarea>
+                    <div class="row">
+                      <button type="submit" class="primary" [disabled]="busy() || !draft.trim()">Save and approve</button>
+                      <button type="button" class="ghost" (click)="mode.set('')">Cancel</button>
+                    </div>
+                  </form>
+                } @else {
+                  <p class="statement">{{ it['statement'] }}</p>
+                }
+
+                @if (it['check_note']) {
+                  <p class="check-note muted">Check note: {{ it['check_note'] }}</p>
+                }
+
+                @if (it['kind'] === 'finding' && !fromTranscript()) {
+                  @for (aim of list(it, 'paper_questions'); track String(aim['id'])) {
+                    <p class="aim">Answers the paper’s aim: {{ aim['question'] }}
+                      @if (aim['quote_text']) { <span class="muted">“{{ aim['quote_text'] }}”@if (aim['quote_page']) { · p. {{ aim['quote_page'] }} }</span> }
+                    </p>
+                  } @empty {
+                    <p class="aim muted">No stated aim linked: this may be a side result.</p>
                   }
-                </div>
-              }
-              @for (c of list(it, 'critiques'); track String(c['id'])) {
-                <p class="critique">Critique ({{ c['owner'] === 'human' ? 'yours' : 'AI' }}): {{ c['note'] }}</p>
-              }
-              @if (it['effective_check_state'] === 'expired') {
-                <p class="objection">↻ This changed after it was checked.</p>
-              }
+                }
 
-              @for (q of list(it, 'quotes'); track String(q['id'])) {
-                <button
-                  type="button"
-                  class="passage"
-                  [class.active]="q['id'] === quoteId()"
-                  [class.rejected-passage]="q['check_state'] === 'rejected'"
-                  (click)="show(q)"
-                >
-                  @if (q['label'] || q['check_state'] === 'rejected') {
-                    <span class="passage-head">
-                      @if (q['label']) { <span class="passage-label">{{ q['label'] }}</span> }
-                      @if (q['check_state'] === 'rejected') {
-                        <span class="passage-rejected-badge">⚠ Previously rejected passage — Approve will promote it</span>
+                @for (o of openObjections(); track String(o['id'])) {
+                  <div class="objection">
+                    @if (objectionRefItem(o); as refIt) {
+                      @if (o['who'] === 'contests') {
+                        <span>⚠ Contested by: </span>
+                        <button type="button" class="inline-claim-btn" (click)="inspectClaim(refIt)">“{{ refIt['statement'] }}”</button>
+                      } @else {
+                        <span>⚠ {{ o['who'] }}: {{ o['why'] }} — </span>
+                        <button type="button" class="inline-claim-btn" (click)="inspectClaim(refIt)">“{{ refIt['statement'] }}”</button>
                       }
-                    </span>
-                  }
-                  <span class="passage-text">“{{ q['text'] }}”@if (q['page']) { <span class="mono muted"> · p. {{ q['page'] }}</span> }</span>
-                  @if (q['note']) {
-                    <span class="passage-note">Note: {{ q['note'] }}</span>
-                  }
-                  @if (q['check_state'] === 'rejected' && q['check_note']) {
-                    <span class="passage-reject-reason">Rejection reason: {{ q['check_note'] }}</span>
-                  }
-                </button>
-              }
-
-              @if (supportingBasis().length > 0) {
-                <div class="stack">
-                  <strong>Rests on</strong>
-                  @for (b of supportingBasis(); track String(b['id'])) {
-                    <div class="basis">
-                      <lk-check-badge [state]="String(b['effective_check_state'])" [retracted]="Boolean(b['retracted'])" />
-                      <button type="button" class="basis-btn" (click)="inspectClaim(b)">
-                        <span>{{ b['statement'] }}</span>
-                        @for (c of list(b, 'critiques'); track String(c['id'])) { <em class="muted"> Critique: {{ c['note'] }}</em> }
-                      </button>
-                    </div>
-                  }
-                </div>
-              }
-
-              @if (contestedByItems().length > 0) {
-                <div class="stack contested-section">
-                  <strong>Contested by</strong>
-                  @for (b of contestedByItems(); track String(b['id'])) {
-                    <div class="basis contested">
-                      <lk-check-badge [state]="String(b['effective_check_state'])" [retracted]="Boolean(b['retracted'])" />
-                      <button type="button" class="basis-btn" (click)="inspectClaim(b)">
-                        <span>{{ b['statement'] }}</span>
-                        @for (c of list(b, 'critiques'); track String(c['id'])) { <em class="muted"> Critique: {{ c['note'] }}</em> }
-                      </button>
-                    </div>
-                  }
-                </div>
-              }
-
-              @if (mode() === 'reject') {
-                <form class="stack" (ngSubmit)="reject()">
-                  <input type="text" [(ngModel)]="reason" name="reason" placeholder="Why is it wrong? The next extraction sees this." aria-label="Reason for rejecting" />
-                  <div class="row">
-                    <button type="submit" class="danger" [disabled]="busy() || !reason.trim()">Reject</button>
-                    <button type="button" class="ghost" (click)="mode.set('')">Cancel</button>
+                    } @else {
+                      <span>⚠ {{ o['who'] }}: {{ o['why'] }}</span>
+                    }
                   </div>
-                </form>
-              } @else if (mode() === '') {
-                <div class="row actions">
-                  <button type="button" class="primary" [disabled]="busy()" (click)="approve()">
-                    {{ openObjections().length > 0 ? '✓ Approve anyway' : '✓ Approve' }}
+                }
+                @for (c of list(it, 'critiques'); track String(c['id'])) {
+                  <p class="critique">Critique ({{ c['owner'] === 'human' ? 'yours' : 'AI' }}): {{ c['note'] }}</p>
+                }
+                @if (it['effective_check_state'] === 'expired') {
+                  <p class="objection">↻ This changed after it was checked.</p>
+                }
+
+                @for (q of list(it, 'quotes'); track String(q['id'])) {
+                  <button
+                    type="button"
+                    class="passage"
+                    [class.active]="q['id'] === quoteId()"
+                    [class.rejected-passage]="q['check_state'] === 'rejected'"
+                    (click)="show(q)"
+                  >
+                    @if (q['label'] || q['check_state'] === 'rejected') {
+                      <span class="passage-head">
+                        @if (q['label']) { <span class="passage-label">{{ q['label'] }}</span> }
+                        @if (q['check_state'] === 'rejected') {
+                          <span class="passage-rejected-badge">⚠ Previously rejected passage — Approve will promote it</span>
+                        }
+                      </span>
+                    }
+                    <span class="passage-text">“{{ q['text'] }}”@if (q['page']) { <span class="mono muted"> · p. {{ q['page'] }}</span> }</span>
+                    @if (q['note']) {
+                      <span class="passage-note">Note: {{ q['note'] }}</span>
+                    }
+                    @if (q['check_state'] === 'rejected' && q['check_note']) {
+                      <span class="passage-reject-reason">Rejection reason: {{ q['check_note'] }}</span>
+                    }
                   </button>
-                  <button type="button" [disabled]="busy()" (click)="start('reject')">✗ Reject</button>
-                  <button type="button" [disabled]="busy()" (click)="start('edit')">Edit</button>
-                  <button type="button" class="ghost" [disabled]="busy()" (click)="next('skipped')">Skip</button>
-                  @if (index() > 0) { <button type="button" class="ghost" [disabled]="busy()" (click)="goToIndex(index() - 1)">Previous</button> }
-                </div>
+                }
+
+                @if (supportingBasis().length > 0) {
+                  <div class="stack">
+                    <strong>Rests on</strong>
+                    @for (b of supportingBasis(); track String(b['id'])) {
+                      <div class="basis">
+                        <lk-check-badge [state]="String(b['effective_check_state'])" [retracted]="Boolean(b['retracted'])" />
+                        <button type="button" class="basis-btn" (click)="inspectClaim(b)">
+                          <span>{{ b['statement'] }}</span>
+                          @for (c of list(b, 'critiques'); track String(c['id'])) { <em class="muted"> Critique: {{ c['note'] }}</em> }
+                        </button>
+                      </div>
+                    }
+                  </div>
+                }
+
+                @if (contestedByItems().length > 0) {
+                  <div class="stack contested-section">
+                    <strong>Contested by</strong>
+                    @for (b of contestedByItems(); track String(b['id'])) {
+                      <div class="basis contested">
+                        <lk-check-badge [state]="String(b['effective_check_state'])" [retracted]="Boolean(b['retracted'])" />
+                        <button type="button" class="basis-btn" (click)="inspectClaim(b)">
+                          <span>{{ b['statement'] }}</span>
+                          @for (c of list(b, 'critiques'); track String(c['id'])) { <em class="muted"> Critique: {{ c['note'] }}</em> }
+                        </button>
+                      </div>
+                    }
+                  </div>
+                }
+              } @else {
+                <p class="muted">Loading…</p>
               }
-            } @else {
-              <p class="muted">Loading…</p>
+            </div>
+
+            @if (!loadError() && item() && (mode() === 'reject' || mode() === '')) {
+              <div class="check-actions-bar">
+                @if (mode() === 'reject') {
+                  <form class="stack" (ngSubmit)="reject()">
+                    <input type="text" [(ngModel)]="reason" name="reason" placeholder="Why is it wrong? The next extraction sees this." aria-label="Reason for rejecting" />
+                    <div class="row">
+                      <button type="submit" class="danger" [disabled]="busy() || !reason.trim()">Reject</button>
+                      <button type="button" class="ghost" (click)="mode.set('')">Cancel</button>
+                    </div>
+                  </form>
+                } @else {
+                  <div class="row actions">
+                    <button type="button" class="primary" [disabled]="busy()" (click)="approve()">
+                      {{ openObjections().length > 0 ? '✓ Approve anyway' : '✓ Approve' }}
+                    </button>
+                    <button type="button" [disabled]="busy()" (click)="start('reject')">✗ Reject</button>
+                    <button type="button" [disabled]="busy()" (click)="start('edit')">Edit</button>
+                    <button type="button" class="ghost" [disabled]="busy()" (click)="next('skipped')">Skip</button>
+                    @if (index() > 0) { <button type="button" class="ghost" [disabled]="busy()" (click)="goToIndex(index() - 1)">Previous</button> }
+                  </div>
+                }
+              </div>
             }
           </aside>
         </div>
@@ -298,7 +318,8 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
     </div>
   `,
   styles: [`
-    .check-page { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+    :host { display: block; height: 100%; min-height: 0; }
+    .check-page { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
     .check-head { flex: 0 0 auto; padding: 0.55rem 1rem; border-bottom: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; gap: 0.3rem; }
     .check-head-main { gap: 0.5rem 0.85rem; flex-wrap: wrap; align-items: center; }
     .check-head-left { gap: 0.5rem; flex-wrap: wrap; align-items: baseline; min-width: 0; }
@@ -325,16 +346,19 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
       flex-direction: column;
       gap: 0.45rem;
     }
-    .queue-group { display: flex; flex-direction: column; gap: 0.15rem; }
+    .queue-group { flex: 0 0 auto; display: flex; flex-direction: column; gap: 0.15rem; }
     .queue-group + .queue-group { padding-top: 0.4rem; border-top: 1px solid var(--border); }
     .queue-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; padding: 0.15rem 0.35rem; font-size: 0.76rem; font-weight: 600; color: var(--muted); }
     .queue-group-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .queue-group-cnt { flex: 0 0 auto; font-size: 0.72rem; }
     .queue-item {
+      flex: 0 0 auto;
       display: flex;
       align-items: flex-start;
+      justify-content: flex-start;
       gap: 0.45rem;
       width: 100%;
+      min-height: auto;
       padding: 0.32rem 0.42rem;
       border: 1px solid transparent;
       border-radius: var(--radius-sm);
@@ -357,18 +381,22 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
     .queue-badge[data-outcome="missing"] { color: var(--muted); }
     .queue-stmt { flex: 1 1 0; min-width: 0; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
     .hint { font-size: 0.8rem; }
-    .check-body { flex: 1 1 auto; min-height: 0; display: flex; }
-    .check-left { flex: 1 1 60%; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .check-body { flex: 1 1 auto; min-height: 0; display: flex; overflow: hidden; }
+    .check-body.split-dragging { user-select: none; cursor: col-resize; }
+    .check-left { flex: 0 0 var(--check-left-pct, 60%); min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
     .check-left lk-source-viewer { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
-    .check-right { flex: 0 0 40%; min-width: 0; padding: 1rem; display: flex; flex-direction: column; gap: 0.7rem; overflow-y: auto; border-left: 1px solid var(--border); background: var(--surface); }
+    .check-right { flex: 1 1 0%; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--surface); }
+    .check-right-scroll { flex: 1 1 auto; min-height: 0; padding: 1rem; display: flex; flex-direction: column; gap: 0.7rem; overflow-y: auto; }
+    .check-right-scroll > * { flex: 0 0 auto; }
+    .check-actions-bar { flex: 0 0 auto; padding: 0.7rem 1rem; border-top: 1px solid var(--border); background: var(--surface); }
     .stack { display: flex; flex-direction: column; gap: 0.45rem; }
-    .source-meta { font-size: 0.84rem; line-height: 1.35; }
+    .source-meta { font-size: 0.84rem; line-height: 1.35; overflow-wrap: anywhere; }
     .source-link { font-weight: 560; color: var(--accent); text-decoration: none; }
     .source-link:hover { text-decoration: underline; }
-    .statement { margin: 0; font-size: 1.05rem; font-weight: 550; line-height: 1.5; }
-    .check-note { margin: 0; font-size: 0.84rem; }
-    .aim { margin: 0; font-size: 0.86rem; }
-    .objection { margin: 0; padding: 0.45rem 0.65rem; border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); font-size: 0.88rem; }
+    .statement { margin: 0; font-size: 1.05rem; font-weight: 550; line-height: 1.5; overflow-wrap: anywhere; }
+    .check-note { margin: 0; font-size: 0.84rem; overflow-wrap: anywhere; }
+    .aim { margin: 0; font-size: 0.86rem; overflow-wrap: anywhere; }
+    .objection { margin: 0; padding: 0.45rem 0.65rem; border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); font-size: 0.88rem; overflow-wrap: anywhere; }
     .inline-claim-btn {
       display: inline;
       min-height: 0;
@@ -382,7 +410,29 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
       text-align: left;
       cursor: pointer;
     }
-    .passage { display: flex; flex-direction: column; gap: 0.28rem; width: 100%; padding: 0.5rem 0.65rem; border: 0; border-left: 2px solid var(--border-strong); border-radius: 0 4px 4px 0; background: var(--surface-2); font-family: var(--font-read); font-size: 0.88rem; font-weight: 400; text-align: left; white-space: normal; }
+    .passage {
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: flex-start;
+      gap: 0.28rem;
+      width: 100%;
+      min-height: auto;
+      height: auto;
+      padding: 0.5rem 0.65rem;
+      border: 0;
+      border-left: 2px solid var(--border-strong);
+      border-radius: 0 4px 4px 0;
+      background: var(--surface-2);
+      font-family: var(--font-read);
+      font-size: 0.88rem;
+      font-weight: 400;
+      line-height: 1.48;
+      text-align: left;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
     .passage.active { border-left-color: var(--accent); }
     .passage.rejected-passage { border-left-color: var(--danger); background: var(--danger-bg); }
     .passage-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; font-family: var(--font-ui); }
@@ -425,11 +475,13 @@ const ITEM_ID_RE = /\b(?:fn|fa|sf|mo|rq)-[0-9a-f]{6,}\b/i;
     }
     .basis-btn:hover { text-decoration: underline; }
     .load-err { padding: 0.75rem; border: 1px solid var(--danger); border-radius: var(--radius-sm); background: var(--danger-bg); color: var(--danger-fg); }
-    .actions { flex-wrap: wrap; padding-top: 0.3rem; }
+    .actions { flex-wrap: wrap; gap: 0.4rem; }
     .done { margin: 4rem auto; text-align: center; }
     @media (max-width: 860px) {
       .check-body { flex-direction: column; }
-      .check-right { flex: 1 1 50%; border-left: 0; border-top: 1px solid var(--border); }
+      .check-left, .check-right { flex: 1 1 50%; }
+      .split-handle { display: none; }
+      .check-right { border-top: 1px solid var(--border); }
     }
   `],
 })
@@ -444,6 +496,10 @@ export class CheckComponent {
   readonly String = String;
   readonly kindLabel = kindLabel;
   readonly Boolean = Boolean;
+  readonly splitStorageKey = 'litkit.check.leftPct';
+  readonly splitDefaultPct = 60;
+  readonly leftPanePct = signal<number>(readSplitPct(this.splitStorageKey, this.splitDefaultPct));
+  readonly splitDragging = signal(false);
 
   readonly queueToggleBtn = viewChild<ElementRef<HTMLButtonElement>>('queueToggleBtn');
 

@@ -2137,6 +2137,26 @@ describe('CheckComponent — dialog guard, expected_sig 409 handling, and proven
     expect(comp.index()).toBe(1);
     expect(comp.busy()).toBe(false);
   });
+
+  it('prevents passage flex-shrink overlap and supports resizable split handle in CheckComponent', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const src = readFileSync(fileURLToPath(new URL('../features/check/check.component.ts', import.meta.url)), 'utf-8');
+    expect(src).toContain('<lk-split-handle');
+    expect(src).toContain('.check-right-scroll > * { flex: 0 0 auto; }');
+    expect(src).toContain('.check-actions-bar');
+    const passageBlock = src.slice(src.indexOf('.passage {'), src.indexOf('.passage.active'));
+    expect(passageBlock).toContain('flex: 0 0 auto;');
+    expect(passageBlock).toContain('min-height: auto;');
+    expect(passageBlock).toContain('align-items: stretch;');
+    expect(passageBlock).toContain('justify-content: flex-start;');
+    expect(passageBlock).toContain('overflow-wrap: anywhere;');
+
+    const { comp } = createCheck(vi.fn(async () => jsonResponse({})) as typeof fetch);
+    expect(comp.leftPanePct()).toBe(60);
+    comp.leftPanePct.set(48);
+    expect(comp.leftPanePct()).toBe(48);
+  });
 });
 
 describe('ChatScopePatcher — sequenced optimistic scope updates & safe rollbacks', () => {
