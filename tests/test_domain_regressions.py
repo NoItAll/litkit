@@ -1577,6 +1577,49 @@ class TestDomainRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_create_finding_rejects_profile_review_column(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(Path(tmp) / "ws")
+            try:
+                p = Path(tmp) / "paper.txt"
+                p.write_text("Sleep Study\n\nSleep restriction lowered accuracy by 18%.\n", encoding="utf-8")
+                src = ingest.ingest_transcript(ws, p, title="Sleep Study", actor="human")
+                q = knowledge.add_quote(ws, src["id"], "Sleep restriction lowered accuracy by 18%.", actor="human")
+                rev = reviews.create_review(
+                    ws,
+                    "picots-rev",
+                    title="PICOTS Review",
+                    columns=[
+                        {"key": "outcome", "label": "Outcome", "kind": "profile"},
+                        {"key": "rq_1", "label": "RQ1", "kind": "finding"},
+                    ],
+                    actor="human",
+                )
+                with self.assertRaisesRegex(ValueError, "study profile column"):
+                    knowledge.create_item(
+                        ws,
+                        kind="finding",
+                        statement="Accuracy dropped 18%.",
+                        source_id=src["id"],
+                        quote_ids=[q["id"]],
+                        review_id=rev["id"],
+                        review_col="outcome",
+                        actor="agent",
+                    )
+                ok = knowledge.create_item(
+                    ws,
+                    kind="finding",
+                    statement="Accuracy dropped 18%.",
+                    source_id=src["id"],
+                    quote_ids=[q["id"]],
+                    review_id=rev["id"],
+                    review_col="rq_1",
+                    actor="agent",
+                )
+                self.assertEqual(ok["review_col"], "rq_1")
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

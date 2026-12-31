@@ -1,4 +1,4 @@
-"""On-demand Playwright E2E screenshot capture, manifest recording, and visual-eval report validation.
+"""On-demand Playwright E2E screenshot capture and manifest recording for agent visual evaluation.
 
 Enabled ONLY when ``LITKIT_E2E_SCREENSHOTS`` is set to a truthy value (``1``, ``true``, ``yes`` ->
 ``$LITKIT_E2E_SCREENSHOT_DIR`` or ``<repo>/.e2e-screenshots``) or directly to an output directory
@@ -15,11 +15,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCREENSHOT_DIR = ROOT / ".e2e-screenshots"
+MANIFEST_TOOL = "litkit-e2e-visual-eval"
 MANIFEST_SCHEMA_VERSION = 1
-
-EVAL_CATEGORIES = ("layout_break", "overlap_clipping", "broken_ui", "state_mismatch")
-EVAL_SEVERITIES = ("critical", "major", "minor")
-EVAL_STATUSES = ("PASS", "FAIL")
 
 DEFAULT_IGNORE_DYNAMIC = [
     "ephemeral localhost host/port (127.0.0.1:<port>)",
@@ -37,29 +34,43 @@ _DOM_HINTS_JS = """() => {
   const docEl = document.documentElement;
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const sw = docEl ? docEl.scrollWidth : vw;
-  const sh = docEl ? docEl.scrollHeight : vh;
+  const cw = docEl ? docEl.clientWidth : vw;
+  const ch = docEl ? docEl.clientHeight : vh;
+  const sw = docEl ? docEl.scrollWidth : cw;
+  const sh = docEl ? docEl.scrollHeight : ch;
+  const isHiddenInDom = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
   const isVisible = (el) => {
-    const r = el.getBoundingClientRect();
+    if (isHiddenInDom(el)) return false;
     const cs = getComputedStyle(el);
-    return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0 && (r.width > 0 || r.height > 0);
+    const r = el.getBoundingClientRect();
+    return parseFloat(cs.opacity || '1') > 0 && (r.width > 0 || r.height > 0);
   };
   const brokenImages = [];
   for (const img of document.querySelectorAll('img')) {
     const rawSrc = (img.getAttribute('src') || '').trim();
     if (!rawSrc && (img.getAttribute('aria-hidden') === 'true' || img.classList.contains('cm-widgetBuffer'))) continue;
-    const cs = getComputedStyle(img);
-    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    if (isHiddenInDom(img)) continue;
     if (img.complete && img.naturalWidth === 0) {
       let srcPath = rawSrc;
-      try { srcPath = rawSrc ? new URL(img.src).pathname : ''; } catch {}
+      if (rawSrc.startsWith('data:')) {
+        srcPath = rawSrc.slice(0, 48) + '…';
+      } else if (rawSrc) {
+        try { srcPath = new URL(img.src).pathname; } catch {}
+      }
       brokenImages.push({ src: srcPath, alt: img.alt || '' });
     }
   }
   let emptySvgs = 0;
   for (const svg of document.querySelectorAll('svg')) {
-    const cs = getComputedStyle(svg);
-    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    if (isHiddenInDom(svg)) continue;
     const r = svg.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) emptySvgs += 1;
   }
@@ -73,8 +84,8 @@ _DOM_HINTS_JS = """() => {
     scroll: {
       scroll_width: sw,
       scroll_height: sh,
-      horizontal_overflow: sw > vw + 1,
-      vertical_overflow: sh > vh + 1,
+      horizontal_overflow: sw > cw + 1,
+      vertical_overflow: sh > ch + 1,
     },
     broken_images: brokenImages,
     empty_svgs: emptySvgs,
@@ -83,12 +94,27 @@ _DOM_HINTS_JS = """() => {
 }"""
 
 _SETTLE_JS = """() => new Promise((resolve) => {
-  const done = () => requestAnimationFrame(() => requestAnimationFrame(resolve));
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  };
+  const timer = setTimeout(finish, 1500);
+  const done = () => { clearTimeout(timer); finish(); };
+  const waits = [];
   if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(done, done);
-  } else {
-    done();
+    waits.push(document.fonts.ready.catch(() => {}));
   }
+  for (const img of document.querySelectorAll('img')) {
+    const rawSrc = (img.getAttribute('src') || '').trim();
+    if (!rawSrc || img.complete) continue;
+    waits.push(new Promise((r) => {
+      img.addEventListener('load', r, { once: true });
+      img.addEventListener('error', r, { once: true });
+    }));
+  }
+  Promise.all(waits).then(done, done);
 })"""
 
 
@@ -110,9 +136,9 @@ def resolve_screenshot_dir(env: dict[str, str] | None = None) -> Path | None:
         return None
     if low in _TRUTHY_FLAG:
         override = (src.get("LITKIT_E2E_SCREENSHOT_DIR") or "").strip()
-        target = Path(override) if override else DEFAULT_SCREENSHOT_DIR
+        target = Path(override).expanduser() if override else DEFAULT_SCREENSHOT_DIR
     else:
-        target = Path(raw)
+        target = Path(raw).expanduser()
     if not target.is_absolute():
         target = ROOT / target
     return target.resolve()
@@ -120,6 +146,31 @@ def resolve_screenshot_dir(env: dict[str, str] | None = None) -> Path | None:
 
 def is_enabled(env: dict[str, str] | None = None) -> bool:
     return resolve_screenshot_dir(env) is not None
+
+
+def _read_litkit_manifest(manifest_path: Path) -> dict[str, Any] | None:
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("tool") != MANIFEST_TOOL:
+        return None
+    if not isinstance(data.get("captures"), list):
+        return None
+    return data
+
+
+def _safe_png_basename(name: Any) -> str | None:
+    if not isinstance(name, str) or not name.endswith(".png"):
+        return None
+    p = Path(name)
+    if p.name != name or name in ("", ".", ".."):
+        return None
+    return name
 
 
 class ScreenshotRecorder:
@@ -132,21 +183,25 @@ class ScreenshotRecorder:
         self._used_ids: set[str] = set()
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
-        if append and self.manifest_path.is_file():
-            try:
-                existing = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-                for item in existing.get("captures") or []:
-                    if isinstance(item, dict):
-                        self._captures.append(item)
-                        if isinstance(item.get("id"), str):
-                            self._used_ids.add(item["id"])
-            except Exception:  # noqa: BLE001
-                self._captures = []
-                self._used_ids = set()
+        existing = _read_litkit_manifest(self.manifest_path)
+        if append and existing is not None:
+            for item in existing["captures"]:
+                if isinstance(item, dict):
+                    self._captures.append(item)
+                    if isinstance(item.get("id"), str):
+                        self._used_ids.add(item["id"])
         else:
-            for png in self.out_dir.glob("*.png"):
-                png.unlink(missing_ok=True)
-            self.manifest_path.unlink(missing_ok=True)
+            # Only remove PNGs previously recorded in our own litkit manifest (never touch unrelated files).
+            if existing is not None:
+                for item in existing["captures"]:
+                    if isinstance(item, dict):
+                        safe_name = _safe_png_basename(item.get("file"))
+                        if safe_name:
+                            (self.out_dir / safe_name).unlink(missing_ok=True)
+                self.manifest_path.unlink(missing_ok=True)
+            elif self.out_dir.resolve() == DEFAULT_SCREENSHOT_DIR.resolve():
+                for png in self.out_dir.glob("*.png"):
+                    png.unlink(missing_ok=True)
 
     def _next_id(self, raw_name: str) -> str:
         base = sanitize_slug(raw_name)
@@ -169,7 +224,7 @@ class ScreenshotRecorder:
         full_page: bool = False,
         ignore_dynamic: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Settle paint, collect lightweight DOM hints, take PNG screenshot, and update manifest.json."""
+        """Settle paint/images, collect lightweight DOM hints, take PNG screenshot, and update manifest.json."""
         try:
             page.evaluate(_SETTLE_JS)
         except Exception:  # noqa: BLE001
@@ -209,6 +264,7 @@ class ScreenshotRecorder:
 
     def _write_manifest(self) -> None:
         payload = {
+            "tool": MANIFEST_TOOL,
             "schema_version": MANIFEST_SCHEMA_VERSION,
             "generated_at": _utc_now(),
             "screenshot_dir": str(self.out_dir),
@@ -258,83 +314,3 @@ def capture_moment(
         full_page=full_page,
         ignore_dynamic=ignore_dynamic,
     )
-
-
-def validate_eval_report(report: dict[str, Any]) -> list[str]:
-    """Validate a structured agent visual evaluation report; returns a list of schema error messages (empty = valid)."""
-    errors: list[str] = []
-    if not isinstance(report, dict):
-        return ["report must be a JSON object"]
-
-    status = report.get("status")
-    if status not in EVAL_STATUSES:
-        errors.append(f"report.status must be one of {EVAL_STATUSES}, got {status!r}")
-
-    results = report.get("results")
-    if not isinstance(results, list):
-        errors.append("report.results must be a list")
-        return errors
-
-    passed_count = 0
-    failed_count = 0
-    sev_counts = {s: 0 for s in EVAL_SEVERITIES}
-
-    for i, item in enumerate(results):
-        prefix = f"results[{i}]"
-        if not isinstance(item, dict):
-            errors.append(f"{prefix} must be an object")
-            continue
-        for req in ("id", "file", "status", "defects"):
-            if req not in item:
-                errors.append(f"{prefix} missing required key {req!r}")
-        item_status = item.get("status")
-        if item_status not in EVAL_STATUSES:
-            errors.append(f"{prefix}.status must be one of {EVAL_STATUSES}, got {item_status!r}")
-        defects = item.get("defects")
-        if not isinstance(defects, list):
-            errors.append(f"{prefix}.defects must be a list")
-            continue
-
-        if item_status == "PASS":
-            passed_count += 1
-            if defects:
-                errors.append(f"{prefix} has status PASS but non-empty defects")
-        elif item_status == "FAIL":
-            failed_count += 1
-            if not defects:
-                errors.append(f"{prefix} has status FAIL but empty defects")
-
-        for j, d in enumerate(defects):
-            dp = f"{prefix}.defects[{j}]"
-            if not isinstance(d, dict):
-                errors.append(f"{dp} must be an object")
-                continue
-            for req in ("category", "severity", "location", "description"):
-                if not isinstance(d.get(req), str) or not d[req].strip():
-                    errors.append(f"{dp}.{req} must be a non-empty string")
-            if d.get("category") not in EVAL_CATEGORIES:
-                errors.append(f"{dp}.category must be one of {EVAL_CATEGORIES}, got {d.get('category')!r}")
-            sev = d.get("severity")
-            if sev not in EVAL_SEVERITIES:
-                errors.append(f"{dp}.severity must be one of {EVAL_SEVERITIES}, got {sev!r}")
-            else:
-                sev_counts[sev] += 1
-
-    expected_overall = "FAIL" if failed_count > 0 else "PASS"
-    if status in EVAL_STATUSES and status != expected_overall:
-        errors.append(f"report.status is {status!r} but results imply {expected_overall!r}")
-
-    summary = report.get("summary")
-    if not isinstance(summary, dict):
-        errors.append("report.summary must be an object")
-    else:
-        if summary.get("total_screenshots") != len(results):
-            errors.append(f"summary.total_screenshots ({summary.get('total_screenshots')}) != {len(results)}")
-        if summary.get("passed") != passed_count:
-            errors.append(f"summary.passed ({summary.get('passed')}) != {passed_count}")
-        if summary.get("failed") != failed_count:
-            errors.append(f"summary.failed ({summary.get('failed')}) != {failed_count}")
-        if summary.get("defects_by_severity") != sev_counts:
-            errors.append(f"summary.defects_by_severity ({summary.get('defects_by_severity')}) != {sev_counts}")
-
-    return errors

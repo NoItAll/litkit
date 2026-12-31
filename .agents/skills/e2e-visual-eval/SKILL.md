@@ -83,4 +83,3 @@ Return a concise pass/fail report — do **not** dump a full JSON blob at the en
 Rules:
 - A screenshot fails iff at least one real visual/UX defect is present; overall status is **FAIL** if any screenshot fails, **PASS** only when all screenshots have zero defects.
 - Report only defects observed in the screenshots or corroborated by `dom_hints`; ignore normal dynamic data and do not invent speculative issues.
-- The structured schema in `tests._visual_eval.validate_eval_report(...)` remains available if programmatic JSON output is explicitly requested.

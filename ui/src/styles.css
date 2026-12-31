@@ -734,7 +734,7 @@ button.tiny-pill,
 }
 
 math {
-  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Noto Sans Math", "DejaVu Serif", "Liberation Serif", Georgia, serif, math;
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Noto Sans Math", math, "DejaVu Serif", "Liberation Serif", Georgia, serif;
   line-height: normal;
 }
 

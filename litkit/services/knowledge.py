@@ -1084,18 +1084,31 @@ def _normalize_claim_type(ws: Workspace, claim_type: str | None, *, kind: str) -
     return clean
 
 
-def _resolve_review_ref(ws: Workspace, review_id: str | None) -> str | None:
+def _resolve_review_ref(
+    ws: Workspace,
+    review_id: str | None,
+    *,
+    review_col: str = "",
+    kind: str = "",
+) -> str | None:
     if review_id is None or not str(review_id).strip():
         return None
     clean_rev_ref = str(review_id).strip()
     rrow = ws.db.conn.execute(
-        "SELECT id, kind FROM reviews WHERE id = ? OR slug = ?",
+        "SELECT id, kind, columns_json FROM reviews WHERE id = ? OR slug = ?",
         (clean_rev_ref, clean_rev_ref),
     ).fetchone()
     if rrow is None:
         raise LookupError(f"review not found: {clean_rev_ref}")
     if rrow["kind"] != "review":
         raise ManuscriptError(f"{clean_rev_ref} is a manuscript evaluation, not a literature review")
+    clean_col = str(review_col or "").strip()
+    if kind == "finding" and clean_col:
+        cols = json.loads(rrow["columns_json"] or "[]")
+        if any(str(c.get("key") or "") == clean_col and c.get("kind") == "profile" for c in cols if isinstance(c, dict)):
+            raise ValueError(
+                f"review column {clean_col!r} is a study profile column; record it via paper_profile instead of a finding"
+            )
     return str(rrow["id"])
 
 
@@ -1183,7 +1196,7 @@ def create_item(
         require_non_manuscript(ws.db.conn, source_id, what="knowledge items")
     if about_source_id:
         require_non_manuscript(ws.db.conn, about_source_id, what="knowledge items")
-    resolved_review_id = _resolve_review_ref(ws, review_id)
+    resolved_review_id = _resolve_review_ref(ws, review_id, review_col=review_col, kind=kind)
     normalized_grade = _normalize_grade(grade, kind=kind)
     qids = list(dict.fromkeys(quote_ids or []))
     if kind in ("cited", "finding") and (not source_id or not qids):

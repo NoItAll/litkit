@@ -594,7 +594,7 @@ class TestBrowserE2E(unittest.TestCase):
             quote_ids=[q["id"]],
             stance="supports",
             review_id=rev_row["id"],
-            review_col="outcome",
+            review_col="rq_1",
             actor="human",
         )
         reviews.blind_write(
@@ -602,7 +602,7 @@ class TestBrowserE2E(unittest.TestCase):
             rev_row["id"],
             paper["id"],
             stance="contests",
-            cells={"outcome": {"stance": "contests", "value": "No impairment observed"}},
+            cells={"rq_1": {"stance": "contests", "value": "No impairment observed"}},
         )
 
         page.locator("nav.stepper button.step-btn", has_text="Extraction Grid").click()
@@ -1948,6 +1948,7 @@ class TestBrowserE2E(unittest.TestCase):
         sources.set_source_collections(self.ws, p1["id"], ["Retrieval"], actor="human")
         page.locator('div[role="tree"] button', has_text="Retrieval").first.click()
         expect(page).to_have_url(re.compile(rf"^{re.escape(self.base_url)}/collections/"), timeout=10000)
+        expect(page.locator("main.col-main")).to_contain_text("Alpha Retrieval Paper", timeout=10000)
         self._capture_moment(
             page,
             "collections_tree",

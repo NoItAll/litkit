@@ -598,16 +598,18 @@ export class PapersStore {
     });
 
     effect(() => {
-      const jobs = typeof this.ws.jobs === 'function' ? this.ws.jobs() : [];
       if (!this.autoNamingActive()) return;
+      const jobs = typeof this.ws.jobs === 'function' ? this.ws.jobs() : [];
       const trackedId = this.autoNamingJobId;
       const match = trackedId ? jobs.find((j) => String(j['id'] ?? '') === trackedId) : undefined;
       const st = match ? String(match['status'] ?? '') : '';
       if (st === 'done' || st === 'error' || st === 'stopped') {
-        this.autoNamingActive.set(false);
-        this.autoNamingJobId = '';
-        this.uploadSummary.update((u) => (u && u.autoNamingRunning ? { ...u, autoNamingRunning: false } : u));
-        void this.invokeLoadLibrary(true);
+        untracked(() => {
+          this.autoNamingActive.set(false);
+          this.autoNamingJobId = '';
+          this.uploadSummary.update((u) => (u && u.autoNamingRunning ? { ...u, autoNamingRunning: false } : u));
+          void this.invokeLoadLibrary(true);
+        });
       }
     });
 
@@ -1063,19 +1065,12 @@ export class PapersStore {
           }
         }
       }
-      const currentJobs = typeof this.ws.jobs === 'function' ? this.ws.jobs() : [];
-      const trackedJob = autoNamingJobId ? currentJobs.find((j) => String(j['id'] ?? '') === autoNamingJobId) : undefined;
-      const trackedStatus = trackedJob ? String(trackedJob['status'] ?? '') : '';
-      if (
-        autoNamingRunning &&
-        autoNamingJobId &&
-        (this.completedJobIds.has(autoNamingJobId) || trackedStatus === 'done' || trackedStatus === 'error' || trackedStatus === 'stopped')
-      ) {
+      if (autoNamingRunning && autoNamingJobId && this.isJobTerminal(autoNamingJobId)) {
         autoNamingRunning = false;
       }
       if (autoNamingRunning) {
-        this.autoNamingActive.set(true);
         this.autoNamingJobId = autoNamingJobId;
+        this.autoNamingActive.set(true);
       }
       if (addedCount > 0 || stagedCount > 0 || warnings.length > 0 || failures.length > 0) {
         this.uploadSummary.set({
@@ -1118,6 +1113,14 @@ export class PapersStore {
   }
 
   // --- Inbox ---
+  private isJobTerminal(jobId: string): boolean {
+    if (this.completedJobIds.has(jobId)) return true;
+    const jobs = typeof this.ws.jobs === 'function' ? this.ws.jobs() : [];
+    const match = jobs.find((j) => String(j['id'] ?? '') === jobId);
+    const st = match ? String(match['status'] ?? '') : '';
+    return st === 'done' || st === 'error' || st === 'stopped';
+  }
+
   inboxDraft(item: Record<string, unknown>): InboxDraft {
     const id = String(item['inbox_id']);
     const existing = this.inboxDrafts()[id];
@@ -1191,9 +1194,9 @@ export class PapersStore {
       } else {
         const jobId = data['id'] ?? data['job_id'] ?? (data['job'] as Record<string, unknown> | undefined)?.['id'];
         const jobIdStr = jobId ? String(jobId) : '';
-        if (!jobIdStr || !this.completedJobIds.has(jobIdStr)) {
+        if (!jobIdStr || !this.isJobTerminal(jobIdStr)) {
+          this.autoNamingJobId = jobIdStr;
           this.autoNamingActive.set(true);
-          if (jobIdStr) this.autoNamingJobId = jobIdStr;
         }
         this.toast.show('Started /inbox auto-naming job in background', 'success');
       }

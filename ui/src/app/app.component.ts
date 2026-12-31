@@ -593,11 +593,11 @@ function readRailCollapsed(): boolean {
     }
     .toast-stack {
       position: fixed;
-      bottom: 0.9rem;
+      top: 0.9rem;
       left: 50%;
       transform: translateX(-50%);
       display: flex;
-      flex-direction: column-reverse;
+      flex-direction: column;
       align-items: center;
       gap: 0.45rem;
       z-index: 120;
