@@ -1841,18 +1841,26 @@ class TestModelsAndDatabase(unittest.TestCase):
                 db.close()
 
     def test_commit_listeners_run_without_holding_db_lock(self) -> None:
+        import threading
+
         with tempfile.TemporaryDirectory() as td:
             db = Database(Path(td) / "litkit.db")
             try:
                 lock_free: list[bool] = []
 
                 def _listener(_rev: int, _tables: set[str]) -> None:
-                    acquired = db._lock.acquire(blocking=False)
-                    try:
-                        lock_free.append(acquired)
-                    finally:
-                        if acquired:
-                            db._lock.release()
+                    # Must probe db._lock from another thread because Database._lock is an RLock.
+                    def _probe() -> None:
+                        acquired = db._lock.acquire(blocking=False)
+                        try:
+                            lock_free.append(acquired)
+                        finally:
+                            if acquired:
+                                db._lock.release()
+
+                    t = threading.Thread(target=_probe)
+                    t.start()
+                    t.join(timeout=2.0)
 
                 db.add_commit_listener(_listener)
                 with db.transaction(actor="human", tool="test") as tx:

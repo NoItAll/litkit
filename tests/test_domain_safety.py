@@ -796,12 +796,18 @@ class TestSearchSafety(_WsTestCase):
         self.assertIsNone(refreshed["check_sig"])
 
         note = notes_chats.upsert_note(self.ws, "mark-note", title="Mark Note", body_md="A sentence here.", actor="human")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "remote embed"):
             notes_chats.set_note_marks(
                 self.ws,
                 note["id"],
-                [{"kind": "gap", "sentence": "A sentence here.", "note": "![x](https://evil.test/p.png)"}],
+                [{"kind": "gap", "text": "A sentence here.", "note": "![x](https://evil.test/p.png)"}],
             )
+        ok_note = notes_chats.set_note_marks(
+            self.ws,
+            note["id"],
+            [{"kind": "gap", "text": "A sentence here.", "note": "Local explanation only."}],
+        )
+        self.assertEqual(len(ok_note["marks"]), 1)
 
 
 if __name__ == "__main__":

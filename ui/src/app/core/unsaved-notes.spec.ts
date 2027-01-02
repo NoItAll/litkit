@@ -1221,11 +1221,12 @@ describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent
       clearDraft: (s: string) => drafts.delete(s),
       recordKnownHash: () => {},
     };
+    const getSpy = vi.fn(async () => ({ error: { error: 'server down' }, response: { status: 500 } }));
     const localDestroyRef = new FakeDestroyRef();
     const env = Injector.create({
       providers: [
         ...baseAngularProviders(localDestroyRef),
-        { provide: ApiService, useValue: { client: { GET: vi.fn(async () => ({ error: { error: 'server down' } })), PUT: vi.fn(), POST: vi.fn() } } },
+        { provide: ApiService, useValue: { client: { GET: getSpy, PUT: vi.fn(), POST: vi.fn() } } },
         { provide: ToastService, useValue: toast },
         { provide: UnsavedNotesService, useValue: unsavedStub },
         { provide: EventsService, useValue: { revision: signal(0), lastTables: signal<string[]>([]), lastEvent: signal(null) } },
@@ -1238,6 +1239,7 @@ describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent
 
     try {
       const comp = runInInjectionContext(env, () => new NotePaneComponent());
+      Object.defineProperty(comp, 'noteSlug', { value: signal('my-note') });
       (comp as unknown as { loadedSlug: string }).loadedSlug = 'my-note';
       comp.editTitle.set('My Local Title');
       comp.editBody.set('My precious local draft');
@@ -1246,6 +1248,7 @@ describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent
 
       await comp.resolveConflictUseTheirs();
 
+      expect(getSpy).toHaveBeenCalled();
       expect(drafts.has('my-note')).toBe(true);
       expect(comp.saveConflict()).toBe(true);
       expect(comp.dirty()).toBe(true);

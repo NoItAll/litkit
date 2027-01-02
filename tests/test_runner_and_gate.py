@@ -3138,9 +3138,11 @@ class TestContextUsagePermissionAuditAndNoAbstract(unittest.TestCase):
         h = Hub(oc)
         h.SETTLE = 0.05
         q = h.listen("root-1")
-        h._dispatch({"type": "session.created", "data": {"id": "child-1", "parentID": "root-1", "agent": "extractor"}})
+        h._dispatch({"type": "session.created", "data": {"sessionID": "child-1", "parentID": "root-1", "agent": "extractor"}})
         h._dispatch({"type": "session.execution.ended", "data": {"sessionID": "child-1", "outcome": "completed"}})
+        self.assertIn("root-1", h._settle_timers)
         h.forget("root-1")
+        self.assertNotIn("root-1", h._settle_timers)
         time.sleep(0.12)
         self.assertNotIn("root-1", h.backlog)
         h.unlisten("root-1", q)
