@@ -20,7 +20,7 @@ def _make_pdf(path: Path, text: str) -> Path:
     return make_pdf(path, text)
 
 
-class TestPhase2Services(unittest.TestCase):
+class TestSqliteServices(unittest.TestCase):
     def test_ingest_inbox_split_and_manuscript_segregation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
@@ -1046,7 +1046,7 @@ class TestPhase2Services(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_backend_audit_invariants(self) -> None:
+    def test_backend_service_invariants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
             try:

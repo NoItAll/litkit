@@ -10,7 +10,7 @@ from litkit.db import ManuscriptError, UndoConflictError, undo_session
 from litkit.services import Workspace, coding, comparisons, ingest, knowledge, proposals, reviews, search, sources, synthesis
 
 
-class TestAuditWave1ProposalsAndUndo(unittest.TestCase):
+class TestProposalsAndUndo(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

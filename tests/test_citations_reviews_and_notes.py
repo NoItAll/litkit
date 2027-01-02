@@ -16,7 +16,7 @@ def _make_pdf(path: Path, text: str) -> Path:
     return make_pdf(path, text)
 
 
-class TestDomainRegressions(unittest.TestCase):
+class TestCitationsReviewsAndNotes(unittest.TestCase):
     def test_citation_matching_doi_conflict_and_coauthor_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
@@ -1419,7 +1419,7 @@ class TestDomainRegressions(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_audit_verified_backend_bug_fixes(self) -> None:
+    def test_method_grounding_middleware_export_table_and_hub_guards(self) -> None:
         import asyncio
         import importlib.util
         from litkit.api.middleware import HumanSecurityMiddleware
@@ -1617,6 +1617,62 @@ class TestDomainRegressions(unittest.TestCase):
                     actor="agent",
                 )
                 self.assertEqual(ok["review_col"], "rq_1")
+            finally:
+                ws.close()
+
+    def test_citation_reference_issue_count_matches_unverified_quote_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = Workspace(root / "ws")
+            try:
+                pdf = root / "smith-2020.pdf"
+                make_pdf(pdf, ["Title smith-2020\n\nOriginal study observed modest gains across groups."])
+                ingest.ingest_pdf(ws, pdf, title="Title smith-2020", slug="smith-2020", actor="human")
+                dos = ingest.create_manuscript_dossier(ws, "Draft MS", slug="draft-ms", actor="human")
+                ms_body = root / "ms.md"
+                ms_body.write_text(
+                    '# Introduction\n\nSmith (2020) wrote "completely fabricated direct quote text here" in their study.\n\n'
+                    "## References\n\nSmith, A. (2020). Title smith-2020.\n",
+                    encoding="utf-8",
+                )
+                ingest.attach_manuscript_body(ws, dos["source"]["id"], ms_body, actor="human")
+                inv = citations.list_manuscript_citations(ws, dos["source"]["id"])
+                self.assertEqual(inv["summary"]["quote_mismatches"], 1)
+                self.assertEqual(inv["summary"]["issue_occurrences"], 1)
+                self.assertEqual(inv["references"][0]["issue_count"], 1)
+            finally:
+                ws.close()
+
+    def test_attach_manuscript_body_preserves_checked_quality_finding_using_quote_field(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = Workspace(root / "ws")
+            try:
+                dos = ingest.create_manuscript_dossier(ws, "Quality MS", slug="quality-ms", actor="human")
+                ms_id = dos["source"]["id"]
+                ev_id = reviews.get_evaluation(ws, ms_id)["evaluation"]["id"]
+                v1 = root / "v1.md"
+                v1.write_text("# Methods\n\nThe sample size was justified by power analysis.\n", encoding="utf-8")
+                ingest.attach_manuscript_body(ws, ms_id, v1, actor="human", scan_citations=False)
+
+                finding = reviews.record_eval_finding(
+                    ws,
+                    ev_id,
+                    category="quality",
+                    verdict_kind="note",
+                    payload={"quote": "The sample size was justified by power analysis."},
+                    actor="human",
+                )
+                self.assertEqual(finding["check_state"], "checked")
+
+                v2 = root / "v2.md"
+                v2.write_text(
+                    "# Methods\n\nThe sample size was justified by power analysis.\n\nAdded discussion paragraph.\n",
+                    encoding="utf-8",
+                )
+                ingest.attach_manuscript_body(ws, ms_id, v2, actor="human", scan_citations=False)
+                row = ws.db.conn.execute("SELECT check_state FROM evaluation_findings WHERE id = ?", (finding["id"],)).fetchone()
+                self.assertEqual(row["check_state"], "checked")
             finally:
                 ws.close()
 

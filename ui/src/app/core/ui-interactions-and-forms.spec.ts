@@ -29,7 +29,7 @@ import { ThemeService } from './theme.service';
 import { ToastService } from './toast.service';
 import { WorkspaceStateService } from './workspace-state.service';
 
-describe('Frontend regressions from semantic-equivalence review', () => {
+describe('UI interactions, shortcuts, styles, and form submission', () => {
   let destroyRef: FakeDestroyRef;
   let origFetch: typeof fetch;
   let origDoc: Document | undefined;

@@ -58,7 +58,7 @@ class FakeEventSource {
   }
 }
 
-describe('Adversarial UI Fixes', () => {
+describe('UI concurrency, SSE coalescing, and navigation guards', () => {
   const origES = globalThis.EventSource;
   const origDoc = globalThis.document;
   const origFetch = globalThis.fetch;
@@ -287,7 +287,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Bug 1: components use tablesSince() instead of lastTables() so coalesced SSE frames are never dropped', async () => {
+  it('components use tablesSince() instead of lastTables() so coalesced SSE frames are never dropped', async () => {
     const { readdirSync, readFileSync, statSync } = await import('node:fs');
     const { join } = await import('node:path');
     const { fileURLToPath } = await import('node:url');
@@ -379,7 +379,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Bug 2: PapersComponent.saveMetadata validates page_offset client-side and runs PATCH /meta before POST /rename', async () => {
+  it('PapersComponent.saveMetadata validates page_offset client-side and runs PATCH /meta before POST /rename', async () => {
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
     const calls: string[] = [];
@@ -458,7 +458,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Bug 3: AppComponent.setMode does not flip sidebar mode when navigation is cancelled by canDeactivate', async () => {
+  it('AppComponent.setMode does not flip sidebar mode when navigation is cancelled by canDeactivate', async () => {
     const routerEvents$ = new Subject<unknown>();
     let allowNav = false;
     const router = {
@@ -501,7 +501,7 @@ describe('Adversarial UI Fixes', () => {
     expect(app.mode()).toBe('research');
   });
 
-  it('Bug 4: NotePaneComponent.toggleIncludeInEvidence and patchNoteMeta use PATCH without clobbering concurrent PUT edits', async () => {
+  it('NotePaneComponent.toggleIncludeInEvidence and patchNoteMeta use PATCH without clobbering concurrent PUT edits', async () => {
     const { effectScheduler, flushEffects } = createTestEffectScheduler();
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
@@ -657,7 +657,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Sibling Bug 2: GradingComponent.saveDossierMeta validates page_offset bounds before PATCH /api/evaluations', async () => {
+  it('GradingComponent.saveDossierMeta validates page_offset bounds before PATCH /api/evaluations', async () => {
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
     const calls: string[] = [];
@@ -725,7 +725,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Round 2 Bug 1: PapersComponent.autoNameSource, saveMetadata, and refreshReaderPanels do not hijack active Reader on paper switch', async () => {
+  it('PapersComponent.autoNameSource, saveMetadata, and refreshReaderPanels do not hijack active Reader on paper switch', async () => {
     const { effectScheduler, flushEffects } = createTestEffectScheduler();
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
@@ -912,7 +912,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Round 2 Bug 2: GradingComponent guards cross-dossier races on body/attachment uploads, citation rematch, and dirty-flag clears', async () => {
+  it('GradingComponent guards cross-dossier races on body/attachment uploads, citation rematch, and dirty-flag clears', async () => {
     const { effectScheduler, flushEffects } = createTestEffectScheduler();
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
@@ -1143,7 +1143,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Round 2 Bug 3: GradingComponent.selectRubric rolls back on API/network error and only persists preference after success', async () => {
+  it('GradingComponent.selectRubric rolls back on API/network error and only persists preference after success', async () => {
     const { effectScheduler, flushEffects } = createTestEffectScheduler();
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
@@ -1339,7 +1339,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Round 2 Bug 4: ReviewsStore & ReviewSynthesizeComponent guard cross-review races so newly opened review is not stranded or corrupted', async () => {
+  it('ReviewsStore & ReviewSynthesizeComponent guard cross-review races so newly opened review is not stranded or corrupted', async () => {
     const { effectScheduler, flushEffects } = createTestEffectScheduler();
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
@@ -1552,7 +1552,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Round 2 Bug 5: CodingComponent guards cross-codebook races so finishing mutations do not overwrite active codebook or ?code= param', async () => {
+  it('CodingComponent guards cross-codebook races so finishing mutations do not overwrite active codebook or ?code= param', async () => {
     const { effectScheduler, flushEffects } = createTestEffectScheduler();
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;
@@ -1650,7 +1650,7 @@ describe('Adversarial UI Fixes', () => {
     }
   });
 
-  it('Round 2 Bug 6: CollectionsComponent.saveCollectionReason guards cross-collection race and catches network errors', async () => {
+  it('CollectionsComponent.saveCollectionReason guards cross-collection race and catches network errors', async () => {
     const { effectScheduler, flushEffects } = createTestEffectScheduler();
     installRelativeRequest();
     (globalThis as Record<string, unknown>)['EventSource'] = undefined;

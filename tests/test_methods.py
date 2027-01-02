@@ -365,6 +365,13 @@ class TestMethods(unittest.TestCase):
         self.assertEqual(listed["FlashAttn"], ["Alpha critique"])
         self.assertEqual(listed["SparseAttn"], ["Beta critique"])
 
+    def test_update_method_guards_none_name_and_aliases(self) -> None:
+        m = self._add(self.p1, "Method Alpha")
+        with self.assertRaises(ValueError):
+            methods.update_method(self.ws, m["id"], {"name": None})
+        updated = methods.update_method(self.ws, m["id"], {"aliases": None})
+        self.assertEqual(updated["aliases"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

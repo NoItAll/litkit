@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import networkx as nx
+from tests._pdf_helpers import make_pdf
 from tests.asgi_client import TestClient
 
 from litkit import cluster_tree, viz_engine, viz_export, viz_spec
@@ -1798,6 +1799,46 @@ class VizCitationLabelsTests(WorkspaceCase):
                 self.assertEqual(row["scope"], "research")
             finally:
                 ws2.close()
+
+    def test_patch_viz_validates_scope_manuscript_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = Workspace(root / "ws")
+            try:
+                pdf = root / "viz-paper.pdf"
+                make_pdf(pdf, ["Viz Paper\n\nSome study text."])
+                src = ingest.ingest_pdf(ws, pdf, title="Viz Paper", slug="viz-paper", actor="human")
+                spec = {"kind": "graph", "title": "Base", "nodes": [{"id": "n1", "label": "A"}], "edges": []}
+                synthesis.save_viz(ws, "res-viz", title="Base", spec=spec, actor="human")
+                with self.assertRaises(ValueError):
+                    synthesis.patch_viz(
+                        ws,
+                        "res-viz",
+                        patch={"title": "Updated"},
+                        scope={"manuscript_ids": [src["id"]]},
+                        actor="human",
+                    )
+
+                dos = ingest.create_manuscript_dossier(ws, "Grading MS", slug="grading-ms", actor="human")
+                synthesis.save_viz(
+                    ws,
+                    "grad-viz",
+                    title="Grad",
+                    spec=spec,
+                    viz_scope="grading",
+                    source_id=dos["source"]["id"],
+                    actor="human",
+                )
+                with self.assertRaises(ValueError):
+                    synthesis.patch_viz(
+                        ws,
+                        "grad-viz",
+                        patch={"title": "Grad 2"},
+                        scope={"manuscript_ids": [src["id"]]},
+                        actor="human",
+                    )
+            finally:
+                ws.close()
 
 
 if __name__ == "__main__":

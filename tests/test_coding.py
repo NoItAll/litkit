@@ -923,6 +923,56 @@ class TestHierarchicalCoding(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_filter_code_style_scope_excludes_rejected_subtrees(self) -> None:
+        from litkit.api import _agent_policy
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = Workspace(root / "ws")
+            try:
+                pdf = _make_pdf(root / "code-paper.pdf", "Code Paper\n\nParticipants reported clear improvements.")
+                src = ingest.ingest_pdf(ws, pdf, title="Code Paper", slug="code-paper", actor="human")
+                q = knowledge.add_quote(ws, src["id"], "Participants reported clear improvements.", page=1, actor="human")
+                cb = coding.create_codebook(ws, "Themes", slug="themes", actor="human")
+                parent = coding.add_code_node(ws, cb["id"], "Parent", actor="agent")
+                child = coding.add_code_node(ws, cb["id"], "Child", parent_id=parent["id"], actor="agent")
+                coding.assign_code(ws, cb["id"], q["id"], child["id"], actor="agent")
+                coding.check_code_node(ws, parent["id"], "reject", note="not relevant", actor="human")
+
+                sg = coding.style_guide(ws, cb["id"])
+                filtered = _agent_policy.filter_code_style_scope(ws, sg, {src["id"]})
+                counts = {c["id"]: c["count"] for c in filtered["codes"]}
+                self.assertEqual(counts.get(child["id"], 0), 0)
+            finally:
+                ws.close()
+
+    def test_assign_passage_validates_new_path_and_leaf_before_quote_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = Workspace(root / "ws")
+            try:
+                pdf = _make_pdf(root / "val-paper.pdf", "Val Paper\n\nExact sentence in paper.")
+                src = ingest.ingest_pdf(ws, pdf, title="Val Paper", slug="val-paper", actor="human")
+                cb = coding.create_codebook(ws, "ValBook", slug="valbook", actor="human")
+                parent = coding.add_code_node(ws, cb["id"], "Parent", actor="human")
+                coding.add_code_node(ws, cb["id"], "Child", parent_id=parent["id"], actor="human")
+
+                # Invalid non-leaf code_id and invalid new_path must fail before quote grounding runs
+                with self.assertRaisesRegex(ValueError, "leaf"):
+                    coding.assign_passage(
+                        ws, cb["id"], src["id"], "This quote does not exist anywhere", code_id=parent["id"], actor="human"
+                    )
+                with self.assertRaisesRegex(ValueError, "new_path"):
+                    coding.assign_passage(
+                        ws, cb["id"], src["id"], "This quote does not exist anywhere", new_path=["  "], actor="human"
+                    )
+                with self.assertRaisesRegex(ValueError, "maximum coding hierarchy depth"):
+                    coding.assign_passage(
+                        ws, cb["id"], src["id"], "This quote does not exist anywhere", new_path=["A", "B", "C", "D"], actor="human"
+                    )
+            finally:
+                ws.close()
+
 
 if __name__ == "__main__":
     unittest.main()

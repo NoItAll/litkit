@@ -127,7 +127,7 @@ def _make_zero_page_pdf(path: Path) -> Path:
     return path
 
 
-class TestWave1DossierCollision(unittest.TestCase):
+class TestDossierCollisionSafety(unittest.TestCase):
     """U7-1: Dossiers sharing a title with an existing literature review must never collide on read/write/delete."""
 
     def test_same_titled_dossiers_with_existing_review_never_collide(self) -> None:
@@ -225,7 +225,7 @@ class TestWave1DossierCollision(unittest.TestCase):
                 ws.close()
 
 
-class TestWave1IngestConcurrency(unittest.TestCase):
+class TestIngestConcurrencySafety(unittest.TestCase):
     """B1-1: Concurrent duplicate ingests must never delete committed files or raise raw IntegrityError."""
 
     def test_concurrent_same_pdf_preserves_winner_files(self) -> None:
@@ -350,7 +350,7 @@ class TestWave1IngestConcurrency(unittest.TestCase):
                 ws.close()
 
 
-class TestWave1HostilePdfSafety(unittest.TestCase):
+class TestHostilePdfSafety(unittest.TestCase):
     """S1-1, B1-2, S1-5, S1-6, S1-8: Regex DoS, PDF bomb timeout, memory cap, inbox unreadable persistence, damaged/0-page PDFs."""
 
     def test_cleanup_and_sanitize_gfm_linear_time(self) -> None:
@@ -1207,6 +1207,42 @@ class TestPdfCsvAndCitationRegressions(unittest.TestCase):
                 )
                 self.assertNotIn("\x7f", staged_del["filename"])
                 self.assertEqual(staged_del["filename"], "bad_name.txt")
+            finally:
+                ws.close()
+
+    def test_transient_pdf_pool_timeout_does_not_poison_inbox_or_page_labels(self) -> None:
+        from litkit.services import _pdf_extract, inbox
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = Workspace(root / "ws")
+            try:
+                ws.inbox_dir.mkdir(parents=True, exist_ok=True)
+                pdf = ws.inbox_dir / "transient.pdf"
+                make_pdf(pdf, ["Transient Test Paper\n\nBody text here."])
+
+                with mock.patch.object(ingest, "_run_pdf_worker", side_effect=TimeoutError("PDF worker pool busy")):
+                    items = inbox.list_inbox(ws, include_manuscripts=False)
+                self.assertEqual(len(items), 1)
+                self.assertTrue(items[0]["unreadable"])
+                receipt_path = inbox._receipt_path(ws, pdf)
+                if receipt_path.exists():
+                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    self.assertNotIn("unreadable", receipt)
+
+                items2 = inbox.list_inbox(ws, include_manuscripts=False)
+                self.assertEqual(len(items2), 1)
+                self.assertFalse(items2[0]["unreadable"])
+
+                src_pdf = root / "lbl-paper.pdf"
+                make_pdf(src_pdf, ["Label Paper\n\nPage one content."])
+                src = ingest.ingest_pdf(ws, src_pdf, title="Label Paper", slug="lbl-paper", actor="human")
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    tx.conn.execute("UPDATE sources SET page_labels_json = NULL WHERE id = ?", (src["id"],))
+                with mock.patch.object(ingest, "_run_pdf_worker", side_effect=TimeoutError("PDF worker pool busy")):
+                    _pdf_extract.ensure_source_page_labels(ws, src["id"])
+                row = ws.db.conn.execute("SELECT page_labels_json FROM sources WHERE id = ?", (src["id"],)).fetchone()
+                self.assertIsNone(row["page_labels_json"])
             finally:
                 ws.close()
 

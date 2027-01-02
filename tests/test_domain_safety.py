@@ -1,4 +1,4 @@
-"""Wave 2C regression tests: exports, DB undo, notes/clusters concurrency, coding, methods, comparisons, reviews, viz SVG, and S2-7 grounding."""
+"""Domain safety tests: exports, DB undo, notes/clusters concurrency, coding, methods, comparisons, reviews, viz SVG, and grounding."""
 from __future__ import annotations
 
 import json
@@ -60,7 +60,7 @@ class _WsTestCase(unittest.TestCase):
         return ingest.ingest_transcript(self.ws, p, title=name, actor="human")
 
 
-class TestExportsWave2C(_WsTestCase):
+class TestExportsSafety(_WsTestCase):
     def test_large_workspace_export_and_concurrent_deletion(self) -> None:
         self.assertGreaterEqual(MAX_BUNDLE_FILES, 100_000)
         # Workspace bundle has no 5,000-file cap (test 5,050 files in ExportBundle + workspace bundle)
@@ -304,7 +304,7 @@ class TestExportsWave2C(_WsTestCase):
         self.assertNotIn("discussion_limits", md_unbound)
 
 
-class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
+class TestUndoNotesCodingMethodsSynthesisSafety(_WsTestCase):
     def test_undo_handles_deleted_project_and_deleted_paper(self) -> None:
         # Case (a): agent edits question inside a project, user deletes project -> undo succeeds with project_id=NULL
         proj = notes_chats.create_synth_project(self.ws, title="Temp Project")
@@ -615,7 +615,7 @@ class TestUndoNotesCodingMethodsSynthesisWave2C(_WsTestCase):
         self.assertEqual(ok_ef["verdict_kind"], "supported")
 
 
-class TestVizExportWave2C(unittest.TestCase):
+class TestVizExportSafety(unittest.TestCase):
     def test_large_matrix_no_clipping_and_chart_legend_annotations_30_cats(self) -> None:
         # 60x90 matrix: all 5,400 cells must lie strictly inside SVG width x height
         rows = [{"id": f"r{i}", "label": f"Row {i}"} for i in range(60)]
@@ -781,6 +781,26 @@ class TestSearchSafety(_WsTestCase):
                 reference_text="Smith (2020). Missing paper.",
                 matched_source_id="src-does-not-exist",
                 actor="human",
+            )
+
+    def test_resolve_scope_bare_string_paper_rq_reset_and_note_marks_remote(self) -> None:
+        src = self._paper("RQ Paper", "We investigate how sleep affects retention.")
+        self.assertEqual(search.resolve_scope(self.ws, {"sources": src["id"]}), [src["id"]])
+
+        q = knowledge.add_quote(self.ws, src["id"], "We investigate how sleep affects retention.", page=1, actor="agent")
+        pq = sources.add_paper_rq(self.ws, src["id"], "How does sleep affect retention?", quote_id=q["id"], actor="agent")
+        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
+            tx.update_row("source_paper_rqs", {"id": pq["id"]}, {"check_state": "expired", "check_sig": "old"})
+        refreshed = sources.add_paper_rq(self.ws, src["id"], "How does sleep affect retention?", quote_id=q["id"], actor="agent")
+        self.assertEqual(refreshed["check_state"], "unchecked")
+        self.assertIsNone(refreshed["check_sig"])
+
+        note = notes_chats.upsert_note(self.ws, "mark-note", title="Mark Note", body_md="A sentence here.", actor="human")
+        with self.assertRaises(ValueError):
+            notes_chats.set_note_marks(
+                self.ws,
+                note["id"],
+                [{"kind": "gap", "sentence": "A sentence here.", "note": "![x](https://evil.test/p.png)"}],
             )
 
 

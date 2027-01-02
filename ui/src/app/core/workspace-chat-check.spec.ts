@@ -1627,7 +1627,7 @@ describe('PapersComponent — extractModelPlaceholder & Reader chat Secondary LL
     expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('Blocked remote ollama model'))).toBe(true);
   });
 
-  it('uses canonical PROFILE_FIELD_OPTIONS and preserves smallModelTouchedChatId during pick-then-reset race (SCOPE-2 / BUG-3)', async () => {
+  it('uses canonical PROFILE_FIELD_OPTIONS and preserves smallModelTouchedChatId during pick-then-reset race', async () => {
     const patchResolvers: Array<(res: Response) => void> = [];
     const turnBodies: Array<Record<string, unknown>> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -3327,7 +3327,7 @@ describe('ExportMenuComponent floating position', () => {
   });
 });
 
-describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
+describe('Frontend core & shared component state and guards', () => {
   const origFetch = globalThis.fetch;
   const origDoc = globalThis.document;
   const origES = globalThis.EventSource;
@@ -4012,7 +4012,7 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
     expect(cite.state()).toEqual({ kind: 'resolve', target: 'interview-1' });
   });
 
-  it('Desk queue fixes: filtered group summary/why, overflow kind mapping, filtered badge, and Coding expired filter', async () => {
+  it('Desk queue: filtered group summary/why, overflow kind mapping, filtered badge, and Coding expired filter', async () => {
     const { DeskComponent } = await import('../features/desk/desk.component');
     const { formatFilteredBadge } = await import('../features/desk/desk-queue.helpers');
 
@@ -4066,5 +4066,96 @@ describe('Frontend core & shared regressions (FC-1..4, FC-7, FC-9..11)', () => {
     expect(streamStore.queuedChatMessages('chat-99')).toEqual([]);
     expect(streamStore.queuedChatMessages('__draft__').map((m) => m.content)).toEqual(['follow up']);
     expect(streamStore.getChatDraft('__draft__')).toBe('partial draft');
+  });
+
+  it('WorkspaceChatController.submitRenameChat preserves rename mode on failed PATCH and catches network errors on delete/stop', async () => {
+    const { WorkspaceChatController } = await import('./workspace-chat-controller');
+    const toast = new ToastService();
+    const patchMock = vi.fn(async () => ({ error: { error: 'boom' } }));
+    const deleteMock = vi.fn(async () => { throw new Error('offline'); });
+    const stopMock = vi.fn(async () => { throw new Error('offline'); });
+
+    const ctrl = new WorkspaceChatController({
+      kind: 'synth',
+      api: { client: { PATCH: patchMock, DELETE: deleteMock, POST: stopMock } } as never,
+      toast,
+      reloadChats: vi.fn(async () => {}),
+      buildNewChatPayload: () => ({ kind: 'synth', title: 'New' }),
+      buildTurnBody: () => ({}),
+      turnErrorFallback: 'Turn failed',
+    });
+    ctrl.chats.set([{ id: 'chat-1', title: 'Old Title', running: true }]);
+    ctrl.activeChatId.set('chat-1');
+    ctrl.renamingChatId.set('chat-1');
+    ctrl.renameChatTitle = 'New Title';
+
+    await ctrl.submitRenameChat('chat-1');
+    expect(ctrl.renamingChatId()).toBe('chat-1');
+    expect(toast.toasts().some((t) => t.kind === 'success' && t.message === 'Chat renamed')).toBe(false);
+    expect(toast.toasts().some((t) => t.kind === 'error')).toBe(true);
+
+    await expect(ctrl.deleteChat('chat-1')).resolves.toBeUndefined();
+    expect(toast.toasts().some((t) => t.message.includes('Delete failed'))).toBe(true);
+
+    await expect(ctrl.onStopTurn()).resolves.toBeUndefined();
+    expect(toast.toasts().some((t) => t.message.includes('Could not stop turn'))).toBe(true);
+  });
+
+  it('DocChatController migrates queued draft state forward on promotion and reports HTTP error on stopChat', async () => {
+    const { DocChatController } = await import('./doc-chat');
+    const toast = new ToastService();
+    const migrated: Array<[string, string]> = [];
+    const postMock = vi.fn(async (url: string) => {
+      if (url === '/api/chats') {
+        return { data: { id: 'chat-real-1', kind: 'reader', source_id: 'src-1', messages: [], scope: {} } };
+      }
+      if (url === '/api/chats/{chat_id}/turn') {
+        return { data: { id: 'chat-real-1', kind: 'reader', source_id: 'src-1', messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello' }], scope: {} } };
+      }
+      if (url === '/api/chats/{chat_id}/stop') {
+        return { error: { error: 'cannot stop' } };
+      }
+      return { data: {} };
+    });
+
+    const ctrl = new DocChatController({
+      mode: 'reader',
+      titlePrefix: 'Reader:',
+      api: { client: { POST: postMock, GET: vi.fn(), PATCH: vi.fn(), DELETE: vi.fn() } } as never,
+      ws: {
+        queuedChatMessages: () => [],
+        setChatQueuePaused: () => {},
+        setChatError: () => {},
+        markChatInactive: () => {},
+        migrateChatState: (from: string, to: string) => migrated.push([from, to]),
+      } as never,
+      toast,
+      getContextKey: () => 'src-1',
+      getTargetSource: () => ({ id: 'src-1', title: 'Paper 1' }),
+      getReaderContext: () => ({ page: 1, section: '' }),
+      turnErrorFallback: 'Chat failed',
+    });
+
+    ctrl.chat.set({ id: '__draft__:reader:src-1', _draft: true, kind: 'reader', source_id: 'src-1', messages: [], scope: {} });
+    await ctrl.sendTurn({
+      content: 'Hi',
+      propose: false,
+      model: '',
+      thinking: '',
+      linkedRefs: [],
+      stance: 'discuss',
+      fullSource: false,
+      searchLibrary: false,
+      libraryCollections: [],
+      librarySources: [],
+      includeCurrentPage: false,
+      contextPages: [],
+      includeAnnotations: false,
+      selectedAnnotationIds: null,
+    });
+    expect(migrated).toEqual([['__draft__:reader:src-1', 'chat-real-1']]);
+
+    await ctrl.stopChat();
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('cannot stop'))).toBe(true);
   });
 });

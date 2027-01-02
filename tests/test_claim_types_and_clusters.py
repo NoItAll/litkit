@@ -917,7 +917,7 @@ class TestOpenQuestionsAndDendrogramClusters(unittest.TestCase):
         self.assertIsNone(r_sm_off.json()["model"])
 
 
-class TestAuditBackendRegressions(unittest.TestCase):
+class TestClaimTypesAndClustersEdgeCases(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)

@@ -805,6 +805,17 @@ def assign_passage(
     cb = _get_codebook_row(ws, codebook_ref)
     src = get_source(ws, source_ref)
     require_non_manuscript(ws.db.conn, src["id"], what="coding")
+
+    # Pre-validate target code / path before disk/PDF quote verification to preserve error precedence.
+    if not code_id:
+        pre_parts = [" ".join(str(p or "").split()) for p in (new_path or []) if str(p or "").strip()]
+        if not pre_parts:
+            raise ValueError("either code_id or a non-empty new_path (1..3 tiers) is required")
+        if len(pre_parts) > MAX_CODE_DEPTH:
+            raise ValueError(f"maximum coding hierarchy depth is {MAX_CODE_DEPTH} tiers")
+    elif _has_children(ws.db.conn, code_id):
+        raise ValueError("quotes can only be assigned to leaf codes")
+
     clean_text = " ".join(text.split())
     if not clean_text:
         raise ValueError("quote text cannot be empty")

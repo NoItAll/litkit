@@ -21,7 +21,7 @@ def _make_pdf(path: Path, text: str) -> Path:
     return make_pdf(path, text)
 
 
-class TestWave5B3Backend(unittest.TestCase):
+class TestRoutesAndExportsBackend(unittest.TestCase):
     def _client(self, ws: Workspace) -> tuple[TestClient, dict[str, str]]:
         tok = "test-wave5b3-token"
         app = create_human_app(ws, token=tok)
@@ -709,7 +709,7 @@ class TestWave5B3Backend(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_audit_api4_api5_api7_resource_pdf_filename_and_quote_check(self) -> None:
+    def test_resource_pdf_filename_and_quote_check_routes(self) -> None:
         """Regressions for API-4 (export/resource pdf 404), API-5 (safe_download_filename >120 chars strips ext), API-7 (quote check hydration)."""
         from litkit.export.registry import safe_download_filename
 

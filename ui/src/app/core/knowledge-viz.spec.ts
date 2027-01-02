@@ -1155,7 +1155,7 @@ describe('ClusterDendrogramComponent workbench', () => {
   });
 });
 
-describe('Knowledge, Check & Desk component regressions (FF-3, FF-4, FF-8, FF-11)', () => {
+describe('Knowledge, Check & Desk component state and filters', () => {
   it('imports RouterLink on KnowledgeComponent (FF-3) and clears activePreset on startMap and routeMap (FF-4)', async () => {
     const cmpDef = (KnowledgeComponent as unknown as { ɵcmp?: { dependencies?: (() => unknown[]) | unknown[] } }).ɵcmp;
     const deps = typeof cmpDef?.dependencies === 'function' ? cmpDef.dependencies() : (cmpDef?.dependencies ?? []);

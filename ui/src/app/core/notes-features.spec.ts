@@ -437,7 +437,7 @@ describe('note-editor formatting helpers (U4-30)', () => {
   });
 });
 
-describe('SynthComponent & NotePaneComponent regressions (FF-6, FF-7, FF-12)', () => {
+describe('SynthComponent & NotePaneComponent state and save guards', () => {
   function makeSynthInjector() {
     return Injector.create({
       providers: [

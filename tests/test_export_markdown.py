@@ -28,7 +28,7 @@ def _make_pdf(path: Path, text: str) -> Path:
     return make_pdf(path, text)
 
 
-class TestPhase3Exports(unittest.TestCase):
+class TestMarkdownExports(unittest.TestCase):
     def test_all_artifact_kinds_export_clean_portable_gfm_and_human_approved_owner(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)

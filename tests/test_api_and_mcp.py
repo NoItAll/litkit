@@ -27,7 +27,7 @@ def _make_pdf(path: Path, text: str) -> bytes:
     return make_pdf(path, text).read_bytes()
 
 
-class TestPhase4APIAndMCP(unittest.TestCase):
+class TestAPIAndMCP(unittest.TestCase):
     def test_human_app_security_headers_nonce_csp_csrf_and_no_docs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
@@ -2894,7 +2894,7 @@ class TestPhase4APIAndMCP(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_track_b_scope_rehydration_integrity_and_cli_regressions(self) -> None:
+    def test_scope_rehydration_integrity_and_cli(self) -> None:
         from unittest import mock
 
         from litkit.api.agent_runner import AgentRunner
@@ -6255,7 +6255,7 @@ class TestPhase4APIAndMCP(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_audit_api1_api2_api3_code1_agent_scope_and_blind_hardening(self) -> None:
+    def test_agent_scope_coding_and_blind_audit_hardening(self) -> None:
         """Regressions for API-1 (visualizer restricted reader scope), API-2 (blind quote leak/mutation), API-3 (reader scope bypasses), CODE-1 (code_assign critique guard)."""
         from unittest import mock
         from litkit.services import coding
@@ -6445,7 +6445,7 @@ class TestPhase4APIAndMCP(unittest.TestCase):
             finally:
                 ws.close()
 
-    def test_audit_api6_api8_api9_cli_sock_events_and_mcp_proxy(self) -> None:
+    def test_cli_socket_events_and_mcp_proxy_hardening(self) -> None:
         """Regressions for API-6 (CLISocketServer threading/EOF/validation), API-8 (EventBus rev_id coalescing), API-9 (mcp_proxy notifications & non-string method)."""
         import asyncio
         from unittest import mock

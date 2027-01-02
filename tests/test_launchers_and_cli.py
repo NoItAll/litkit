@@ -194,7 +194,7 @@ exit 0
     path.chmod(0o755)
 
 
-class TestWave2LaunchersAndCLI(unittest.TestCase):
+class TestLaunchersAndCLI(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)

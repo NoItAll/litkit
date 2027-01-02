@@ -1145,7 +1145,7 @@ export class SourceViewerComponent implements OnDestroy {
       }
       const nextVer = this.extractContentVersion(sel!);
       if (sid !== this.loadedSourceId) {
-        this.flushPendingAnnNote();
+        this.flushPendingAnnNote(false);
         this.loadedSourceId = sid;
         this.loadedSourceVersion = nextVer;
         this.mediaVersionBump.set(0);
@@ -1474,7 +1474,7 @@ export class SourceViewerComponent implements OnDestroy {
     }
   }
 
-  private flushPendingAnnNote(reload = false): void {
+  private flushPendingAnnNote(reload = true): void {
     const annId = this.activeNoteAnnId();
     const ann = this.activeNoteAnn();
     if (annId && ann) {

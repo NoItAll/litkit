@@ -1,4 +1,4 @@
-"""Adversarial regression tests verifying all security, isolation, authority, grounding, DB/Undo, and ops fixes."""
+"""Security hardening tests for grounding, export, DB/Undo, MCP authority, HTTP middleware, and ops."""
 from __future__ import annotations
 
 import json
@@ -50,7 +50,7 @@ def _make_pdf(path: Path, text: str) -> None:
     make_pdf(path, text)
 
 
-class TestAdversarialGroundingAndExport(unittest.TestCase):
+class TestGroundingAndExportSecurity(unittest.TestCase):
     def test_superscripts_cannot_spoof_verbatim_quotes_or_page1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
@@ -162,7 +162,7 @@ class TestAdversarialGroundingAndExport(unittest.TestCase):
             ingest._csv_bytes_to_markdown(b"a,b\n" + b"x" * 150_000 + b",1\n")
 
 
-class TestAdversarialDBUndoSearchAndConcurrency(unittest.TestCase):
+class TestDBUndoSearchAndConcurrencySecurity(unittest.TestCase):
     def test_no_deadlock_between_delete_source_and_embedding_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
@@ -274,7 +274,7 @@ class TestAdversarialDBUndoSearchAndConcurrency(unittest.TestCase):
                 ws.close()
 
 
-class TestAdversarialMCPAuthorityAndDomain(unittest.TestCase):
+class TestMCPAuthorityAndDomainSecurity(unittest.TestCase):
     def test_verify_fail_closed_and_per_dossier_scoping_and_visualizer_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
@@ -466,7 +466,7 @@ class TestAdversarialMCPAuthorityAndDomain(unittest.TestCase):
                 ws.close()
 
 
-class TestAdversarialHTTPAndOps(unittest.TestCase):
+class TestHTTPAndOpsSecurity(unittest.TestCase):
     def test_human_api_overflow_returns_400_and_export_checks_source_kind(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)

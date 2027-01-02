@@ -29,7 +29,7 @@ def _make_pdf(path: Path, pages: str | list[str], *, rotate: int = 0) -> Path:
     return make_pdf(path, pages, rotate=rotate)
 
 
-class TestWave2BIngestAndGrounding(unittest.TestCase):
+class TestIngestAndGrounding(unittest.TestCase):
     def test_docling_branch_runs_cleanup_pages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(tmp)
@@ -342,7 +342,7 @@ class TestWave2BIngestAndGrounding(unittest.TestCase):
         self.assertTrue(sources.make_default_slug("Clinical Trial", ["Smith J"], 2020).startswith("smith-2020-"))
 
 
-class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
+class TestVenuesCitationsSearchAndKnowledge(unittest.TestCase):
     def test_venues_normalization_and_title_filtering(self) -> None:
         # B1-7: word boundaries on "In" and "p"
         self.assertEqual(venues_svc.normalize_venue("International Journal of Nursing Studies"), "International Journal of Nursing Studies")
@@ -1353,6 +1353,61 @@ class TestWave2BVenuesCitationsSearchAndKnowledge(unittest.TestCase):
                 r_patch = client.patch(f"/api/knowledge/items/{rq_plain['id']}", json={"synthesized": True}, headers=hdr)
                 self.assertEqual(r_patch.status_code, 200, r_patch.text)
                 self.assertTrue(r_patch.json()["synthesized"])
+            finally:
+                ws.close()
+
+    def test_synthesized_model_grounding_enforced_across_update_unlink_and_quote_guard(self) -> None:
+        from litkit.db import AuthorityError, require_quote_writable
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = Workspace(root / "ws")
+            try:
+                pdf = root / "synth-paper.pdf"
+                make_pdf(pdf, ["Synth Paper\n\nFirst measured effect is strong. Second measured effect is consistent."])
+                src = ingest.ingest_pdf(ws, pdf, title="Synth Paper", slug="synth-paper", actor="human")
+                q1 = knowledge.add_quote(ws, src["id"], "First measured effect is strong.", page=1, actor="agent")
+                q2 = knowledge.add_quote(ws, src["id"], "Second measured effect is consistent.", page=1, actor="agent")
+                c1 = knowledge.create_item(ws, kind="finding", statement="Effect one is strong.", source_id=src["id"], quote_ids=[q1["id"]], actor="agent")
+                c2 = knowledge.create_item(ws, kind="finding", statement="Effect two is consistent.", source_id=src["id"], quote_ids=[q2["id"]], actor="agent")
+
+                mo = knowledge.create_item(
+                    ws,
+                    kind="model",
+                    model_type="explanation",
+                    synthesized=True,
+                    statement="Combined mechanism explains both effects.",
+                    supports=[c1["id"], c2["id"]],
+                    actor="agent",
+                )
+                with self.assertRaises(ValueError):
+                    knowledge.unlink_items(ws, mo["id"], "supports", c2["id"], actor="agent")
+
+                mo_single = knowledge.create_item(
+                    ws,
+                    kind="model",
+                    model_type="explanation",
+                    statement="Single-claim mechanism.",
+                    supports=[c1["id"]],
+                    actor="agent",
+                )
+                with self.assertRaises(ValueError):
+                    knowledge.update_item(ws, mo_single["id"], {"synthesized": True}, actor="agent")
+
+                mo_q = knowledge.create_item(
+                    ws,
+                    kind="model",
+                    model_type="explanation",
+                    synthesized=True,
+                    statement="Quote-grounded synthesized model.",
+                    quote_ids=[q1["id"]],
+                    supports=[c1["id"]],
+                    actor="agent",
+                )
+                with self.assertRaises(AuthorityError):
+                    require_quote_writable(ws.db.conn, q1["id"], "agent", for_delete=True)
+                with self.assertRaises(ValueError):
+                    knowledge.update_item(ws, mo_q["id"], {}, quote_ids=[], actor="agent")
             finally:
                 ws.close()
 

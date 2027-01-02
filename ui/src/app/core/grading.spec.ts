@@ -648,7 +648,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     await clearPatch;
   });
 
-  it('preserves smallModelTouchedChatId when a superseded pick PATCH resolves before an in-flight reset PATCH (BUG-3)', async () => {
+  it('preserves smallModelTouchedChatId when a superseded pick PATCH resolves before an in-flight reset PATCH', async () => {
     const patchResolvers: Array<(res: Response) => void> = [];
     const turnBodies: Array<Record<string, unknown> | null> = [];
     const { comp } = createGrading((url, method, body) => {
@@ -868,7 +868,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     expect(toastSpy).not.toHaveBeenCalledWith('Rubric mark saved', 'success');
   });
 
-  it('UI-MD-1: saveRubric and createAndBindInlineRubric deduplicate scale entries and grading template tracks scale options by $index', async () => {
+  it('saveRubric and createAndBindInlineRubric deduplicate scale entries and grading template tracks scale options by $index', async () => {
     const postBodies: Array<Record<string, unknown> | null> = [];
     const { comp } = createGrading((url, method, body) => {
       if (method === 'POST' && url.includes('/api/rubrics')) {

@@ -305,7 +305,7 @@ describe('UnsavedNotesService (U4-2)', () => {
   });
 });
 
-describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent & SynthComponent (Wave 5A-2)', () => {
+describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent & SynthComponent', () => {
   const origFetch = globalThis.fetch;
   const origDoc = globalThis.document;
   const origES = globalThis.EventSource;
@@ -1182,5 +1182,76 @@ describe('NotePaneComponent, NoteVersionsPanelComponent, HighlightsPaneComponent
     await new Promise((r) => setTimeout(r, 0));
     expect(requests.some((r) => r.method === 'DELETE' && r.url === '/api/chats/chat-created-orphan')).toBe(true);
     expect(requests.some((r) => r.url === '/api/chats/chat-created-orphan/turn')).toBe(false);
+  });
+
+  it('ScopedNotesController.onSendToNote catches network rejections cleanly', async () => {
+    const { ScopedNotesController } = await import('./scoped-notes-controller');
+    const toast = new ToastService();
+    const ctrl = new ScopedNotesController({
+      scope: 'research',
+      api: { client: { POST: vi.fn(async () => { throw new Error('offline'); }) } } as never,
+      toast,
+      unsaved: { isSaving: () => false, has: () => false } as never,
+      getNotePane: () => undefined,
+      getPrimaryNoteSlug: () => 'note-1',
+      getActiveChat: () => null,
+      getActiveChatId: () => '',
+      patchActiveChatNoteId: async () => {},
+      onNoteOpenedInSplit: async () => {},
+      reloadNotes: async () => {},
+      defaultAppendSlug: 'scratch',
+      defaultAppendTitle: 'Scratch',
+      defaultReplyTitle: 'Note',
+      defaultChatTitle: 'Chat',
+      appendErrorLabel: 'Could not append to note',
+    });
+
+    await expect(ctrl.onSendToNote('Important quote')).resolves.toBeUndefined();
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('Could not append to note'))).toBe(true);
+  });
+
+  it('NotePaneComponent.resolveConflictUseTheirs keeps local draft if server reload fails', async () => {
+    const toast = new ToastService();
+    const drafts = new Map<string, unknown>([['my-note', { title: 'My Local Title', body: 'My precious local draft' }]]);
+    const unsavedStub = {
+      lastSavedNote: signal<Record<string, unknown> | null>(null),
+      has: (s: string) => drafts.has(s),
+      get: (s: string) => drafts.get(s),
+      isSaving: () => false,
+      clearDraft: (s: string) => drafts.delete(s),
+      recordKnownHash: () => {},
+    };
+    const localDestroyRef = new FakeDestroyRef();
+    const env = Injector.create({
+      providers: [
+        ...baseAngularProviders(localDestroyRef),
+        { provide: ApiService, useValue: { client: { GET: vi.fn(async () => ({ error: { error: 'server down' } })), PUT: vi.fn(), POST: vi.fn() } } },
+        { provide: ToastService, useValue: toast },
+        { provide: UnsavedNotesService, useValue: unsavedStub },
+        { provide: EventsService, useValue: { revision: signal(0), lastTables: signal<string[]>([]), lastEvent: signal(null) } },
+        { provide: WorkspaceStateService, useValue: { refresh: vi.fn() } },
+        { provide: CiteModalService, useValue: { open: vi.fn() } },
+        { provide: ElementRef, useValue: { nativeElement: { querySelector: () => null } } },
+        { provide: Router, useValue: { navigate: vi.fn() } },
+      ],
+    });
+
+    try {
+      const comp = runInInjectionContext(env, () => new NotePaneComponent());
+      (comp as unknown as { loadedSlug: string }).loadedSlug = 'my-note';
+      comp.editTitle.set('My Local Title');
+      comp.editBody.set('My precious local draft');
+      comp.dirty.set(true);
+      comp.saveConflict.set(true);
+
+      await comp.resolveConflictUseTheirs();
+
+      expect(drafts.has('my-note')).toBe(true);
+      expect(comp.saveConflict()).toBe(true);
+      expect(comp.dirty()).toBe(true);
+      expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('local draft was kept'))).toBe(true);
+    } finally {
+      localDestroyRef.destroy();
+    }
   });
 });

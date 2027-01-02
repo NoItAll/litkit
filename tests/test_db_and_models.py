@@ -71,7 +71,7 @@ def _seed_source(db: Database, sid: str = "src-1", slug: str = "smith-2024-study
         )
 
 
-class TestPhase1ModelsAndDB(unittest.TestCase):
+class TestModelsAndDatabase(unittest.TestCase):
     def test_file_db_pragmas_and_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / ".litkit" / "litkit.db"
@@ -1837,6 +1837,31 @@ class TestPhase1ModelsAndDB(unittest.TestCase):
                 )
                 self.assertIsNone(cur_script.description)
                 self.assertEqual(db.conn.execute("SELECT x FROM tmp_cursor_check").fetchone()["x"], 7)
+            finally:
+                db.close()
+
+    def test_commit_listeners_run_without_holding_db_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "litkit.db")
+            try:
+                lock_free: list[bool] = []
+
+                def _listener(_rev: int, _tables: set[str]) -> None:
+                    acquired = db._lock.acquire(blocking=False)
+                    try:
+                        lock_free.append(acquired)
+                    finally:
+                        if acquired:
+                            db._lock.release()
+
+                db.add_commit_listener(_listener)
+                with db.transaction(actor="human", tool="test") as tx:
+                    tx.insert_row(
+                        "collections",
+                        {"id": "col-lock", "name": "LockCheck", "parent_id": None, "description": "", "updated_at": now_iso()},
+                        {"id": "col-lock"},
+                    )
+                self.assertEqual(lock_free, [True])
             finally:
                 db.close()
 

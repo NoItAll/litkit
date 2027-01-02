@@ -1,4 +1,4 @@
-"""Wave 3A audit regression tests: gate, agent error formatting, Hub, EventBus, AgentRunner, human_app, and agent_app."""
+"""Tests for gate, agent error formatting, Hub, EventBus, AgentRunner, human_app, and agent_app."""
 from __future__ import annotations
 
 import asyncio
@@ -52,7 +52,7 @@ def _authed_client(ws: Workspace, token: str = "tok-w3a") -> tuple[TestClient, d
     return client, {"X-Litdesk": "1"}, app
 
 
-class TestWave3AGateAndErrors(unittest.TestCase):
+class TestGateAndErrors(unittest.TestCase):
     def test_gate_raw_idle_timeout_and_active_endpoint(self) -> None:
         gate = _load_gate()
         self.assertGreaterEqual(gate.RAW_IDLE_TIMEOUT, 3600.0)
@@ -154,7 +154,7 @@ class TestWave3AGateAndErrors(unittest.TestCase):
         self.assertTrue(gate._session({"agent": "litdesk-chat", "permissions": full_reader}))
 
 
-class TestWave3AHubAndEvents(unittest.TestCase):
+class TestHubAndEvents(unittest.TestCase):
     def test_thinking_heartbeat_throttled_and_no_reasoning_text(self) -> None:
         oc = mock.MagicMock()
         oc.session.return_value = {}
@@ -418,7 +418,7 @@ class TestWave3AHubAndEvents(unittest.TestCase):
         self.assertEqual(evs2[-1]["t"], "idle")
 
 
-class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
+class TestRunnerSessionsAndJobs(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -1160,7 +1160,7 @@ class TestWave3ARunnerSessionsAndJobs(unittest.TestCase):
         self.assertEqual(jrow["model"], "anthropic/claude-sonnet")
 
 
-class TestWave3AAgentMCPBoundary(unittest.TestCase):
+class TestAgentMCPBoundary(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -3130,6 +3130,67 @@ class TestContextUsagePermissionAuditAndNoAbstract(unittest.TestCase):
                     if rows and rows[0]["status"] != "running":
                         break
                     time.sleep(0.05)
+
+    def test_hub_forget_cancels_settle_timer_settle_permission_and_mcp_proxy_args(self) -> None:
+        from litkit import mcp_proxy
+
+        oc = mock.MagicMock()
+        h = Hub(oc)
+        h.SETTLE = 0.05
+        q = h.listen("root-1")
+        h._dispatch({"type": "session.created", "data": {"id": "child-1", "parentID": "root-1", "agent": "extractor"}})
+        h._dispatch({"type": "session.execution.ended", "data": {"sessionID": "child-1", "outcome": "completed"}})
+        h.forget("root-1")
+        time.sleep(0.12)
+        self.assertNotIn("root-1", h.backlog)
+        h.unlisten("root-1", q)
+
+        q2 = h.listen("root-2")
+        h._dispatch({"type": "permission.asked", "data": {"id": "per_1", "sessionID": "root-2", "action": "bash", "resources": ["*"]}})
+        h.settle_permission("per_1")
+        events = []
+        while not q2.empty():
+            events.append(q2.get_nowait())
+        self.assertTrue(any(ev.get("t") == "permission-done" and ev.get("id") == "per_1" for ev in events))
+        h.close()
+
+        res, err = mcp_proxy.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search", "arguments": ["bad"]}},
+            base_url="http://127.0.0.1:8766",
+            token="tok",
+        )
+        self.assertIsNone(res)
+        self.assertEqual(err["code"], -32602)
+
+    def test_read_verify_jobs_records_without_startup_race_and_caps_history(self) -> None:
+        src = self._paper("VerifyCapPaper", "Participants improved by 14 percent.")
+        q = knowledge.add_quote(
+            self.ws, src["id"], "Participants improved by 14 percent.", page=1, actor="agent", session_id="ses-read-cap"
+        )
+        item = knowledge.create_item(
+            self.ws,
+            kind="finding",
+            statement="Participants improved by 14 percent.",
+            source_id=src["id"],
+            quote_ids=[q["id"]],
+            actor="agent",
+            model="m/1",
+            session_id="ses-read-cap",
+        )
+        runner = AgentRunner(self.ws, EventBus(), oc=mock.MagicMock())
+        runner.update_settings({"verify_after_read": True})
+        # Calling _verify_after_read directly when read_job_id was not pre-registered must still track it and cap at 64.
+        with mock.patch.object(
+            runner,
+            "start_job",
+            side_effect=lambda **kw: {"id": f"jv-{kw['text']}", "session_id": f"sv-{kw['text']}", "already_running": True},
+        ):
+            for i in range(68):
+                runner._verify_after_read("ses-read-cap", read_job_id=f"job-read-{i}")
+        self.assertEqual(len(runner._read_verify_jobs), 64)
+        self.assertNotIn("job-read-0", runner._read_verify_jobs)
+        self.assertIn("job-read-67", runner._read_verify_jobs)
+        self.assertIn(f"jv-{item['id']}", runner._read_verify_jobs["job-read-67"])
 
 
 if __name__ == "__main__":
