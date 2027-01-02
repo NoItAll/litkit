@@ -98,9 +98,99 @@ def descendant_collection_ids(ws: Workspace, refs: list[str]) -> list[str]:
     return result
 
 
+def _parse_proposal_str_list(val: Any) -> list[str]:
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, list):
+        return list(dict.fromkeys(x.strip() for x in val if isinstance(x, str) and x.strip()))
+    return []
+
+
+def _extract_collection_proposal_reason(
+    row: dict[str, Any],
+    after: dict[str, Any],
+    add_list: list[str],
+    col_name: str,
+    col_id: str,
+) -> str:
+    reasons_raw = after.get("reasons")
+    reasons_map = reasons_raw if isinstance(reasons_raw, dict) else {}
+    for key in (col_name, col_id):
+        val = reasons_map.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if len(add_list) == 1:
+        raw_reason = str(row.get("reason") or "").strip()
+        if not raw_reason or raw_reason in (col_name, col_id):
+            return ""
+        prefix = f"{col_name}: "
+        if raw_reason.startswith(prefix):
+            return raw_reason[len(prefix):].strip()
+        return raw_reason
+    return ""
+
+
+def _open_collection_proposals(
+    ws: Workspace,
+    by_id: dict[str, dict[str, Any]],
+    direct_sources: dict[str, set[str]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Map each collection_id to open AI-proposed non-manuscript source additions (excluding existing direct members)."""
+    by_name = {str(r["name"]): cid for cid, r in by_id.items()}
+    rows = ws.db.conn.execute(
+        """SELECT p.id, p.target_id, p.after_json, p.reason, p.score,
+                  p.origin_actor, p.origin_model, p.created_at, s.id AS source_id
+           FROM proposals p
+           JOIN sources s ON (s.id = p.target_id OR s.slug = p.target_id)
+           WHERE p.status = 'open'
+             AND p.kind = 'edit'
+             AND p.target_type = 'collections'
+             AND s.kind != 'manuscript'
+           ORDER BY p.created_at DESC, p.rowid DESC"""
+    ).fetchall()
+    out: dict[str, list[dict[str, Any]]] = {cid: [] for cid in by_id}
+    seen: set[tuple[str, str]] = set()
+    for r in rows:
+        d = dict(r)
+        sid = str(d["source_id"])
+        try:
+            after = json.loads(d.get("after_json") or "{}")
+        except Exception:
+            continue
+        if not isinstance(after, dict):
+            continue
+        add_list = _parse_proposal_str_list(after.get("add"))
+        if not add_list:
+            continue
+        for entry in add_list:
+            tcid = entry if entry in by_id else by_name.get(entry)
+            if not tcid:
+                continue
+            if sid in direct_sources.get(tcid, set()):
+                continue
+            key = (sid, tcid)
+            if key in seen:
+                continue
+            seen.add(key)
+            col_name = str(by_id[tcid]["name"])
+            out[tcid].append({
+                "proposal_id": str(d["id"]),
+                "source_id": sid,
+                "target_collection_id": tcid,
+                "reason": _extract_collection_proposal_reason(d, after, add_list, col_name, tcid),
+                "score": d.get("score"),
+                "origin_actor": str(d.get("origin_actor") or "agent"),
+                "origin_model": d.get("origin_model"),
+                "created_at": str(d.get("created_at") or ""),
+            })
+    return out
+
+
 def list_collections(ws: Workspace) -> list[dict[str, Any]]:
-    """List all collections with hierarchy path, depth, direct_count, and recursive total_count."""
+    """List all collections with hierarchy path, depth, direct_count, total_count, and pending proposed counts."""
     by_id, children, direct_sources = _collection_tree_meta(ws)
+    proposed_by_col = _open_collection_proposals(ws, by_id, direct_sources)
     out: list[dict[str, Any]] = []
     for cid, row in by_id.items():
         path, depth, _ancestors = tree_path(cid, by_id)
@@ -110,6 +200,8 @@ def list_collections(ws: Workspace) -> list[dict[str, Any]]:
             total_srcs.update(direct_sources.get(did, set()))
         direct_cnt = len(direct_sources.get(cid, set()))
         total_cnt = len(total_srcs)
+        direct_prop_cnt = len(proposed_by_col.get(cid, []))
+        total_prop_cnt = sum(len(proposed_by_col.get(did, [])) for did in desc_ids)
         out.append({
             **row,
             "parent_id": row.get("parent_id"),
@@ -119,17 +211,20 @@ def list_collections(ws: Workspace) -> list[dict[str, Any]]:
             "direct_count": direct_cnt,
             "total_count": total_cnt,
             "source_count": total_cnt,
+            "direct_proposed_count": direct_prop_cnt,
+            "proposed_count": total_prop_cnt,
         })
     out.sort(key=lambda c: (c["path"].lower(), c["name"].lower()))
     return out
 
 
 def get_collection_detail(ws: Workspace, ref: str, *, include_subcollections: bool = True) -> dict[str, Any]:
-    """Return full detail for one collection: breadcrumbs, direct sub-collections, and assigned papers."""
+    """Return full detail for one collection: breadcrumbs, sub-collections, assigned papers, and AI-proposed additions."""
     from .sources import _hydrate_sources_batch
 
     col = _get_collection_row(ws, ref)
     by_id, children, direct_sources = _collection_tree_meta(ws)
+    proposed_by_col = _open_collection_proposals(ws, by_id, direct_sources)
     cid = col["id"]
     path, depth, ancestors = tree_path(cid, by_id)
     desc_ids = tree_descendants(cid, children) if include_subcollections else [cid]
@@ -154,6 +249,8 @@ def get_collection_detail(ws: Workspace, ref: str, *, include_subcollections: bo
             "direct_count": len(direct_sources.get(child_id, set())),
             "total_count": len(ctotal),
             "source_count": len(ctotal),
+            "direct_proposed_count": len(proposed_by_col.get(child_id, [])),
+            "proposed_count": sum(len(proposed_by_col.get(d, [])) for d in cdesc),
         })
     sub_list.sort(key=lambda c: c["name"].lower())
 
@@ -202,6 +299,44 @@ def get_collection_detail(ws: Workspace, ref: str, *, include_subcollections: bo
                 "via_collection_reasons": via_reasons,
             })
 
+    raw_proposed: list[dict[str, Any]] = []
+    for did in desc_ids:
+        raw_proposed.extend(proposed_by_col.get(did, []))
+    proposed_out: list[dict[str, Any]] = []
+    if raw_proposed:
+        prop_sids = sorted({e["source_id"] for e in raw_proposed})
+        prows = [
+            dict(sr)
+            for sr in ws.db.conn.execute(
+                f"SELECT * FROM sources WHERE id IN ({JSON_EACH_SQL}) AND kind != 'manuscript'",
+                (json_id_array(prop_sids),),
+            ).fetchall()
+        ]
+        hydrated_by_id = {str(h["id"]): h for h in _hydrate_sources_batch(ws, prows)}
+        for entry in raw_proposed:
+            hydrated = hydrated_by_id.get(entry["source_id"])
+            if hydrated is None:
+                continue
+            tcid = entry["target_collection_id"]
+            tcol = by_id[tcid]
+            tpath, _, _ = tree_path(tcid, by_id)
+            proposed_out.append({
+                **hydrated,
+                "proposal_id": entry["proposal_id"],
+                "target_collection_id": tcid,
+                "target_collection_name": tcol["name"],
+                "target_collection_path": tpath,
+                "direct_target": tcid == cid,
+                "proposed_reason": entry["reason"],
+                "proposed_score": entry["score"],
+                "proposed_actor": entry["origin_actor"],
+                "proposed_model": entry["origin_model"],
+                "proposed_created_at": entry["created_at"],
+            })
+        proposed_out.sort(key=lambda x: str(x.get("title") or "").lower())
+        proposed_out.sort(key=lambda x: str(x.get("proposed_created_at") or ""), reverse=True)
+        proposed_out.sort(key=lambda x: not bool(x.get("direct_target")))
+
     return {
         **col,
         "parent_id": col.get("parent_id"),
@@ -212,8 +347,11 @@ def get_collection_detail(ws: Workspace, ref: str, *, include_subcollections: bo
         "direct_count": len(direct_sources.get(cid, set())),
         "total_count": len(total_srcs),
         "source_count": len(total_srcs),
+        "direct_proposed_count": len(proposed_by_col.get(cid, [])),
+        "proposed_count": sum(len(proposed_by_col.get(did, [])) for did in all_desc_ids),
         "children": sub_list,
         "sources": sources_out,
+        "proposed_sources": proposed_out,
     }
 
 
@@ -288,7 +426,7 @@ def _rewrite_collection_refs(
                 tx.update_row("sources", {"id": r["id"]}, {"card_json": dump_json(card)})
 
     for r in tx.conn.execute(
-        "SELECT id, target_type, after_json FROM proposals WHERE status = 'open' AND after_json IS NOT NULL AND after_json != ''",
+        "SELECT id, status, target_type, after_json FROM proposals WHERE status IN ('open', 'dismissed') AND after_json IS NOT NULL AND after_json != ''",
     ).fetchall():
         try:
             after = json.loads(r["after_json"] or "{}")
@@ -314,7 +452,7 @@ def _rewrite_collection_refs(
                 changed = True
             if changed:
                 upd: dict[str, Any] = {"after_json": dump_json(after)}
-                if dismiss_empty_ts is not None and not any(
+                if r["status"] == "open" and dismiss_empty_ts is not None and not any(
                     (isinstance(after.get(k), list) and len(after[k]) > 0)
                     or (isinstance(after.get(k), str) and bool(after[k].strip()))
                     for k in ("add", "remove", "collections")
@@ -322,7 +460,7 @@ def _rewrite_collection_refs(
                     upd["status"] = "dismissed"
                     upd["resolved_at"] = dismiss_empty_ts
                 tx.update_row("proposals", {"id": r["id"]}, upd)
-        elif r["target_type"] == "card" and isinstance(after.get("touches_collections"), list):
+        elif r["status"] == "open" and r["target_type"] == "card" and isinstance(after.get("touches_collections"), list):
             updated_tc, did_change = rewrite_list(after["touches_collections"])
             if did_change:
                 after["touches_collections"] = updated_tc

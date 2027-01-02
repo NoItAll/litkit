@@ -895,6 +895,23 @@ export interface paths {
         patch: operations["api_set_collection_source_reason_api_collections__ref__sources__source_ref__patch"];
         trace?: never;
     };
+    "/api/collections/{ref}/proposals/{proposal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Resolve Collection Proposal */
+        post: operations["api_resolve_collection_proposal_api_collections__ref__proposals__proposal_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dossiers": {
         parameters: {
             query?: never;
@@ -3192,6 +3209,14 @@ export interface components {
             description: string;
             /** Parent Id */
             parent_id?: string | null;
+        };
+        /** CollectionProposalDecisionBody */
+        CollectionProposalDecisionBody: {
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "approve" | "exclude";
         };
         /** CollectionSourceReasonBody */
         CollectionSourceReasonBody: {
@@ -6216,6 +6241,44 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["CollectionSourceReasonBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_resolve_collection_proposal_api_collections__ref__proposals__proposal_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ref: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CollectionProposalDecisionBody"];
             };
         };
         responses: {

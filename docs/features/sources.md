@@ -15,8 +15,9 @@ Detail for [FEATURES.md](../FEATURES.md). CLI/API arguments and export catalog: 
 - PICOTS + design profiles, source cards, cited works (*What to read next*), study profiles (including workspace-wide
   field deletion via `DELETE /api/sources/{ref}/profile/{field}`), PDF reference page labels & manual `page_offset`
   numbering, offline venue canonicalization, and human-only edits/renames/deletions.
-- Hierarchical `/collections` tree (`Unassigned Sources`, title+abstract scan/match to Desk with relevance notes,
-  new-collection suggestions, plus upload-date filtering, sorting, and the `Uploaded` column).
+- Hierarchical `/collections` tree (`Unassigned Sources`, title+abstract scan/match with in-collection review of
+  AI-proposed additions via reader overlay/approve/exclude, relevance notes, new-collection suggestions, upload-date
+  filtering, sorting, and `Uploaded` column).
 - Strict manuscript segregation (`sources/manuscripts/`): never enters evidence, search, knowledge, collections,
   reviews, or visualizations.
 

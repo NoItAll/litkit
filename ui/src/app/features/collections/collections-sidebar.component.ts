@@ -11,6 +11,8 @@ export interface CollectionNode {
   child_count: number;
   direct_count: number;
   total_count: number;
+  direct_proposed_count?: number;
+  proposed_count?: number;
   updated_at: string;
 }
 
@@ -136,11 +138,21 @@ export interface CollectionNode {
                 [title]="node.path + (node.description ? ' — ' + node.description : '')"
               >
                 <span class="tree-name">{{ node.name }}</span>
-                <span
-                  class="tree-cnt mono"
-                  [title]="node.direct_count + ' direct · ' + node.total_count + ' total'"
-                >
-                  {{ node.total_count }}
+                <span class="tree-counts">
+                  @if ((node.proposed_count ?? 0) > 0) {
+                    <span
+                      class="tree-proposed mono"
+                      [title]="(node.proposed_count ?? 0) + ' AI-proposed ' + ((node.proposed_count ?? 0) === 1 ? 'addition' : 'additions') + ' awaiting review'"
+                    >
+                      <span aria-hidden="true">+</span>{{ node.proposed_count }}<span class="sr-only"> AI-proposed {{ (node.proposed_count ?? 0) === 1 ? 'addition' : 'additions' }}</span>
+                    </span>
+                  }
+                  <span
+                    class="tree-cnt mono"
+                    [title]="node.direct_count + ' direct · ' + node.total_count + ' total'"
+                  >
+                    {{ node.total_count }}<span class="sr-only"> {{ node.total_count === 1 ? 'source' : 'sources' }}</span>
+                  </span>
                 </span>
               </button>
             </div>
@@ -243,12 +255,28 @@ export interface CollectionNode {
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .tree-counts {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      flex-shrink: 0;
+    }
+    .tree-proposed {
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: var(--warn-fg);
+      background: var(--warn-bg);
+      padding: 0.05rem 0.36rem;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
     .tree-cnt {
       font-size: 0.72rem;
       color: var(--muted);
       padding: 0.05rem 0.4rem;
       border-radius: 999px;
       background: var(--surface-2);
+      flex-shrink: 0;
     }
     .tree-empty { padding: 1.2rem 0.5rem; text-align: center; font-size: 0.82rem; }
   `],

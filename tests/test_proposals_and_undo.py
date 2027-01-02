@@ -1569,6 +1569,225 @@ class TestProposalsAndUndo(unittest.TestCase):
         )
         self.assertEqual(p_cl["target_id"], f"{cl['id']}:{gid}")
 
+    def test_collection_proposed_additions_detail_counts_and_resolve(self) -> None:
+        from litkit.api.human_app import create_human_app
+        from litkit.db import AuthorityError
+        from tests.asgi_client import TestClient
+
+        col_sleep = sources.upsert_collection(self.ws, "Sleep", "Sleep consolidation studies", actor="human")
+        col_rem = sources.upsert_collection(self.ws, "REM", "REM dream studies", parent_id=col_sleep["id"], actor="human")
+        col_mem = sources.upsert_collection(self.ws, "Memory", "Memory retrieval studies", actor="human")
+        col_old = sources.upsert_collection(self.ws, "Legacy", "Legacy tag", actor="human")
+
+        p_direct, _ = self._transcript("p_direct", "Slow-wave sleep enhances declarative recall.")
+        p_multi, _ = self._transcript("p_multi", "Sleep spindles link sleep stages with memory traces.")
+        p_sub, _ = self._transcript("p_sub", "REM theta oscillations support emotional processing.")
+        p_member, _ = self._transcript("p_member", "Already assigned sleep paper.")
+        p_ex, _ = self._transcript("p_ex", "Ambiguous paper proposed for Sleep and Memory.")
+        p_rem_keep, _ = self._transcript("p_rem_keep", "Paper proposed to add to Sleep and remove from Legacy.")
+        sources.add_to_collection(self.ws, p_member["id"], col_sleep["name"], actor="human")
+        sources.add_to_collection(self.ws, p_rem_keep["id"], col_old["name"], actor="human")
+
+        prop_direct = proposals.upsert_collection_proposal(
+            self.ws,
+            p_direct["id"],
+            add=[col_sleep["name"]],
+            reasons={col_sleep["name"]: "Slow-wave sleep enhances declarative recall."},
+            actor="agent",
+            model="openai/gpt-5",
+        )
+        # Also create a duplicate open proposal for p_direct -> Sleep to test dedupe + cleanup
+        proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="collections",
+            target_id=p_direct["id"],
+            after={"add": [col_sleep["name"]]},
+            reason=col_sleep["name"],
+            actor="agent",
+            model="m/dup",
+        )
+        prop_multi = proposals.upsert_collection_proposal(
+            self.ws,
+            p_multi["id"],
+            add=[col_sleep["name"], col_mem["name"]],
+            reasons={col_sleep["name"]: "Sleep spindle fit", col_mem["name"]: "Memory trace fit"},
+            actor="agent",
+            model="openai/gpt-5",
+        )
+        prop_sub = proposals.upsert_collection_proposal(
+            self.ws,
+            p_sub["id"],
+            add=[col_rem["name"]],
+            reason=f"{col_rem['name']}: REM theta fit",
+            actor="agent",
+            model="heuristic",
+        )
+        # Already a direct member of Sleep -> must not appear in Sleep's proposed_sources
+        proposals.upsert_collection_proposal(
+            self.ws, p_member["id"], add=[col_sleep["name"]], actor="agent", model="m/1"
+        )
+        prop_ex = proposals.upsert_collection_proposal(
+            self.ws,
+            p_ex["id"],
+            add=[col_sleep["name"], col_mem["name"]],
+            reasons={col_sleep["name"]: "Weak sleep match", col_mem["name"]: "Strong memory match"},
+            actor="agent",
+            model="openai/gpt-5",
+        )
+        prop_rem_keep = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="collections",
+            target_id=p_rem_keep["id"],
+            after={"add": [col_sleep["name"]], "remove": [col_old["name"]]},
+            reason="Move to Sleep",
+            actor="agent",
+            model="m/1",
+        )
+
+        # 1. list_collections counts: Sleep has 4 direct (p_direct, p_multi, p_ex, p_rem_keep) + 1 in REM (p_sub) = 5 total
+        by_name = {c["name"]: c for c in sources.list_collections(self.ws)}
+        self.assertEqual(by_name["Sleep"]["direct_proposed_count"], 4)
+        self.assertEqual(by_name["Sleep"]["proposed_count"], 5)
+        self.assertEqual(by_name["REM"]["direct_proposed_count"], 1)
+        self.assertEqual(by_name["REM"]["proposed_count"], 1)
+        self.assertEqual(by_name["Memory"]["direct_proposed_count"], 2)
+
+        # 2. get_collection_detail respects include_subcollections and excludes already-assigned members
+        det_inc = sources.get_collection_detail(self.ws, col_sleep["id"], include_subcollections=True)
+        self.assertEqual(len(det_inc["proposed_sources"]), 5)
+        prop_ids_inc = {s["id"] for s in det_inc["proposed_sources"]}
+        self.assertNotIn(p_member["id"], prop_ids_inc)
+        sub_entry = next(s for s in det_inc["proposed_sources"] if s["id"] == p_sub["id"])
+        self.assertFalse(sub_entry["direct_target"])
+        self.assertEqual(sub_entry["target_collection_id"], col_rem["id"])
+        self.assertEqual(sub_entry["target_collection_name"], col_rem["name"])
+        self.assertEqual(sub_entry["proposed_reason"], "REM theta fit")
+
+        det_direct = sources.get_collection_detail(self.ws, col_sleep["id"], include_subcollections=False)
+        self.assertEqual(len(det_direct["proposed_sources"]), 4)
+        self.assertTrue(all(s["direct_target"] for s in det_direct["proposed_sources"]))
+
+        # 3. Agent cannot resolve collection proposals
+        with self.assertRaises(AuthorityError):
+            proposals.resolve_collection_proposal(self.ws, col_sleep["id"], prop_multi["id"], decision="approve", actor="agent")
+
+        # 4. Approve on multi-collection proposal adds to Sleep with reason and leaves Memory open
+        res_app = proposals.resolve_collection_proposal(
+            self.ws, col_sleep["id"], prop_multi["id"], decision="approve", actor="human"
+        )
+        self.assertTrue(res_app["proposal_still_open"])
+        sleep_after = sources.get_collection_detail(self.ws, col_sleep["id"], include_subcollections=False)
+        added_multi = next(s for s in sleep_after["sources"] if s["id"] == p_multi["id"])
+        self.assertEqual(added_multi["collection_reason"], "Sleep spindle fit")
+        mem_after = sources.get_collection_detail(self.ws, col_mem["id"])
+        mem_multi = next(s for s in mem_after["proposed_sources"] if s["id"] == p_multi["id"])
+        self.assertEqual(mem_multi["proposed_reason"], "Memory trace fit")
+
+        # 5. Approve on proposal with `remove: ["Legacy"]` does NOT remove Legacy and keeps proposal open for removal
+        res_keep = proposals.resolve_collection_proposal(
+            self.ws, col_sleep["id"], prop_rem_keep["id"], decision="approve", actor="human"
+        )
+        self.assertTrue(res_keep["proposal_still_open"])
+        self.assertIn(col_old["name"], sources.get_source(self.ws, p_rem_keep["id"])["collections"])
+        self.assertIn(col_sleep["name"], sources.get_source(self.ws, p_rem_keep["id"])["collections"])
+
+        # 6. Exclude on multi-collection proposal keeps Memory open AND prevents re-suggesting Sleep when skip_dismissed=True
+        res_ex = proposals.resolve_collection_proposal(
+            self.ws, col_sleep["id"], prop_ex["id"], decision="exclude", actor="human"
+        )
+        self.assertTrue(res_ex["proposal_still_open"])
+        self.assertNotIn(col_sleep["name"], sources.get_source(self.ws, p_ex["id"])["collections"])
+        mem_after2 = sources.get_collection_detail(self.ws, col_mem["id"])
+        self.assertTrue(any(s["id"] == p_ex["id"] for s in mem_after2["proposed_sources"]))
+        resuggest = proposals.upsert_collection_proposal(
+            self.ws, p_ex["id"], add=[col_sleep["name"]], actor="agent", model="m/1", skip_dismissed=True
+        )
+        self.assertTrue(resuggest.get("already_dismissed"))
+
+        # 7. HTTP API endpoint works end-to-end and clears duplicate open proposals on exclude
+        app = create_human_app(self.ws, token="tok-col-prop")
+        client = TestClient(app, base_url="http://127.0.0.1:8765")
+        client.get("/?token=tok-col-prop", follow_redirects=False)
+        headers = {"X-Litdesk": "1"}
+
+        r_get = client.get(f"/api/collections/{col_sleep['id']}")
+        self.assertEqual(r_get.status_code, 200)
+        p_direct_entry = next(s for s in r_get.json()["proposed_sources"] if s["id"] == p_direct["id"])
+
+        r_ex = client.post(
+            f"/api/collections/{col_sleep['id']}/proposals/{p_direct_entry['proposal_id']}",
+            json={"decision": "exclude"},
+            headers=headers,
+        )
+        self.assertEqual(r_ex.status_code, 200)
+        self.assertFalse(r_ex.json()["proposal_still_open"])
+        # Duplicate proposal for p_direct -> Sleep was also cleaned up
+        r_get2 = client.get(f"/api/collections/{col_sleep['id']}")
+        self.assertFalse(any(s["id"] == p_direct["id"] for s in r_get2.json()["proposed_sources"]))
+
+        # Approving sub-collection proposal via its target collection id works
+        r_sub = client.post(
+            f"/api/collections/{col_rem['id']}/proposals/{prop_sub['id']}",
+            json={"decision": "approve"},
+            headers=headers,
+        )
+        self.assertEqual(r_sub.status_code, 200)
+        self.assertIn(col_rem["name"], sources.get_source(self.ws, p_sub["id"])["collections"])
+
+        # Re-submitting already resolved proposal returns 400
+        r_again = client.post(
+            f"/api/collections/{col_rem['id']}/proposals/{prop_sub['id']}",
+            json={"decision": "approve"},
+            headers=headers,
+        )
+        self.assertEqual(r_again.status_code, 400)
+
+        # 8. Bug 2 regression: upsert_collection_proposal(merge=False) preserves pending `remove` entries
+        up_keep = proposals.upsert_collection_proposal(
+            self.ws, p_rem_keep["id"], add=[col_mem["name"]], actor="agent", model="m/1", merge=False
+        )
+        self.assertEqual(up_keep["after"].get("add"), [col_mem["name"]])
+        self.assertEqual(up_keep["after"].get("remove"), [col_old["name"]])
+
+        # 9. Bug 3 regression: mixed collection ID/name keys preserve sibling reasons and honor skip_dismissed across ID/name
+        p_mixed, _ = self._transcript("p_mixed", "Mixed ID/name collection proposal.")
+        prop_mixed = proposals.create_proposal(
+            self.ws,
+            kind="edit",
+            target_type="collections",
+            target_id=p_mixed["id"],
+            after={"add": [col_sleep["id"], col_mem["id"]], "reasons": {col_sleep["name"]: "Sleep reason", col_mem["name"]: "Memory reason"}},
+            actor="agent",
+            model="m/1",
+        )
+        proposals.resolve_collection_proposal(self.ws, col_sleep["id"], prop_mixed["id"], decision="exclude", actor="human")
+        mem_mixed = next(s for s in sources.get_collection_detail(self.ws, col_mem["id"])["proposed_sources"] if s["id"] == p_mixed["id"])
+        self.assertEqual(mem_mixed["proposed_reason"], "Memory reason")
+        # ID-based dismissed proposal also blocks name-based re-suggestion under skip_dismissed=True
+        p_id_dis, _ = self._transcript("p_id_dis", "ID-dismissed paper.")
+        prop_id_dis = proposals.create_proposal(
+            self.ws, kind="edit", target_type="collections", target_id=p_id_dis["id"], after={"add": [col_sleep["id"]]}, actor="agent", model="m/1"
+        )
+        proposals.dismiss_proposal(self.ws, prop_id_dis["id"], actor="human")
+        self.assertTrue(
+            proposals.upsert_collection_proposal(self.ws, p_id_dis["id"], add=[col_sleep["name"]], actor="agent", model="m/1", skip_dismissed=True).get("already_dismissed")
+        )
+
+        # 10. Bug 1 regression: renaming updates dismissed tombstones; deleting clears them so name reuse is unblocked
+        sources.update_collection(self.ws, col_sleep["id"], name="Sleep Studies", actor="human")
+        self.assertTrue(
+            proposals.upsert_collection_proposal(self.ws, p_ex["id"], add=["Sleep Studies"], actor="agent", model="m/1", skip_dismissed=True).get("already_dismissed")
+        )
+        sources.delete_collection(self.ws, col_sleep["id"], actor="human")
+        col_reborn = sources.upsert_collection(self.ws, "Sleep Studies", "Fresh collection reusing deleted name", actor="human")
+        reborn_prop = proposals.upsert_collection_proposal(
+            self.ws, p_ex["id"], add=[col_reborn["name"]], actor="agent", model="m/1", skip_dismissed=True
+        )
+        self.assertFalse(reborn_prop.get("already_dismissed"))
+        self.assertEqual(reborn_prop["status"], "open")
+
 
 if __name__ == "__main__":
     unittest.main()

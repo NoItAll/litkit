@@ -22,7 +22,9 @@ from ._proposal_handlers import (
     _normalize_after,
     _resolve_about_source_id,
     _resolve_viz_after,
+    _validate_str_or_str_list,
 )
+from .collections import _extract_collection_proposal_reason, _get_collection_row, add_to_collection
 from .knowledge import BUILTIN_CLAIM_TYPES
 from .synthesis import copy_viz_slug, resolve_viz_citation_labels, viz_allowed_dossier_ids, viz_diff_summary
 from .workspace import Workspace, dump_json, refuse_remote, valid_slug
@@ -470,6 +472,28 @@ def apply_viz_proposal_as_copy(
     return {"proposal": prop, "viz": saved}
 
 
+def _collection_token_maps(conn: Any) -> tuple[dict[str, str], dict[str, str]]:
+    """Return `(id_to_name, name_to_id)` lookup maps for all collections."""
+    id_to_name: dict[str, str] = {}
+    name_to_id: dict[str, str] = {}
+    for r in conn.execute("SELECT id, name FROM collections").fetchall():
+        cid, cname = str(r["id"]), str(r["name"])
+        id_to_name[cid] = cname
+        name_to_id[cname] = cid
+    return id_to_name, name_to_id
+
+
+def _expand_collection_tokens(tokens: set[str], id_to_name: dict[str, str], name_to_id: dict[str, str]) -> set[str]:
+    """Expand a set of collection IDs/names so both ID and name match for every referenced collection."""
+    out = set(tokens)
+    for tok in list(tokens):
+        if tok in id_to_name:
+            out.add(id_to_name[tok])
+        if tok in name_to_id:
+            out.add(name_to_id[tok])
+    return out
+
+
 def upsert_collection_proposal(
     ws: Workspace,
     source_id: str,
@@ -505,9 +529,11 @@ def upsert_collection_proposal(
     with ws.db.transaction(actor=actor, session_id=session_id, tool="propose", summary=f"collection suggestions {source_id}") as tx:
         if tx.conn.execute("SELECT 1 FROM sources WHERE id = ?", (source_id,)).fetchone() is None:
             raise LookupError(f"source not found: {source_id}")
+        id_to_name, name_to_id = _collection_token_maps(tx.conn)
         if skip_dismissed:
             dismissed_cols: set[str] = set()
             last_dismissed: dict[str, Any] | None = None
+            clean_add_expanded = _expand_collection_tokens(set(clean_add), id_to_name, name_to_id)
             for drow in tx.conn.execute(
                 "SELECT * FROM proposals WHERE status = 'dismissed' AND kind = 'edit' AND target_type = 'collections' AND target_id = ? ORDER BY created_at DESC",
                 (source_id,),
@@ -520,13 +546,20 @@ def upsert_collection_proposal(
                     continue
                 raw_da = da.get("add")
                 da_list = [raw_da] if isinstance(raw_da, str) else (list(raw_da) if isinstance(raw_da, list) else [])
-                d_names = {str(c).strip() for c in da_list if str(c).strip()}
+                d_names = _expand_collection_tokens(
+                    {str(c).strip() for c in da_list if str(c).strip()},
+                    id_to_name,
+                    name_to_id,
+                )
                 if d_names:
                     dismissed_cols.update(d_names)
-                    if last_dismissed is None and (d_names & set(clean_add)):
+                    if last_dismissed is None and (d_names & clean_add_expanded):
                         last_dismissed = dict(drow)
             if dismissed_cols:
-                remaining_add = [c for c in clean_add if c not in dismissed_cols]
+                remaining_add = [
+                    c for c in clean_add
+                    if not (_expand_collection_tokens({c}, id_to_name, name_to_id) & dismissed_cols)
+                ]
                 if not remaining_add and last_dismissed is not None:
                     return {
                         **_enrich_proposal(ws, last_dismissed),
@@ -547,61 +580,69 @@ def upsert_collection_proposal(
             (source_id,),
         ).fetchone()
         if existing is not None:
+            try:
+                prev_after = json.loads(existing["after_json"] or "{}")
+            except ValueError:
+                prev_after = {}
+            if not isinstance(prev_after, dict):
+                prev_after = {}
             if merge:
-                try:
-                    prev_after = json.loads(existing["after_json"] or "{}")
-                except ValueError:
-                    prev_after = {}
-                if not isinstance(prev_after, dict):
-                    prev_after = {}
-                cur_member_names = {
-                    str(r["name"])
-                    for r in tx.conn.execute(
-                        """SELECT c.name FROM source_collections sc
-                           JOIN collections c ON c.id = sc.collection_id
-                           WHERE sc.source_id = ?""",
-                        (source_id,),
-                    ).fetchall()
-                }
+                cur_member_tokens: set[str] = set()
+                for r in tx.conn.execute(
+                    """SELECT c.id, c.name FROM source_collections sc
+                       JOIN collections c ON c.id = sc.collection_id
+                       WHERE sc.source_id = ?""",
+                    (source_id,),
+                ).fetchall():
+                    cur_member_tokens.add(str(r["id"]))
+                    cur_member_tokens.add(str(r["name"]))
                 raw_prev_add = prev_after.get("add")
                 prev_add_list = [raw_prev_add] if isinstance(raw_prev_add, str) else (list(raw_prev_add) if isinstance(raw_prev_add, list) else [])
                 prev_add = [
-                    str(c).strip()
+                    id_to_name.get(str(c).strip(), str(c).strip())
                     for c in prev_add_list
-                    if str(c).strip() and str(c).strip() not in cur_member_names
+                    if str(c).strip() and str(c).strip() not in cur_member_tokens
                 ]
                 prev_reasons_raw = prev_after.get("reasons") if isinstance(prev_after.get("reasons"), dict) else {}
+                prev_reasons_by_name: dict[str, str] = {}
+                for rk, rv in prev_reasons_raw.items():
+                    if isinstance(rk, str) and isinstance(rv, str) and rv.strip():
+                        ck = rk.strip()
+                        prev_reasons_by_name[id_to_name.get(ck, ck)] = rv.strip()[:500]
                 merged_add = list(dict.fromkeys([*prev_add, *clean_add]))
                 merged_reasons: dict[str, str] = {}
                 for col_name in merged_add:
                     if col_name in clean_reasons:
                         merged_reasons[col_name] = clean_reasons[col_name]
-                    elif col_name in prev_reasons_raw and str(prev_reasons_raw[col_name]).strip():
-                        merged_reasons[col_name] = str(prev_reasons_raw[col_name]).strip()[:500]
+                    elif col_name in prev_reasons_by_name:
+                        merged_reasons[col_name] = prev_reasons_by_name[col_name]
                 after_payload = {"add": merged_add}
                 if merged_reasons:
                     after_payload["reasons"] = merged_reasons
-                raw_prev_rem = prev_after.get("remove")
-                prev_rem_list = (
-                    [raw_prev_rem]
-                    if isinstance(raw_prev_rem, str)
-                    else (list(raw_prev_rem) if isinstance(raw_prev_rem, list) else [])
-                )
-                merged_add_set = set(merged_add)
-                clean_prev_rem = list(
-                    dict.fromkeys(
-                        str(c).strip()
-                        for c in prev_rem_list
-                        if str(c).strip() and str(c).strip() not in merged_add_set
-                    )
-                )
-                if clean_prev_rem:
-                    after_payload["remove"] = clean_prev_rem
                 eff_reason = "; ".join(
                     f"{c}: {merged_reasons[c]}" if c in merged_reasons else c for c in merged_add
                 )[:1000] or eff_reason
                 if existing["score"] is not None:
                     eff_score = max(float(existing["score"]), float(eff_score)) if eff_score is not None else float(existing["score"])
+            # Preserve any non-conflicting pending `remove` entries on existing open proposals (both merge=True and merge=False)
+            raw_prev_rem = prev_after.get("remove")
+            prev_rem_list = (
+                [raw_prev_rem]
+                if isinstance(raw_prev_rem, str)
+                else (list(raw_prev_rem) if isinstance(raw_prev_rem, list) else [])
+            )
+            final_add_tokens = _expand_collection_tokens(
+                set(after_payload.get("add") or []), id_to_name, name_to_id
+            )
+            clean_prev_rem = list(
+                dict.fromkeys(
+                    str(c).strip()
+                    for c in prev_rem_list
+                    if str(c).strip() and str(c).strip() not in final_add_tokens
+                )
+            )
+            if clean_prev_rem:
+                after_payload["remove"] = clean_prev_rem
             row = tx.update_row(
                 "proposals",
                 {"id": existing["id"]},
@@ -639,3 +680,181 @@ def upsert_collection_proposal(
                 {"id": pid},
             )
     return _enrich_proposal(ws, row)
+
+
+def _prune_collection_from_proposal(
+    tx: Any,
+    prow: dict[str, Any],
+    target_tokens: set[str],
+    col_name: str,
+    *,
+    terminal_status: str,
+    ts: str,
+) -> tuple[bool, bool]:
+    """Remove `target_tokens` from an open edit/collections proposal, resolving it if nothing remains."""
+    try:
+        after = json.loads(prow.get("after_json") or "{}")
+    except Exception:
+        return False, False
+    if not isinstance(after, dict):
+        return False, False
+    try:
+        add_list = _validate_str_or_str_list(after.get("add"), "collections proposal 'add'")
+        rem_list = _validate_str_or_str_list(after.get("remove"), "collections proposal 'remove'")
+    except ValueError:
+        return False, False
+    if not any(c in target_tokens for c in add_list):
+        return False, False
+    remaining_add = [c for c in add_list if c not in target_tokens]
+    if not remaining_add and not rem_list:
+        upd: dict[str, Any] = {"status": terminal_status, "resolved_at": ts}
+        if terminal_status == "dismissed" and col_name not in add_list:
+            upd["after_json"] = dump_json({"add": [col_name]})
+        tx.update_row("proposals", {"id": prow["id"]}, upd)
+        return True, True
+    id_to_name, name_to_id = _collection_token_maps(tx.conn)
+    rem_tokens = _expand_collection_tokens(set(remaining_add), id_to_name, name_to_id)
+    reasons_raw = after.get("reasons") if isinstance(after.get("reasons"), dict) else {}
+    rem_reasons: dict[str, str] = {}
+    for k, v in reasons_raw.items():
+        if not isinstance(k, str) or not isinstance(v, str) or not v.strip():
+            continue
+        ck = k.strip()
+        if ck in rem_tokens:
+            rem_reasons[ck] = v.strip()
+    next_after: dict[str, Any] = {}
+    if remaining_add:
+        next_after["add"] = remaining_add
+    if rem_reasons:
+        next_after["reasons"] = rem_reasons
+    if rem_list:
+        next_after["remove"] = rem_list
+    if remaining_add:
+        parts: list[str] = []
+        for c in remaining_add:
+            rtxt = rem_reasons.get(c) or rem_reasons.get(id_to_name.get(c, "")) or rem_reasons.get(name_to_id.get(c, ""))
+            label = id_to_name.get(c, c)
+            parts.append(f"{label}: {rtxt}" if rtxt else label)
+        next_reason = "; ".join(parts)[:1000]
+    else:
+        next_reason = str(prow.get("reason") or "")
+    tx.update_row(
+        "proposals",
+        {"id": prow["id"]},
+        {"after_json": dump_json(next_after), "reason": next_reason},
+    )
+    return True, False
+
+
+def resolve_collection_proposal(
+    ws: Workspace,
+    collection_ref: str,
+    proposal_id: str,
+    *,
+    decision: str,
+    actor: Actor = "human",
+) -> dict[str, Any]:
+    """Approve or exclude one collection's proposed addition without clobbering sibling collection suggestions."""
+    if actor != "human":
+        raise AuthorityError("resolving collection proposals is human-only")
+    if decision not in ("approve", "exclude"):
+        raise ValueError(f"decision must be 'approve' or 'exclude', got {decision!r}")
+
+    ts = now_iso()
+    terminal_status = "accepted" if decision == "approve" else "dismissed"
+    with ws.db.transaction(
+        actor="human",
+        tool=f"collection_proposal_{decision}",
+        summary=f"{decision} collection proposal {proposal_id}",
+    ) as tx:
+        col = _get_collection_row(ws, collection_ref)
+        col_id = str(col["id"])
+        col_name = str(col["name"])
+        target_tokens = {col_name, col_id}
+
+        prow = tx.fetch_one("proposals", {"id": proposal_id})
+        if prow is None:
+            raise LookupError(f"proposal not found: {proposal_id}")
+        if prow["status"] != "open":
+            raise ValueError(f"proposal {proposal_id} is already {prow['status']}")
+        if prow["kind"] != "edit" or prow["target_type"] != "collections":
+            raise ValueError(f"proposal {proposal_id} is not a collection proposal")
+
+        srow = tx.conn.execute(
+            "SELECT id, slug FROM sources WHERE id = ? OR slug = ?",
+            (prow["target_id"], prow["target_id"]),
+        ).fetchone()
+        if srow is None:
+            raise LookupError(f"source not found: {prow['target_id']}")
+        source_id = str(srow["id"])
+        source_slug = str(srow["slug"])
+        require_non_manuscript(tx.conn, source_id, what="collections")
+
+        try:
+            after = json.loads(prow["after_json"] or "{}")
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"proposal 'after' payload is not valid JSON: {exc}") from exc
+        if not isinstance(after, dict):
+            raise ValueError("proposal 'after' payload must be a JSON object")
+        add_list = _validate_str_or_str_list(after.get("add"), "collections proposal 'add'")
+        if not any(c in target_tokens for c in add_list):
+            raise ValueError(f"proposal {proposal_id} does not propose adding to {col_name}")
+
+        reason_txt = _extract_collection_proposal_reason(prow, after, add_list, col_name, col_id)
+        if decision == "approve":
+            add_to_collection(ws, source_id, col_name, reason=reason_txt or None, actor="human")
+
+        _, fully_resolved = _prune_collection_from_proposal(
+            tx, prow, target_tokens, col_name, terminal_status=terminal_status, ts=ts,
+        )
+
+        # Also prune duplicate open edit/collections proposals for the same (source, collection)
+        sibling_rows = [
+            dict(r)
+            for r in tx.conn.execute(
+                "SELECT * FROM proposals WHERE status = 'open' AND kind = 'edit' AND target_type = 'collections' "
+                "AND (target_id = ? OR target_id = ?) AND id != ?",
+                (source_id, source_slug, proposal_id),
+            ).fetchall()
+        ]
+        for sprop in sibling_rows:
+            _prune_collection_from_proposal(
+                tx, sprop, target_tokens, col_name, terminal_status=terminal_status, ts=ts,
+            )
+
+        if decision == "exclude" and not fully_resolved:
+            # Record a dismissed entry for this specific collection so skip_dismissed=True skips re-suggesting it.
+            dismissed_after = {"add": [col_name]}
+            pid = _next_proposal_id(
+                tx,
+                {"kind": "edit", "target_type": "collections", "target_id": source_id, "after": dismissed_after, "ts": ts},
+            )
+            tx.insert_row(
+                "proposals",
+                {
+                    "id": pid,
+                    "kind": "edit",
+                    "target_type": "collections",
+                    "target_id": source_id,
+                    "before_json": None,
+                    "after_json": dump_json(dismissed_after),
+                    "reason": reason_txt or col_name,
+                    "score": prow.get("score"),
+                    "status": "dismissed",
+                    "origin_actor": prow.get("origin_actor") or "agent",
+                    "origin_model": prow.get("origin_model"),
+                    "created_at": ts,
+                    "resolved_at": ts,
+                },
+                {"id": pid},
+            )
+
+    return {
+        "proposal_id": proposal_id,
+        "collection_id": col_id,
+        "collection_name": col_name,
+        "source_id": source_id,
+        "decision": decision,
+        "status": terminal_status,
+        "proposal_still_open": not fully_resolved,
+    }

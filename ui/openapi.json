@@ -2756,6 +2756,66 @@
         }
       }
     },
+    "/api/collections/{ref}/proposals/{proposal_id}": {
+      "post": {
+        "summary": "Api Resolve Collection Proposal",
+        "operationId": "api_resolve_collection_proposal_api_collections__ref__proposals__proposal_id__post",
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Ref"
+            }
+          },
+          {
+            "name": "proposal_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Proposal Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CollectionProposalDecisionBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api Resolve Collection Proposal Api Collections  Ref  Proposals  Proposal Id  Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/dossiers": {
       "get": {
         "summary": "Api List Dossiers",
@@ -11070,6 +11130,24 @@
           "name"
         ],
         "title": "CollectionBody"
+      },
+      "CollectionProposalDecisionBody": {
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "exclude"
+            ],
+            "title": "Decision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "decision"
+        ],
+        "title": "CollectionProposalDecisionBody"
       },
       "CollectionSourceReasonBody": {
         "properties": {

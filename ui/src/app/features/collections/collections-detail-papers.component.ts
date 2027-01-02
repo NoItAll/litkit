@@ -30,16 +30,6 @@ export interface ScanSummary {
           @if (hasActiveSourceFilter()) {
             <button type="button" class="ghost sm" (click)="clearSourceFilters.emit()">Clear filters</button>
           }
-          @if (Number(col()['child_count'] || 0) > 0) {
-            <label class="check-inline muted">
-              <input
-                type="checkbox"
-                [checked]="includeSubcollections()"
-                (change)="toggleIncludeSub.emit($any($event.target).checked)"
-              />
-              <span>Include sub-collections</span>
-            </label>
-          }
         </div>
 
         <div class="row sec-actions">
@@ -67,7 +57,7 @@ export interface ScanSummary {
                 ? 'No library sources to scan'
                 : scannableCount() === 0
                   ? 'All library sources are already in this collection'
-                  : 'Screen ' + scannableCount() + ' library source(s) not yet in this collection and suggest matches on Desk'"
+                  : 'Screen ' + scannableCount() + ' library source(s) not yet in this collection and propose matches'"
             >
               Scan library ({{ scannableCount() }})
             </button>
@@ -100,10 +90,10 @@ export interface ScanSummary {
           <div class="scan-banner row between" role="status">
             <span>
               Suggested <strong>{{ scanSum.matched }}</strong> {{ scanSum.matched === 1 ? 'source' : 'sources' }}
-              for <strong>{{ scanSum.collectionName }}</strong> (scanned {{ scanSum.scanned }}@if (scanSum.stopped) {, stopped early}).
+              for <strong>{{ scanSum.collectionName }}</strong> (scanned {{ scanSum.scanned }}@if (scanSum.stopped) {, stopped early}) — review in AI-Proposed Additions above or on Desk.
             </span>
             <div class="row">
-              <a routerLink="/" class="btn primary sm">Review on Desk →</a>
+              <a routerLink="/" class="btn ghost sm">Desk →</a>
               <button type="button" class="ghost sm" (click)="dismissScanSummary.emit()">Dismiss</button>
             </div>
           </div>
@@ -393,7 +383,6 @@ export class CollectionsDetailPapersComponent {
   readonly detailTotalPapers = input<number>(0);
   readonly filteredDetailPapers = input<Record<string, unknown>[]>([]);
   readonly hasActiveSourceFilter = input<boolean>(false);
-  readonly includeSubcollections = input<boolean>(true);
   readonly scanningCollection = input<boolean>(false);
   readonly scanningCollectionId = input<string>('');
   readonly scanningCollectionName = input<string>('');
@@ -420,7 +409,6 @@ export class CollectionsDetailPapersComponent {
   readonly formatUploadedFullFn = input<(src: Record<string, unknown>) => string>(() => '');
 
   readonly clearSourceFilters = output<void>();
-  readonly toggleIncludeSub = output<boolean>();
   readonly scanLibrary = output<void>();
   readonly stopScan = output<void>();
   readonly dismissScanSummary = output<void>();

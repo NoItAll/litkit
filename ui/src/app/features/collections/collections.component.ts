@@ -4,6 +4,7 @@ import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService } from '../../core/api.service';
+import { CiteModalService } from '../../core/cite-modal.service';
 import {
   CollectionSortBy,
   UploadDateFilter,
@@ -24,6 +25,7 @@ import {
   CollectionsDetailPapersComponent,
   type ScanSummary,
 } from './collections-detail-papers.component';
+import { CollectionsProposedPapersComponent } from './collections-proposed-papers.component';
 import {
   type CollectionNode,
   CollectionsSidebarComponent,
@@ -44,6 +46,7 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
     RouterLink,
     CollectionsSidebarComponent,
     CollectionsSuggestionsPanelComponent,
+    CollectionsProposedPapersComponent,
     CollectionsDetailPapersComponent,
   ],
   template: `
@@ -227,12 +230,27 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
             <header class="detail-head row between">
               <div class="head-title-block">
                 <h1>{{ col['name'] }}</h1>
-                <p class="muted sub-line">
-                  {{ col['direct_count'] }} direct
+                <div class="row sub-meta-row">
+                  <p class="muted sub-line">
+                    {{ col['direct_count'] }} direct
+                    @if (Number(col['child_count'] || 0) > 0) {
+                      · {{ col['total_count'] }} total across {{ col['child_count'] }} {{ Number(col['child_count']) === 1 ? 'sub-collection' : 'sub-collections' }}
+                    }
+                    @if (proposedSources().length > 0) {
+                      · {{ proposedSources().length }} AI-proposed {{ proposedSources().length === 1 ? 'addition' : 'additions' }}
+                    }
+                  </p>
                   @if (Number(col['child_count'] || 0) > 0) {
-                    · {{ col['total_count'] }} total across {{ col['child_count'] }} {{ Number(col['child_count']) === 1 ? 'sub-collection' : 'sub-collections' }}
+                    <label class="check-inline muted sub-scope-toggle">
+                      <input
+                        type="checkbox"
+                        [checked]="includeSubcollections()"
+                        (change)="toggleIncludeSub($any($event.target).checked)"
+                      />
+                      <span>Include sub-collections</span>
+                    </label>
                   }
-                </p>
+                </div>
               </div>
 
               <div class="row head-actions">
@@ -326,7 +344,17 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
                     <button type="button" class="sub-card" (click)="selectCollection(String(sub['id']))">
                       <div class="row between sub-card-top">
                         <strong>{{ sub['name'] }}</strong>
-                        <span class="chip mono">{{ sub['total_count'] }}</span>
+                        <div class="row sub-card-chips">
+                          @if (Number(sub['proposed_count'] || 0) > 0) {
+                            <span
+                              class="chip sub-proposed-chip mono"
+                              [title]="sub['proposed_count'] + ' AI-proposed ' + (Number(sub['proposed_count']) === 1 ? 'addition' : 'additions')"
+                            >
+                              <span aria-hidden="true">+{{ sub['proposed_count'] }}</span><span class="sr-only">{{ sub['proposed_count'] }} AI-proposed {{ Number(sub['proposed_count']) === 1 ? 'addition' : 'additions' }}</span>
+                            </span>
+                          }
+                          <span class="chip mono">{{ sub['total_count'] }}</span>
+                        </div>
                       </div>
                       @if (sub['description']) {
                         <p class="muted sub-desc">{{ sub['description'] }}</p>
@@ -339,12 +367,24 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
               </section>
             }
 
+            @if (proposedSources().length > 0) {
+              <lk-collections-proposed-papers
+                [col]="col"
+                [proposedSources]="proposedSources()"
+                [busyProposals]="busyProposals()"
+                [paperMetaFn]="paperMetaBound"
+                [venueYearFn]="venueYearBound"
+                (openReader)="openProposedInReader($event)"
+                (approve)="resolveProposedAddition($event, 'approve')"
+                (exclude)="resolveProposedAddition($event, 'exclude')"
+              />
+            }
+
             <lk-collections-detail-papers
               [col]="col"
               [detailTotalPapers]="detailTotalPapers()"
               [filteredDetailPapers]="filteredDetailPapers()"
               [hasActiveSourceFilter]="hasActiveSourceFilter()"
-              [includeSubcollections]="includeSubcollections()"
               [scanningCollection]="scanningCollection()"
               [scanningCollectionId]="scanningCollectionId()"
               [scanningCollectionName]="scanningCollectionName()"
@@ -369,7 +409,6 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
               [formatUploadedFn]="formatUploadedBound"
               [formatUploadedFullFn]="formatUploadedFullBound"
               (clearSourceFilters)="clearSourceFilters()"
-              (toggleIncludeSub)="toggleIncludeSub($event)"
               (scanLibrary)="scanLibraryForCollection(col)"
               (stopScan)="stopCollectionScan()"
               (dismissScanSummary)="lastScanSummary.set(null)"
@@ -522,6 +561,17 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
       overflow: hidden;
       background: var(--bg);
     }
+    @media (max-width: 900px) {
+      .col-workspace {
+        grid-template-columns: 210px minmax(0, 1fr);
+      }
+    }
+    @media (max-width: 720px) {
+      .col-workspace {
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(180px, 34vh) minmax(0, 1fr);
+      }
+    }
     .col-main {
       height: 100%;
       overflow-y: auto;
@@ -546,7 +596,9 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
     .crumb-cur { font-weight: 600; color: var(--text); }
     .detail-head { align-items: flex-start; gap: 0.75rem; flex-wrap: wrap; }
     .detail-head h1 { margin: 0 0 0.2rem; }
+    .sub-meta-row { gap: 0.4rem 0.85rem; align-items: center; }
     .sub-line { margin: 0; font-size: 0.88rem; }
+    .sub-scope-toggle { font-size: 0.82rem; }
     .head-actions { flex-wrap: wrap; }
     .edit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
     .desc-card { padding: 0.85rem 1rem; }
@@ -573,6 +625,8 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
     }
     .sub-card-top { min-width: 0; gap: 0.4rem; }
     .sub-card-top strong { min-width: 0; overflow-wrap: anywhere; }
+    .sub-card-chips { gap: 0.25rem; flex-shrink: 0; }
+    .sub-proposed-chip { background: var(--warn-bg); color: var(--warn-fg); border-color: transparent; font-weight: 600; }
     .meta-venue-inline { display: none; }
     @media (max-width: 1200px) {
       .col-venue { display: none; }
@@ -613,6 +667,7 @@ const COLLECTIONS_SSE_TABLES = new Set(['collections', 'sources', 'source_collec
 })
 export class CollectionsComponent {
   private readonly api = inject(ApiService);
+  private readonly citeModal = inject(CiteModalService, { optional: true });
   private readonly destroyRef = inject(DestroyRef);
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
@@ -682,6 +737,7 @@ export class CollectionsComponent {
   readonly editingReasonSourceId = signal('');
   readonly editingReasonDraft = signal('');
   readonly savingReason = signal(false);
+  readonly busyProposals = signal<Record<string, 'approve' | 'exclude'>>({});
 
   newName = '';
   newParentId = '';
@@ -768,6 +824,11 @@ export class CollectionsComponent {
     const d = this.detail();
     const list = (d?.['sources'] as Record<string, unknown>[] | undefined) ?? [];
     return this.filterAndSortSources(list, true);
+  });
+
+  readonly proposedSources = computed<Record<string, unknown>[]>(() => {
+    const d = this.detail();
+    return (d?.['proposed_sources'] as Record<string, unknown>[] | undefined) ?? [];
   });
 
   private filterAndSortSources(
@@ -1056,14 +1117,16 @@ export class CollectionsComponent {
   }
 
   async loadAll(): Promise<void> {
+    if (this.destroyed) return;
     const seq = ++this.loadSeq;
     this.loadError.set('');
+    let detailPromise: Promise<void> | null = null;
     try {
       const [colsRes, srcsRes] = await Promise.all([
         this.api.client.GET('/api/collections'),
         this.api.client.GET('/api/sources', { params: { query: { include_manuscripts: false } } }),
       ]);
-      if (seq !== this.loadSeq) return;
+      if (this.destroyed || seq !== this.loadSeq) return;
       const colsErr = (colsRes as { error?: unknown }).error;
       if (colsErr) {
         this.loadError.set(extractError(colsErr, 'Could not load collections'));
@@ -1079,20 +1142,22 @@ export class CollectionsComponent {
           child_count: Number(c['child_count'] ?? 0),
           direct_count: Number(c['direct_count'] ?? c['source_count'] ?? 0),
           total_count: Number(c['total_count'] ?? c['source_count'] ?? 0),
+          direct_proposed_count: Number(c['direct_proposed_count'] ?? 0),
+          proposed_count: Number(c['proposed_count'] ?? 0),
           updated_at: String(c['updated_at'] ?? ''),
         }));
         this.collections.set(nodes);
         const cur = this.selectedId();
         if (!cur && nodes.length > 0) {
           this.selectedId.set(nodes[0].id);
-          void this.loadDetail(nodes[0].id);
+          detailPromise = this.loadDetail(nodes[0].id);
         } else if (cur && cur !== '__unassigned__') {
           if (nodes.some((n) => n.id === cur)) {
-            void this.loadDetail(cur);
+            detailPromise = this.loadDetail(cur);
           } else if (nodes.length > 0) {
             this.selectedId.set(nodes[0].id);
             void this.router.navigate(['/collections', nodes[0].id], { replaceUrl: true });
-            void this.loadDetail(nodes[0].id);
+            detailPromise = this.loadDetail(nodes[0].id);
           } else {
             this.selectedId.set('');
             this.detail.set(null);
@@ -1109,10 +1174,13 @@ export class CollectionsComponent {
       }
       this.pruneSelectedPapers();
     } catch (err) {
-      if (seq !== this.loadSeq) return;
+      if (this.destroyed || seq !== this.loadSeq) return;
       this.loadError.set(extractError(err, 'Could not load collections'));
     } finally {
-      if (seq === this.loadSeq) this.loading.set(false);
+      if (!this.destroyed && seq === this.loadSeq) this.loading.set(false);
+    }
+    if (detailPromise && !this.destroyed) {
+      await detailPromise;
     }
   }
 
@@ -1147,7 +1215,7 @@ export class CollectionsComponent {
       const res = await this.api.client.GET('/api/collections/{ref}', {
         params: { path: { ref: id }, query: { include_subcollections: this.includeSubcollections() } },
       });
-      if (seq !== this.detailLoadSeq || this.selectedId() !== id) return;
+      if (this.destroyed || seq !== this.detailLoadSeq || this.selectedId() !== id) return;
       if (res.error || !res.data) {
         const msg = extractError(res.error, 'Could not load collection');
         this.detail.set(null);
@@ -1158,7 +1226,7 @@ export class CollectionsComponent {
       this.detail.set(res.data as Record<string, unknown>);
       this.pruneSelectedPapers();
     } catch {
-      if (seq !== this.detailLoadSeq || this.selectedId() !== id) return;
+      if (this.destroyed || seq !== this.detailLoadSeq || this.selectedId() !== id) return;
       const msg = 'Could not load collection — network error';
       this.detail.set(null);
       this.detailError.set(msg);
@@ -1372,6 +1440,74 @@ export class CollectionsComponent {
       this.toast.show(extractError(err, 'Delete failed'), 'error');
     } finally {
       this.deleting.set(false);
+    }
+  }
+
+  openProposedInReader(src: Record<string, unknown>): void {
+    const ref = String(src['slug'] || src['id'] || '').trim();
+    if (!ref) return;
+    this.citeModal?.openSource(ref);
+  }
+
+  async resolveProposedAddition(
+    src: Record<string, unknown>,
+    decision: 'approve' | 'exclude',
+  ): Promise<void> {
+    const proposalId = String(src['proposal_id'] ?? '').trim();
+    const targetColId = String(src['target_collection_id'] || this.detail()?.['id'] || '').trim();
+    const targetColName = String(src['target_collection_name'] || this.detail()?.['name'] || '').trim();
+    if (!proposalId || !targetColId) return;
+    const key = `${proposalId}:${targetColId}`;
+    if (this.busyProposals()[key]) return;
+    this.busyProposals.update((m) => ({ ...m, [key]: decision }));
+    try {
+      const res = await this.api.client.POST('/api/collections/{ref}/proposals/{proposal_id}', {
+        params: { path: { ref: targetColId, proposal_id: proposalId } },
+        body: { decision },
+      });
+      if (this.destroyed) {
+        void this.ws.refresh();
+        return;
+      }
+      if (res.error) {
+        this.toast.show(
+          extractError(res.error, decision === 'approve' ? 'Approve failed' : 'Exclude failed'),
+          'error',
+        );
+        await Promise.all([this.loadAll(), this.ws.refresh()]);
+        return;
+      }
+      const label = String(src['title'] || src['slug'] || 'Source');
+      if (decision === 'approve') {
+        this.toast.show(`Added “${label}” to “${targetColName || 'collection'}”`, 'success');
+      } else {
+        this.toast.show(`Excluded “${label}” from “${targetColName || 'collection'}”`, 'info');
+      }
+      await Promise.all([this.loadAll(), this.ws.refresh()]);
+      queueMicrotask(() => {
+        if (this.destroyed) return;
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        if (!active || active === document.body) {
+          const nextBtn = document.querySelector<HTMLElement>(
+            'lk-collections-proposed-papers button.primary, lk-collections-detail-papers h2',
+          );
+          if (nextBtn && typeof nextBtn.focus === 'function') nextBtn.focus();
+        }
+      });
+    } catch (err) {
+      if (!this.destroyed) {
+        this.toast.show(
+          extractError(err, decision === 'approve' ? 'Approve failed' : 'Exclude failed'),
+          'error',
+        );
+      }
+    } finally {
+      this.busyProposals.update((m) => {
+        if (!(key in m)) return m;
+        const next = { ...m };
+        delete next[key];
+        return next;
+      });
     }
   }
 

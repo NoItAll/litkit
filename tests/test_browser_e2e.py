@@ -4060,6 +4060,204 @@ class TestBrowserE2E(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_collections_proposed_additions_reader_approve_and_exclude(self) -> None:
+        """Collections view shows AI-proposed additions per collection with reader overlay, approve, and exclude."""
+        from playwright.sync_api import expect
+
+        col_sleep = sources.upsert_collection(
+            self.ws, "Sleep", "Slow-wave and REM sleep consolidation studies", actor="human"
+        )
+        col_rem = sources.upsert_collection(
+            self.ws, "REM Sleep", "REM oscillations and dreaming", parent_id=col_sleep["id"], actor="human"
+        )
+        col_mem = sources.upsert_collection(
+            self.ws, "Memory", "Long-term memory consolidation", actor="human"
+        )
+
+        p_assigned = ingest.ingest_pdf(
+            self.ws,
+            _make_pdf(
+                self.tmp_path / "col-prop-assigned.pdf",
+                ["Baseline Sleep Architecture", "Slow-wave activity predicts overnight consolidation."],
+            ),
+            title="Baseline Sleep Architecture",
+            year=2023,
+            actor="human",
+        )
+        p_spindles = ingest.ingest_pdf(
+            self.ws,
+            _make_pdf(
+                self.tmp_path / "col-prop-spindles.pdf",
+                [
+                    "Spindle-Coupled Hippocampal Replay",
+                    "Abstract: Sleep spindles synchronized with slow oscillations coordinate hippocampal-neocortical replay during NREM sleep.",
+                ],
+            ),
+            title="Spindle-Coupled Hippocampal Replay",
+            year=2025,
+            actor="human",
+        )
+        p_offtopic = ingest.ingest_pdf(
+            self.ws,
+            _make_pdf(
+                self.tmp_path / "col-prop-offtopic.pdf",
+                [
+                    "Circadian Meal Timing and Metabolism",
+                    "Abstract: Time-restricted feeding alters metabolic rhythms independently of sleep duration.",
+                ],
+            ),
+            title="Circadian Meal Timing and Metabolism",
+            year=2024,
+            actor="human",
+        )
+        p_rem = ingest.ingest_pdf(
+            self.ws,
+            _make_pdf(
+                self.tmp_path / "col-prop-rem.pdf",
+                [
+                    "REM Theta Synchronization in Emotional Memory",
+                    "Abstract: Phasic REM theta coherence predicts selective retention of emotional memories.",
+                ],
+            ),
+            title="REM Theta Synchronization in Emotional Memory",
+            year=2025,
+            actor="human",
+        )
+
+        sources.add_to_collection(
+            self.ws,
+            p_assigned["id"],
+            col_sleep["name"],
+            reason="Foundational baseline for slow-wave consolidation.",
+            actor="human",
+        )
+        proposals.upsert_collection_proposal(
+            self.ws,
+            p_spindles["id"],
+            add=[col_sleep["name"], col_mem["name"]],
+            reasons={
+                col_sleep["name"]: "Sleep spindles synchronized with slow oscillations coordinate hippocampal-neocortical replay during NREM sleep.",
+                col_mem["name"]: "Hippocampal-neocortical replay drives long-term memory consolidation.",
+            },
+            actor="agent",
+            model="openai/gpt-5",
+        )
+        proposals.upsert_collection_proposal(
+            self.ws,
+            p_offtopic["id"],
+            add=[col_sleep["name"]],
+            reasons={col_sleep["name"]: "Mentions sleep duration as a control variable in circadian feeding trials."},
+            actor="agent",
+            model="openai/gpt-5",
+        )
+        proposals.upsert_collection_proposal(
+            self.ws,
+            p_rem["id"],
+            add=[col_rem["name"]],
+            reasons={col_rem["name"]: "Phasic REM theta coherence predicts selective retention of emotional memories."},
+            actor="agent",
+            model="heuristic",
+        )
+
+        ctx, page, *errors = self._open_authenticated_page()
+        try:
+            page.goto(f"{self.base_url}/collections/{col_sleep['id']}", wait_until="domcontentloaded")
+            proposed_card = page.locator('section[aria-label="AI-proposed additions"]')
+            expect(proposed_card).to_be_visible(timeout=10000)
+            expect(proposed_card).to_contain_text("Spindle-Coupled Hippocampal Replay", timeout=10000)
+            expect(proposed_card).to_contain_text("Circadian Meal Timing and Metabolism")
+            expect(proposed_card).to_contain_text("REM Theta Synchronization in Emotional Memory")
+            expect(proposed_card).to_contain_text("→ REM Sleep")
+
+            # Sidebar shows +N pending badges per collection
+            sidebar = page.locator("aside.col-sidebar")
+            expect(sidebar).to_contain_text("+3")
+            expect(sidebar).to_contain_text("+1")
+
+            # Verify 'Include sub-collections' toggle in header scopes both proposed additions and assigned sources
+            sub_toggle = page.locator("header.detail-head label.sub-scope-toggle input[type='checkbox']")
+            expect(sub_toggle).to_be_checked()
+            sub_toggle.uncheck()
+            expect(proposed_card).not_to_contain_text("REM Theta Synchronization in Emotional Memory", timeout=10000)
+            sub_toggle.check()
+            expect(proposed_card).to_contain_text("REM Theta Synchronization in Emotional Memory", timeout=10000)
+
+            self._capture_moment(
+                page,
+                "collections_proposed_additions",
+                "Collections view for 'Sleep' showing sidebar +N pending badges, header Include sub-collections toggle, AI-Proposed Additions card (direct and sub-collection targets with Reader/Approve/Exclude actions), and Assigned Sources below",
+                [
+                    "Sidebar collection tree showing 'Sleep' (+3), nested 'REM Sleep' (+1), and 'Memory' (+1)",
+                    "AI-Proposed Additions card listing 3 suggested papers with relevance reasons, sub-collection chip '→ REM Sleep', and Reader / ✓ Approve / red Exclude buttons",
+                    "Assigned Sources section below showing 'Assigned Sources (1)'",
+                ],
+            )
+
+            # 1. Jump to reader overlay from a proposed addition
+            spindle_row = proposed_card.locator("article.proposed-row", has_text="Spindle-Coupled Hippocampal Replay")
+            spindle_row.locator("button", has_text="Reader").click()
+            dialog = page.locator('section.modal[role="dialog"]')
+            expect(dialog).to_be_visible(timeout=10000)
+            expect(dialog).to_contain_text("Spindle-Coupled Hippocampal Replay")
+            page_img = dialog.locator("img.page-img")
+            expect(page_img).to_be_visible(timeout=10000)
+            page.wait_for_function(
+                """() => {
+                  const img = document.querySelector('section.modal img.page-img');
+                  return Boolean(img && img.complete && img.naturalWidth > 0);
+                }""",
+                timeout=10000,
+            )
+
+            self._capture_moment(
+                page,
+                "collections_proposed_reader_overlay",
+                "Reader overlay modal opened from an AI-proposed collection addition showing the PDF page preview and Open in Reader action",
+                [
+                    "Modal dialog displaying 'Spindle-Coupled Hippocampal Replay' with rendered PDF page image",
+                    "Top-right 'Open in Reader →' and close (✕) buttons visible and unclipped",
+                ],
+            )
+
+            dialog.get_by_role("button", name="Close modal").click()
+            expect(dialog).to_have_count(0, timeout=5000)
+
+            # 2. Approve Spindle-Coupled Hippocampal Replay -> moves into Assigned Sources with reason, while staying open for Memory
+            spindle_row.locator("button.primary", has_text="Approve").click()
+            expect(proposed_card).not_to_contain_text("Spindle-Coupled Hippocampal Replay", timeout=10000)
+            expect(page.locator("section.papers-section")).to_contain_text("Spindle-Coupled Hippocampal Replay", timeout=10000)
+            expect(page.locator("section.papers-section")).to_contain_text("hippocampal-neocortical replay")
+
+            # Verify sibling collection 'Memory' still has its proposed addition intact
+            sidebar.locator("button.tree-select-btn", has_text="Memory").click()
+            expect(page.locator('section[aria-label="AI-proposed additions"]')).to_contain_text(
+                "Spindle-Coupled Hippocampal Replay", timeout=10000
+            )
+
+            # 3. Return to Sleep and exclude Circadian Meal Timing -> disappears without being added
+            sidebar.locator("button.tree-select-btn", has_text="Sleep").first.click()
+            expect(proposed_card).to_contain_text("Circadian Meal Timing and Metabolism", timeout=10000)
+            offtopic_row = proposed_card.locator("article.proposed-row", has_text="Circadian Meal Timing and Metabolism")
+            offtopic_row.locator("button", has_text="Exclude").click()
+            expect(proposed_card).not_to_contain_text("Circadian Meal Timing and Metabolism", timeout=10000)
+            expect(page.locator("section.papers-section")).not_to_contain_text("Circadian Meal Timing and Metabolism")
+            expect(proposed_card).to_contain_text("REM Theta Synchronization in Emotional Memory")
+
+            self._capture_moment(
+                page,
+                "collections_proposed_after_actions",
+                "Collections view for 'Sleep' after approving 'Spindle-Coupled Hippocampal Replay' and excluding 'Circadian Meal Timing and Metabolism'",
+                [
+                    "AI-Proposed Additions card now has 1 remaining item ('REM Theta Synchronization in Emotional Memory' with '→ REM Sleep' chip)",
+                    "Assigned Sources table includes both 'Baseline Sleep Architecture' and newly approved 'Spindle-Coupled Hippocampal Replay' with its relevance note",
+                    "Excluded paper 'Circadian Meal Timing and Metabolism' does not appear in either section",
+                ],
+            )
+
+            self._assert_clean_browser(page, *errors)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

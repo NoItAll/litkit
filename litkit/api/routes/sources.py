@@ -12,7 +12,7 @@ from fastapi.responses import Response
 
 from ...export import safe_download_filename
 from ...models import StrictModel
-from ...services import citations, coding, ingest, reading, safe_child, search, sources
+from ...services import citations, coding, ingest, proposals, reading, safe_child, search, sources
 from ..middleware import MAX_PDF_UPLOAD_BYTES, MAX_TEXT_UPLOAD_BYTES, PDF_CSP, read_limited_body
 from ._shared import (
     CheckVerdictBody,
@@ -138,6 +138,10 @@ class ScanCollectionSourcesBody(StrictModel):
 
 class CollectionSourceReasonBody(StrictModel):
     reason: str = ""
+
+
+class CollectionProposalDecisionBody(StrictModel):
+    decision: Literal["approve", "exclude"]
 
 
 def build_router(ctx: HumanAppContext) -> APIRouter:
@@ -549,6 +553,20 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
     @router.patch("/api/collections/{ref}/sources/{source_ref}")
     def api_set_collection_source_reason(ref: str, source_ref: str, body: CollectionSourceReasonBody) -> dict[str, Any]:
         return sources.set_collection_source_reason(ws, ref, source_ref, body.reason, actor="human")
+
+    @router.post("/api/collections/{ref}/proposals/{proposal_id}")
+    def api_resolve_collection_proposal(
+        ref: str,
+        proposal_id: str,
+        body: CollectionProposalDecisionBody,
+    ) -> dict[str, Any]:
+        return proposals.resolve_collection_proposal(
+            ws,
+            ref,
+            proposal_id,
+            decision=body.decision,
+            actor="human",
+        )
 
     @router.patch("/api/collections/{ref}")
     def api_update_collection(ref: str, body: CollectionUpdateBody) -> dict[str, Any]:

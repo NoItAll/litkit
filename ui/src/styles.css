@@ -340,6 +340,15 @@ button.ghost:hover:not(:disabled), .btn.ghost:hover:not(:disabled) {
   color: var(--text);
 }
 
+button.ghost.danger-text, .btn.ghost.danger-text {
+  color: var(--danger-fg);
+}
+
+button.ghost.danger-text:hover:not(:disabled), .btn.ghost.danger-text:hover:not(:disabled) {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+
 button.danger, .btn.danger {
   color: var(--danger-fg);
   border-color: var(--border);

@@ -1392,4 +1392,210 @@ describe('PapersComponent, CollectionsComponent & ReadingListComponent', () => {
       message: 'Paper aim saved (exact verbatim verification failed)',
     });
   });
+
+  it('displays AI-proposed additions per collection, opens reader overlay, and approves or excludes via targeted collection endpoint', async () => {
+    const resolveCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    let failNext = false;
+    let releaseSlow: ((res: Response) => void) | null = null;
+    let holdNext = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      let body: Record<string, unknown> | null = null;
+      if (req && method !== 'GET') {
+        try { body = (await req.clone().json()) as Record<string, unknown>; } catch { body = null; }
+      } else if (typeof init?.body === 'string') {
+        try { body = JSON.parse(init.body) as Record<string, unknown>; } catch { body = null; }
+      }
+      if (url.includes('/api/collections/') && url.includes('/proposals/') && method === 'POST') {
+        resolveCalls.push({ url, body });
+        if (holdNext) {
+          holdNext = false;
+          return await new Promise<Response>((resolve) => {
+            releaseSlow = resolve;
+          });
+        }
+        if (failNext) {
+          failNext = false;
+          return jsonResponse({ detail: 'proposal already resolved' }, 400);
+        }
+        return jsonResponse({ status: body?.['decision'] === 'approve' ? 'accepted' : 'dismissed' });
+      }
+      if (url.endsWith('/api/collections')) {
+        return jsonResponse([
+          {
+            id: 'c1',
+            parent_id: null,
+            name: 'Sleep',
+            path: 'Sleep',
+            description: 'Sleep papers',
+            depth: 1,
+            child_count: 1,
+            direct_count: 1,
+            total_count: 1,
+            direct_proposed_count: 1,
+            proposed_count: 2,
+            updated_at: '',
+          },
+          {
+            id: 'c2',
+            parent_id: 'c1',
+            name: 'REM',
+            path: 'Sleep / REM',
+            description: '',
+            depth: 2,
+            child_count: 0,
+            direct_count: 0,
+            total_count: 0,
+            direct_proposed_count: 1,
+            proposed_count: 1,
+            updated_at: '',
+          },
+        ]);
+      }
+      if (url.includes('/api/collections/c1')) {
+        return jsonResponse({
+          id: 'c1',
+          name: 'Sleep',
+          sources: [{ id: 's0', slug: 'assigned-1', title: 'Assigned Paper', direct_member: true }],
+          proposed_sources: [
+            {
+              id: 's1',
+              slug: 'spindles-2025',
+              title: 'Sleep Spindles and Consolidation',
+              proposal_id: 'prop-1',
+              target_collection_id: 'c1',
+              target_collection_name: 'Sleep',
+              direct_target: true,
+              proposed_reason: 'Directly examines slow-wave sleep spindles.',
+              proposed_model: 'openai/gpt-5',
+            },
+            {
+              id: 's2',
+              slug: 'rem-2024',
+              title: 'REM Theta Waves',
+              proposal_id: 'prop-2',
+              target_collection_id: 'c2',
+              target_collection_name: 'REM',
+              direct_target: false,
+              proposed_reason: 'Focuses on REM oscillations.',
+              proposed_model: 'heuristic',
+            },
+          ],
+        });
+      }
+      return jsonResponse([]);
+    });
+
+    const { injector } = makePapersInjector(fetchMock as unknown as typeof fetch);
+    const col = runInInjectionContext(injector, () => new CollectionsComponent());
+    const cite = injector.get(CiteModalService);
+    const toast = injector.get(ToastService);
+
+    await col.loadAll();
+    expect(col.collections()[0].proposed_count).toBe(2);
+    expect(col.collections()[0].direct_proposed_count).toBe(1);
+    await col.loadDetail('c1');
+    expect(col.proposedSources()).toHaveLength(2);
+
+    // 1. Reader overlay opens via CiteModalService.openSource
+    col.openProposedInReader(col.proposedSources()[0]);
+    expect(cite.state()).toEqual({
+      kind: 'source',
+      sourceRef: 'spindles-2025',
+      page: undefined,
+      quote: undefined,
+      blockId: undefined,
+    });
+
+    // 2. Approve sends POST to target_collection_id and prevents concurrent duplicate clicks
+    holdNext = true;
+    const p1 = col.resolveProposedAddition(col.proposedSources()[0], 'approve');
+    expect(col.busyProposals()['prop-1:c1']).toBe('approve');
+    // Duplicate click while in flight is ignored
+    await col.resolveProposedAddition(col.proposedSources()[0], 'approve');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(resolveCalls).toHaveLength(1);
+    releaseSlow?.(jsonResponse({ status: 'accepted' }));
+    await p1;
+    expect(col.busyProposals()['prop-1:c1']).toBeUndefined();
+    expect(resolveCalls[0].url).toContain('/api/collections/c1/proposals/prop-1');
+    expect(resolveCalls[0].body).toEqual({ decision: 'approve' });
+    expect(toast.toasts().at(-1)?.kind).toBe('success');
+
+    // 3. Exclude on sub-collection proposal targets the sub-collection id (c2), not parent id (c1)
+    await col.resolveProposedAddition(col.proposedSources()[1], 'exclude');
+    expect(resolveCalls[1].url).toContain('/api/collections/c2/proposals/prop-2');
+    expect(resolveCalls[1].body).toEqual({ decision: 'exclude' });
+    expect(toast.toasts().at(-1)?.kind).toBe('info');
+
+    // 4. Backend error surfaces error toast and clears busy state
+    failNext = true;
+    await col.resolveProposedAddition(col.proposedSources()[0], 'approve');
+    expect(col.busyProposals()['prop-1:c1']).toBeUndefined();
+    expect(toast.toasts().at(-1)).toMatchObject({ kind: 'error', message: 'proposal already resolved' });
+
+    // 5. Bug 4 regression: busyProposals stays set until loadDetail completes, and post-destroy resolution skips loadAll/navigate
+    let releaseDetail: ((res: Response) => void) | null = null;
+    let detailStarted!: () => void;
+    const detailStartedP = new Promise<void>((r) => { detailStarted = r; });
+    let postStarted!: () => void;
+    const postStartedP = new Promise<void>((r) => { postStarted = r; });
+    let holdDetailAfterPost = false;
+    const { injector: inj2, router: router2 } = makePapersInjector(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      const url = req ? req.url : typeof input === 'string' ? input : String(input);
+      const method = (req ? req.method : (init?.method ?? 'GET')).toUpperCase();
+      if (url.includes('/proposals/') && method === 'POST') {
+        if (holdNext) {
+          holdNext = false;
+          postStarted();
+          return await new Promise<Response>((resolve) => {
+            releaseSlow = resolve;
+          });
+        }
+        holdDetailAfterPost = true;
+        return jsonResponse({ status: 'accepted' });
+      }
+      if (url.endsWith('/api/collections')) {
+        return jsonResponse([
+          { id: 'c1', parent_id: null, name: 'Sleep', path: 'Sleep', description: '', depth: 1, child_count: 0, direct_count: 1, total_count: 1, direct_proposed_count: 0, proposed_count: 0, updated_at: '' },
+        ]);
+      }
+      if (url.includes('/api/collections/c1')) {
+        if (holdDetailAfterPost) {
+          holdDetailAfterPost = false;
+          detailStarted();
+          return await new Promise<Response>((resolve) => {
+            releaseDetail = resolve;
+          });
+        }
+        return jsonResponse({ id: 'c1', name: 'Sleep', sources: [], proposed_sources: [] });
+      }
+      return jsonResponse([]);
+    }) as unknown as typeof fetch);
+    const col2 = runInInjectionContext(inj2, () => new CollectionsComponent());
+    col2.selectedId.set('c1');
+    const propRow = { id: 's1', slug: 'spindles-2025', title: 'Spindles', proposal_id: 'prop-1', target_collection_id: 'c1', target_collection_name: 'Sleep' };
+    const resolveP = col2.resolveProposedAddition(propRow, 'approve');
+    await detailStartedP;
+    // loadDetail is still pending -> row MUST remain busy so user cannot double-submit
+    expect(col2.busyProposals()['prop-1:c1']).toBe('approve');
+    releaseDetail?.(jsonResponse({ id: 'c1', name: 'Sleep', sources: [], proposed_sources: [] }));
+    await resolveP;
+    expect(col2.busyProposals()['prop-1:c1']).toBeUndefined();
+
+    // Navigating away (destroy) while POST is in flight must not trigger loadAll or router.navigate
+    const loadAllSpy = vi.spyOn(col2, 'loadAll');
+    holdNext = true;
+    const inflightP = col2.resolveProposedAddition(propRow, 'exclude');
+    await postStartedP;
+    (inj2 as unknown as { destroy(): void }).destroy();
+    releaseSlow?.(jsonResponse({ status: 'dismissed' }));
+    await inflightP;
+    expect(loadAllSpy).not.toHaveBeenCalled();
+    expect(router2.navigate).not.toHaveBeenCalled();
+  });
 });
