@@ -56,6 +56,7 @@ import { PapersManagementController } from './papers-management.controller';
 import { PapersUploadInboxController } from './papers-upload-inbox.controller';
 
 export interface PapersHostHooks {
+  /** Must synchronously delegate to `store.loadLibrary(includeInbox)` (before any `await`) so `suppressNextReaderRefresh` is consumed cleanly. */
   loadLibrary?: (includeInbox?: boolean) => Promise<void>;
   refreshReaderPanels?: (sourceId: string) => Promise<void>;
   loadReaderSource?: (src: Record<string, unknown>) => Promise<void>;
@@ -637,7 +638,11 @@ export class PapersStore {
   private invokeLoadLibrary(includeInbox = true, refreshReader = true): Promise<void> {
     if (this.hostHooks?.loadLibrary) {
       this.suppressNextReaderRefresh = !refreshReader;
-      return this.hostHooks.loadLibrary(includeInbox);
+      try {
+        return this.hostHooks.loadLibrary(includeInbox);
+      } finally {
+        this.suppressNextReaderRefresh = false;
+      }
     }
     return this.loadLibrary(includeInbox, refreshReader);
   }

@@ -2207,24 +2207,30 @@ describe('ChatScopePatcher — serialized optimistic scope updates & safe rollba
         chatList.update((list) => list.map((c) => (String(c['id']) === chatId ? updater(c) : c))),
     });
 
+    const syncSmallModel = (revertedScope: Record<string, unknown>, revertedKeys: readonly string[]) => {
+      if (revertedKeys.includes('small_model')) {
+        smallModelSig.set(String(revertedScope['small_model'] ?? ''));
+      }
+    };
+
     // Rapid A -> B -> C picks on small_model
     smallModelSig.set('provider/model-a');
     const pA = patcher.patchScope({
       patch: { small_model: 'provider/model-a' },
       errorMessage: 'Could not save secondary model',
-      rollbackSignals: () => smallModelSig.set(''),
+      rollbackSignals: syncSmallModel,
     });
     smallModelSig.set('provider/model-b');
     const pB = patcher.patchScope({
       patch: { small_model: 'provider/model-b' },
       errorMessage: 'Could not save secondary model',
-      rollbackSignals: () => smallModelSig.set('provider/model-a'),
+      rollbackSignals: syncSmallModel,
     });
     smallModelSig.set('provider/model-c');
     const pC = patcher.patchScope({
       patch: { small_model: 'provider/model-c' },
       errorMessage: 'Could not save secondary model',
-      rollbackSignals: () => smallModelSig.set('provider/model-b'),
+      rollbackSignals: syncSmallModel,
     });
 
     // Optimistically synced to BOTH activeChat and chatList immediately
@@ -2265,13 +2271,16 @@ describe('ChatScopePatcher — serialized optimistic scope updates & safe rollba
     expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-c');
     expect(smallModelSig()).toBe('provider/model-c');
 
-    // Superseded 200 OK response also returns false and advances sequentially to D
+    // Superseded 200 OK response also returns false, coalesces intermediate d-mid, does not clobber optimistic d2, and advances to d2
     const pD1 = patcher.patchScope({ patch: { small_model: 'provider/model-d1' }, errorMessage: 'err' });
+    const pDMid = patcher.patchScope({ patch: { small_model: 'provider/model-d-mid' }, errorMessage: 'err' });
     const pD2 = patcher.patchScope({ patch: { small_model: 'provider/model-d2' }, errorMessage: 'err' });
     await new Promise((r) => setTimeout(r, 0));
     expect(pending).toHaveLength(3);
     pending[2].resolve(jsonResponse({ id: 'c1', scope: { search_library: false, small_model: 'provider/model-d1' } }));
     expect(await pD1).toBe(false);
+    expect(await pDMid).toBe(false);
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-d2');
     await new Promise((r) => setTimeout(r, 0));
     expect(pending).toHaveLength(4);
     expect((pending[3].body['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-d2');
@@ -2279,11 +2288,12 @@ describe('ChatScopePatcher — serialized optimistic scope updates & safe rollba
     expect(await pD2).toBe(true);
     expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-d2');
 
-    // Disjoint keys: A fails while B is queued -> A rolls back ONLY its key and B sends clean committed state + B's key
+    // Disjoint keys: A fails while B is queued -> A rolls back ONLY its key + signal + toast immediately, and B sends clean committed state + B's key
+    smallModelSig.set('bad/model-disjoint');
     const pDisjointFail = patcher.patchScope({
       patch: { small_model: 'bad/model-disjoint' },
       errorMessage: 'Could not save secondary model',
-      rollbackSignals: () => smallModelSig.set('provider/model-d2'),
+      rollbackSignals: syncSmallModel,
     });
     const pDisjointOk = patcher.patchScope({
       patch: { include_current_page: true },
@@ -2293,6 +2303,10 @@ describe('ChatScopePatcher — serialized optimistic scope updates & safe rollba
     expect(pending).toHaveLength(5);
     pending[4].resolve(jsonResponse({ error: 'bad model' }, 400));
     expect(await pDisjointFail).toBe(false);
+    expect(smallModelSig()).toBe('provider/model-d2');
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('provider/model-d2');
+    expect((activeChat()?.['scope'] as Record<string, unknown>)['include_current_page']).toBe(true);
+    expect(toast.toasts().some((t) => t.kind === 'error' && t.message.includes('bad model'))).toBe(true);
     await new Promise((r) => setTimeout(r, 0));
     expect(pending).toHaveLength(6);
     expect(pending[5].body['scope']).toEqual({
@@ -2311,16 +2325,24 @@ describe('ChatScopePatcher — serialized optimistic scope updates & safe rollba
     expect((activeChat()?.['scope'] as Record<string, unknown>)['include_current_page']).toBe(true);
 
     // Double failure on same key rolls back to last server-confirmed value (never an uncommitted failed intermediate)
-    const pFail1 = patcher.patchScope({ patch: { small_model: 'bad/1' }, errorMessage: 'err1' });
+    toast.toasts.set([]);
+    smallModelSig.set('bad/1');
+    const pFail1 = patcher.patchScope({
+      patch: { small_model: 'bad/1' },
+      errorMessage: 'err1',
+      rollbackSignals: syncSmallModel,
+    });
+    smallModelSig.set('bad/2');
     const pFail2 = patcher.patchScope({
       patch: { small_model: 'bad/2' },
       errorMessage: 'Could not save secondary model',
-      rollbackSignals: () => smallModelSig.set('provider/model-d2'),
+      rollbackSignals: syncSmallModel,
     });
     await new Promise((r) => setTimeout(r, 0));
     expect(pending).toHaveLength(7);
     pending[6].resolve(jsonResponse({ error: 'fail 1' }, 400));
     expect(await pFail1).toBe(false);
+    expect(toast.toasts()).toHaveLength(0);
     await new Promise((r) => setTimeout(r, 0));
     expect(pending).toHaveLength(8);
     // Concurrent external mutation on untouched scope key + messages while pFail2 is in flight
@@ -2345,6 +2367,165 @@ describe('ChatScopePatcher — serialized optimistic scope updates & safe rollba
     );
     expect(merged['model']).toBe('new');
     expect(merged['messages']).toEqual([{ role: 'user', content: 'keep' }]);
+  });
+
+  it('ChatScopePatcher & DocChatController handle double/coalesced signal rollback, partial key overlap, external mutations, disjoint normalization, and sync PATCH throws', async () => {
+    const pending: Array<{ body: Record<string, unknown>; resolve: (res: Response) => void }> = [];
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : null;
+      return (req ? req.clone().text() : Promise.resolve(String(init?.body ?? '{}'))).then(
+        (text) =>
+          new Promise<Response>((resolve) => {
+            pending.push({ body: JSON.parse(text) as Record<string, unknown>, resolve });
+          }),
+      );
+    }) as typeof fetch;
+
+    const api = new ApiService();
+    const toast = new ToastService();
+    const docChat = new DocChatController({
+      mode: 'reader',
+      titlePrefix: 'Reader:',
+      api,
+      toast,
+      ws: { online: signal(true), queuedChatMessages: () => [], setChatQueuePaused: () => {}, setChatError: () => {} } as unknown as WorkspaceStateService,
+      getContextKey: () => 'src-1',
+      getTargetSource: () => ({ id: 'src-1', slug: 's1', title: 'S1' }),
+      getReaderContext: () => ({ page: 1, section: '' }),
+      quoteSelectionInContent: false,
+      linkedRefsWhenLibraryOff: 'viz-only',
+      contextPagesMode: 'flat',
+      turnErrorFallback: 'turn failed',
+    });
+
+    const baseChat: Record<string, unknown> = {
+      id: 'c-edge',
+      source_id: 'src-1',
+      scope: { search_library: false, small_model: 'persisted/model' },
+      messages: [],
+    };
+    docChat.chats.set([baseChat]);
+    docChat.activateChat(baseChat);
+
+    // 1. Real DocChatController double failure: UI signal rolls back to server-confirmed 'persisted/model' (NOT 'bad/1')
+    const pBad1 = docChat.onSmallModelChange('bad/1');
+    const pBad2 = docChat.onSmallModelChange('bad/2');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(1);
+    pending[0].resolve(jsonResponse({ error: 'bad 1' }, 400));
+    await pBad1;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(2);
+    pending[1].resolve(jsonResponse({ error: 'bad 2' }, 400));
+    await pBad2;
+    expect(docChat.smallModel()).toBe('persisted/model');
+    expect((docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBe('persisted/model');
+
+    // 2. Coalesced-intermediate failure (reset '' -> pick 'mock-fast' [coalesced] -> reset '' [fails]):
+    //    reset1 commits {}, mock-fast is skipped, reset2 fails -> smallModel rolls back to '' (NEVER 'mock-fast')
+    const pReset1 = docChat.onSmallModelChange('');
+    const pPickCoalesced = docChat.onSmallModelChange('mock-fast');
+    const pReset2 = docChat.onSmallModelChange('');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(3);
+    pending[2].resolve(jsonResponse({ id: 'c-edge', scope: { search_library: false } }));
+    await pReset1;
+    await pPickCoalesced;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(4);
+    expect((pending[3].body['scope'] as Record<string, unknown>)['small_model']).toBeUndefined();
+    pending[3].resolve(jsonResponse({ error: 'transient 500' }, 500));
+    await pReset2;
+    expect(docChat.smallModel()).toBe('');
+    expect((docChat.chat()?.['scope'] as Record<string, unknown>)['small_model']).toBeUndefined();
+
+    // 3. Partial multi-key overlap while queued + real server-side normalization & server-added untouched key:
+    //    Server has search_library: false. Patch A (pHold) sends unsorted context_pages: [3, 1].
+    //    Queued: pSearchOn ({search_library: true}) -> pLibScope ({search_library: true, collections: ['c1'], sources: ['s1']}) -> pSearchOff ({search_library: false}).
+    //    - pSearchOn is fully coalesced (all keys superseded by pSearchOff).
+    //    - pLibScope must send ONLY its live keys (collections/sources), NOT the superseded search_library: true!
+    //    - Server normalizes context_pages to [1, 3] and adds server_added: 'ok' in pHold's response; both + external_tag must survive!
+    //    - If pLibScope fails, it reverts collections/sources WITHOUT clobbering searchLibrary or pHold's normalized scope/updated_at.
+    docChat.onContextPagesChange([3, 1]);
+    const pSearchOn = docChat.onSearchLibraryChange(true);
+    const pLibScope = docChat.onLibraryScopeChange({ collections: ['c1'], sources: ['s1'] });
+    const pSearchOff = docChat.onSearchLibraryChange(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(5);
+    // External mutation on untouched key while pHold is in flight must be preserved by queued patches!
+    docChat.chat.update((c) => ({
+      ...c!,
+      scope: { ...(c!['scope'] as Record<string, unknown>), external_tag: 'keep-me' },
+    }));
+    // Resolve pHold with server-normalized context_pages [1, 3], server-added untouched key, and updated_at
+    pending[4].resolve(
+      jsonResponse({
+        id: 'c-edge',
+        updated_at: '2027-01-01T00:00:01Z',
+        scope: { search_library: false, context_pages: [1, 3], server_added: 'ok' },
+      }),
+    );
+    await pSearchOn;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(6);
+    // Server normalization & server_added already applied to activeChat while pLibScope is pending
+    expect((docChat.chat()?.['scope'] as Record<string, unknown>)['context_pages']).toEqual([1, 3]);
+    expect((docChat.chat()?.['scope'] as Record<string, unknown>)['server_added']).toBe('ok');
+    // Patch B preserved external_tag + server_added AND stripped superseded search_library: true (stays server's false)
+    expect(pending[5].body['scope']).toEqual({
+      search_library: false,
+      context_pages: [1, 3],
+      server_added: 'ok',
+      external_tag: 'keep-me',
+      collections: ['c1'],
+      sources: ['s1'],
+    });
+    // Fail Patch B -> collections/sources roll back, searchLibrary stays false, and pHold's normalized scope & updated_at survive!
+    pending[5].resolve(jsonResponse({ error: 'collections rejected' }, 400));
+    await pLibScope;
+    expect(docChat.libraryCollections()).toEqual([]);
+    expect(docChat.librarySources()).toEqual([]);
+    expect(docChat.searchLibrary()).toBe(false);
+    expect(docChat.chat()?.['updated_at']).toBe('2027-01-01T00:00:01Z');
+    expect((docChat.chat()?.['scope'] as Record<string, unknown>)['context_pages']).toEqual([1, 3]);
+    expect((docChat.chat()?.['scope'] as Record<string, unknown>)['server_added']).toBe('ok');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(7);
+    expect(pending[6].body['scope']).toEqual({
+      search_library: false,
+      context_pages: [1, 3],
+      server_added: 'ok',
+      external_tag: 'keep-me',
+    });
+    pending[6].resolve(
+      jsonResponse({
+        id: 'c-edge',
+        updated_at: '2027-01-01T00:00:02Z',
+        scope: { search_library: false, context_pages: [1, 3], server_added: 'ok', external_tag: 'keep-me' },
+      }),
+    );
+    await pSearchOff;
+    expect((docChat.chat()?.['scope'] as Record<string, unknown>)['external_tag']).toBe('keep-me');
+
+    // 4. Synchronous throw directly from api.client.PATCH cleans up tailByChat/committedScopeByChat so next call sees live external state
+    vi.spyOn(api.client, 'PATCH').mockImplementationOnce(() => {
+      throw new Error('sync patch boom');
+    });
+    await docChat.onSmallModelChange('sync/boom');
+    expect(docChat.smallModel()).toBe('');
+    docChat.chat.update((c) => ({
+      ...c!,
+      scope: { ...(c!['scope'] as Record<string, unknown>), after_sync_throw: true },
+    }));
+    const pAfter = docChat.onSmallModelChange('ok/model');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pending).toHaveLength(8);
+    expect(pending[7].body['scope']).toMatchObject({ after_sync_throw: true, small_model: 'ok/model' });
+    pending[7].resolve(
+      jsonResponse({ id: 'c-edge', scope: { ...(pending[7].body['scope'] as Record<string, unknown>) } }),
+    );
+    await pAfter;
+    expect(docChat.smallModel()).toBe('ok/model');
   });
 
   it('UI2-8: DocChatController.patchChatField sequences model/thinking PATCHes, catches network errors with rollback, and preserves pending scope', async () => {

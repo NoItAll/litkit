@@ -152,17 +152,22 @@ export class DocChatController {
       this.fullSource.set(false);
     }
     const sc = asRecord(ch['scope']) ?? {};
-    this.smallModel.set(String(sc['small_model'] ?? '').trim());
-    this.linkedRefs.set(asStringList(sc['linked_refs']));
-    this.searchLibrary.set(Boolean(sc['search_library']));
-    this.libraryCollections.set(asStringList(sc['collections']));
-    this.librarySources.set(asStringList(sc['sources']));
-    this.includeCurrentPage.set(Boolean(sc['include_current_page']));
-    this.includeAnnotations.set(sc['include_annotations'] !== false);
     this.selectedAnnotationIds.set(null);
+    this.syncScopeSignals(sc, undefined, switched);
+  }
+
+  private syncScopeSignals(sc: Record<string, unknown>, keys?: readonly string[], resetMissingByDoc = true): void {
+    const include = (k: string) => !keys || keys.includes(k);
+    if (include('small_model')) this.smallModel.set(String(sc['small_model'] ?? '').trim());
+    if (include('linked_refs')) this.linkedRefs.set(asStringList(sc['linked_refs']));
+    if (include('search_library')) this.searchLibrary.set(Boolean(sc['search_library']));
+    if (include('collections')) this.libraryCollections.set(asStringList(sc['collections']));
+    if (include('sources')) this.librarySources.set(asStringList(sc['sources']));
+    if (include('include_current_page')) this.includeCurrentPage.set(Boolean(sc['include_current_page']));
+    if (include('include_annotations')) this.includeAnnotations.set(sc['include_annotations'] !== false);
     if (this.cfg.contextPagesMode === 'flat') {
-      this.contextPages.set(cleanPageList(sc['context_pages']));
-    } else {
+      if (include('context_pages')) this.contextPages.set(cleanPageList(sc['context_pages']));
+    } else if (include('context_pages_by_doc')) {
       const rawMap = asRecord(sc['context_pages_by_doc']);
       if (rawMap) {
         const cleanMap: Record<string, number[]> = {};
@@ -170,7 +175,7 @@ export class DocChatController {
           if (Array.isArray(v)) cleanMap[k] = cleanPageList(v);
         }
         this.contextPagesByDoc.set(cleanMap);
-      } else if (switched) {
+      } else if (resetMissingByDoc) {
         this.contextPagesByDoc.set({});
       }
     }
@@ -423,9 +428,12 @@ export class DocChatController {
   }
 
   private patchScopeSignal<T>(sig: WritableSignal<T>, next: T, scopeKey: string, errorMessage: string): Promise<boolean> {
-    const prev = sig();
     sig.set(next);
-    return this.scopePatcher.patchScope({ patch: { [scopeKey]: next }, errorMessage, rollbackSignals: () => sig.set(prev) });
+    return this.scopePatcher.patchScope({
+      patch: { [scopeKey]: next },
+      errorMessage,
+      rollbackSignals: (revertedScope, revertedKeys) => this.syncScopeSignals(revertedScope, revertedKeys),
+    });
   }
 
   onModelChange(model: string): Promise<void> { return this.patchChatField('model', model); }
@@ -436,14 +444,12 @@ export class DocChatController {
   }
 
   async onLibraryScopeChange(sel: { collections: string[]; sources: string[] }): Promise<void> {
-    const prevCols = this.libraryCollections();
-    const prevSrcs = this.librarySources();
     this.libraryCollections.set(sel.collections);
     this.librarySources.set(sel.sources);
     await this.scopePatcher.patchScope({
       patch: { search_library: this.searchLibrary(), collections: sel.collections, sources: sel.sources },
       errorMessage: 'Could not update library scope',
-      rollbackSignals: () => { this.libraryCollections.set(prevCols); this.librarySources.set(prevSrcs); },
+      rollbackSignals: (revertedScope, revertedKeys) => this.syncScopeSignals(revertedScope, revertedKeys),
     });
   }
 
@@ -453,8 +459,6 @@ export class DocChatController {
 
   async onSmallModelChange(model: string): Promise<void> {
     const ch = this.chat();
-    const prev = this.smallModel();
-    const prevTouched = this.smallModelTouchedChatId;
     const next = model.trim();
     this.smallModel.set(next);
     if (!ch) return;
@@ -464,7 +468,12 @@ export class DocChatController {
     const ok = await this.scopePatcher.patchScope({
       patch: { small_model: next || undefined },
       errorMessage: 'Could not save secondary model',
-      rollbackSignals: () => { this.smallModel.set(prev); this.smallModelTouchedChatId = prevTouched; },
+      rollbackSignals: (revertedScope, revertedKeys) => {
+        this.syncScopeSignals(revertedScope, revertedKeys);
+        if (revertedKeys.includes('small_model') && this.smallModelTouchedChatId === chatId) {
+          this.smallModelTouchedChatId = '';
+        }
+      },
     });
     if (!next && ok && this.smallModelTouchedChatId === chatId) this.smallModelTouchedChatId = '';
   }

@@ -648,11 +648,13 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     await clearPatch;
   });
 
-  it('preserves smallModelTouchedChatId when a superseded pick PATCH resolves before an in-flight reset PATCH', async () => {
+  it('preserves smallModelTouchedChatId when a superseded pick PATCH resolves before a queued reset PATCH', async () => {
     const patchResolvers: Array<(res: Response) => void> = [];
+    const patchBodies: Array<Record<string, unknown> | null> = [];
     const turnBodies: Array<Record<string, unknown> | null> = [];
     const { comp } = createGrading((url, method, body) => {
       if (method === 'PATCH' && url.includes('/api/chats/gchat-race')) {
+        patchBodies.push(body);
         return new Promise<Response>((resolve) => {
           patchResolvers.push(resolve);
         });
@@ -692,6 +694,7 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     await pPick;
     await new Promise((r) => setTimeout(r, 0));
     expect(patchResolvers).toHaveLength(2);
+    expect((patchBodies[1]?.['scope'] as Record<string, unknown> | undefined)?.['small_model']).toBeUndefined();
 
     const baseEv = {
       content: 'Audit citations',

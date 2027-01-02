@@ -99,8 +99,7 @@ export class SourceViewerViewportController {
   private resizeAnchor: { page: number; ratio: number } | null = null;
   private resizeAnchorTimer: ReturnType<typeof setTimeout> | null = null;
   private scrollSyncTimer: ReturnType<typeof setTimeout> | null = null;
-  private pageScrollTimer: ReturnType<typeof setTimeout> | null = null;
-  private lineScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  private jumpTimer: ReturnType<typeof setTimeout> | null = null;
   private suppressScrollSyncUntil = 0;
   private wordsRequested = new Set<string>();
   private pendingScrollTarget: { page: number; yFrac: number | null; quote?: string; expiresAt: number } | null = null;
@@ -118,12 +117,16 @@ export class SourceViewerViewportController {
     }
     if (this.resizeAnchorTimer) clearTimeout(this.resizeAnchorTimer);
     if (this.scrollSyncTimer) clearTimeout(this.scrollSyncTimer);
-    if (this.pageScrollTimer) clearTimeout(this.pageScrollTimer);
-    if (this.lineScrollTimer) clearTimeout(this.lineScrollTimer);
+    this.clearJumpTimer();
     this.resizeAnchorTimer = null;
     this.scrollSyncTimer = null;
-    this.pageScrollTimer = null;
-    this.lineScrollTimer = null;
+  }
+
+  private clearJumpTimer(): void {
+    if (this.jumpTimer) {
+      clearTimeout(this.jumpTimer);
+      this.jumpTimer = null;
+    }
   }
 
   resetPdfCaches(): void {
@@ -138,6 +141,7 @@ export class SourceViewerViewportController {
   }
 
   resetForNewSource(hasPdf: boolean, maxPg: number): void {
+    this.clearJumpTimer();
     this.pendingScrollTarget = null;
     this.suppressScrollSyncUntil = 0;
     this.resetPdfCaches();
@@ -153,18 +157,10 @@ export class SourceViewerViewportController {
     this.loadedPages.set(initPages);
   }
 
-  schedulePageScroll(fn: () => void, delayMs: number): void {
-    if (this.pageScrollTimer) clearTimeout(this.pageScrollTimer);
-    this.pageScrollTimer = setTimeout(() => {
-      this.pageScrollTimer = null;
-      fn();
-    }, delayMs);
-  }
-
-  scheduleLineScroll(fn: () => void, delayMs: number): void {
-    if (this.lineScrollTimer) clearTimeout(this.lineScrollTimer);
-    this.lineScrollTimer = setTimeout(() => {
-      this.lineScrollTimer = null;
+  scheduleJump(fn: () => void, delayMs: number): void {
+    if (this.jumpTimer) clearTimeout(this.jumpTimer);
+    this.jumpTimer = setTimeout(() => {
+      this.jumpTimer = null;
       fn();
     }, delayMs);
   }
@@ -220,7 +216,7 @@ export class SourceViewerViewportController {
         Math.abs(prev.width - next.width) > 1 &&
         this.autoFit() &&
         this.pdfLayout() === 'scroll' &&
-        this.pageScrollTimer === null &&
+        this.jumpTimer === null &&
         this.pendingScrollTarget === null;
       let anchor: { page: number; ratio: number } | null = null;
       if (shouldKeepScroll) {
@@ -255,7 +251,7 @@ export class SourceViewerViewportController {
     if (next === 'text') {
       const targetRow = this.cfg.getDisplayLines().find((r) => r.pageNo === curPage);
       if (targetRow) {
-        this.scheduleLineScroll(() => {
+        this.scheduleJump(() => {
           requestAnimationFrame(() => this.scrollTextLineIntoView(targetRow.lineNo, 'start'));
         }, 10);
       }
@@ -264,7 +260,7 @@ export class SourceViewerViewportController {
       if (this.pdfLayout() === 'scroll') {
         this.pendingScrollTarget = { page: curPage, yFrac: null, expiresAt: Date.now() + 2500 };
         this.suppressScrollSync(350);
-        this.schedulePageScroll(() => this.scrollPageToPosition(curPage, null, 'auto'), 30);
+        this.scheduleJump(() => this.scrollPageToPosition(curPage, null, 'auto'), 30);
       }
     }
   }
@@ -277,7 +273,9 @@ export class SourceViewerViewportController {
     if (layout === 'scroll') {
       this.pendingScrollTarget = { page: cur, yFrac: null, expiresAt: Date.now() + 2500 };
       this.suppressScrollSync(300);
-      this.schedulePageScroll(() => this.scrollPageToPosition(cur, null, 'auto'), 40);
+      this.scheduleJump(() => this.scrollPageToPosition(cur, null, 'auto'), 40);
+    } else {
+      this.clearJumpTimer();
     }
   }
 
@@ -327,20 +325,38 @@ export class SourceViewerViewportController {
     this.page.set(clamped);
     this.ensurePagesLoaded(clamped);
     this.cfg.clearWordSelection();
+    const normalizedY = yFrac !== null && Number.isFinite(yFrac) ? Math.max(0, Math.min(1, yFrac)) : null;
     if (this.pdfLayout() === 'scroll') {
       this.pendingScrollTarget = {
         page: clamped,
-        yFrac: yFrac !== null && Number.isFinite(yFrac) ? Math.max(0, Math.min(1, yFrac)) : null,
+        yFrac: normalizedY,
         quote,
         expiresAt: Date.now() + 2500,
       };
       this.suppressScrollSync(450);
-      this.schedulePageScroll(() => {
+      this.scheduleJump(() => {
         const target = this.pendingScrollTarget;
         const resolvedY = target && target.page === clamped ? target.yFrac : yFrac;
         this.scrollPageToPosition(clamped, resolvedY, 'smooth');
       }, 20);
+    } else if (normalizedY !== null || quote) {
+      this.pendingScrollTarget = {
+        page: clamped,
+        yFrac: normalizedY,
+        quote,
+        expiresAt: Date.now() + 2500,
+      };
+      if (normalizedY !== null) {
+        this.scheduleJump(() => {
+          const target = this.pendingScrollTarget;
+          const resolvedY = target && target.page === clamped ? target.yFrac : normalizedY;
+          this.scrollPageToPosition(clamped, resolvedY, 'smooth');
+        }, 20);
+      } else {
+        this.clearJumpTimer();
+      }
     } else {
+      this.clearJumpTimer();
       this.pendingScrollTarget = null;
     }
     return clamped;
@@ -565,7 +581,12 @@ export class SourceViewerViewportController {
       return next;
     });
     const pending = this.pendingScrollTarget;
-    if (pending && Date.now() < pending.expiresAt && pg <= pending.page && this.pdfLayout() === 'scroll') {
+    if (
+      pending &&
+      Date.now() < pending.expiresAt &&
+      pg <= pending.page &&
+      (this.pdfLayout() === 'scroll' || (pg === pending.page && pending.yFrac !== null))
+    ) {
       requestAnimationFrame(() => {
         if (this.pendingScrollTarget === pending && Date.now() < pending.expiresAt) {
           this.scrollPageToPosition(pending.page, pending.yFrac, 'auto');
@@ -757,7 +778,7 @@ export class SourceViewerViewportController {
     if (origin.viewMode === 'pdf') {
       this.ensurePagesLoaded(origin.page);
       this.suppressScrollSync(500);
-      this.schedulePageScroll(() => {
+      this.scheduleJump(() => {
         requestAnimationFrame(() => {
           const c = this.cfg.getPdfScrollEl();
           if (c) {
@@ -767,7 +788,7 @@ export class SourceViewerViewportController {
         });
       }, 0);
     } else {
-      this.scheduleLineScroll(() => {
+      this.scheduleJump(() => {
         requestAnimationFrame(() => {
           const c = this.cfg.getTextScrollEl();
           if (c) c.scrollTop = origin.textScrollTop;

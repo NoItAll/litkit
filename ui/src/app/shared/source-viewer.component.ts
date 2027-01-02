@@ -970,7 +970,7 @@ export class SourceViewerComponent implements OnDestroy {
       const lines = this.displayLines();
       if (ln !== null && vm === 'text' && lines.length > 0) {
         this.pendingLineJump.set(null);
-        this.viewport.scheduleLineScroll(() => {
+        this.viewport.scheduleJump(() => {
           requestAnimationFrame(() => this.viewport.scrollTextLineIntoView(ln));
         }, 0);
       }

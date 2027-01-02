@@ -205,6 +205,9 @@ describe('Refactored UI seams and bug-fix regressions', () => {
       if (failAll) throw new TypeError('NetworkError');
       const req = input instanceof Request ? input : new Request(input, init);
       const path = new URL(req.url).pathname;
+      if (path === '/api/sources') {
+        return jsonResponse([{ id: 's2', slug: 's2', title: 'S2', pages: 1 }]);
+      }
       if (path === '/api/sources/s1' || path === '/api/sources/s2') {
         return jsonResponse({ id: path.slice(-2), slug: path.slice(-2), title: path.slice(-2), pages: 1 });
       }
@@ -264,7 +267,17 @@ describe('Refactored UI seams and bug-fix regressions', () => {
     expect(loadLibSpy).toHaveBeenCalledWith(false);
     expect(refreshSpy).toHaveBeenCalledTimes(1);
 
-    // 3. Network rejections in createCollection / saveMetadata / runFullTextSearch are caught cleanly with error toasts
+    // 3. Mocked hostHooks.loadLibrary that does not invoke store.loadLibrary must not leave suppressNextReaderRefresh stuck
+    loadLibSpy.mockResolvedValueOnce(undefined);
+    (events as unknown as { revision: { update: (fn: (n: number) => number) => void } }).revision.update((n) => n + 1);
+    vi.spyOn(events, 'tablesSince').mockReturnValue(['items']);
+    flushEffects();
+    await new Promise((r) => setTimeout(r, 0));
+    refreshSpy.mockClear();
+    await comp.store.loadLibrary(false);
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+    // 4. Network rejections in createCollection / saveMetadata / runFullTextSearch are caught cleanly with error toasts
     failAll = true;
     toast.toasts.set([]);
     comp.newColName = 'MyCol';
@@ -284,7 +297,7 @@ describe('Refactored UI seams and bug-fix regressions', () => {
     expect(toast.toasts().some((t) => t.kind === 'error')).toBe(true);
   });
 
-  it('SourceViewerViewportController uses separate page/line scroll timers and clears both on dispose', () => {
+  it('SourceViewerViewportController uses mutually-exclusive scheduleJump timer and clears pending timer on dispose', () => {
     vi.useFakeTimers();
     const api = new ApiService();
     const vp = new SourceViewerViewportController({
@@ -305,15 +318,14 @@ describe('Refactored UI seams and bug-fix regressions', () => {
     });
 
     const fired: string[] = [];
-    vp.schedulePageScroll(() => fired.push('page'), 50);
-    vp.scheduleLineScroll(() => fired.push('line'), 50);
+    vp.scheduleJump(() => fired.push('first'), 50);
+    vp.scheduleJump(() => fired.push('second'), 50);
     vi.advanceTimersByTime(50);
-    expect(fired).toEqual(['page', 'line']);
+    expect(fired).toEqual(['second']);
 
-    // dispose cancels pending timers before firing
+    // dispose cancels pending timer before firing
     fired.length = 0;
-    vp.schedulePageScroll(() => fired.push('page2'), 50);
-    vp.scheduleLineScroll(() => fired.push('line2'), 50);
+    vp.scheduleJump(() => fired.push('disposed'), 50);
     vp.dispose();
     vi.advanceTimersByTime(100);
     expect(fired).toEqual([]);
@@ -435,6 +447,27 @@ describe('Refactored UI seams and bug-fix regressions', () => {
     expect(reconciler.handleChatIdChange('chat-123', DRAFT_CHAT_PREFIX)).toBe(true);
     expect(reconciler.currentPendingSend()?.chatId).toBe(DRAFT_CHAT_PREFIX);
     expect(ws.queuedChatMessages(DRAFT_CHAT_PREFIX).map((m) => m.content)).toEqual(['q1']);
+
+    // reconcilePendingSendOutcome updates sawRunning immutably without mutating previous token, and recovers failed draft
+    const freshToken = {
+      chatId: DRAFT_CHAT_PREFIX,
+      rawDraft: 'first msg',
+      content: 'first msg',
+      stance: '',
+      prevCount: 0,
+      sawRunning: false,
+    };
+    reconciler.setPendingSend(DRAFT_CHAT_PREFIX, freshToken);
+    reconciler.reconcilePendingSendOutcome(DRAFT_CHAT_PREFIX, true, [], '', freshToken);
+    const afterRunning = reconciler.currentPendingSend()!;
+    expect(afterRunning).not.toBe(freshToken);
+    expect(freshToken.sawRunning).toBe(false);
+    expect(afterRunning.sawRunning).toBe(true);
+
+    draftSig.set('');
+    reconciler.reconcilePendingSendOutcome(DRAFT_CHAT_PREFIX, false, [], 'Agent offline', afterRunning);
+    expect(reconciler.currentPendingSend()).toBeNull();
+    expect(draftSig()).toBe('first msg');
   });
 
   it('ChatScopePickersController ignores stale superseded library-options responses', async () => {
