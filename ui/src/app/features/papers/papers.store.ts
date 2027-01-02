@@ -31,6 +31,8 @@ import {
   SourceJumpTarget,
   SourceSelectionEvent,
 } from '../../shared/source-viewer.component';
+import { PaperClaimDraftController } from './paper-claim-draft.controller';
+import { PaperCodingController } from './paper-coding.controller';
 import { PaperReaderPanelsController } from './paper-reader-panels.controller';
 import {
   ClaimDraft,
@@ -234,20 +236,42 @@ export class PapersStore {
     ws: this.ws,
     claimSubmit: this.claimSubmit,
     getSelected: () => this.selected(),
+    getAllStudies: () => this.allStudies(),
+    getSourceClaims: () => this.sourceClaims(),
+    getSourceQuotes: () => this.sourceQuotes(),
+    setClaimsSubtab: (tab) => this.claimsSubtab.set(tab),
+    loadLibrary: (includeInbox, refreshReader) => this.invokeLoadLibrary(includeInbox, refreshReader),
+    refreshReaderPanels: (sid) => this.invokeRefreshReaderPanels(sid),
+  });
+
+  private readonly claimDraftCtrl: PaperClaimDraftController = new PaperClaimDraftController({
+    toast: this.toast,
+    ws: this.ws,
+    claimSubmit: this.claimSubmit,
+    getSelected: () => this.selected(),
     getLoadedSourceId: () => this.loadedSourceId,
     getPage: () => this.page(),
     getChatSelection: () => this.docChat.selection(),
-    getAllStudies: () => this.allStudies(),
-    getCodebooks: () => this.codebooks(),
-    getSourceClaims: () => this.sourceClaims(),
-    getSourceQuotes: () => this.sourceQuotes(),
+    getSelectableSourceQuotes: () => this.panels.selectableSourceQuotes(),
+    getActiveAims: (sel) => this.panels.activeAims(sel),
     isTranscript: (sel) => this.isTranscript(sel),
+    closeSiblingDraft: () => this.codingCtrl.closeCodeDraft(),
     setPanelOpen: (open) => this.panelOpen.set(open),
     setReaderTab: (tab) => this.readerTab.set(tab),
-    setClaimsSubtab: (tab) => this.claimsSubtab.set(tab),
+    refreshReaderPanels: (sid) => this.invokeRefreshReaderPanels(sid),
+  });
+
+  private readonly codingCtrl: PaperCodingController = new PaperCodingController({
+    api: this.api,
+    toast: this.toast,
+    getSelected: () => this.selected(),
+    getLoadedSourceId: () => this.loadedSourceId,
+    getCodebooks: () => this.codebooks(),
+    closeSiblingDraft: () => this.claimDraftCtrl.reset(),
+    setPanelOpen: (open) => this.panelOpen.set(open),
+    setReaderTab: (tab) => this.readerTab.set(tab),
     jumpViewer: (target) => this.jumpViewer(target),
     focusCodeFilter: () => this.hostHooks?.focusCodeFilter?.(),
-    loadLibrary: (includeInbox, refreshReader) => this.invokeLoadLibrary(includeInbox, refreshReader),
     refreshReaderPanels: (sid) => this.invokeRefreshReaderPanels(sid),
   });
 
@@ -350,12 +374,12 @@ export class PapersStore {
   readonly extractChanged = this.mgmt.extractChanged;
 
   // Reader Panels (Claims / Profile / Study / Coding)
-  readonly claimDraft = this.panels.claimDraft;
-  readonly claimDiscardConfirm = this.panels.claimDiscardConfirm;
-  readonly savingClaimDraft = this.panels.savingClaimDraft;
-  readonly claimFocusTick = this.panels.claimFocusTick;
-  readonly addingCustomType = this.panels.addingCustomType;
-  readonly customTypeErr = this.panels.customTypeErr;
+  readonly claimDraft = this.claimDraftCtrl.claimDraft;
+  readonly claimDiscardConfirm = this.claimDraftCtrl.claimDiscardConfirm;
+  readonly savingClaimDraft = this.claimDraftCtrl.savingClaimDraft;
+  readonly claimFocusTick = this.claimDraftCtrl.claimFocusTick;
+  readonly addingCustomType = this.claimDraftCtrl.addingCustomType;
+  readonly customTypeErr = this.claimDraftCtrl.customTypeErr;
   readonly addingAim = this.panels.addingAim;
   readonly savingAim = this.panels.savingAim;
   readonly newAimFocusTick = this.panels.newAimFocusTick;
@@ -371,20 +395,20 @@ export class PapersStore {
   readonly savingClaimQuote = this.panels.savingClaimQuote;
   readonly selectableSourceQuotes = this.panels.selectableSourceQuotes;
   readonly passageGroups = this.panels.passageGroups;
-  readonly codeDraft = this.panels.codeDraft;
-  readonly codeFilter = this.panels.codeFilter;
-  readonly savingCodeDraft = this.panels.savingCodeDraft;
-  readonly draftCodebookDetail = this.panels.draftCodebookDetail;
-  readonly sourceCodes = this.panels.sourceCodes;
-  readonly confirmUnassignCodeKey = this.panels.confirmUnassignCodeKey;
-  readonly readerAiCodebook = this.panels.readerAiCodebook;
-  readonly readerAiMode = this.panels.readerAiMode;
-  readonly readerAiModel = this.panels.readerAiModel;
-  readonly activeSourceCodes = this.panels.activeSourceCodes;
-  readonly viewerCodedLines = this.panels.viewerCodedLines;
-  readonly draftLeafCodes = this.panels.draftLeafCodes;
-  readonly filteredDraftLeafCodes = this.panels.filteredDraftLeafCodes;
-  readonly selectedDraftLeafDef = this.panels.selectedDraftLeafDef;
+  readonly codeDraft = this.codingCtrl.codeDraft;
+  readonly codeFilter = this.codingCtrl.codeFilter;
+  readonly savingCodeDraft = this.codingCtrl.savingCodeDraft;
+  readonly draftCodebookDetail = this.codingCtrl.draftCodebookDetail;
+  readonly sourceCodes = this.codingCtrl.sourceCodes;
+  readonly confirmUnassignCodeKey = this.codingCtrl.confirmUnassignCodeKey;
+  readonly readerAiCodebook = this.codingCtrl.readerAiCodebook;
+  readonly readerAiMode = this.codingCtrl.readerAiMode;
+  readonly readerAiModel = this.codingCtrl.readerAiModel;
+  readonly activeSourceCodes = this.codingCtrl.activeSourceCodes;
+  readonly viewerCodedLines = this.codingCtrl.viewerCodedLines;
+  readonly draftLeafCodes = this.codingCtrl.draftLeafCodes;
+  readonly filteredDraftLeafCodes = this.codingCtrl.filteredDraftLeafCodes;
+  readonly selectedDraftLeafDef = this.codingCtrl.selectedDraftLeafDef;
 
   // Forwarded mutable template/test form properties
   get uploadCollectionsText(): string { return this.uploadCtrl.uploadCollectionsText; }
@@ -421,10 +445,10 @@ export class PapersStore {
   set metaPdfAnchor(v: number) { this.mgmt.metaPdfAnchor = v; }
   get metaRefAnchor(): number { return this.mgmt.metaRefAnchor; }
   set metaRefAnchor(v: number) { this.mgmt.metaRefAnchor = v; }
-  get newCustomTypeName(): string { return this.panels.newCustomTypeName; }
-  set newCustomTypeName(v: string) { this.panels.newCustomTypeName = v; }
-  get newCustomTypeDesc(): string { return this.panels.newCustomTypeDesc; }
-  set newCustomTypeDesc(v: string) { this.panels.newCustomTypeDesc = v; }
+  get newCustomTypeName(): string { return this.claimDraftCtrl.newCustomTypeName; }
+  set newCustomTypeName(v: string) { this.claimDraftCtrl.newCustomTypeName = v; }
+  get newCustomTypeDesc(): string { return this.claimDraftCtrl.newCustomTypeDesc; }
+  set newCustomTypeDesc(v: string) { this.claimDraftCtrl.newCustomTypeDesc = v; }
   get newAimText(): string { return this.panels.newAimText; }
   set newAimText(v: string) { this.panels.newAimText = v; }
   get studyDraft(): Record<string, string> { return this.panels.studyDraft; }
@@ -601,7 +625,7 @@ export class PapersStore {
     this.sourceQuotes.set([]);
     this.sourceMethods.set([]);
     this.sourceVisualizations.set([]);
-    this.panels.sourceCodes.set([]);
+    this.codingCtrl.sourceCodes.set([]);
     this.annotations.set([]);
     this.docChat.reset();
   }
@@ -643,14 +667,14 @@ export class PapersStore {
       this.mgmt.closeDeleteModal();
       return;
     }
-    if (this.panels.codeDraft()) {
+    if (this.codingCtrl.codeDraft()) {
       ev.preventDefault();
-      this.panels.closeCodeDraft();
+      this.codingCtrl.closeCodeDraft();
       return;
     }
-    if (this.panels.addingCustomType()) {
+    if (this.claimDraftCtrl.addingCustomType()) {
       ev.preventDefault();
-      this.panels.cancelAddCustomType();
+      this.claimDraftCtrl.cancelAddCustomType();
       return;
     }
     if (this.mgmt.extractAddingCustomType()) {
@@ -658,9 +682,9 @@ export class PapersStore {
       this.mgmt.cancelExtractAddCustomType();
       return;
     }
-    if (this.panels.claimDraft()) {
+    if (this.claimDraftCtrl.claimDraft()) {
       ev.preventDefault();
-      this.panels.closeClaimDraft(false);
+      this.claimDraftCtrl.closeClaimDraft(false);
       return;
     }
     if (this.mgmt.drawer()) {
@@ -717,7 +741,7 @@ export class PapersStore {
       if (cbs.data) {
         const list = cbs.data as Record<string, unknown>[];
         this.codebooks.set(list);
-        this.panels.syncCodebooks(list);
+        this.codingCtrl.syncCodebooks(list);
       }
       if (inb && inb.data) {
         this.uploadCtrl.applyInboxItems(inb.data as Record<string, unknown>[]);
@@ -805,6 +829,8 @@ export class PapersStore {
     this.annotations.set([]);
     this.sourceVisualizations.set([]);
     this.panels.resetOnSourceChange();
+    this.claimDraftCtrl.reset();
+    this.codingCtrl.reset();
     this.mgmt.resetOnSourceChange();
     this.docChat.reset({ keepQueryChatKey: true });
     await this.invokeRefreshReaderPanels(sid);
@@ -856,7 +882,7 @@ export class PapersStore {
       }
       if (scodes.data) {
         const d = scodes.data as Record<string, unknown>;
-        this.panels.sourceCodes.set((d['assignments'] as Record<string, unknown>[] | undefined) ?? []);
+        this.codingCtrl.sourceCodes.set((d['assignments'] as Record<string, unknown>[] | undefined) ?? []);
       }
     } catch (err) {
       if (seq !== this.readerPanelSeq || this.loadedSourceId !== sourceId) return;
@@ -1039,32 +1065,32 @@ export class PapersStore {
   confirmDeleteSource(sel: Record<string, unknown>): Promise<void> { return this.mgmt.confirmDeleteSource(sel); }
 
   // Reader Panels (Claims / Profile / Study / Coding)
-  claimKindOptions(sel: Record<string, unknown>) { return this.panels.claimKindOptions(sel); }
-  onViewerCreateClaim(ev: SourceSelectionEvent, sel: Record<string, unknown>): void { this.panels.onViewerCreateClaim(ev, sel); }
-  openClaimDraftFromChat(text: string, sel: Record<string, unknown>): void { this.panels.openClaimDraftFromChat(text, sel); }
-  openClaimDraftFromAnnotation(sel: Record<string, unknown>, ann: Record<string, unknown>): void { this.panels.openClaimDraftFromAnnotation(sel, ann); }
-  setClaimDraftQuoteId(quoteId: string): void { this.panels.setClaimDraftQuoteId(quoteId); }
-  setClaimDraftText(text: string): void { this.panels.setClaimDraftText(text); }
-  claimSupportsMultipleQuotes(kind: ClaimKind): boolean { return this.panels.claimSupportsMultipleQuotes(kind); }
-  addClaimDraftExtraQuote(): void { this.panels.addClaimDraftExtraQuote(); }
-  removeClaimDraftExtraQuote(index: number): void { this.panels.removeClaimDraftExtraQuote(index); }
-  setClaimDraftExtraQuoteId(index: number, quoteId: string): void { this.panels.setClaimDraftExtraQuoteId(index, quoteId); }
-  setClaimDraftExtraQuoteText(index: number, text: string): void { this.panels.setClaimDraftExtraQuoteText(index, text); }
-  setClaimDraftKind(kind: ClaimKind): void { this.panels.setClaimDraftKind(kind); }
-  setClaimDraftProfileField(profileField: string): void { this.panels.setClaimDraftProfileField(profileField); }
-  toggleAddCustomType(): void { this.panels.toggleAddCustomType(); }
-  cancelAddCustomType(): void { this.panels.cancelAddCustomType(); }
-  onClaimCustomTypeCreated(created: { slug: string }): void { this.panels.onClaimCustomTypeCreated(created); }
-  toggleClaimDraftAim(aimId: string, checked: boolean): void { this.panels.toggleClaimDraftAim(aimId, checked); }
-  isLabeledPassageKind(kind: ClaimKind): boolean { return this.panels.isLabeledPassageKind(kind); }
-  canSubmitClaimDraft(draft: ClaimDraft): boolean { return this.panels.canSubmitClaimDraft(draft); }
-  claimDraftActionLabel(kind: ClaimKind): string { return this.panels.claimDraftActionLabel(kind); }
-  claimHint(kind: ClaimKind): string { return this.panels.claimHint(kind); }
-  claimPlaceholder(kind: ClaimKind): string { return this.panels.claimPlaceholder(kind); }
-  setClaimDraftStatement(statement: string): void { this.panels.setClaimDraftStatement(statement); }
-  closeClaimDraft(force = false): void { this.panels.closeClaimDraft(force); }
-  onClaimDraftKeydown(ev: KeyboardEvent, sel: Record<string, unknown>): void { this.panels.onClaimDraftKeydown(ev, sel); }
-  submitClaimDraft(sel: Record<string, unknown>): Promise<void> { return this.panels.submitClaimDraft(sel); }
+  claimKindOptions(sel: Record<string, unknown>) { return this.claimDraftCtrl.claimKindOptions(sel); }
+  onViewerCreateClaim(ev: SourceSelectionEvent, sel: Record<string, unknown>): void { this.claimDraftCtrl.onViewerCreateClaim(ev, sel); }
+  openClaimDraftFromChat(text: string, sel: Record<string, unknown>): void { this.claimDraftCtrl.openClaimDraftFromChat(text, sel); }
+  openClaimDraftFromAnnotation(sel: Record<string, unknown>, ann: Record<string, unknown>): void { this.claimDraftCtrl.openClaimDraftFromAnnotation(sel, ann); }
+  setClaimDraftQuoteId(quoteId: string): void { this.claimDraftCtrl.setClaimDraftQuoteId(quoteId); }
+  setClaimDraftText(text: string): void { this.claimDraftCtrl.setClaimDraftText(text); }
+  claimSupportsMultipleQuotes(kind: ClaimKind): boolean { return this.claimDraftCtrl.claimSupportsMultipleQuotes(kind); }
+  addClaimDraftExtraQuote(): void { this.claimDraftCtrl.addClaimDraftExtraQuote(); }
+  removeClaimDraftExtraQuote(index: number): void { this.claimDraftCtrl.removeClaimDraftExtraQuote(index); }
+  setClaimDraftExtraQuoteId(index: number, quoteId: string): void { this.claimDraftCtrl.setClaimDraftExtraQuoteId(index, quoteId); }
+  setClaimDraftExtraQuoteText(index: number, text: string): void { this.claimDraftCtrl.setClaimDraftExtraQuoteText(index, text); }
+  setClaimDraftKind(kind: ClaimKind): void { this.claimDraftCtrl.setClaimDraftKind(kind); }
+  setClaimDraftProfileField(profileField: string): void { this.claimDraftCtrl.setClaimDraftProfileField(profileField); }
+  toggleAddCustomType(): void { this.claimDraftCtrl.toggleAddCustomType(); }
+  cancelAddCustomType(): void { this.claimDraftCtrl.cancelAddCustomType(); }
+  onClaimCustomTypeCreated(created: { slug: string }): void { this.claimDraftCtrl.onClaimCustomTypeCreated(created); }
+  toggleClaimDraftAim(aimId: string, checked: boolean): void { this.claimDraftCtrl.toggleClaimDraftAim(aimId, checked); }
+  isLabeledPassageKind(kind: ClaimKind): boolean { return this.claimDraftCtrl.isLabeledPassageKind(kind); }
+  canSubmitClaimDraft(draft: ClaimDraft): boolean { return this.claimDraftCtrl.canSubmitClaimDraft(draft); }
+  claimDraftActionLabel(kind: ClaimKind): string { return this.claimDraftCtrl.claimDraftActionLabel(kind); }
+  claimHint(kind: ClaimKind): string { return this.claimDraftCtrl.claimHint(kind); }
+  claimPlaceholder(kind: ClaimKind): string { return this.claimDraftCtrl.claimPlaceholder(kind); }
+  setClaimDraftStatement(statement: string): void { this.claimDraftCtrl.setClaimDraftStatement(statement); }
+  closeClaimDraft(force = false): void { this.claimDraftCtrl.closeClaimDraft(force); }
+  onClaimDraftKeydown(ev: KeyboardEvent, sel: Record<string, unknown>): void { this.claimDraftCtrl.onClaimDraftKeydown(ev, sel); }
+  submitClaimDraft(sel: Record<string, unknown>): Promise<void> { return this.claimDraftCtrl.submitClaimDraft(sel); }
   checkPassage(sel: Record<string, unknown>, id: string, verdict: 'accept' | 'reject'): Promise<void> { return this.panels.checkPassage(sel, id, verdict); }
   profileFieldQuote(sel: Record<string, unknown>, field: string): Record<string, unknown> | null { return this.panels.profileFieldQuote(sel, field); }
   studyOf(sel: Record<string, unknown>): Record<string, unknown> | null { return this.panels.studyOf(sel); }
@@ -1103,19 +1129,19 @@ export class PapersStore {
   startRejectClaim(itemId: string): void { this.panels.startRejectClaim(itemId); }
   confirmRejectClaim(itemId: string): Promise<void> { return this.panels.confirmRejectClaim(itemId); }
   runSourceVerify(sel: Record<string, unknown>, blind: boolean): Promise<void> { return this.panels.runSourceVerify(sel, blind); }
-  onViewerCode(ev: SourceSelectionEvent, sel: Record<string, unknown>): void { this.panels.onViewerCode(ev, sel); }
-  onCodeDraftCodebookChange(slug: string): void { this.panels.onCodeDraftCodebookChange(slug); }
-  onCodeFilterChange(val: string): void { this.panels.onCodeFilterChange(val); }
-  onCodeFilterKeydown(ev: KeyboardEvent, sel: Record<string, unknown>): void { this.panels.onCodeFilterKeydown(ev, sel); }
-  setCodeDraftField<K extends keyof CodeDraft>(key: K, value: CodeDraft[K]): void { this.panels.setCodeDraftField(key, value); }
-  closeCodeDraft(): void { this.panels.closeCodeDraft(); }
-  onCodeDraftKeydown(ev: KeyboardEvent, sel: Record<string, unknown>): void { this.panels.onCodeDraftKeydown(ev, sel); }
-  submitCodeDraft(sel: Record<string, unknown>): Promise<void> { return this.panels.submitCodeDraft(sel); }
-  jumpToCodeAssignment(ca: Record<string, unknown>): void { this.panels.jumpToCodeAssignment(ca); }
-  formatCodeLoc(ca: Record<string, unknown>): string { return this.panels.formatCodeLoc(ca); }
-  checkReaderCode(ca: Record<string, unknown>, verdict: 'accept' | 'reject', sel: Record<string, unknown>): Promise<void> { return this.panels.checkReaderCode(ca, verdict, sel); }
-  unassignReaderCode(ca: Record<string, unknown>, sel: Record<string, unknown>): Promise<void> { return this.panels.unassignReaderCode(ca, sel); }
-  runSourceAiCode(sel: Record<string, unknown>): Promise<void> { return this.panels.runSourceAiCode(sel); }
+  onViewerCode(ev: SourceSelectionEvent, sel: Record<string, unknown>): void { this.codingCtrl.onViewerCode(ev, sel); }
+  onCodeDraftCodebookChange(slug: string): void { this.codingCtrl.onCodeDraftCodebookChange(slug); }
+  onCodeFilterChange(val: string): void { this.codingCtrl.onCodeFilterChange(val); }
+  onCodeFilterKeydown(ev: KeyboardEvent, sel: Record<string, unknown>): void { this.codingCtrl.onCodeFilterKeydown(ev, sel); }
+  setCodeDraftField<K extends keyof CodeDraft>(key: K, value: CodeDraft[K]): void { this.codingCtrl.setCodeDraftField(key, value); }
+  closeCodeDraft(): void { this.codingCtrl.closeCodeDraft(); }
+  onCodeDraftKeydown(ev: KeyboardEvent, sel: Record<string, unknown>): void { this.codingCtrl.onCodeDraftKeydown(ev, sel); }
+  submitCodeDraft(sel: Record<string, unknown>): Promise<void> { return this.codingCtrl.submitCodeDraft(sel); }
+  jumpToCodeAssignment(ca: Record<string, unknown>): void { this.codingCtrl.jumpToCodeAssignment(ca); }
+  formatCodeLoc(ca: Record<string, unknown>): string { return this.codingCtrl.formatCodeLoc(ca); }
+  checkReaderCode(ca: Record<string, unknown>, verdict: 'accept' | 'reject', sel: Record<string, unknown>): Promise<void> { return this.codingCtrl.checkReaderCode(ca, verdict, sel); }
+  unassignReaderCode(ca: Record<string, unknown>, sel: Record<string, unknown>): Promise<void> { return this.codingCtrl.unassignReaderCode(ca, sel); }
+  runSourceAiCode(sel: Record<string, unknown>): Promise<void> { return this.codingCtrl.runSourceAiCode(sel); }
 
   // ==================== FORMATTERS ====================
   quoteLocLabel(q: Record<string, unknown>): string {

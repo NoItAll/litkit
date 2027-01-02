@@ -17,56 +17,35 @@ import { FormsModule } from '@angular/forms';
 import { AnnotationsService, type HlColor } from '../core/annotations.service';
 import { ApiService } from '../core/api.service';
 import { EventsService, watchEventsTables } from '../core/events.service';
-import {
-  GlobalSearchService,
-  formatSearchModeLabel,
-  formatSearchScoreTitle,
-  formatSearchToggleLabel,
-} from '../core/global-search.service';
+import { GlobalSearchService } from '../core/global-search.service';
 import {
   formatPageBadge,
   formatPageInputValue,
   formatPageRef,
   formatPageSeparator,
   hasReferencePageLabels,
-  resolvePageLabelInput,
 } from '../core/page-labels';
 import {
   type WordBox,
   computeWordLinesFallback,
-  findPassageRectsInWords,
-  findQueryRectsInWords,
   findQuoteMatchInRows,
-  findQuoteYInWords,
   findWordIndex,
   joinWordSliceText,
   mergeLineRects,
   resolveVisualLineInWords,
 } from '../core/pdf-word-geometry';
-import { highlightSearchTerms } from '../core/search-highlight';
 import {
   type AutoSelectMode,
-  DEFAULT_PDF_ZOOM,
   MAX_PDF_ZOOM,
-  MIN_PDF_FIT_WIDTH_PX,
   MIN_PDF_ZOOM,
-  PDF_AUTOFIT_STORAGE_KEY,
-  PDF_BASE_WIDTH_PX,
   PDF_ZOOM_STEP,
-  PDF_ZOOM_STORAGE_KEY,
   type PdfLayout,
   type SourceSearchHit,
   type ViewerMode,
-  clampPdfZoom,
-  computeAutoFitWidthPx,
   extractTextSelectionFromRange,
-  localDehyphenatedSearch,
   mapAnnotationsByLine,
-  parsePageAspectRatio,
   persistAutoMode,
-  readAutoFitDefault,
   readAutoModeDefault,
-  readZoomDefault,
 } from '../core/source-viewer-helpers';
 import { ToastService } from '../core/toast.service';
 import { extractError, isMacPlatform } from '../core/ui-utils';
@@ -80,6 +59,8 @@ import {
   type SourceTextLineRow,
   parseSourceTextLines,
 } from './source-text-view.component';
+import { SourceViewerSearchController } from './source-viewer-search.controller';
+import { SourceViewerViewportController } from './source-viewer-viewport.controller';
 
 export type { HlColor } from '../core/annotations.service';
 export { findQuoteMatchInRows } from '../core/pdf-word-geometry';
@@ -129,16 +110,6 @@ export interface SourceJumpTarget {
   /** Optional annotation id to focus/outline after jumping. */
   annotationId?: string;
   seq: number;
-}
-
-interface SearchOrigin {
-  viewMode: 'pdf' | 'text';
-  pdfLayout: PdfLayout;
-  page: number;
-  pdfScrollTop: number;
-  pdfScrollLeft: number;
-  textScrollTop: number;
-  focusedLine: number | null;
 }
 
 @Component({
@@ -553,46 +524,6 @@ export class SourceViewerComponent implements OnDestroy {
   readonly textScrollContainer = viewChild<ElementRef<HTMLElement>>('textScrollContainer');
   readonly searchBar = viewChild(SourceSearchBarComponent);
 
-  readonly viewMode = signal<'pdf' | 'text'>('pdf');
-  readonly pdfLayout = signal<PdfLayout>('scroll');
-  readonly page = signal(1);
-  readonly zoom = signal<number>(readZoomDefault());
-  readonly autoFit = signal<boolean>(readAutoFitDefault());
-  readonly pdfContainerSize = signal<{ width: number; height: number; padX: number; padY: number } | null>(null);
-  readonly loadedPages = signal<Set<number>>(new Set([1, 2, 3]));
-  readonly decodedPages = signal<Set<number>>(new Set());
-  readonly failedPageImages = signal<Set<number>>(new Set());
-  readonly pageImageRetry = signal<Record<number, number>>({});
-  readonly pageAspectRatioCss = signal<string>('8.5 / 11');
-  readonly pageAspectRatios = signal<Record<number, number>>({});
-  readonly fitWidthPx = computed<number | null>(() => {
-    if (!this.autoFit()) return null;
-    const sz = this.pdfContainerSize();
-    if (!sz) return null;
-    const layout = this.pdfLayout();
-    const pageRatio = layout === 'page' ? this.pageAspectRatios()[this.page()] : undefined;
-    return computeAutoFitWidthPx({
-      containerWidth: sz.width,
-      containerHeight: sz.height,
-      layout,
-      aspectRatio: pageRatio ?? parsePageAspectRatio(this.pageAspectRatioCss()),
-      padX: sz.padX,
-      padY: sz.padY,
-    });
-  });
-  readonly displayZoom = computed<number>(() => {
-    const fit = this.fitWidthPx();
-    if (fit !== null) {
-      return Math.max(10, Math.round((fit / PDF_BASE_WIDTH_PX) * 100));
-    }
-    return this.zoom();
-  });
-  private pdfResizeObserver: ResizeObserver | null = null;
-  private anchorRafId: number | null = null;
-  private resizeAnchor: { page: number; ratio: number } | null = null;
-  private resizeAnchorTimer: ReturnType<typeof setTimeout> | null = null;
-  readonly pageWordsMap = signal<Record<number, WordBox[]>>({});
-  readonly pageWordLinesMap = signal<Record<number, number[]>>({});
   readonly rawText = signal('');
   readonly rawOrig = signal('');
   readonly sourceBlocks = signal<Record<string, unknown>[]>([]);
@@ -629,46 +560,6 @@ export class SourceViewerComponent implements OnDestroy {
   }
   readonly savingAnnPopover = signal(false);
 
-  readonly searchOpen = signal(false);
-  readonly searchResultsOpen = signal(true);
-  readonly paperSearchQuery = signal('');
-  readonly lastSearchedQuerySig = signal('');
-  readonly paperSearchBusy = signal(false);
-  readonly paperSearchHits = signal<SourceSearchHit[]>([]);
-  readonly paperSearchTotal = signal(0);
-  readonly paperSearchPagesMatched = signal(0);
-  readonly paperSearchTruncated = signal(false);
-  readonly paperSearchMode = signal('');
-  readonly lastSearchUsedEmbeddings = signal(false);
-  readonly paperSearchTimedOut = signal(false);
-  readonly paperSearchUnindexed = signal(0);
-  readonly activeSearchHitIdx = signal(0);
-
-  readonly docEmbeddingsToggleLabel = computed(() => formatSearchToggleLabel(this.ws.settings(), true));
-  readonly docEmbeddingsToggleTitle = computed(() =>
-    this.docEmbeddingsToggleLabel() === 'Embeddings only'
-      ? 'Pure semantic embedding search across this document (100% embeddings, configured in Settings); off = exact text match'
-      : 'Combines keyword matching and semantic embeddings across this document (weight configurable in Settings); off = exact text match',
-  );
-  readonly docSearchModeLabel = computed(() => formatSearchModeLabel(this.paperSearchMode()));
-
-  formatDocScore(score: number): string {
-    return Number.isFinite(score) ? score.toFixed(2) : String(score);
-  }
-
-  docHitScoreTitle(hit: SourceSearchHit): string {
-    return formatSearchScoreTitle(hit.score, this.paperSearchMode(), hit.cosine);
-  }
-
-  readonly displaySearchHits = computed(() => {
-    const q = this.lastSearchedQuerySig() || this.paperSearchQuery();
-    return this.paperSearchHits().map((hit) => ({
-      hit,
-      segments: hit.match_end > hit.match_start ? [] : highlightSearchTerms(hit.snippet, q),
-    }));
-  });
-
-  readonly searchFocusTick = signal(0);
   readonly noteFocusTick = signal(0);
   private readonly mediaVersionBump = signal(0);
   private loadedSourceId = '';
@@ -677,21 +568,8 @@ export class SourceViewerComponent implements OnDestroy {
   private contentReqSeq = 0;
   private annRefreshSeq = 0;
   private releaseViewerReg: (() => void) | null = null;
-  private searchReqSeq = 0;
-  private lastSearchedQuery = '';
-  private searchHitVisited = false;
-  private searchOrigin: SearchOrigin | null = null;
-  private searchMovedViewport = false;
-  private searchCommitted = false;
-  private wordsRequested = new Set<string>();
-  private scrollObserver: IntersectionObserver | null = null;
-  private scrollSyncTimer: ReturnType<typeof setTimeout> | null = null;
-  private searchTimer: ReturnType<typeof setTimeout> | null = null;
-  private jumpTimer: ReturnType<typeof setTimeout> | null = null;
-  private suppressScrollSyncUntil = 0;
   private readonly pendingLineJump = signal<number | null>(null);
   private readonly pendingQuoteJump = signal<{ sourceId: string; quote: string; pageHint: number | null } | null>(null);
-  private pendingScrollTarget: { page: number; yFrac: number | null; quote?: string; expiresAt: number } | null = null;
   private dragging = false;
   private dragPage = 1;
   private dragStartIdx = -1;
@@ -700,6 +578,97 @@ export class SourceViewerComponent implements OnDestroy {
   private dragStartClientY = 0;
   private dragMoved = false;
   private lastJumpSeq = -1;
+  private destroyed = false;
+
+  readonly viewport = new SourceViewerViewportController({
+    api: this.api,
+    isDestroyed: () => this.destroyed,
+    getSource: () => this.source(),
+    getEffectiveSource: () => this.effectiveSource(),
+    getLoadedSourceId: () => this.loadedSourceId,
+    getSourceContentVersion: () => this.sourceContentVersion(),
+    hasPdfPages: (src) => this.hasPdfPages(src),
+    getDisplayLines: () => this.displayLines(),
+    getPdfScrollEl: () => this.pdfScrollContainer()?.nativeElement ?? null,
+    getTextScrollEl: () => this.textScrollContainer()?.nativeElement ?? null,
+    onCommitSearch: () => this.search.markCommitted(),
+    clearWordSelection: () => this.clearWordSelection(),
+    setFocusedLine: (ln) => this.focusedLine.set(ln),
+    setPendingLineJump: (ln) => this.pendingLineJump.set(ln),
+  });
+
+  readonly search = new SourceViewerSearchController({
+    api: this.api,
+    globalSearch: this.globalSearch,
+    ws: this.ws,
+    toast: this.toast,
+    isDestroyed: () => this.destroyed,
+    getSource: () => this.source(),
+    getLoadedSourceId: () => this.loadedSourceId,
+    hasPdfPages: (src) => this.hasPdfPages(src),
+    getViewMode: () => this.viewport.viewMode(),
+    setViewMode: (vm) => this.viewport.viewMode.set(vm),
+    getPdfLayout: () => this.viewport.pdfLayout(),
+    getPage: () => this.viewport.page(),
+    getFocusedLine: () => this.focusedLine(),
+    setFocusedLine: (ln) => this.focusedLine.set(ln),
+    setPendingLineJump: (ln) => this.pendingLineJump.set(ln),
+    getDisplayLines: () => this.displayLines(),
+    getPageWordsMap: () => this.viewport.pageWordsMap(),
+    getPdfScrollEl: () => this.pdfScrollContainer()?.nativeElement ?? null,
+    getTextScrollEl: () => this.textScrollContainer()?.nativeElement ?? null,
+    focusSearchBar: () => {
+      const bar = this.searchBar();
+      if (!bar) return false;
+      bar.focusInput();
+      return true;
+    },
+    findQuoteYOnPage: (pg, q) => this.viewport.findQuoteYOnPage(pg, q),
+    findQuoteLineInText: (q, hint) => this.findQuoteLineInText(q, hint),
+    jumpToPage: (p, yFrac, q) => this.viewport.jumpToPage(p, yFrac, q),
+    restoreOriginViewport: (origin) => this.viewport.restoreSearchOrigin(origin),
+  });
+
+  // Forwarded viewport & search signals (preserves full public & spec API)
+  readonly viewMode = this.viewport.viewMode;
+  readonly pdfLayout = this.viewport.pdfLayout;
+  readonly page = this.viewport.page;
+  readonly zoom = this.viewport.zoom;
+  readonly autoFit = this.viewport.autoFit;
+  readonly pdfContainerSize = this.viewport.pdfContainerSize;
+  readonly loadedPages = this.viewport.loadedPages;
+  readonly decodedPages = this.viewport.decodedPages;
+  readonly failedPageImages = this.viewport.failedPageImages;
+  readonly pageImageRetry = this.viewport.pageImageRetry;
+  readonly pageAspectRatioCss = this.viewport.pageAspectRatioCss;
+  readonly pageAspectRatios = this.viewport.pageAspectRatios;
+  readonly fitWidthPx = this.viewport.fitWidthPx;
+  readonly displayZoom = this.viewport.displayZoom;
+  readonly pageWordsMap = this.viewport.pageWordsMap;
+  readonly pageWordLinesMap = this.viewport.pageWordLinesMap;
+  readonly pdfPageNumbers = this.viewport.pdfPageNumbers;
+
+  readonly searchOpen = this.search.searchOpen;
+  readonly searchResultsOpen = this.search.searchResultsOpen;
+  readonly paperSearchQuery = this.search.paperSearchQuery;
+  readonly lastSearchedQuerySig = this.search.lastSearchedQuerySig;
+  readonly paperSearchBusy = this.search.paperSearchBusy;
+  readonly paperSearchHits = this.search.paperSearchHits;
+  readonly paperSearchTotal = this.search.paperSearchTotal;
+  readonly paperSearchPagesMatched = this.search.paperSearchPagesMatched;
+  readonly paperSearchTruncated = this.search.paperSearchTruncated;
+  readonly paperSearchMode = this.search.paperSearchMode;
+  readonly lastSearchUsedEmbeddings = this.search.lastSearchUsedEmbeddings;
+  readonly paperSearchTimedOut = this.search.paperSearchTimedOut;
+  readonly paperSearchUnindexed = this.search.paperSearchUnindexed;
+  readonly activeSearchHitIdx = this.search.activeSearchHitIdx;
+  readonly docEmbeddingsToggleLabel = this.search.docEmbeddingsToggleLabel;
+  readonly docEmbeddingsToggleTitle = this.search.docEmbeddingsToggleTitle;
+  readonly docSearchModeLabel = this.search.docSearchModeLabel;
+  readonly displaySearchHits = this.search.displaySearchHits;
+  readonly searchFocusTick = this.search.searchFocusTick;
+  readonly activeSearchLine = this.search.activeSearchLine;
+  readonly searchRectsByPage = this.search.searchRectsByPage;
 
   readonly effectiveSource = computed<Record<string, unknown> | null>(() => {
     const s = this.source();
@@ -743,22 +712,9 @@ export class SourceViewerComponent implements OnDestroy {
   readonly hasRefLabels = computed(() => hasReferencePageLabels(this.effectiveSource()));
   readonly currentPageInput = computed(() => formatPageInputValue(this.effectiveSource(), this.page()));
 
-  formatRefPage(pg: number): string {
-    return formatPageRef(this.effectiveSource(), pg);
-  }
-
-  formatBadge(pg: number): string {
-    return formatPageBadge(this.effectiveSource(), pg);
-  }
-
-  formatSeparator(pg: number): string {
-    return formatPageSeparator(this.effectiveSource(), pg);
-  }
-
-  readonly pdfPageNumbers = computed(() => {
-    const total = Math.max(0, Number(this.source()?.['pages'] ?? 0));
-    return Array.from({ length: total }, (_, i) => i + 1);
-  });
+  formatRefPage(pg: number): string { return formatPageRef(this.effectiveSource(), pg); }
+  formatBadge(pg: number): string { return formatPageBadge(this.effectiveSource(), pg); }
+  formatSeparator(pg: number): string { return formatPageSeparator(this.effectiveSource(), pg); }
 
   readonly hasSpeakers = computed(() =>
     this.sourceBlocks().some((b) => Boolean(String(b['speaker'] ?? '').trim())),
@@ -796,12 +752,6 @@ export class SourceViewerComponent implements OnDestroy {
     return this.annotations().find((a) => String(a['id']) === id) ?? null;
   });
 
-  readonly activeSearchLine = computed<number | null>(() => {
-    const hits = this.paperSearchHits();
-    const hit = hits[this.activeSearchHitIdx()];
-    return hit && hit.line !== null ? hit.line : null;
-  });
-
   readonly annotationsByPage = computed<Map<number, Record<string, unknown>[]>>(() => {
     const map = new Map<number, Record<string, unknown>[]>();
     for (const a of this.annotations()) {
@@ -813,32 +763,6 @@ export class SourceViewerComponent implements OnDestroy {
         map.set(pg, list);
       }
       list.push(a);
-    }
-    return map;
-  });
-
-  readonly searchRectsByPage = computed<Map<number, number[][]>>(() => {
-    const map = new Map<number, number[][]>();
-    const hits = this.paperSearchHits();
-    if (hits.length === 0) return map;
-    const wordsMap = this.pageWordsMap();
-
-    if (this.paperSearchMode() && this.paperSearchMode() !== 'exact') {
-      const active = hits[this.activeSearchHitIdx()];
-      if (!active || active.page === null) return map;
-      const words = wordsMap[active.page];
-      if (!words || words.length === 0) return map;
-      const rects = findPassageRectsInWords(words, active.snippet);
-      if (rects.length > 0) map.set(active.page, rects);
-      return map;
-    }
-
-    const q = (this.lastSearchedQuerySig() || this.paperSearchQuery()).trim();
-    if (!q) return map;
-    for (const [pgKey, words] of Object.entries(wordsMap)) {
-      if (!words || words.length === 0) continue;
-      const rects = findQueryRectsInWords(words, q);
-      if (rects.length > 0) map.set(Number(pgKey), rects);
     }
     return map;
   });
@@ -878,38 +802,23 @@ export class SourceViewerComponent implements OnDestroy {
         this.contentError.set('');
         this.annotationsChange.emit([]);
         this.pendingLineJump.set(null);
-        this.pendingScrollTarget = null;
-        this.suppressScrollSyncUntil = 0;
-        this.resetPdfCaches();
         this.clearWordSelection();
-        this.searchOpen.set(false);
-        this.searchOrigin = null;
-        this.searchMovedViewport = false;
-        this.searchCommitted = false;
-        this.clearPaperSearch();
+        this.search.resetForSourceSwitch();
         this.activeNoteAnnId.set('');
         this.confirmDeleteAnnId.set('');
         this.highlightedAnnId.set('');
         this.focusedLine.set(null);
         this.jumpQuote.set(null);
-        const hasPdf = this.hasPdfPages(sel!);
-        this.viewMode.set(hasPdf ? 'pdf' : 'text');
-        this.page.set(1);
-        const maxPg = Math.max(1, Number(sel!['pages'] ?? 1));
-        const initPages = new Set<number>();
-        for (let p = 1; p <= Math.min(3, maxPg); p++) initPages.add(p);
-        this.loadedPages.set(initPages);
+        this.viewport.resetForNewSource(this.hasPdfPages(sel!), Number(sel!['pages'] ?? 1));
         void this.loadSourceContent(sid);
       } else if (nextVer && this.loadedSourceVersion && nextVer !== this.loadedSourceVersion) {
         this.loadedSourceVersion = nextVer;
-        this.resetPdfCaches();
+        this.viewport.resetPdfCaches();
         this.clearWordSelection();
         const hasPdf = this.hasPdfPages(sel!);
         const maxPg = Math.max(1, Number(sel!['pages'] ?? 1));
         if (this.page() > maxPg) this.page.set(1);
-        const initPages = new Set<number>();
-        for (let p = 1; p <= Math.min(3, maxPg); p++) initPages.add(p);
-        this.loadedPages.set(initPages);
+        this.viewport.initLoadedPages(maxPg);
         if (!hasPdf && this.viewMode() === 'pdf') this.viewMode.set('text');
         void this.loadSourceContent(sid);
       } else if (!this.loadedSourceVersion && nextVer) {
@@ -924,7 +833,7 @@ export class SourceViewerComponent implements OnDestroy {
       lastSeenRefreshTick = tick;
       const sid = String(this.source()?.['id'] ?? '');
       if (tick > 0 && sid) {
-        this.resetPdfCaches();
+        this.viewport.resetPdfCaches();
         this.mediaVersionBump.update((n) => n + 1);
         void this.loadSourceContent(sid);
       }
@@ -958,10 +867,10 @@ export class SourceViewerComponent implements OnDestroy {
       const maxPg = Number(sel['pages'] ?? 0);
       if (layout === 'scroll') {
         for (const p of loaded) {
-          if (p >= 1 && p <= maxPg) void this.ensurePageWords(sid, p, ver);
+          if (p >= 1 && p <= maxPg) void this.viewport.ensurePageWords(sid, p, ver);
         }
       } else if (pg >= 1 && pg <= maxPg) {
-        void this.ensurePageWords(sid, pg, ver);
+        void this.viewport.ensurePageWords(sid, pg, ver);
       }
     });
 
@@ -973,12 +882,9 @@ export class SourceViewerComponent implements OnDestroy {
       const stages = this.pageStages();
       const total = Number(sel?.['pages'] ?? 0);
       if (sel && vm === 'pdf' && layout === 'scroll' && container && total > 0 && stages.length > 0) {
-        this.setupScrollObserver(
-          container,
-          stages.map((s) => s.nativeElement),
-        );
+        this.viewport.setupScrollObserver(container, stages.map((s) => s.nativeElement));
       } else {
-        this.disconnectScrollObserver();
+        this.viewport.disconnectScrollObserver();
       }
     });
 
@@ -1001,7 +907,7 @@ export class SourceViewerComponent implements OnDestroy {
       if (!sel) return;
       const sid = String(sel['id'] ?? '');
       this.lastJumpSeq = jt.seq;
-      if (this.searchOpen()) this.searchCommitted = true;
+      this.search.markCommitted();
       this.highlightedAnnId.set(jt.annotationId ?? '');
       this.pendingQuoteJump.set(null);
       this.jumpQuote.set(jt.page && jt.quote ? { page: jt.page, text: jt.quote } : null);
@@ -1015,9 +921,9 @@ export class SourceViewerComponent implements OnDestroy {
         } else if (typeof jt.y === 'number' && Number.isFinite(jt.y)) {
           yFrac = jt.y;
         } else if (jt.quote) {
-          yFrac = this.findQuoteYOnPage(jt.page, jt.quote);
+          yFrac = this.viewport.findQuoteYOnPage(jt.page, jt.quote);
         }
-        this.jumpToPage(jt.page, yFrac, jt.quote);
+        this.viewport.jumpToPage(jt.page, yFrac, jt.quote);
       } else if (jt.line && !(hasPdf && jt.page)) {
         this.viewMode.set('text');
         this.focusedLine.set(jt.line);
@@ -1031,7 +937,7 @@ export class SourceViewerComponent implements OnDestroy {
       } else if (jt.page) {
         if (hasPdf && this.viewMode() === 'pdf') {
           this.pendingLineJump.set(null);
-          this.jumpToPage(jt.page, null);
+          this.viewport.jumpToPage(jt.page, null);
         } else {
           const targetRow = this.displayLines().find((r) => r.pageNo === jt.page);
           if (targetRow) {
@@ -1041,7 +947,7 @@ export class SourceViewerComponent implements OnDestroy {
           } else if (hasPdf) {
             this.pendingLineJump.set(null);
             this.viewMode.set('pdf');
-            this.jumpToPage(jt.page, null);
+            this.viewport.jumpToPage(jt.page, null);
           }
         }
       }
@@ -1064,123 +970,25 @@ export class SourceViewerComponent implements OnDestroy {
       const lines = this.displayLines();
       if (ln !== null && vm === 'text' && lines.length > 0) {
         this.pendingLineJump.set(null);
-        this.scheduleJump(() => {
-          requestAnimationFrame(() => this.scrollTextLineIntoView(ln));
+        this.viewport.scheduleLineScroll(() => {
+          requestAnimationFrame(() => this.viewport.scrollTextLineIntoView(ln));
         }, 0);
       }
     });
 
     effect(() => {
       const container = this.pdfScrollContainer()?.nativeElement ?? null;
-      untracked(() => this.bindPdfResizeObserver(container));
+      untracked(() => this.viewport.bindPdfResizeObserver(container));
     });
   }
-
-  private destroyed = false;
 
   ngOnDestroy(): void {
     this.destroyed = true;
     this.releaseViewerReg?.();
     this.releaseViewerReg = null;
     this.flushPendingAnnNote(false);
-    this.disconnectScrollObserver();
-    this.disconnectPdfResizeObserver();
-    if (this.anchorRafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.anchorRafId);
-      this.anchorRafId = null;
-    }
-    if (this.resizeAnchorTimer) clearTimeout(this.resizeAnchorTimer);
-    if (this.scrollSyncTimer) clearTimeout(this.scrollSyncTimer);
-    if (this.searchTimer) clearTimeout(this.searchTimer);
-    if (this.jumpTimer) clearTimeout(this.jumpTimer);
-  }
-
-  private disconnectPdfResizeObserver(): void {
-    if (this.pdfResizeObserver) {
-      this.pdfResizeObserver.disconnect();
-      this.pdfResizeObserver = null;
-    }
-  }
-
-  private readPdfContainerMetrics(el: HTMLElement): { width: number; height: number; padX: number; padY: number } | null {
-    const width = el.clientWidth;
-    const height = el.clientHeight;
-    if (!(width > 0)) return null;
-    let padX = 32;
-    let padY = 32;
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      const cs = window.getComputedStyle(el);
-      const pl = Number.parseFloat(cs.paddingLeft);
-      const pr = Number.parseFloat(cs.paddingRight);
-      const pt = Number.parseFloat(cs.paddingTop);
-      const pb = Number.parseFloat(cs.paddingBottom);
-      if (Number.isFinite(pl) && Number.isFinite(pr)) padX = pl + pr;
-      if (Number.isFinite(pt) && Number.isFinite(pb)) padY = pt + pb;
-    }
-    return { width, height, padX, padY };
-  }
-
-  private bindPdfResizeObserver(el: HTMLElement | null): void {
-    this.disconnectPdfResizeObserver();
-    if (!el) {
-      this.pdfContainerSize.set(null);
-      this.resizeAnchor = null;
-      return;
-    }
-    const updateSize = (preserveScroll: boolean): void => {
-      const next = this.readPdfContainerMetrics(el);
-      if (!next) return;
-      const prev = this.pdfContainerSize();
-      if (
-        prev &&
-        Math.abs(prev.width - next.width) <= 1 &&
-        Math.abs(prev.height - next.height) <= 1 &&
-        Math.abs(prev.padX - next.padX) <= 1 &&
-        Math.abs(prev.padY - next.padY) <= 1
-      ) {
-        return;
-      }
-      const shouldKeepScroll =
-        preserveScroll &&
-        prev !== null &&
-        Math.abs(prev.width - next.width) > 1 &&
-        this.autoFit() &&
-        this.pdfLayout() === 'scroll' &&
-        this.jumpTimer === null &&
-        this.pendingScrollTarget === null;
-      let anchor: { page: number; ratio: number } | null = null;
-      if (shouldKeepScroll) {
-        if (!this.resizeAnchor) {
-          this.resizeAnchor = this.captureScrollPageAnchor();
-        }
-        anchor = this.resizeAnchor;
-        if (this.resizeAnchorTimer) clearTimeout(this.resizeAnchorTimer);
-        this.resizeAnchorTimer = setTimeout(() => {
-          this.resizeAnchorTimer = null;
-          this.resizeAnchor = null;
-        }, 180);
-      }
-      this.pdfContainerSize.set(next);
-      if (anchor) {
-        this.restoreScrollPageAnchor(anchor.page, anchor.ratio, 180);
-      }
-    };
-    updateSize(false);
-    if (typeof ResizeObserver !== 'undefined') {
-      this.pdfResizeObserver = new ResizeObserver(() => updateSize(true));
-      this.pdfResizeObserver.observe(el);
-    }
-  }
-
-  private resetPdfCaches(): void {
-    this.wordsRequested.clear();
-    this.pageWordsMap.set({});
-    this.pageWordLinesMap.set({});
-    this.decodedPages.set(new Set());
-    this.failedPageImages.set(new Set());
-    this.pageImageRetry.set({});
-    this.pageAspectRatioCss.set('8.5 / 11');
-    this.pageAspectRatios.set({});
+    this.viewport.dispose();
+    this.search.dispose();
   }
 
   private hasDirtyAnnNote(): { id: string; trimmed: string } | null {
@@ -1194,14 +1002,6 @@ export class SourceViewerComponent implements OnDestroy {
   private flushPendingAnnNote(reload = true): void {
     const dirty = this.hasDirtyAnnNote();
     if (dirty) void this.saveAnnotationNoteById(dirty.id, dirty.trimmed, reload);
-  }
-
-  private scheduleJump(fn: () => void, delayMs: number): void {
-    if (this.jumpTimer) clearTimeout(this.jumpTimer);
-    this.jumpTimer = setTimeout(() => {
-      this.jumpTimer = null;
-      fn();
-    }, delayMs);
   }
 
   @HostListener('window:keydown', ['$event'])
@@ -1339,399 +1139,48 @@ export class SourceViewerComponent implements OnDestroy {
     return `/api/sources/${encodeURIComponent(sourceId)}/page/${pg}.png${qs ? `?${qs}` : ''}`;
   }
 
-  setViewMode(next: 'pdf' | 'text'): void {
-    if (this.viewMode() === next) return;
-    if (this.searchOpen()) this.searchCommitted = true;
-    const curPage = this.page();
-    this.clearWordSelection();
-    this.viewMode.set(next);
-    if (next === 'text') {
-      const targetRow = this.displayLines().find((r) => r.pageNo === curPage);
-      if (targetRow) {
-        this.scheduleJump(() => {
-          requestAnimationFrame(() => this.scrollTextLineIntoView(targetRow.lineNo, 'start'));
-        }, 10);
-      }
-    } else {
-      this.ensurePagesLoaded(curPage);
-      if (this.pdfLayout() === 'scroll') {
-        this.pendingScrollTarget = { page: curPage, yFrac: null, expiresAt: Date.now() + 2500 };
-        this.suppressScrollSync(350);
-        this.scheduleJump(() => this.scrollPageToPosition(curPage, null, 'auto'), 30);
-      }
-    }
-  }
+  // Forwarded viewport & search methods
+  setViewMode(next: 'pdf' | 'text'): void { this.viewport.setViewMode(next); }
+  setPdfLayout(layout: PdfLayout): void { this.viewport.setPdfLayout(layout); }
+  stepPage(delta: number): void { this.viewport.stepPage(delta); }
+  onPageInputChange(ev: Event): void { this.viewport.onPageInputChange(ev); }
+  onPageInputEnter(ev: Event): void { this.viewport.onPageInputEnter(ev); }
+  onPageInputEscape(ev: Event): void { this.viewport.onPageInputEscape(ev); }
+  jumpToPage(p: number, yFrac: number | null = null, quote?: string): number { return this.viewport.jumpToPage(p, yFrac, quote); }
+  onUserPdfInteract(): void { this.viewport.onUserPdfInteract(); }
+  onUserTextInteract(): void { this.viewport.onUserTextInteract(); }
+  isPageImageFailed(pg: number): boolean { return this.viewport.isPageImageFailed(pg); }
+  onPageImageError(pg: number): void { this.viewport.onPageImageError(pg); }
+  retryPageImage(pg: number): void { this.viewport.retryPageImage(pg); }
+  onPdfWheel(ev: WheelEvent): void { this.viewport.onPdfWheel(ev); }
+  onZoomInputChange(ev: Event): void { this.viewport.onZoomInputChange(ev); }
+  onZoomInputEnter(ev: Event): void { this.viewport.onZoomInputEnter(ev); }
+  onZoomInputEscape(ev: Event): void { this.viewport.onZoomInputEscape(ev); }
+  setAutoFit(enabled: boolean): void { this.viewport.setAutoFit(enabled); }
+  toggleAutoFit(): void { this.viewport.toggleAutoFit(); }
+  setZoom(nextRaw: number): void { this.viewport.setZoom(nextRaw); }
+  stepZoom(delta: number, step = PDF_ZOOM_STEP): void { this.viewport.stepZoom(delta, step); }
+  isPageLoaded(pg: number): boolean { return this.viewport.isPageLoaded(pg); }
+  isPageImageLoaded(pg: number): boolean { return this.viewport.isPageImageLoaded(pg); }
+  onPageImageLoad(pg: number): void { this.viewport.onPageImageLoad(pg); }
+  onPdfScroll(): void { this.viewport.onPdfScroll(); }
+  onTextScroll(): void { this.viewport.onTextScroll(); }
 
-  setPdfLayout(layout: PdfLayout): void {
-    if (this.searchOpen()) this.searchCommitted = true;
-    this.pdfLayout.set(layout);
-    const cur = this.page();
-    this.ensurePagesLoaded(cur);
-    if (layout === 'scroll') {
-      this.pendingScrollTarget = { page: cur, yFrac: null, expiresAt: Date.now() + 2500 };
-      this.suppressScrollSync(300);
-      this.scheduleJump(() => this.scrollPageToPosition(cur, null, 'auto'), 40);
-    }
-  }
-
-  stepPage(delta: number): void {
-    if (this.searchOpen()) this.searchCommitted = true;
-    const max = Math.max(1, Number(this.source()?.['pages'] ?? 1));
-    this.jumpToPage(Math.max(1, Math.min(max, this.page() + delta)));
-  }
-
-  private skipNextPageChange = false;
-
-  private commitPageInput(el: HTMLInputElement): void {
-    if (this.searchOpen()) this.searchCommitted = true;
-    const src = this.effectiveSource();
-    const resolved = resolvePageLabelInput(src, el.value);
-    const clamped = resolved !== null ? this.jumpToPage(resolved) : this.page();
-    el.value = formatPageInputValue(src, clamped);
-    el.blur();
-  }
-
-  onPageInputChange(ev: Event): void {
-    if (this.skipNextPageChange) {
-      this.skipNextPageChange = false;
-      return;
-    }
-    this.commitPageInput(ev.target as HTMLInputElement);
-  }
-
-  onPageInputEnter(ev: Event): void {
-    ev.preventDefault();
-    this.skipNextPageChange = true;
-    this.commitPageInput(ev.target as HTMLInputElement);
-    queueMicrotask(() => { this.skipNextPageChange = false; });
-  }
-
-  onPageInputEscape(ev: Event): void {
-    ev.preventDefault();
-    ev.stopPropagation();
-    this.skipNextPageChange = true;
-    const el = ev.target as HTMLInputElement;
-    el.value = formatPageInputValue(this.effectiveSource(), this.page());
-    el.blur();
-    queueMicrotask(() => { this.skipNextPageChange = false; });
-  }
-
-  jumpToPage(p: number, yFrac: number | null = null, quote?: string): number {
-    const max = Math.max(1, Number(this.source()?.['pages'] ?? 1));
-    const clamped = Math.max(1, Math.min(max, Number.isFinite(p) ? Math.floor(p) : 1));
-    this.page.set(clamped);
-    this.ensurePagesLoaded(clamped);
-    this.clearWordSelection();
-    if (this.pdfLayout() === 'scroll') {
-      this.pendingScrollTarget = {
-        page: clamped,
-        yFrac: yFrac !== null && Number.isFinite(yFrac) ? Math.max(0, Math.min(1, yFrac)) : null,
-        quote,
-        expiresAt: Date.now() + 2500,
-      };
-      this.suppressScrollSync(450);
-      this.scheduleJump(() => {
-        const target = this.pendingScrollTarget;
-        const resolvedY = target && target.page === clamped ? target.yFrac : yFrac;
-        this.scrollPageToPosition(clamped, resolvedY, 'smooth');
-      }, 20);
-    } else {
-      this.pendingScrollTarget = null;
-    }
-    return clamped;
-  }
-
-  onUserPdfInteract(): void {
-    this.pendingScrollTarget = null;
-    if (this.searchOpen()) this.searchCommitted = true;
-  }
-
-  onUserTextInteract(): void {
-    if (this.searchOpen()) this.searchCommitted = true;
-  }
-
-  isPageImageFailed(pg: number): boolean {
-    return this.failedPageImages().has(pg);
-  }
-
-  onPageImageError(pg: number): void {
-    this.failedPageImages.update((prev) => {
-      if (prev.has(pg)) return prev;
-      const next = new Set(prev);
-      next.add(pg);
-      return next;
-    });
-  }
-
-  retryPageImage(pg: number): void {
-    this.failedPageImages.update((prev) => {
-      if (!prev.has(pg)) return prev;
-      const next = new Set(prev);
-      next.delete(pg);
-      return next;
-    });
-    this.pageImageRetry.update((m) => ({ ...m, [pg]: (m[pg] ?? 0) + 1 }));
-  }
-
-  private skipNextZoomChange = false;
-
-  onPdfWheel(ev: WheelEvent): void {
-    this.onUserPdfInteract();
-    if (!(ev.ctrlKey || ev.metaKey) || ev.deltaY === 0) return;
-    ev.preventDefault();
-    const step = Math.abs(ev.deltaY) < 20 ? 5 : PDF_ZOOM_STEP;
-    this.stepZoom(ev.deltaY < 0 ? 1 : -1, step);
-  }
-
-  private commitZoomInput(el: HTMLInputElement): void {
-    const text = String(el.value ?? '').trim();
-    if (text !== '') {
-      const raw = Number(text);
-      if (Number.isFinite(raw)) {
-        this.setZoom(raw);
-      }
-    }
-    el.value = String(this.displayZoom());
-  }
-
-  onZoomInputChange(ev: Event): void {
-    if (this.skipNextZoomChange) {
-      this.skipNextZoomChange = false;
-      return;
-    }
-    this.commitZoomInput(ev.target as HTMLInputElement);
-  }
-
-  onZoomInputEnter(ev: Event): void {
-    ev.preventDefault();
-    this.skipNextZoomChange = true;
-    const el = ev.target as HTMLInputElement;
-    this.commitZoomInput(el);
-    el.blur();
-    queueMicrotask(() => { this.skipNextZoomChange = false; });
-  }
-
-  onZoomInputEscape(ev: Event): void {
-    ev.preventDefault();
-    ev.stopPropagation();
-    this.skipNextZoomChange = true;
-    const el = ev.target as HTMLInputElement;
-    el.value = String(this.displayZoom());
-    el.blur();
-    queueMicrotask(() => { this.skipNextZoomChange = false; });
-  }
-
-  private captureScrollPageAnchor(): { page: number; ratio: number } | null {
-    const container = this.pdfScrollContainer()?.nativeElement;
-    if (this.pdfLayout() !== 'scroll' || !container) return null;
-    const curPage = this.page();
-    const stage = container.querySelector<HTMLElement>(`.page-stage[data-page="${curPage}"]`);
-    let ratio = 0;
-    if (stage && stage.offsetHeight > 0) {
-      const cRect = container.getBoundingClientRect();
-      const sRect = stage.getBoundingClientRect();
-      ratio = Math.max(0, Math.min(1, (cRect.top - sRect.top) / stage.offsetHeight));
-    }
-    return { page: curPage, ratio };
-  }
-
-  private restoreScrollPageAnchor(curPage: number, pageOffsetRatio: number, suppressMs = 300): void {
-    if (this.pdfLayout() !== 'scroll') return;
-    this.suppressScrollSync(suppressMs);
-    if (this.anchorRafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.anchorRafId);
-      this.anchorRafId = null;
-    }
-    if (typeof requestAnimationFrame !== 'function') return;
-    this.anchorRafId = requestAnimationFrame(() => {
-      this.anchorRafId = null;
-      const c = this.pdfScrollContainer()?.nativeElement;
-      if (!c) return;
-      if (curPage <= 1 && pageOffsetRatio <= 0) {
-        c.scrollTop = 0;
-        return;
-      }
-      const stage = c.querySelector<HTMLElement>(`.page-stage[data-page="${curPage}"]`);
-      if (!stage) return;
-      const cRect = c.getBoundingClientRect();
-      const sRect = stage.getBoundingClientRect();
-      const targetTop = c.scrollTop + (sRect.top - cRect.top) + pageOffsetRatio * stage.offsetHeight;
-      c.scrollTop = Math.max(0, targetTop);
-    });
-  }
-
-  private persistAutoFit(enabled: boolean): void {
-    try {
-      localStorage.setItem(PDF_AUTOFIT_STORAGE_KEY, enabled ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
-  }
-
-  setAutoFit(enabled: boolean): void {
-    if (enabled === this.autoFit()) return;
-    const anchor = this.captureScrollPageAnchor();
-    if (!enabled) {
-      const prevFit = this.fitWidthPx();
-      const locked = clampPdfZoom(this.displayZoom());
-      this.zoom.set(locked);
-      try {
-        localStorage.setItem(PDF_ZOOM_STORAGE_KEY, String(locked));
-      } catch {
-        // ignore storage errors
-      }
-      this.autoFit.set(false);
-      this.persistAutoFit(false);
-      const lockedPx = Math.round((PDF_BASE_WIDTH_PX * locked) / 100);
-      if (anchor && prevFit !== null && Math.abs(lockedPx - prevFit) > 1) {
-        this.restoreScrollPageAnchor(anchor.page, anchor.ratio);
-      }
-      return;
-    }
-    this.autoFit.set(true);
-    this.persistAutoFit(true);
-    const el = this.pdfScrollContainer()?.nativeElement;
-    if (el) {
-      const metrics = this.readPdfContainerMetrics(el);
-      if (metrics) this.pdfContainerSize.set(metrics);
-    }
-    if (anchor) {
-      this.restoreScrollPageAnchor(anchor.page, anchor.ratio);
-    }
-  }
-
-  toggleAutoFit(): void {
-    this.setAutoFit(!this.autoFit());
-  }
-
-  setZoom(nextRaw: number): void {
-    const next = clampPdfZoom(nextRaw);
-    const wasAutoFit = this.autoFit();
-    if (!wasAutoFit && next === this.zoom()) return;
-    if (this.searchOpen()) this.searchCommitted = true;
-    const anchor = this.captureScrollPageAnchor();
-    if (wasAutoFit) {
-      this.autoFit.set(false);
-      this.persistAutoFit(false);
-    }
-    this.zoom.set(next);
-    try {
-      localStorage.setItem(PDF_ZOOM_STORAGE_KEY, String(next));
-    } catch {
-      // ignore storage errors
-    }
-    if (anchor) {
-      this.restoreScrollPageAnchor(anchor.page, anchor.ratio);
-    }
-  }
-
-  stepZoom(delta: number, step = PDF_ZOOM_STEP): void {
-    const cur = this.displayZoom();
-    if (delta < 0 && cur <= this.minZoom) return;
-    if (delta > 0 && cur >= this.maxZoom) return;
-    this.setZoom(cur + delta * step);
-  }
-
-  private suppressScrollSync(durationMs: number): void {
-    this.suppressScrollSyncUntil = Math.max(this.suppressScrollSyncUntil, Date.now() + durationMs);
-    if (this.scrollSyncTimer) {
-      clearTimeout(this.scrollSyncTimer);
-      this.scrollSyncTimer = null;
-    }
-  }
-
-  isPageLoaded(pg: number): boolean {
-    return this.loadedPages().has(pg);
-  }
-
-  isPageImageLoaded(pg: number): boolean {
-    return this.decodedPages().has(pg);
-  }
-
-  onPageImageLoad(pg: number): void {
-    this.failedPageImages.update((prev) => {
-      if (!prev.has(pg)) return prev;
-      const next = new Set(prev);
-      next.delete(pg);
-      return next;
-    });
-    this.decodedPages.update((prev) => {
-      if (prev.has(pg)) return prev;
-      const next = new Set(prev);
-      next.add(pg);
-      return next;
-    });
-    const pending = this.pendingScrollTarget;
-    if (pending && Date.now() < pending.expiresAt && pg <= pending.page && this.pdfLayout() === 'scroll') {
-      requestAnimationFrame(() => {
-        if (this.pendingScrollTarget === pending && Date.now() < pending.expiresAt) {
-          this.scrollPageToPosition(pending.page, pending.yFrac, 'auto');
-        }
-      });
-    }
-  }
-
-  private ensurePagesLoaded(centerPage: number): void {
-    const max = Math.max(1, Number(this.source()?.['pages'] ?? 1));
-    this.loadedPages.update((prev) => {
-      const next = new Set(prev);
-      for (let p = Math.max(1, centerPage - 1); p <= Math.min(max, centerPage + 2); p++) {
-        next.add(p);
-      }
-      return next.size === prev.size ? prev : next;
-    });
-  }
-
-  private async ensurePageWords(sourceId: string, pageNum: number, ver = this.sourceContentVersion()): Promise<void> {
-    const key = `${sourceId}:${ver}:${pageNum}`;
-    if (this.wordsRequested.has(key)) return;
-    this.wordsRequested.add(key);
-    try {
-      const qs = ver ? `?v=${encodeURIComponent(ver)}` : '';
-      const d = await this.api.rawRequest<Record<string, unknown>>(
-        'GET',
-        `/api/sources/${encodeURIComponent(sourceId)}/words/${pageNum}${qs}`,
-      );
-      if (this.destroyed || this.loadedSourceId !== sourceId || this.sourceContentVersion() !== ver) {
-        this.wordsRequested.delete(key);
-        return;
-      }
-      const words = (d['words'] as WordBox[] | undefined) ?? [];
-      const rawLines = d['word_lines'];
-      const wordLines = Array.isArray(rawLines) && rawLines.length === words.length
-        ? (rawLines as number[]).map((n) => Number(n) || 1)
-        : computeWordLinesFallback(words);
-      const w = Number(d['width'] ?? 0);
-      const h = Number(d['height'] ?? 0);
-      if (w > 0 && h > 0) {
-        this.pageAspectRatios.update((m) => (m[pageNum] === w / h ? m : { ...m, [pageNum]: w / h }));
-        if (this.pageAspectRatioCss() === '8.5 / 11') {
-          this.pageAspectRatioCss.set(`${Math.round(w)} / ${Math.round(h)}`);
-        }
-      }
-      this.pageWordsMap.update((m) => ({ ...m, [pageNum]: words }));
-      this.pageWordLinesMap.update((m) => ({ ...m, [pageNum]: wordLines }));
-      const pending = this.pendingScrollTarget;
-      if (pending && pending.page === pageNum && pending.yFrac === null && pending.quote && Date.now() < pending.expiresAt) {
-        const foundY = this.findQuoteYOnPage(pageNum, pending.quote);
-        if (foundY !== null) {
-          pending.yFrac = foundY;
-          requestAnimationFrame(() => {
-            if (this.pendingScrollTarget === pending) {
-              this.scrollPageToPosition(pageNum, foundY, 'auto');
-            }
-          });
-        }
-      }
-    } catch {
-      this.wordsRequested.delete(key);
-    }
-  }
-
-  private findQuoteYOnPage(pg: number, quote: string): number | null {
-    const words = this.pageWordsMap()[pg];
-    return words ? findQuoteYInWords(words, quote) : null;
-  }
+  formatDocScore(score: number): string { return this.search.formatDocScore(score); }
+  docHitScoreTitle(hit: SourceSearchHit): string { return this.search.docHitScoreTitle(hit); }
+  togglePaperSearch(): void { this.search.togglePaperSearch(); }
+  openPaperSearch(): void { this.search.openPaperSearch(); }
+  closePaperSearch(restoreIfUncommitted = false): void { this.search.closePaperSearch(restoreIfUncommitted); }
+  clearPaperSearch(): void { this.search.clearPaperSearch(); }
+  canUseDocEmbeddings(sel: Record<string, unknown> | null): boolean { return this.search.canUseDocEmbeddings(sel); }
+  onToggleDocEmbeddings(val: boolean, sel: Record<string, unknown>): void { this.search.onToggleDocEmbeddings(val, sel); }
+  openEmbeddingSettings(): void { this.ws.openSettings(); }
+  onPaperSearchInput(val: string, sel: Record<string, unknown>): void { this.search.onPaperSearchInput(val, sel); }
+  onPaperSearchKeydown(ev: KeyboardEvent, sel: Record<string, unknown>): void { this.search.onPaperSearchKeydown(ev, sel); }
+  runPaperSearch(sel: Record<string, unknown>, jumpToFirst: boolean): Promise<void> { return this.search.runPaperSearch(sel, jumpToFirst); }
+  stepSearchHit(delta: number): void { this.search.stepSearchHit(delta); }
+  selectSearchHit(idx: number, commit = false): void { this.search.selectSearchHit(idx, commit); }
+  searchRectsForPage(pg: number): number[][] { return this.search.searchRectsForPage(pg); }
 
   private applyQuoteJump(sel: Record<string, unknown>, quote: string, pageHint: number | null): void {
     const match = findQuoteMatchInRows(this.displayLines(), quote, pageHint);
@@ -1740,8 +1189,8 @@ export class SourceViewerComponent implements OnDestroy {
       if (hasPdf && this.viewMode() === 'pdf' && match.pageNo) {
         this.pendingLineJump.set(null);
         this.jumpQuote.set({ page: match.pageNo, text: quote });
-        const yFrac = this.findQuoteYOnPage(match.pageNo, quote);
-        this.jumpToPage(match.pageNo, yFrac, quote);
+        const yFrac = this.viewport.findQuoteYOnPage(match.pageNo, quote);
+        this.viewport.jumpToPage(match.pageNo, yFrac, quote);
         return;
       }
       this.viewMode.set('text');
@@ -1753,7 +1202,7 @@ export class SourceViewerComponent implements OnDestroy {
       if (hasPdf && this.viewMode() === 'pdf') {
         this.pendingLineJump.set(null);
         this.jumpQuote.set({ page: pageHint, text: quote });
-        this.jumpToPage(pageHint, this.findQuoteYOnPage(pageHint, quote), quote);
+        this.viewport.jumpToPage(pageHint, this.viewport.findQuoteYOnPage(pageHint, quote), quote);
         return;
       }
       const fallbackRow = this.displayLines().find((r) => r.pageNo === pageHint);
@@ -1775,410 +1224,6 @@ export class SourceViewerComponent implements OnDestroy {
       return scoped?.lineNo ?? null;
     }
     return null;
-  }
-
-  private disconnectScrollObserver(): void {
-    this.scrollObserver?.disconnect();
-    this.scrollObserver = null;
-  }
-
-  private setupScrollObserver(container: HTMLElement, stages: HTMLElement[]): void {
-    this.disconnectScrollObserver();
-    if (typeof IntersectionObserver === 'undefined') {
-      this.loadedPages.set(new Set(this.pdfPageNumbers()));
-      return;
-    }
-    this.scrollObserver = new IntersectionObserver(
-      (entries) => {
-        const toAdd: number[] = [];
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const pg = Number((entry.target as HTMLElement).dataset['page'] ?? 0);
-          if (pg >= 1) toAdd.push(pg);
-        }
-        if (toAdd.length > 0) {
-          const max = Math.max(1, Number(this.source()?.['pages'] ?? 1));
-          this.loadedPages.update((prev) => {
-            const next = new Set(prev);
-            for (const p of toAdd) {
-              next.add(p);
-              if (p > 1) next.add(p - 1);
-              if (p < max) next.add(p + 1);
-            }
-            return next.size === prev.size ? prev : next;
-          });
-        }
-      },
-      { root: container, rootMargin: '600px 0px', threshold: 0.01 },
-    );
-    for (const el of stages) this.scrollObserver.observe(el);
-  }
-
-  onPdfScroll(): void {
-    if (this.pdfLayout() !== 'scroll') return;
-    if (Date.now() < this.suppressScrollSyncUntil) return;
-    if (this.scrollSyncTimer) clearTimeout(this.scrollSyncTimer);
-    this.scrollSyncTimer = setTimeout(() => {
-      if (Date.now() < this.suppressScrollSyncUntil) return;
-      const container = this.pdfScrollContainer()?.nativeElement;
-      if (!container) return;
-      const cRect = container.getBoundingClientRect();
-      const targetY = cRect.top + cRect.height * 0.25;
-      const stages = container.querySelectorAll<HTMLElement>('.page-stage[data-page]');
-      let bestPage = this.page();
-      let bestDist = Number.POSITIVE_INFINITY;
-      stages.forEach((el) => {
-        const r = el.getBoundingClientRect();
-        const dist = targetY >= r.top && targetY <= r.bottom ? 0 : Math.min(Math.abs(r.top - targetY), Math.abs(r.bottom - targetY));
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestPage = Number(el.dataset['page'] ?? bestPage);
-        }
-      });
-      if (bestPage >= 1 && bestPage !== this.page()) {
-        this.page.set(bestPage);
-        this.ensurePagesLoaded(bestPage);
-      }
-    }, 80);
-  }
-
-  private scrollPageToPosition(pg: number, yFrac: number | null, behavior: ScrollBehavior = 'smooth'): void {
-    this.suppressScrollSync(behavior === 'smooth' ? 450 : 200);
-    const container = this.pdfScrollContainer()?.nativeElement;
-    if (!container) return;
-    const stage = container.querySelector<HTMLElement>(`.page-stage[data-page="${pg}"]`);
-    if (!stage) return;
-    const cRect = container.getBoundingClientRect();
-    const sRect = stage.getBoundingClientRect();
-    const stageTopInScroll = container.scrollTop + (sRect.top - cRect.top);
-    let targetTop = stageTopInScroll - 12;
-    if (yFrac !== null && Number.isFinite(yFrac) && stage.offsetHeight > 0) {
-      const clampedY = Math.max(0, Math.min(1, yFrac));
-      const desiredOffset = clampedY * stage.offsetHeight - container.clientHeight * 0.25;
-      // Keep at least 35% of the target page image in viewport when jumping near the bottom.
-      const maxOffset = Math.max(0, stage.offsetHeight * 0.65);
-      targetTop = stageTopInScroll + Math.max(0, Math.min(maxOffset, desiredOffset));
-    }
-    container.scrollTo({ top: Math.max(0, targetTop), behavior });
-  }
-
-  onTextScroll(): void {
-    const sel = this.source();
-    if (!sel || !this.hasPdfPages(sel)) return;
-    const container = this.textScrollContainer()?.nativeElement;
-    if (!container) return;
-    const cTop = container.getBoundingClientRect().top + 40;
-    const rows = container.querySelectorAll<HTMLElement>('.text-line[data-page]');
-    let activePg = this.page();
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i].getBoundingClientRect();
-      if (r.bottom >= cTop) {
-        const pg = Number(rows[i].dataset['page'] ?? 0);
-        if (pg >= 1) activePg = pg;
-        break;
-      }
-    }
-    if (activePg >= 1 && activePg !== this.page()) {
-      this.page.set(activePg);
-    }
-  }
-
-  private scrollTextLineIntoView(lineNo: number, block: ScrollLogicalPosition = 'center'): void {
-    const container = this.textScrollContainer()?.nativeElement;
-    if (!container) return;
-    container.querySelector<HTMLElement>(`.text-line[data-line="${lineNo}"]`)?.scrollIntoView({ behavior: 'smooth', block });
-  }
-
-  // ==================== SEARCH ====================
-  togglePaperSearch(): void {
-    if (this.searchOpen()) this.closePaperSearch(false);
-    else this.openPaperSearch();
-  }
-
-  openPaperSearch(): void {
-    if (!this.searchOpen()) {
-      const pdfEl = this.pdfScrollContainer()?.nativeElement;
-      const textEl = this.textScrollContainer()?.nativeElement;
-      this.searchOrigin = {
-        viewMode: this.viewMode(),
-        pdfLayout: this.pdfLayout(),
-        page: this.page(),
-        pdfScrollTop: pdfEl?.scrollTop ?? 0,
-        pdfScrollLeft: pdfEl?.scrollLeft ?? 0,
-        textScrollTop: textEl?.scrollTop ?? 0,
-        focusedLine: this.focusedLine(),
-      };
-      this.searchMovedViewport = false;
-      this.searchCommitted = false;
-    }
-    this.searchOpen.set(true);
-    const bar = this.searchBar();
-    if (bar) {
-      bar.focusInput();
-    } else {
-      this.searchFocusTick.update((n) => n + 1);
-    }
-  }
-
-  closePaperSearch(restoreIfUncommitted = false): void {
-    const shouldRestore =
-      restoreIfUncommitted &&
-      this.searchOrigin !== null &&
-      !this.searchCommitted &&
-      this.searchMovedViewport;
-    const origin = this.searchOrigin;
-    this.searchOpen.set(false);
-    this.searchOrigin = null;
-    this.searchMovedViewport = false;
-    this.searchCommitted = false;
-    this.clearPaperSearch();
-    if (shouldRestore && origin) {
-      this.restoreSearchOrigin(origin);
-    }
-  }
-
-  private restoreSearchOrigin(origin: SearchOrigin): void {
-    this.pendingScrollTarget = null;
-    this.pendingLineJump.set(null);
-    this.focusedLine.set(origin.focusedLine);
-    this.viewMode.set(origin.viewMode);
-    this.pdfLayout.set(origin.pdfLayout);
-    this.page.set(origin.page);
-    if (origin.viewMode === 'pdf') {
-      this.ensurePagesLoaded(origin.page);
-      this.suppressScrollSync(500);
-      this.scheduleJump(() => {
-        requestAnimationFrame(() => {
-          const c = this.pdfScrollContainer()?.nativeElement;
-          if (c) {
-            c.scrollTop = origin.pdfScrollTop;
-            c.scrollLeft = origin.pdfScrollLeft;
-          }
-        });
-      }, 0);
-    } else {
-      this.scheduleJump(() => {
-        requestAnimationFrame(() => {
-          const c = this.textScrollContainer()?.nativeElement;
-          if (c) c.scrollTop = origin.textScrollTop;
-        });
-      }, 0);
-    }
-  }
-
-  private resetSearchResults(): void {
-    this.lastSearchedQuery = '';
-    this.lastSearchedQuerySig.set('');
-    this.searchHitVisited = false;
-    this.paperSearchHits.set([]);
-    this.paperSearchTotal.set(0);
-    this.paperSearchPagesMatched.set(0);
-    this.paperSearchTruncated.set(false);
-    this.paperSearchMode.set('');
-    this.lastSearchUsedEmbeddings.set(false);
-    this.paperSearchTimedOut.set(false);
-    this.paperSearchUnindexed.set(0);
-    this.activeSearchHitIdx.set(0);
-  }
-
-  clearPaperSearch(): void {
-    if (this.searchTimer) {
-      clearTimeout(this.searchTimer);
-      this.searchTimer = null;
-    }
-    this.searchReqSeq++;
-    this.paperSearchBusy.set(false);
-    this.paperSearchQuery.set('');
-    this.resetSearchResults();
-  }
-
-  canUseDocEmbeddings(sel: Record<string, unknown> | null): boolean {
-    return Boolean(sel && sel['id']);
-  }
-
-  onToggleDocEmbeddings(val: boolean, sel: Record<string, unknown>): void {
-    this.globalSearch.setDocEmbeddings(val);
-    this.lastSearchedQuery = '';
-    if (this.paperSearchQuery().trim()) {
-      void this.runPaperSearch(sel, false);
-    }
-  }
-
-  openEmbeddingSettings(): void {
-    this.ws.openSettings();
-  }
-
-  onPaperSearchInput(val: string, sel: Record<string, unknown>): void {
-    this.paperSearchQuery.set(val);
-    this.searchHitVisited = false;
-    if (this.searchTimer) {
-      clearTimeout(this.searchTimer);
-      this.searchTimer = null;
-    }
-    if (!val.trim()) {
-      this.searchReqSeq++;
-      this.paperSearchBusy.set(false);
-      this.resetSearchResults();
-      return;
-    }
-    const delayMs = this.canUseDocEmbeddings(sel) && this.globalSearch.docEmbeddings() ? 380 : 180;
-    this.searchTimer = setTimeout(() => {
-      this.searchTimer = null;
-      void this.runPaperSearch(sel, false);
-    }, delayMs);
-  }
-
-  onPaperSearchKeydown(ev: KeyboardEvent, sel: Record<string, unknown>): void {
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      ev.stopPropagation();
-      this.closePaperSearch(true);
-      return;
-    }
-    if (ev.key === 'ArrowDown' && this.paperSearchHits().length > 0 && !this.paperSearchBusy()) {
-      ev.preventDefault();
-      if (!this.searchHitVisited) this.selectSearchHit(0, false);
-      else this.stepSearchHit(1);
-      return;
-    }
-    if (ev.key === 'ArrowUp' && this.paperSearchHits().length > 0 && !this.paperSearchBusy()) {
-      ev.preventDefault();
-      if (!this.searchHitVisited) this.selectSearchHit(this.paperSearchHits().length - 1, false);
-      else this.stepSearchHit(-1);
-      return;
-    }
-    if (ev.key === 'Enter') {
-      ev.preventDefault();
-      const q = this.paperSearchQuery().trim();
-      if (!q) {
-        this.clearPaperSearch();
-        return;
-      }
-      if (this.searchTimer !== null || q !== this.lastSearchedQuery) {
-        if (this.searchTimer !== null) {
-          clearTimeout(this.searchTimer);
-          this.searchTimer = null;
-        }
-        void this.runPaperSearch(sel, true);
-      } else if (this.paperSearchHits().length > 0 && !this.paperSearchBusy()) {
-        if (!this.searchHitVisited) {
-          this.selectSearchHit(0, false);
-        } else {
-          this.stepSearchHit(ev.shiftKey ? -1 : 1);
-        }
-      } else {
-        void this.runPaperSearch(sel, true);
-      }
-    }
-  }
-
-  async runPaperSearch(sel: Record<string, unknown>, jumpToFirst: boolean): Promise<void> {
-    if (this.searchTimer !== null) {
-      clearTimeout(this.searchTimer);
-      this.searchTimer = null;
-    }
-    const q = this.paperSearchQuery().trim();
-    if (!q) {
-      this.clearPaperSearch();
-      return;
-    }
-    const sid = String(sel['id']);
-    const seq = ++this.searchReqSeq;
-    const useSemantic = this.canUseDocEmbeddings(sel) && this.globalSearch.docEmbeddings();
-    this.paperSearchBusy.set(true);
-    this.paperSearchTimedOut.set(false);
-    try {
-      const res = await this.api.client.GET('/api/sources/{ref}/search', {
-        params: { path: { ref: sid }, query: { q, limit: useSemantic ? 30 : 200, semantic: useSemantic } },
-      });
-      if (this.destroyed || seq !== this.searchReqSeq || this.loadedSourceId !== sid) return;
-      if (res.error) {
-        this.resetSearchResults();
-        this.toast.show(extractError(res.error, 'Document search failed'), 'error');
-        return;
-      }
-      if (res.data) {
-        const d = res.data as Record<string, unknown>;
-        let hits = (d['hits'] as SourceSearchHit[] | undefined) ?? [];
-        let total = Number(d['total'] ?? hits.length);
-        let pagesMatched = Number(d['pages_matched'] ?? 0);
-        let truncated = Boolean(d['truncated']);
-        const resMode = useSemantic ? String(d['mode'] || 'lexical') : 'exact';
-        const unindexed = useSemantic ? Number(d['unindexed'] ?? 0) : 0;
-        const timedOut = Boolean(d['timed_out']);
-        if (!useSemantic && hits.length === 0) {
-          const fallback = localDehyphenatedSearch(this.displayLines(), q);
-          if (fallback.length > 0) {
-            hits = fallback;
-            total = fallback.length;
-            pagesMatched = new Set(fallback.map((h) => h.page ?? h.line)).size;
-            truncated = fallback.length >= 200;
-          }
-        }
-        this.lastSearchedQuery = q;
-        this.lastSearchedQuerySig.set(q);
-        this.searchHitVisited = false;
-        this.paperSearchHits.set(hits);
-        this.paperSearchTotal.set(total);
-        this.paperSearchPagesMatched.set(pagesMatched);
-        this.paperSearchTruncated.set(truncated);
-        this.paperSearchMode.set(resMode);
-        this.lastSearchUsedEmbeddings.set(useSemantic);
-        this.paperSearchTimedOut.set(timedOut);
-        this.paperSearchUnindexed.set(unindexed);
-        this.activeSearchHitIdx.set(0);
-        if (hits.length > 0) {
-          this.searchResultsOpen.set(true);
-          if (jumpToFirst) this.selectSearchHit(0, false);
-        }
-      }
-    } catch {
-      if (!this.destroyed && seq === this.searchReqSeq && this.loadedSourceId === sid) {
-        this.resetSearchResults();
-        this.toast.show('Document search failed', 'error');
-      }
-    } finally {
-      if (!this.destroyed && seq === this.searchReqSeq) this.paperSearchBusy.set(false);
-    }
-  }
-
-  stepSearchHit(delta: number): void {
-    const hits = this.paperSearchHits();
-    if (hits.length === 0) return;
-    this.selectSearchHit((this.activeSearchHitIdx() + delta + hits.length) % hits.length, false);
-  }
-
-  selectSearchHit(idx: number, commit = false): void {
-    const hit = this.paperSearchHits()[idx];
-    if (!hit) return;
-    this.activeSearchHitIdx.set(idx);
-    this.searchHitVisited = true;
-    this.searchMovedViewport = true;
-    if (commit) this.searchCommitted = true;
-    const sel = this.source();
-    if (this.viewMode() === 'text') {
-      const targetLine = hit.line ?? this.findQuoteLineInText(hit.snippet || this.paperSearchQuery(), hit.page);
-      if (targetLine !== null) {
-        this.focusedLine.set(targetLine);
-        this.pendingLineJump.set(targetLine);
-      }
-      return;
-    }
-    if (hit.page !== null && sel && this.hasPdfPages(sel)) {
-      this.pendingLineJump.set(null);
-      this.viewMode.set('pdf');
-      const rects = this.searchRectsByPage().get(hit.page);
-      const yFrac = rects && rects.length > 0 ? rects[0][1] : this.findQuoteYOnPage(hit.page, hit.snippet || this.paperSearchQuery());
-      this.jumpToPage(hit.page, yFrac, hit.snippet || this.paperSearchQuery());
-    } else if (hit.line !== null) {
-      this.viewMode.set('text');
-      this.focusedLine.set(hit.line);
-      this.pendingLineJump.set(hit.line);
-    }
-  }
-
-  searchRectsForPage(pg: number): number[][] {
-    return this.searchRectsByPage().get(pg) ?? [];
   }
 
   // ==================== SELECTION & ANNOTATIONS ====================
@@ -2386,7 +1431,7 @@ export class SourceViewerComponent implements OnDestroy {
     this.selectionSpeaker.set(extracted.speaker);
     this.selectionText.set(extracted.text);
     this.selectedRects.set([]);
-    if (this.searchOpen()) this.searchCommitted = true;
+    this.search.markCommitted();
     this.commitSelectionAction(selection);
   }
 
@@ -2450,7 +1495,7 @@ export class SourceViewerComponent implements OnDestroy {
 
   focusAnnotation(ann: Record<string, unknown>, ev: Event): void {
     ev.stopPropagation();
-    if (this.searchOpen()) this.searchCommitted = true;
+    this.search.markCommitted();
     this.openAnnNotePopover(ann);
   }
 

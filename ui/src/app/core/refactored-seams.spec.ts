@@ -3,17 +3,25 @@ import { Injector, runInInjectionContext, signal } from '@angular/core';
 import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { BehaviorSubject } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PaperClaimDraftController } from '../features/papers/paper-claim-draft.controller';
+import { PaperCodingController } from '../features/papers/paper-coding.controller';
 import { PapersComponent } from '../features/papers/papers.component';
 import { ChatPanelComponent } from '../shared/chat-panel.component';
+import { ChatReconcilerController } from '../shared/chat-reconciler.controller';
+import { ChatScopePickersController } from '../shared/chat-scope-pickers.controller';
+import { SourceViewerSearchController } from '../shared/source-viewer-search.controller';
+import { SourceViewerViewportController } from '../shared/source-viewer-viewport.controller';
 import { SourceViewerComponent } from '../shared/source-viewer.component';
 import { AnnotationsService } from './annotations.service';
 import { ApiService } from './api.service';
 import { computeChatContextUsage, formatLibrarySummary } from './chat-panel-helpers';
+import { DRAFT_CHAT_PREFIX } from './chat-scope';
 import { CheckService } from './check.service';
 import { CiteModalService } from './cite-modal.service';
+import { ClaimSubmissionService } from './claim-submission.service';
 import { EventsService } from './events.service';
 import { GlobalSearchService } from './global-search.service';
-import { localDehyphenatedSearch, mapAnnotationsByLine } from './source-viewer-helpers';
+import { MAX_PDF_ZOOM, localDehyphenatedSearch, mapAnnotationsByLine } from './source-viewer-helpers';
 import {
   FakeDestroyRef,
   baseAngularProviders,
@@ -274,5 +282,280 @@ describe('Refactored UI seams and bug-fix regressions', () => {
     comp.store.searchQuery.set('query');
     await expect(comp.store.runFullTextSearch()).resolves.toBeUndefined();
     expect(toast.toasts().some((t) => t.kind === 'error')).toBe(true);
+  });
+
+  it('SourceViewerViewportController uses separate page/line scroll timers and clears both on dispose', () => {
+    vi.useFakeTimers();
+    const api = new ApiService();
+    const vp = new SourceViewerViewportController({
+      api,
+      isDestroyed: () => false,
+      getSource: () => ({ id: 's1', pages: 3 }),
+      getEffectiveSource: () => ({ id: 's1', pages: 3 }),
+      getLoadedSourceId: () => 's1',
+      getSourceContentVersion: () => 'v1',
+      hasPdfPages: () => true,
+      getDisplayLines: () => [],
+      getPdfScrollEl: () => null,
+      getTextScrollEl: () => null,
+      onCommitSearch: () => {},
+      clearWordSelection: () => {},
+      setFocusedLine: () => {},
+      setPendingLineJump: () => {},
+    });
+
+    const fired: string[] = [];
+    vp.schedulePageScroll(() => fired.push('page'), 50);
+    vp.scheduleLineScroll(() => fired.push('line'), 50);
+    vi.advanceTimersByTime(50);
+    expect(fired).toEqual(['page', 'line']);
+
+    // dispose cancels pending timers before firing
+    fired.length = 0;
+    vp.schedulePageScroll(() => fired.push('page2'), 50);
+    vp.scheduleLineScroll(() => fired.push('line2'), 50);
+    vp.dispose();
+    vi.advanceTimersByTime(100);
+    expect(fired).toEqual([]);
+
+    // zoom disables autoFit and clamps range
+    vp.setAutoFit(true);
+    expect(vp.autoFit()).toBe(true);
+    vp.setZoom(999);
+    expect(vp.autoFit()).toBe(false);
+    expect(vp.zoom()).toBe(MAX_PDF_ZOOM);
+  });
+
+  it('SourceViewerSearchController restores uncommitted origin viewport on close unless committed', () => {
+    const restored: Array<{ page: number; pdfScrollTop: number }> = [];
+    const injector = Injector.create({
+      providers: [
+        ...baseAngularProviders(destroyRef),
+        ApiService,
+        EventsService,
+        GlobalSearchService,
+        WorkspaceStateService,
+        ToastService,
+      ],
+    });
+    const search = runInInjectionContext(injector, () => new SourceViewerSearchController({
+      api: injector.get(ApiService),
+      globalSearch: injector.get(GlobalSearchService),
+      ws: injector.get(WorkspaceStateService),
+      toast: injector.get(ToastService),
+      isDestroyed: () => false,
+      getSource: () => ({ id: 's1', pages: 5 }),
+      getLoadedSourceId: () => 's1',
+      hasPdfPages: () => true,
+      getViewMode: () => 'pdf',
+      setViewMode: () => {},
+      getPdfLayout: () => 'scroll',
+      getPage: () => 2,
+      getFocusedLine: () => null,
+      setFocusedLine: () => {},
+      setPendingLineJump: () => {},
+      getDisplayLines: () => [],
+      getPageWordsMap: () => ({}),
+      getPdfScrollEl: () => ({ scrollTop: 320, scrollLeft: 0 } as HTMLElement),
+      getTextScrollEl: () => null,
+      focusSearchBar: () => true,
+      findQuoteYOnPage: () => null,
+      findQuoteLineInText: () => null,
+      jumpToPage: (p) => p,
+      restoreOriginViewport: (origin) => restored.push({ page: origin.page, pdfScrollTop: origin.pdfScrollTop }),
+    }));
+
+    search.openPaperSearch();
+    search.paperSearchHits.set([{ page: 4, line: null, snippet: 'hit', score: 1, match_start: 0, match_end: 3 }]);
+    search.selectSearchHit(0, false);
+    search.closePaperSearch(true);
+    expect(restored).toEqual([{ page: 2, pdfScrollTop: 320 }]);
+
+    // Committed search does NOT restore viewport on close
+    restored.length = 0;
+    search.openPaperSearch();
+    search.paperSearchHits.set([{ page: 5, line: null, snippet: 'hit2', score: 1, match_start: 0, match_end: 4 }]);
+    search.selectSearchHit(0, false);
+    search.markCommitted();
+    search.closePaperSearch(true);
+    expect(restored).toEqual([]);
+  });
+
+  it('ChatReconcilerController tracks pendingSends immutably and migrates state across draft promotion and rollback', () => {
+    const injector = Injector.create({
+      providers: [...baseAngularProviders(destroyRef), ApiService, EventsService, ToastService, WorkspaceStateService],
+    });
+    const ws = injector.get(WorkspaceStateService);
+    const chatIdSig = signal<string>(DRAFT_CHAT_PREFIX);
+    const draftSig = signal<string>('follow-up draft');
+    const sendingSig = signal<boolean>(true);
+
+    const reconciler = runInInjectionContext(injector, () => new ChatReconcilerController({
+      api: injector.get(ApiService),
+      ws,
+      toast: injector.get(ToastService),
+      isDestroyed: () => false,
+      getChat: () => ({ id: chatIdSig(), messages: [] }),
+      getChatId: () => chatIdSig(),
+      getSending: () => sendingSig(),
+      getIsRunning: () => sendingSig(),
+      getHasSessionHistory: () => false,
+      getMessages: () => [],
+      getDraft: () => draftSig(),
+      setDraftOnly: (text) => draftSig.set(text),
+      getMapped: () => null,
+      clearMapped: () => {},
+      closeMenusForCompact: () => {},
+      emitChatUpdated: () => {},
+      emitStop: () => {},
+    }));
+
+    reconciler.setPendingSend(DRAFT_CHAT_PREFIX, {
+      chatId: DRAFT_CHAT_PREFIX,
+      rawDraft: 'first msg',
+      content: 'first msg',
+      stance: '',
+      prevCount: 0,
+      sawRunning: false,
+    });
+    ws.enqueueChatMessage(DRAFT_CHAT_PREFIX, { rawDraft: 'q1', content: 'q1', stance: '' });
+    expect(reconciler.currentPendingSend()?.rawDraft).toBe('first msg');
+
+    // Draft promotion migrates pendingSend, queue, and draft
+    chatIdSig.set('chat-123');
+    expect(reconciler.handleChatIdChange(DRAFT_CHAT_PREFIX, 'chat-123')).toBe(true);
+    expect(reconciler.getPendingSend(DRAFT_CHAT_PREFIX)).toBeNull();
+    expect(reconciler.currentPendingSend()?.chatId).toBe('chat-123');
+    expect(reconciler.currentPendingSend()?.originDraftId).toBe(DRAFT_CHAT_PREFIX);
+    expect(ws.queuedChatMessages('chat-123').map((m) => m.content)).toEqual(['q1']);
+    expect(ws.getChatDraft('chat-123')).toBe('follow-up draft');
+
+    // Rollback migrates back to draft ID
+    chatIdSig.set(DRAFT_CHAT_PREFIX);
+    expect(reconciler.handleChatIdChange('chat-123', DRAFT_CHAT_PREFIX)).toBe(true);
+    expect(reconciler.currentPendingSend()?.chatId).toBe(DRAFT_CHAT_PREFIX);
+    expect(ws.queuedChatMessages(DRAFT_CHAT_PREFIX).map((m) => m.content)).toEqual(['q1']);
+  });
+
+  it('ChatScopePickersController ignores stale superseded library-options responses', async () => {
+    const resolvers: Array<() => void> = [];
+    let callIdx = 0;
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const path = new URL(req.url).pathname;
+      const myCall = ++callIdx;
+      return new Promise<Response>((resolve) => {
+        const done = () => {
+          if (path === '/api/collections') {
+            resolve(jsonResponse([{ id: myCall <= 2 ? 'old-col' : 'new-col', name: myCall <= 2 ? 'Old' : 'New' }]));
+          } else {
+            resolve(jsonResponse([{ id: myCall <= 2 ? 'old-src' : 'new-src', title: 'S', slug: 's' }]));
+          }
+        };
+        resolvers.push(done);
+      });
+    }) as unknown as typeof fetch;
+
+    const injector = Injector.create({
+      providers: [...baseAngularProviders(destroyRef), ApiService, ToastService],
+    });
+    const pickers = runInInjectionContext(injector, () => new ChatScopePickersController({
+      api: injector.get(ApiService),
+      toast: injector.get(ToastService),
+      isDestroyed: () => false,
+      isDocChat: () => true,
+      isOptionsMenuOpen: () => true,
+      closeLinkMenuIfOpen: () => {},
+      getSearchLibrary: () => true,
+      getLibraryCollections: () => [],
+      getLibrarySources: () => [],
+      getExcludeSourceId: () => '',
+      getLinkedRefs: () => [],
+      getCurrentPage: () => 1,
+      getTotalPages: () => 5,
+      getPageLabels: () => [],
+      getAnnotations: () => [],
+      getIncludeCurrentPage: () => true,
+      getContextPages: () => [],
+      getSelectedAnnotationIds: () => null,
+      emitSearchLibrary: () => {},
+      emitLibraryScope: () => {},
+      emitLinkedRefs: () => {},
+      emitIncludeCurrentPage: () => {},
+      emitContextPages: () => {},
+      emitIncludeAnnotations: () => {},
+      emitSelectedAnnotationIds: () => {},
+    }));
+
+    const p1 = pickers.loadLibraryScopeOptions();
+    const p2 = pickers.loadLibraryScopeOptions();
+    // Resolve second request BEFORE first request
+    resolvers[2]();
+    resolvers[3]();
+    await p2;
+    expect(pickers.libCollectionOptions().map((c) => c.id)).toEqual(['new-col']);
+
+    resolvers[0]();
+    resolvers[1]();
+    await p1;
+    // Stale first response must NOT overwrite newer options
+    expect(pickers.libCollectionOptions().map((c) => c.id)).toEqual(['new-col']);
+  });
+
+  it('PaperCodingController guards stale codebook fetch on closeCodeDraft and PaperClaimDraftController appends multi-quotes & confirms discard', async () => {
+    let resolveCb!: (r: Response) => void;
+    globalThis.fetch = vi.fn(() => new Promise<Response>((resolve) => { resolveCb = resolve; })) as unknown as typeof fetch;
+
+    const injector = Injector.create({
+      providers: [...baseAngularProviders(destroyRef), ApiService, EventsService, ToastService, WorkspaceStateService],
+    });
+    const coding = runInInjectionContext(injector, () => new PaperCodingController({
+      api: injector.get(ApiService),
+      toast: injector.get(ToastService),
+      getSelected: () => ({ id: 's1', slug: 's1', pages: 2 }),
+      getLoadedSourceId: () => 's1',
+      getCodebooks: () => [{ slug: 'cb1' }],
+      closeSiblingDraft: () => {},
+      setPanelOpen: () => {},
+      setReaderTab: () => {},
+      jumpViewer: () => {},
+      focusCodeFilter: () => {},
+      refreshReaderPanels: async () => {},
+    }));
+
+    coding.onViewerCode({ text: 'quoted line', page: 1, line: 4, endLine: 4 }, { id: 's1', slug: 's1' });
+    coding.closeCodeDraft();
+    resolveCb(jsonResponse({ slug: 'cb1', nodes: [{ id: 'n1', is_leaf: true, name: 'Theme' }] }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(coding.draftCodebookDetail()).toBeNull();
+
+    const claimDraft = runInInjectionContext(injector, () => new PaperClaimDraftController({
+      toast: injector.get(ToastService),
+      ws: injector.get(WorkspaceStateService),
+      claimSubmit: new ClaimSubmissionService(),
+      getSelected: () => ({ id: 's1', slug: 's1', pages: 2 }),
+      getLoadedSourceId: () => 's1',
+      getPage: () => 1,
+      getChatSelection: () => '',
+      getSelectableSourceQuotes: () => [],
+      getActiveAims: () => [],
+      isTranscript: () => false,
+      closeSiblingDraft: () => {},
+      setPanelOpen: () => {},
+      setReaderTab: () => {},
+      refreshReaderPanels: async () => {},
+    }));
+
+    claimDraft.onViewerCreateClaim({ text: 'First quote', page: 1 }, { id: 's1' });
+    claimDraft.onViewerCreateClaim({ text: 'Second quote', page: 2 }, { id: 's1' });
+    expect(claimDraft.claimDraft()?.text).toBe('First quote');
+    expect(claimDraft.claimDraft()?.extraQuotes?.map((q) => q.text)).toEqual(['Second quote']);
+
+    claimDraft.setClaimDraftStatement('Non-empty claim');
+    claimDraft.closeClaimDraft(false);
+    expect(claimDraft.claimDiscardConfirm()).toBe(true);
+    expect(claimDraft.claimDraft()).not.toBeNull();
+    claimDraft.closeClaimDraft(false);
+    expect(claimDraft.claimDraft()).toBeNull();
   });
 });

@@ -5,46 +5,36 @@ import {
   COMPACT_SLASH_OPT,
   type ChatContextUsage,
   type ChatVizEvent,
-  type ContextPageChip,
   DEFAULT_SLASH_MODES,
   type SlashModeOption,
   type SlashOptionGroup,
-  type SlashOptionKind,
   VIZ_SLASH_OPT,
   computeChatContextUsage,
   extractMsgVizEvents,
-  formatLibrarySummary,
   formatMsgRotationNotice,
-  groupContextPageChips,
   groupSlashModes,
   isPermissionToolError,
-  isSubagentTool,
   isVizCommandText,
   parseLeadingSlash,
-  parsePageSelectionInput,
   stripVizCommandText,
-  toolDetailTitle,
 } from '../core/chat-panel-helpers';
 import { DRAFT_CHAT_PREFIX, isDraftChatId } from '../core/chat-scope';
 import { CiteModalService } from '../core/cite-modal.service';
 import { EventsService } from '../core/events.service';
-import { formatPageRef } from '../core/page-labels';
-import { type ReferenceSuggestion, fetchReferenceSuggestions } from '../core/reference-suggest';
+import { type ReferenceSuggestion } from '../core/reference-suggest';
 import { ToastService } from '../core/toast.service';
-import { capitalize, extractError, shortModelName } from '../core/ui-utils';
+import { capitalize, shortModelName } from '../core/ui-utils';
 import { ChatLiveStream, ChatLiveTool, QueuedChatMessage, WorkspaceStateService } from '../core/workspace-state.service';
 import { ChatContextBarComponent } from './chat-context-bar.component';
 import { ChatContextPopoverComponent } from './chat-context-popover.component';
 import { ChatLinkPopoverComponent } from './chat-link-popover.component';
 import { ChatMessageListComponent } from './chat-message-list.component';
 import { ChatModelPopoverComponent } from './chat-model-popover.component';
-import {
-  type ChatLibCollectionOption,
-  type ChatLibSourceOption,
-  ChatOptionsPopoverComponent,
-} from './chat-options-popover.component';
+import { ChatOptionsPopoverComponent } from './chat-options-popover.component';
 import { ChatPageContextPopoverComponent } from './chat-page-context-popover.component';
 import { ChatQueueTrayComponent } from './chat-queue-tray.component';
+import { ChatReconcilerController, type PendingSend } from './chat-reconciler.controller';
+import { ChatScopePickersController } from './chat-scope-pickers.controller';
 
 export {
   type ContextPageChip,
@@ -82,18 +72,6 @@ export interface ChatSendEvent {
 export interface LibraryScopeSelection {
   collections: string[];
   sources: string[];
-}
-
-interface PendingSend {
-  chatId: string;
-  originDraftId?: string;
-  rawDraft: string;
-  content: string;
-  stance: string;
-  selection?: string;
-  prevCount: number;
-  sawRunning: boolean;
-  stopped?: boolean;
 }
 
 @Component({
@@ -875,71 +853,10 @@ export class ChatPanelComponent implements OnDestroy {
   readonly formatVariantBound = (v: string): string => this.formatVariant(v);
   readonly linkedLabelBound = (ref: string): string => this.linkedLabel(ref);
 
-  readonly pageRangeDraft = signal('');
-  readonly annPickerOpen = signal(false);
-  private readonly compactingChatIds = signal<Set<string>>(new Set());
-  readonly compacting = computed<boolean>(() => {
-    const cid = this.chatId();
-    return Boolean(cid && this.compactingChatIds().has(cid));
-  });
-  readonly restrictPickerOpen = signal(false);
-  readonly libScopeLoading = signal(false);
-  readonly libCollectionOptions = signal<ChatLibCollectionOption[]>([]);
-  readonly libSourceOptions = signal<ChatLibSourceOption[]>([]);
-  readonly libSourceQuery = signal('');
-  private libOptionsLoaded = false;
-  private libOptionsReqSeq = 0;
-  private libOptionsFailed = false;
   private destroyed = false;
-  readonly linkQuery = signal('');
-  readonly linkKindFilter = signal('');
-  readonly linkSuggestions = signal<ReferenceSuggestion[]>([]);
-  readonly linkLoading = signal(false);
-  private readonly labelCache = signal<Record<string, string>>({});
-  private readonly syncedChatOverride = signal<Record<string, unknown> | null>(null);
-  private syncedOverrideFromBase: Record<string, unknown> | null = null;
-  readonly undoingMessageIndex = signal<number | null>(null);
-  private linkTimer: ReturnType<typeof setTimeout> | null = null;
-  private reconcilePollTimer: ReturnType<typeof setTimeout> | null = null;
-  private linkReqSeq = 0;
-  private reconcileSeq = 0;
   private stickToBottom = true;
-  private readonly pendingSends = signal<Map<string, PendingSend>>(new Map());
-  private readonly prevSendingByChat = new Map<string, boolean>();
   private lastChatId = '';
   private drainScheduledFor = '';
-
-  private getPendingSend(chatId: string): PendingSend | null {
-    return chatId ? (this.pendingSends().get(chatId) ?? null) : null;
-  }
-
-  private setPendingSend(chatId: string, token: PendingSend | null): void {
-    if (!chatId) return;
-    this.pendingSends.update((map) => {
-      const next = new Map(map);
-      if (token) next.set(chatId, token);
-      else next.delete(chatId);
-      return next;
-    });
-  }
-
-  private readonly currentPendingSend = computed<PendingSend | null>(() => this.getPendingSend(this.chatId()));
-
-  toggleMap(message: Record<string, unknown>, cited: string[]): void {
-    this.mappedAlso.set(cited.slice(1));
-    this.mapped.update((cur) => (cur === message ? null : message));
-  }
-
-  readonly linkKinds = [
-    { key: '', label: 'All' },
-    { key: 'paper', label: 'Sources' },
-    { key: 'finding', label: 'Findings' },
-    { key: 'synth', label: 'Syntheses' },
-    { key: 'rq', label: 'RQs' },
-    { key: 'review', label: 'Reviews' },
-    { key: 'note', label: 'Notes' },
-    { key: 'collection', label: 'Collections' },
-  ];
 
   readonly chatId = computed<string>(() => {
     const ch = this.chat();
@@ -948,57 +865,97 @@ export class ChatPanelComponent implements OnDestroy {
     return raw || (ch['_draft'] ? DRAFT_CHAT_PREFIX : '');
   });
 
-  private hasChatCaughtUp(base: Record<string, unknown> | null, ov: Record<string, unknown>): boolean {
-    if (!base || String(base['id'] ?? '') !== String(ov['id'] ?? '')) return false;
-    if (base === ov) return true;
-    if (this.syncedOverrideFromBase !== null && base === this.syncedOverrideFromBase) return false;
-    const baseMsgs = (base['messages'] as Record<string, unknown>[] | undefined) ?? [];
-    const ovMsgs = (ov['messages'] as Record<string, unknown>[] | undefined) ?? [];
-    if (baseMsgs.length > ovMsgs.length) return true;
-    if (baseMsgs.length < ovMsgs.length) return false;
-    if (Boolean(base['running']) && !Boolean(ov['running'])) return false;
-    return String(base['updated_at'] ?? '') >= String(ov['updated_at'] ?? '');
+  readonly isDocChat = computed<boolean>(() => this.mode() === 'reader' || this.mode() === 'manuscript');
+
+  readonly reconciler: ChatReconcilerController = new ChatReconcilerController({
+    api: this.api,
+    ws: this.ws,
+    toast: this.toast,
+    isDestroyed: () => this.destroyed,
+    getChat: () => this.chat(),
+    getChatId: () => this.chatId(),
+    getSending: () => this.sending(),
+    getIsRunning: (): boolean => this.isRunning(),
+    getHasSessionHistory: (): boolean => this.hasSessionHistory(),
+    getMessages: () => this.messages(),
+    getDraft: () => this.draft(),
+    setDraftOnly: (text) => this.draft.set(text),
+    getMapped: () => this.mapped(),
+    clearMapped: () => this.mapped.set(null),
+    closeMenusForCompact: () => {
+      this.contextMenuOpen.set(false);
+      this.slashButtonOpen.set(false);
+    },
+    emitChatUpdated: (updated) => this.chatUpdated.emit(updated),
+    emitStop: () => this.stop.emit(),
+  });
+
+  readonly pickers: ChatScopePickersController = new ChatScopePickersController({
+    api: this.api,
+    toast: this.toast,
+    isDestroyed: () => this.destroyed,
+    isDocChat: () => this.isDocChat(),
+    isOptionsMenuOpen: () => this.optionsMenuOpen(),
+    closeLinkMenuIfOpen: () => {
+      if (this.linkMenuOpen()) this.linkMenuOpen.set(false);
+    },
+    getSearchLibrary: () => this.searchLibrary(),
+    getLibraryCollections: () => this.libraryCollections(),
+    getLibrarySources: () => this.librarySources(),
+    getExcludeSourceId: () => this.excludeSourceId(),
+    getLinkedRefs: () => this.linkedRefs(),
+    getCurrentPage: () => this.currentPage(),
+    getTotalPages: () => this.totalPages(),
+    getPageLabels: () => this.pageLabels(),
+    getAnnotations: () => this.annotations(),
+    getIncludeCurrentPage: () => this.includeCurrentPage(),
+    getContextPages: () => this.contextPages(),
+    getSelectedAnnotationIds: () => this.selectedAnnotationIds(),
+    emitSearchLibrary: (enabled) => this.searchLibraryChange.emit(enabled),
+    emitLibraryScope: (sel) => this.libraryScopeChange.emit(sel),
+    emitLinkedRefs: (refs) => this.linkedRefsChange.emit(refs),
+    emitIncludeCurrentPage: (enabled) => this.includeCurrentPageChange.emit(enabled),
+    emitContextPages: (pages) => this.contextPagesChange.emit(pages),
+    emitIncludeAnnotations: (enabled) => this.includeAnnotationsChange.emit(enabled),
+    emitSelectedAnnotationIds: (ids) => this.selectedAnnotationIdsChange.emit(ids),
+  });
+
+  // Forwarded controller signals & internal spec bridges
+  private readonly syncedChatOverride = this.reconciler.syncedChatOverride;
+  private get reconcilePollTimer() { return this.reconciler.reconcilePollTimer; }
+  readonly undoingMessageIndex = this.reconciler.undoingMessageIndex;
+  readonly compacting = this.reconciler.compacting;
+  readonly linkKinds = this.pickers.linkKinds;
+  readonly pageRangeDraft = this.pickers.pageRangeDraft;
+  readonly annPickerOpen = this.pickers.annPickerOpen;
+  readonly restrictPickerOpen = this.pickers.restrictPickerOpen;
+  readonly libScopeLoading = this.pickers.libScopeLoading;
+  readonly libCollectionOptions = this.pickers.libCollectionOptions;
+  readonly libSourceOptions = this.pickers.libSourceOptions;
+  readonly libSourceQuery = this.pickers.libSourceQuery;
+  readonly linkQuery = this.pickers.linkQuery;
+  readonly linkKindFilter = this.pickers.linkKindFilter;
+  readonly linkSuggestions = this.pickers.linkSuggestions;
+  readonly linkLoading = this.pickers.linkLoading;
+  readonly sortedContextPages = this.pickers.sortedContextPages;
+  readonly contextPageChips = this.pickers.contextPageChips;
+  readonly currentPageLabel = this.pickers.currentPageLabel;
+  readonly annotationsRestricted = this.pickers.annotationsRestricted;
+  readonly activeAnnotationsCountLabel = this.pickers.activeAnnotationsCountLabel;
+  readonly libraryRestricted = this.pickers.libraryRestricted;
+  readonly filteredLibSources = this.pickers.filteredLibSources;
+  readonly librarySummary = this.pickers.librarySummary;
+
+  toggleMap(message: Record<string, unknown>, cited: string[]): void {
+    this.mappedAlso.set(cited.slice(1));
+    this.mapped.update((cur) => (cur === message ? null : message));
   }
 
   readonly effectiveChat = computed<Record<string, unknown> | null>(() => {
     const base = this.chat();
-    const ov = this.syncedChatOverride();
+    const ov = this.reconciler.syncedChatOverride();
     if (!base || !ov || String(ov['id'] ?? '') !== String(base['id'] ?? '')) return base;
-    return this.hasChatCaughtUp(base, ov) ? base : ov;
-  });
-
-  readonly isDocChat = computed<boolean>(() => this.mode() === 'reader' || this.mode() === 'manuscript');
-
-  readonly sortedContextPages = computed<number[]>(() => {
-    const maxPg = this.totalPages();
-    const uniq = new Set<number>();
-    for (const p of this.contextPages()) {
-      if (Number.isInteger(p) && p >= 1 && (maxPg <= 0 || p <= maxPg)) uniq.add(p);
-    }
-    return Array.from(uniq).sort((a, b) => a - b);
-  });
-
-  readonly contextPageChips = computed<ContextPageChip[]>(() =>
-    groupContextPageChips(this.sortedContextPages(), (pg) => this.formatPageChip(pg)),
-  );
-
-  readonly currentPageLabel = computed<string>(() => {
-    const pg = this.currentPage();
-    if (!pg) return '';
-    return this.formatPageChip(pg);
-  });
-
-  readonly annotationsRestricted = computed<boolean>(
-    () => this.annPickerOpen() || this.selectedAnnotationIds() !== null,
-  );
-
-  readonly activeAnnotationsCountLabel = computed<string>(() => {
-    const total = this.annotations().length;
-    const sel = this.selectedAnnotationIds();
-    if (sel === null) return String(total);
-    const valid = new Set(this.annotations().map((a) => String(a['id'] ?? '')));
-    const count = sel.filter((id) => valid.has(id)).length;
-    return `${count}/${total}`;
+    return this.reconciler.hasChatCaughtUp(base, ov) ? base : ov;
   });
 
   readonly showContextBar = computed<boolean>(() => {
@@ -1152,30 +1109,6 @@ export class ChatPanelComponent implements OnDestroy {
     return [];
   });
 
-  readonly libraryRestricted = computed<boolean>(
-    () => this.restrictPickerOpen() || this.libraryCollections().length > 0 || this.librarySources().length > 0,
-  );
-
-  readonly filteredLibSources = computed<ChatLibSourceOption[]>(() => {
-    const q = this.libSourceQuery().trim().toLowerCase();
-    const excl = this.excludeSourceId().trim();
-    const list = this.libSourceOptions().filter((s) => !excl || s.id !== excl);
-    if (!q) return list.slice(0, 40);
-    return list
-      .filter((s) => s.title.toLowerCase().includes(q) || s.slug.toLowerCase().includes(q) || s.id.toLowerCase().includes(q))
-      .slice(0, 40);
-  });
-
-  readonly librarySummary = computed<string>(() =>
-    formatLibrarySummary({
-      searchLibrary: this.searchLibrary(),
-      collections: this.libraryCollections(),
-      sources: this.librarySources(),
-      collectionOptions: this.libCollectionOptions(),
-      sourceOptions: this.libSourceOptions(),
-    }),
-  );
-
   readonly activeOptionsCount = computed<number>(() => {
     if (this.mode() === 'grading') return 0;
     let count = 0;
@@ -1267,78 +1200,10 @@ export class ChatPanelComponent implements OnDestroy {
         const prevCid = this.lastChatId;
         this.lastChatId = cid;
         this.stickToBottom = true;
-        this.syncedOverrideFromBase = null;
-        this.syncedChatOverride.set(null);
-        this.undoingMessageIndex.set(null);
-        this.stopReconcilePoll();
         untracked(() => {
-          const prevPending = prevCid ? this.getPendingSend(prevCid) : null;
-          const promotingDraft = Boolean(
-            prevCid &&
-            cid &&
-            isDraftChatId(prevCid) &&
-            !isDraftChatId(cid) &&
-            prevPending &&
-            this.sending() &&
-            this.messages().length <= 1,
-          );
-          const rollingBackDraft = Boolean(
-            prevCid &&
-            cid &&
-            !isDraftChatId(prevCid) &&
-            isDraftChatId(cid) &&
-            prevPending &&
-            prevPending.originDraftId === cid,
-          );
-          if (promotingDraft || rollingBackDraft) {
-            if (prevPending) {
-              this.setPendingSend(prevCid, null);
-              this.setPendingSend(cid, {
-                ...prevPending,
-                chatId: cid,
-                originDraftId: promotingDraft ? prevCid : undefined,
-                sawRunning: prevPending.sawRunning || this.sending(),
-              });
-            }
-            const wasPrevSending = this.prevSendingByChat.get(prevCid);
-            if (wasPrevSending !== undefined) {
-              this.prevSendingByChat.delete(prevCid);
-              this.prevSendingByChat.set(cid, wasPrevSending);
-            }
-            const prevQueued = this.ws.queuedChatMessages(prevCid);
-            const wasPaused = Boolean(this.ws.chatQueuePaused()[prevCid]);
-            if (prevQueued.length > 0) {
-              for (const qm of prevQueued) {
-                this.ws.enqueueChatMessage(cid, {
-                  rawDraft: qm.rawDraft,
-                  content: qm.content,
-                  stance: qm.stance,
-                  selection: qm.selection,
-                });
-              }
-              this.ws.clearChatQueue(prevCid);
-              if (wasPaused) {
-                this.ws.setChatQueuePaused(cid, true);
-              }
-            }
-            const curDraft = this.draft();
-            if (curDraft) {
-              this.ws.setChatDraft(prevCid, '');
-              this.ws.setChatDraft(cid, curDraft);
-            } else {
-              this.draft.set(this.ws.getChatDraft(cid));
-            }
-            return;
-          }
-          this.optionsMenuOpen.set(false);
-          this.modelMenuOpen.set(false);
-          this.contextMenuOpen.set(false);
-          this.pageContextMenuOpen.set(false);
-          this.annPickerOpen.set(false);
-          this.pageRangeDraft.set('');
-          this.linkMenuOpen.set(false);
-          this.slashButtonOpen.set(false);
-          this.restrictPickerOpen.set(false);
+          if (this.reconciler.handleChatIdChange(prevCid, cid)) return;
+          this.openMenu.set(null);
+          this.pickers.resetForChatSwitch();
           this.draft.set(this.ws.getChatDraft(cid));
         });
       }
@@ -1346,11 +1211,7 @@ export class ChatPanelComponent implements OnDestroy {
 
     effect(() => {
       const base = this.chat();
-      const ov = untracked(() => this.syncedChatOverride());
-      if (ov && this.hasChatCaughtUp(base, ov)) {
-        this.syncedOverrideFromBase = null;
-        this.syncedChatOverride.set(null);
-      }
+      untracked(() => this.reconciler.clearOverrideIfCaughtUp(base));
     });
 
     let firstRev = true;
@@ -1360,28 +1221,15 @@ export class ChatPanelComponent implements OnDestroy {
         firstRev = false;
         return;
       }
-      this.libOptionsLoaded = false;
-      this.libOptionsFailed = false;
-      if (this.optionsMenuOpen() && this.isDocChat() && this.searchLibrary()) {
-        void this.loadLibraryScopeOptions();
-      }
+      untracked(() => this.pickers.onWorkspaceRevision());
     });
 
     effect(() => {
-      const isDoc = this.isDocChat();
-      const sl = this.searchLibrary();
-      const cols = this.libraryCollections();
-      const srcs = this.librarySources();
-      if (
-        isDoc &&
-        sl &&
-        (cols.length > 0 || srcs.length > 0) &&
-        !this.libOptionsLoaded &&
-        !this.libScopeLoading() &&
-        !this.libOptionsFailed
-      ) {
-        void this.loadLibraryScopeOptions();
-      }
+      this.isDocChat();
+      this.searchLibrary();
+      this.libraryCollections();
+      this.librarySources();
+      untracked(() => this.pickers.maybeAutoLoadLibraryOptions());
     });
 
     effect(() => {
@@ -1389,60 +1237,8 @@ export class ChatPanelComponent implements OnDestroy {
       const msgs = this.messages();
       const cid = this.chatId();
       const recordedErr = cid ? (this.ws.chatErrors()[cid] ?? '') : '';
-      const pending = this.currentPendingSend();
-      untracked(() => {
-        const prevSending = cid ? (this.prevSendingByChat.get(cid) ?? false) : false;
-        if (pending && pending.chatId === cid) {
-          if (isSendingNow) {
-            pending.sawRunning = true;
-          }
-          const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
-          const gotReply = msgs.length > pending.prevCount && lastMsg !== null && String(lastMsg['role'] ?? '') !== 'user';
-          if (gotReply) {
-            this.ws.setChatError(cid, '');
-            this.ws.clearChatStream(cid);
-            this.setPendingSend(cid, null);
-          } else if (!isSendingNow && ((prevSending && pending.sawRunning) || Boolean(recordedErr))) {
-            if (pending.stopped) {
-              this.ws.clearChatStream(cid);
-              this.setPendingSend(cid, null);
-            } else {
-              // Turn ended without a reply — preserve failed message without overwriting anything user is typing
-              let preservedInQueue = false;
-              if (!this.draft().trim()) {
-                this.draft.set(pending.rawDraft);
-                this.ws.setChatDraft(cid, pending.rawDraft);
-              } else {
-                this.ws.unshiftQueuedChatMessage(cid, {
-                  rawDraft: pending.rawDraft,
-                  content: pending.content,
-                  stance: pending.stance,
-                  selection: pending.selection,
-                });
-                preservedInQueue = true;
-              }
-              if (this.ws.queuedChatMessages(cid).length > 0) {
-                this.ws.setChatQueuePaused(cid, true);
-              }
-              const streamErr = this.ws.activeChatStream(cid)?.error || '';
-              const latestToastErr = [...this.toast.toasts()].reverse().find((t) => t.kind === 'error')?.message ?? '';
-              const offlineErr = !this.ws.online()
-                ? (this.ws.agentError() || 'Agent server is offline. Start it with bin/litkit-sbx serve and try again.')
-                : '';
-              const fallback = preservedInQueue
-                ? 'Message could not be sent — moved back to the front of your paused queue.'
-                : 'Message could not be sent. Your draft was preserved — try again.';
-              this.ws.setChatError(cid, recordedErr || streamErr || latestToastErr || offlineErr || fallback);
-              this.ws.clearChatStream(cid);
-              this.setPendingSend(cid, null);
-              void this.ws.refreshAgent();
-            }
-          }
-        }
-        if (cid) {
-          this.prevSendingByChat.set(cid, isSendingNow);
-        }
-      });
+      const pending = this.reconciler.currentPendingSend();
+      untracked(() => this.reconciler.reconcilePendingSendOutcome(cid, isSendingNow, msgs, recordedErr, pending));
     });
 
     effect(() => {
@@ -1450,7 +1246,7 @@ export class ChatPanelComponent implements OnDestroy {
       const running = this.isRunning();
       const queued = this.queuedMessages();
       const paused = this.queuePaused();
-      const pending = this.currentPendingSend();
+      const pending = this.reconciler.currentPendingSend();
       untracked(() => {
         if (!cid || running || paused || queued.length === 0 || pending || this.drainScheduledFor === cid) {
           return;
@@ -1458,7 +1254,7 @@ export class ChatPanelComponent implements OnDestroy {
         this.drainScheduledFor = cid;
         queueMicrotask(() => {
           if (this.drainScheduledFor === cid) this.drainScheduledFor = '';
-          if (this.chatId() !== cid || this.isRunning() || this.queuePaused() || this.getPendingSend(cid)) return;
+          if (this.chatId() !== cid || this.isRunning() || this.queuePaused() || this.reconciler.getPendingSend(cid)) return;
           const next = this.ws.shiftQueuedChatMessage(cid);
           if (!next) return;
           this.dispatchTurn(cid, next.rawDraft, next.content, next.stance, next.selection);
@@ -1472,9 +1268,9 @@ export class ChatPanelComponent implements OnDestroy {
       const sub = completed$.subscribe((done) => {
         const cid = untracked(() => this.chatId());
         if (!done || !cid || done.chatId !== cid) return;
-        this.stopReconcilePoll();
+        this.reconciler.stopReconcilePoll();
         if (!untracked(() => this.sending())) {
-          void this.reconcileChatFromServer(cid);
+          void this.reconciler.reconcileChatFromServer(cid);
         }
       });
       destroyRef.onDestroy(() => sub.unsubscribe());
@@ -1484,9 +1280,9 @@ export class ChatPanelComponent implements OnDestroy {
         const cid = this.chatId();
         if (!done || !cid || done.chatId !== cid) return;
         untracked(() => {
-          this.stopReconcilePoll();
+          this.reconciler.stopReconcilePoll();
           if (!this.sending()) {
-            void this.reconcileChatFromServer(cid);
+            void this.reconciler.reconcileChatFromServer(cid);
           }
         });
       });
@@ -1499,9 +1295,9 @@ export class ChatPanelComponent implements OnDestroy {
       const localSending = this.sending();
       untracked(() => {
         if (cid && serverRunning && !localSending) {
-          this.scheduleReconcilePoll(cid);
+          this.reconciler.scheduleReconcilePoll(cid);
         } else {
-          this.stopReconcilePoll();
+          this.reconciler.stopReconcilePoll();
         }
       });
     });
@@ -1543,87 +1339,12 @@ export class ChatPanelComponent implements OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
-    if (this.linkTimer) {
-      clearTimeout(this.linkTimer);
-      this.linkTimer = null;
-    }
-    this.stopReconcilePoll();
+    this.pickers.dispose();
+    this.reconciler.dispose();
   }
 
-  private reconcileBackoffMs = 3000;
-
-  private stopReconcilePoll(): void {
-    this.reconcileBackoffMs = 3000;
-    if (this.reconcilePollTimer) {
-      clearTimeout(this.reconcilePollTimer);
-      this.reconcilePollTimer = null;
-    }
-  }
-
-  private scheduleReconcilePoll(chatId: string, delayMs = 3000): void {
-    if (this.destroyed) return;
-    if (this.reconcilePollTimer) {
-      clearTimeout(this.reconcilePollTimer);
-      this.reconcilePollTimer = null;
-    }
-    this.reconcilePollTimer = setTimeout(() => {
-      this.reconcilePollTimer = null;
-      if (this.destroyed || this.chatId() !== chatId || this.sending()) return;
-      void this.reconcileChatFromServer(chatId);
-    }, delayMs);
-  }
-
-  private applySyncedChat(chatId: string, updated: Record<string, unknown>, fromBase: Record<string, unknown> | null): void {
-    if (this.chatId() === chatId) {
-      this.syncedOverrideFromBase = fromBase;
-      this.syncedChatOverride.set(updated);
-    }
-    this.chatUpdated.emit(updated);
-    if (this.hasChatCaughtUp(this.chat(), updated)) {
-      this.syncedOverrideFromBase = null;
-      this.syncedChatOverride.set(null);
-    }
-  }
-
-  private async reconcileChatFromServer(chatId: string): Promise<void> {
-    if (this.destroyed || !chatId || isDraftChatId(chatId)) return;
-    const seq = ++this.reconcileSeq;
-    const rescheduleOnError = () => {
-      if (!this.destroyed && seq === this.reconcileSeq && this.chatId() === chatId && !this.sending()) {
-        const delay = this.reconcileBackoffMs;
-        this.reconcileBackoffMs = Math.min(15_000, this.reconcileBackoffMs * 2);
-        this.scheduleReconcilePoll(chatId, delay);
-      }
-    };
-    try {
-      const ch = this.chat();
-      const query: { kind?: string; source_id?: string } = {};
-      if (ch?.['kind']) query.kind = String(ch['kind']);
-      if (ch?.['source_id']) query.source_id = String(ch['source_id']);
-      const res = await this.api.client.GET('/api/chats', { params: { query } });
-      if (this.destroyed || seq !== this.reconcileSeq || this.chatId() !== chatId) return;
-      if (res.error || !res.data) {
-        rescheduleOnError();
-        return;
-      }
-      this.reconcileBackoffMs = 3000;
-      if (this.sending()) {
-        this.stopReconcilePoll();
-        return;
-      }
-      const found = (res.data as Record<string, unknown>[]).find((c) => String(c['id'] ?? '') === chatId);
-      if (!found) return;
-      if (!this.hasChatCaughtUp(this.chat(), found)) {
-        this.applySyncedChat(chatId, found, null);
-      }
-      if (Boolean(found['running']) && !this.sending()) {
-        this.scheduleReconcilePoll(chatId);
-      } else {
-        this.stopReconcilePoll();
-      }
-    } catch {
-      rescheduleOnError();
-    }
+  private reconcileChatFromServer(chatId: string): Promise<void> {
+    return this.reconciler.reconcileChatFromServer(chatId);
   }
 
   dismissSendError(): void {
@@ -1631,38 +1352,9 @@ export class ChatPanelComponent implements OnDestroy {
     if (cid) this.ws.setChatError(cid, '');
   }
 
-  async onStop(): Promise<void> {
-    const cid = this.chatId();
-    const curPending = this.getPendingSend(cid);
-    if (curPending && curPending.chatId === cid) {
-      curPending.stopped = true;
-    }
-    if (cid && this.ws.queuedChatMessages(cid).length > 0) {
-      this.ws.setChatQueuePaused(cid, true);
-    }
-    this.stop.emit();
-    if (cid && !isDraftChatId(cid) && !this.sending()) {
-      try {
-        const res = await this.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: cid } } });
-        if (res.error) {
-          this.toast.show(extractError(res.error, 'Could not stop chat'), 'error');
-        }
-      } catch (err) {
-        this.toast.show(extractError(err, 'Could not stop chat'), 'error');
-      }
-      if (this.destroyed) return;
-      this.ws.clearChatStream(cid);
-      void this.reconcileChatFromServer(cid);
-    }
-  }
-
-  onModelSelected(model: string): void {
-    this.modelChange.emit(model);
-  }
-
-  onSmallModelSelected(model: string): void {
-    this.smallModelChange.emit(model);
-  }
+  onStop(): Promise<void> { return this.reconciler.onStop(); }
+  onModelSelected(model: string): void { this.modelChange.emit(model); }
+  onSmallModelSelected(model: string): void { this.smallModelChange.emit(model); }
 
   onTogglePropose(enabled: boolean): void {
     this.proposeChange.emit(enabled);
@@ -1675,85 +1367,8 @@ export class ChatPanelComponent implements OnDestroy {
     }
   }
 
-  async undoChatSession(msgOrSessionId: Record<string, unknown> | string, msgIndex?: number): Promise<void> {
-    if (this.isRunning() || this.undoingMessageIndex() !== null) return;
-    const isObj = typeof msgOrSessionId === 'object' && msgOrSessionId !== null;
-    const sid = (isObj ? String(msgOrSessionId['session_id'] ?? '') : String(msgOrSessionId ?? '')).trim();
-    const cid = this.chatId();
-    const idx =
-      typeof msgIndex === 'number' && Number.isInteger(msgIndex) && msgIndex >= 0
-        ? msgIndex
-        : isObj
-          ? this.messages().indexOf(msgOrSessionId)
-          : -1;
-    if (cid && !isDraftChatId(cid) && idx >= 0) {
-      const body: { expected_ts?: string; expected_session_id?: string } = {};
-      if (isObj) {
-        const msgTs = String(msgOrSessionId['ts'] ?? msgOrSessionId['at'] ?? '');
-        if (msgTs) body.expected_ts = msgTs;
-        if (sid) body.expected_session_id = sid;
-      }
-      this.undoingMessageIndex.set(idx);
-      try {
-        const res = await this.api.client.POST('/api/chats/{chat_id}/messages/{message_index}/undo', {
-          params: { path: { chat_id: cid, message_index: idx } },
-          body,
-        });
-        if (res.error) {
-          this.toast.show(extractError(res.error, 'Undo conflict'), 'error');
-          return;
-        }
-        const data = (res.data ?? {}) as Record<string, unknown>;
-        const updated = data['chat'] as Record<string, unknown> | undefined;
-        if (isObj && this.mapped() === msgOrSessionId) {
-          this.mapped.set(null);
-        }
-        const pending = this.getPendingSend(cid);
-        if (pending) {
-          const removed = (data['deleted_message'] ? 1 : 0) + (data['deleted_user_message'] ? 1 : 0);
-          pending.prevCount = Math.max(0, pending.prevCount - removed);
-        }
-        if (updated && String(updated['id'] ?? '') === cid) {
-          this.applySyncedChat(cid, updated, this.chat());
-        }
-        const undone = (data['undone_revisions'] as unknown[] | undefined)?.length ?? 0;
-        const deletedTurn = Boolean(data['deleted_user_message']);
-        this.toast.show(
-          undone
-            ? 'Chat changes undone'
-            : deletedTurn
-              ? 'Messages removed (no recorded changes to undo)'
-              : 'Message removed (no recorded changes to undo)',
-          'success',
-        );
-        await this.ws.refresh();
-      } catch {
-        this.toast.show('Undo failed', 'error');
-      } finally {
-        this.undoingMessageIndex.set(null);
-      }
-      return;
-    }
-    if (!sid) return;
-    const revAfter = isObj && typeof msgOrSessionId['rev_after'] === 'number' ? msgOrSessionId['rev_after'] : undefined;
-    const revMax = isObj && typeof msgOrSessionId['rev_max'] === 'number' ? msgOrSessionId['rev_max'] : undefined;
-    const body: { session_ids: string[]; after_rev_id?: number; max_rev_id?: number } = { session_ids: [sid] };
-    if (revAfter !== undefined && revMax !== undefined) {
-      body.after_rev_id = revAfter;
-      body.max_rev_id = revMax;
-    }
-    try {
-      const res = await this.api.client.POST('/api/undo', { body });
-      if (res.error) {
-        this.toast.show(extractError(res.error, 'Undo conflict'), 'error');
-        return;
-      }
-      const undone = (res.data?.['undone_revisions'] as unknown[] | undefined)?.length ?? 0;
-      this.toast.show(undone ? 'Chat changes undone' : 'Nothing to undo', 'success');
-      await this.ws.refresh();
-    } catch {
-      this.toast.show('Undo failed', 'error');
-    }
+  undoChatSession(msgOrSessionId: Record<string, unknown> | string, msgIndex?: number): Promise<void> {
+    return this.reconciler.undoChatSession(msgOrSessionId, msgIndex);
   }
 
   onMessagesScroll(): void {
@@ -1783,322 +1398,41 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   toggleOptionsMenu(ev: Event): void {
-    if (this.toggleMenu('options', ev) && this.isDocChat() && this.searchLibrary() && !this.libOptionsLoaded) {
-      this.libOptionsFailed = false;
-      void this.loadLibraryScopeOptions();
-    }
+    if (this.toggleMenu('options', ev)) this.pickers.onOptionsMenuOpened();
   }
 
-  toggleModelMenu(ev: Event): void {
-    this.toggleMenu('model', ev);
-  }
+  toggleModelMenu(ev: Event): void { this.toggleMenu('model', ev); }
+  toggleContextMenu(ev: Event): void { this.toggleMenu('context', ev); }
+  togglePageContextMenu(ev: Event): void { this.toggleMenu('pageContext', ev); }
 
-  toggleContextMenu(ev: Event): void {
-    this.toggleMenu('context', ev);
-  }
-
-  togglePageContextMenu(ev: Event): void {
-    this.toggleMenu('pageContext', ev);
-  }
-
-  formatPageChip(pg: number): string {
-    const labels = this.pageLabels();
-    if (labels.length > 0) {
-      return formatPageRef({ pages: this.totalPages(), page_labels: labels }, pg);
-    }
-    return `p. ${pg}`;
-  }
-
-  formatAnnotationLoc(ann: Record<string, unknown>): string {
-    const pg = Number(ann['page'] ?? 0);
-    if (Number.isInteger(pg) && pg >= 1) return this.formatPageChip(pg);
-    const sec = String(ann['section'] ?? '').trim();
-    return sec || 'Annotation';
-  }
-
-  toggleIncludeCurrentPage(): void {
-    this.includeCurrentPageChange.emit(!this.includeCurrentPage());
-  }
-
-  pinCurrentPage(): void {
-    const pg = this.currentPage();
-    if (!pg || pg < 1) return;
-    const cur = this.sortedContextPages();
-    if (cur.includes(pg)) return;
-    if (cur.length >= 12) {
-      this.toast.show('Up to 12 whole pages can be pinned at once — remove one first.', 'info');
-      return;
-    }
-    const next = [...cur, pg].sort((a, b) => a - b);
-    this.contextPagesChange.emit(next);
-  }
-
-  addPagesFromDraft(): void {
-    const raw = this.pageRangeDraft().trim();
-    if (!raw) return;
-    const parsed = parsePageSelectionInput(raw, this.totalPages(), this.pageLabels());
-    if (parsed.length === 0) {
-      this.toast.show(`Enter page numbers between 1 and ${this.totalPages()} (e.g. 2, 5-7)`, 'info');
-      return;
-    }
-    const combined = Array.from(new Set([...this.sortedContextPages(), ...parsed])).sort((a, b) => a - b);
-    if (combined.length > 12) {
-      this.toast.show('Capped at 12 pinned pages in chat context.', 'info');
-    }
-    this.contextPagesChange.emit(combined.slice(0, 12));
-    this.pageRangeDraft.set('');
-  }
-
-  addAllPages(): void {
-    const total = Math.min(12, Math.max(0, Math.floor(this.totalPages())));
-    if (total <= 0) return;
-    this.contextPagesChange.emit(Array.from({ length: total }, (_, i) => i + 1));
-  }
-
-  removeContextPage(pg: number): void {
-    this.removeContextPages([pg]);
-  }
-
-  removeContextPages(pages: readonly number[]): void {
-    const drop = new Set(pages);
-    this.contextPagesChange.emit(this.sortedContextPages().filter((p) => !drop.has(p)));
-  }
-
-  clearContextPages(): void {
-    this.contextPagesChange.emit([]);
-  }
-
-  onToggleIncludeAnnotations(enabled: boolean): void {
-    this.includeAnnotationsChange.emit(enabled);
-    if (!enabled) {
-      this.annPickerOpen.set(false);
-    }
-  }
-
-  selectAllAnnotations(): void {
-    this.annPickerOpen.set(false);
-    if (this.selectedAnnotationIds() !== null) {
-      this.selectedAnnotationIdsChange.emit(null);
-    }
-  }
-
-  enableSpecificAnnotations(): void {
-    this.annPickerOpen.set(true);
-    if (this.selectedAnnotationIds() === null) {
-      const allIds = this.annotations()
-        .map((a) => String(a['id'] ?? ''))
-        .filter(Boolean);
-      this.selectedAnnotationIdsChange.emit(allIds);
-    }
-  }
-
-  isAnnotationSelected(annId: string): boolean {
-    const sel = this.selectedAnnotationIds();
-    if (sel === null) return true;
-    return sel.includes(annId);
-  }
-
-  toggleAnnotationId(annId: string): void {
-    const cur =
-      this.selectedAnnotationIds() ??
-      this.annotations()
-        .map((a) => String(a['id'] ?? ''))
-        .filter(Boolean);
-    const next = cur.includes(annId) ? cur.filter((id) => id !== annId) : [...cur, annId];
-    this.selectedAnnotationIdsChange.emit(next);
-  }
-
-  async compactChat(): Promise<void> {
-    const cid = this.chatId();
-    if (!cid || isDraftChatId(cid) || this.compactingChatIds().has(cid)) return;
-    if (!this.hasSessionHistory()) {
-      this.toast.show('Send at least one message before compacting this chat.', 'info');
-      return;
-    }
-    if (this.isRunning()) {
-      this.toast.show('Wait for the current turn to finish before compacting.', 'info');
-      return;
-    }
-    this.contextMenuOpen.set(false);
-    this.slashButtonOpen.set(false);
-    this.compactingChatIds.update((set) => {
-      const next = new Set(set);
-      next.add(cid);
-      return next;
-    });
-    this.ws.setChatError(cid, '');
-    try {
-      const res = await this.api.client.POST('/api/chats/{chat_id}/compact', {
-        params: { path: { chat_id: cid } },
-      });
-      if (res.error || !res.data) {
-        const msg = extractError(res.error, 'Could not compact chat history');
-        this.ws.setChatError(cid, msg);
-        this.toast.show(msg, 'error');
-        return;
-      }
-      const updated = res.data as Record<string, unknown>;
-      if (!this.destroyed) {
-        this.applySyncedChat(cid, updated, this.chat());
-        this.toast.show('Chat history compacted', 'success');
-      }
-    } catch {
-      const msg = 'Could not compact chat history — network error';
-      this.ws.setChatError(cid, msg);
-      this.toast.show(msg, 'error');
-    } finally {
-      this.compactingChatIds.update((set) => {
-        if (!set.has(cid)) return set;
-        const next = new Set(set);
-        next.delete(cid);
-        return next;
-      });
-      this.ws.clearChatStream(cid);
-    }
-  }
-
-  onToggleSearchLibrary(enabled: boolean): void {
-    this.searchLibraryChange.emit(enabled);
-    if (!enabled) {
-      this.restrictPickerOpen.set(false);
-      if (this.linkMenuOpen()) this.linkMenuOpen.set(false);
-    } else if (!this.libOptionsLoaded) {
-      this.libOptionsFailed = false;
-      void this.loadLibraryScopeOptions();
-    }
-  }
-
-  setLibraryAll(): void {
-    this.restrictPickerOpen.set(false);
-    if (this.libraryCollections().length > 0 || this.librarySources().length > 0) {
-      this.libraryScopeChange.emit({ collections: [], sources: [] });
-    }
-  }
-
-  enableLibraryRestrict(): void {
-    this.restrictPickerOpen.set(true);
-    if (!this.libOptionsLoaded) {
-      this.libOptionsFailed = false;
-      void this.loadLibraryScopeOptions();
-    }
-  }
-
-  toggleLibraryCollection(colId: string): void {
-    const cur = this.libraryCollections();
-    const next = cur.includes(colId) ? cur.filter((x) => x !== colId) : [...cur, colId];
-    this.libraryScopeChange.emit({ collections: next, sources: this.librarySources() });
-  }
-
-  toggleLibrarySource(srcId: string): void {
-    const cur = this.librarySources();
-    const next = cur.includes(srcId) ? cur.filter((x) => x !== srcId) : [...cur, srcId];
-    this.libraryScopeChange.emit({ collections: this.libraryCollections(), sources: next });
-  }
-
-  private async loadLibraryScopeOptions(): Promise<void> {
-    const seq = ++this.libOptionsReqSeq;
-    this.libOptionsFailed = false;
-    this.libScopeLoading.set(true);
-    try {
-      const [cRes, sRes] = await Promise.all([
-        this.api.client.GET('/api/collections'),
-        this.api.client.GET('/api/sources', { params: { query: { include_manuscripts: false } } }),
-      ]);
-      if (this.destroyed || seq !== this.libOptionsReqSeq) return;
-      if (cRes.error || sRes.error) {
-        this.libOptionsFailed = true;
-        return;
-      }
-      const cols = ((cRes.data as Record<string, unknown>[] | undefined) ?? []).map((c) => ({
-        id: String(c['id'] ?? ''),
-        name: String(c['name'] ?? ''),
-        path: String(c['path'] ?? c['name'] ?? ''),
-        totalCount: Number(c['total_count'] ?? c['source_count'] ?? 0),
-      })).filter((c) => Boolean(c.id));
-      const srcs = ((sRes.data as Record<string, unknown>[] | undefined) ?? [])
-        .filter((s) => String(s['kind'] ?? '') !== 'manuscript')
-        .map((s) => ({
-          id: String(s['id'] ?? ''),
-          slug: String(s['slug'] ?? ''),
-          title: String(s['title'] ?? s['slug'] ?? ''),
-        }))
-        .filter((s) => Boolean(s.id));
-      this.libCollectionOptions.set(cols);
-      this.libSourceOptions.set(srcs);
-      this.libOptionsLoaded = true;
-    } catch {
-      if (!this.destroyed && seq === this.libOptionsReqSeq) {
-        this.libOptionsFailed = true;
-      }
-    } finally {
-      if (!this.destroyed && seq === this.libOptionsReqSeq) {
-        this.libScopeLoading.set(false);
-      }
-    }
-  }
-
-  formatVariant(v: string): string {
-    return v ? capitalize(v) : 'Auto';
-  }
-
-  linkedLabel(ref: string): string {
-    return this.labelCache()[ref] || ref;
-  }
-
-  toggleLinkMenu(ev: Event): void {
-    if (this.toggleMenu('link', ev)) {
-      void this.loadLinkSuggestions();
-    }
-  }
-
-  onLinkQueryChange(val: string): void {
-    this.linkQuery.set(val);
-    if (this.linkTimer) clearTimeout(this.linkTimer);
-    this.linkTimer = setTimeout(() => void this.loadLinkSuggestions(), 120);
-  }
-
-  setLinkKindFilter(kind: string): void {
-    this.linkKindFilter.set(kind);
-    void this.loadLinkSuggestions();
-  }
-
-  private async loadLinkSuggestions(): Promise<void> {
-    const seq = ++this.linkReqSeq;
-    this.linkLoading.set(true);
-    try {
-      const res = await fetchReferenceSuggestions(this.api, {
-        q: this.linkQuery().trim(),
-        kind: this.linkKindFilter() || undefined,
-        limit: 25,
-      });
-      if (this.destroyed || seq !== this.linkReqSeq) return;
-      if (res) {
-        this.linkSuggestions.set(res.items);
-        this.labelCache.update((m) => {
-          const next = { ...m };
-          for (const it of res.items) {
-            next[it.target] = `${it.badge}: ${it.label}`;
-          }
-          return next;
-        });
-      }
-    } catch {
-      if (!this.destroyed && seq === this.linkReqSeq) this.linkSuggestions.set([]);
-    } finally {
-      if (!this.destroyed && seq === this.linkReqSeq) this.linkLoading.set(false);
-    }
-  }
-
-  toggleLinkedRef(item: ReferenceSuggestion): void {
-    this.labelCache.update((m) => ({ ...m, [item.target]: `${item.badge}: ${item.label}` }));
-    const cur = this.linkedRefs();
-    const next = cur.includes(item.target) ? cur.filter((x) => x !== item.target) : [...cur, item.target];
-    this.linkedRefsChange.emit(next);
-  }
-
-  removeLinkedRef(ref: string): void {
-    this.linkedRefsChange.emit(this.linkedRefs().filter((x) => x !== ref));
-  }
+  // Forwarded picker & compaction methods
+  formatPageChip(pg: number): string { return this.pickers.formatPageChip(pg); }
+  formatAnnotationLoc(ann: Record<string, unknown>): string { return this.pickers.formatAnnotationLoc(ann); }
+  toggleIncludeCurrentPage(): void { this.pickers.toggleIncludeCurrentPage(); }
+  pinCurrentPage(): void { this.pickers.pinCurrentPage(); }
+  addPagesFromDraft(): void { this.pickers.addPagesFromDraft(); }
+  addAllPages(): void { this.pickers.addAllPages(); }
+  removeContextPage(pg: number): void { this.pickers.removeContextPage(pg); }
+  removeContextPages(pages: readonly number[]): void { this.pickers.removeContextPages(pages); }
+  clearContextPages(): void { this.pickers.clearContextPages(); }
+  onToggleIncludeAnnotations(enabled: boolean): void { this.pickers.onToggleIncludeAnnotations(enabled); }
+  selectAllAnnotations(): void { this.pickers.selectAllAnnotations(); }
+  enableSpecificAnnotations(): void { this.pickers.enableSpecificAnnotations(); }
+  isAnnotationSelected(annId: string): boolean { return this.pickers.isAnnotationSelected(annId); }
+  toggleAnnotationId(annId: string): void { this.pickers.toggleAnnotationId(annId); }
+  compactChat(): Promise<void> { return this.reconciler.compactChat(); }
+  onToggleSearchLibrary(enabled: boolean): void { this.pickers.onToggleSearchLibrary(enabled); }
+  setLibraryAll(): void { this.pickers.setLibraryAll(); }
+  enableLibraryRestrict(): void { this.pickers.enableLibraryRestrict(); }
+  toggleLibraryCollection(colId: string): void { this.pickers.toggleLibraryCollection(colId); }
+  toggleLibrarySource(srcId: string): void { this.pickers.toggleLibrarySource(srcId); }
+  formatVariant(v: string): string { return v ? capitalize(v) : 'Auto'; }
+  linkedLabel(ref: string): string { return this.pickers.linkedLabel(ref); }
+  toggleLinkMenu(ev: Event): void { if (this.toggleMenu('link', ev)) void this.pickers.loadLinkSuggestions(); }
+  onLinkQueryChange(val: string): void { this.pickers.onLinkQueryChange(val); }
+  setLinkKindFilter(kind: string): void { this.pickers.setLinkKindFilter(kind); }
+  toggleLinkedRef(item: ReferenceSuggestion): void { this.pickers.toggleLinkedRef(item); }
+  removeLinkedRef(ref: string): void { this.pickers.removeLinkedRef(ref); }
 
   /** Allow parent components (e.g. Synth prefill) to set draft text. */
   setDraft(text: string): void {
@@ -2303,7 +1637,7 @@ export class ChatPanelComponent implements OnDestroy {
       prevCount: this.messages().length,
       sawRunning: false,
     };
-    this.setPendingSend(cid, token);
+    this.reconciler.setPendingSend(cid, token);
     this.ws.clearChatStream(cid);
     this.send.emit({
       content,
@@ -2325,8 +1659,9 @@ export class ChatPanelComponent implements OnDestroy {
     });
     // Guard against parent returning early without toggling `sending()` to true
     queueMicrotask(() => {
-      if (this.getPendingSend(cid) === token && !token.sawRunning && this.chatId() === cid && !this.sending()) {
-        this.setPendingSend(cid, null);
+      const cur = this.reconciler.getPendingSend(cid);
+      if (cur === token && !cur.sawRunning && this.chatId() === cid && !this.sending()) {
+        this.reconciler.setPendingSend(cid, null);
       }
     });
   }
@@ -2357,7 +1692,7 @@ export class ChatPanelComponent implements OnDestroy {
     const cid = this.chatId();
     if (!cid) return;
     this.ws.setChatQueuePaused(cid, false);
-    if (!this.isRunning() && !this.getPendingSend(cid)) {
+    if (!this.isRunning() && !this.reconciler.getPendingSend(cid)) {
       const next = this.ws.shiftQueuedChatMessage(cid);
       if (next) this.dispatchTurn(cid, next.rawDraft, next.content, next.stance, next.selection);
     }
