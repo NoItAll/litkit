@@ -125,14 +125,7 @@ def _clamp_limit(val: Any, default: int | None, upper: int = 200) -> int | None:
     return max(1, min(int(val), upper))
 
 
-def _paginate_list(
-    entries: list[dict[str, Any]],
-    *,
-    offset: Any = None,
-    limit: Any = None,
-    char_budget: int = _LIST_CHAR_BUDGET,
-) -> list[dict[str, Any]] | dict[str, Any]:
-    """Slice a list tool response at whole entries within char_budget, returning pagination metadata when paged or truncated."""
+def _normalize_page_args(offset: Any, limit: Any) -> tuple[int, int | None]:
     if offset is not None:
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
@@ -145,6 +138,18 @@ def _paginate_list(
         lim: int | None = min(limit, 500)
     else:
         lim = None
+    return off, lim
+
+
+def _paginate_list(
+    entries: list[dict[str, Any]],
+    *,
+    offset: Any = None,
+    limit: Any = None,
+    char_budget: int = _LIST_CHAR_BUDGET,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Slice a list tool response at whole entries within char_budget, returning pagination metadata when paged or truncated."""
+    off, lim = _normalize_page_args(offset, limit)
 
     total = len(entries)
     window = entries[off : (off + lim if lim is not None else None)]
@@ -162,7 +167,6 @@ def _paginate_list(
     if offset is None and limit is None and not truncated:
         return page
     return {
-        "items": page,
         "total": total,
         "offset": off,
         "shown": len(page),
@@ -173,6 +177,131 @@ def _paginate_list(
             if truncated
             else f"{len(page)} of {total} shown (offset={off}, end of list)"
         ),
+        "items": page,
+    }
+
+
+def _json_len(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+
+def _compact_coverage_row(row: dict[str, Any], *, drop_passage_text: bool = False) -> dict[str, Any]:
+    out = {k: v for k, v in row.items() if k != "check_sig"}
+    if drop_passage_text and isinstance(row.get("passages"), list):
+        out["passages"] = [
+            {
+                k: q[k]
+                for k in ("id", "source_id", "page", "lines_json", "locator", "speaker", "owner")
+                if q.get(k) is not None and q.get(k) != ""
+            }
+            for q in row["passages"]
+            if isinstance(q, dict)
+        ]
+    return out
+
+
+def _compact_rq_tracking_mode_a(entry: dict[str, Any], *, entry_budget: int) -> dict[str, Any]:
+    """Compact one mode_a_vault_rqs entry for MCP output and bound oversized paper_coverage within entry_budget."""
+    rq = _compact_item_for_list(entry["rq"]) if isinstance(entry.get("rq"), dict) else entry.get("rq")
+    answering = list(entry.get("answering_items") or [])
+    raw_cov = [c for c in (entry.get("paper_coverage") or []) if isinstance(c, dict)]
+    out: dict[str, Any] = {
+        "rq": rq,
+        "answering_items": answering,
+        "paper_coverage": [_compact_coverage_row(c) for c in raw_cov],
+    }
+    if _json_len(out) <= entry_budget or not raw_cov:
+        return out
+
+    # Step 1: drop verbose passage text from paper_coverage while keeping all coverage rows & locators
+    compact_cov = [_compact_coverage_row(c, drop_passage_text=True) for c in raw_cov]
+    out["paper_coverage"] = compact_cov
+    out["passages_compacted"] = True
+    if _json_len(out) <= entry_budget:
+        return out
+
+    # Step 2: cap paper_coverage rows so a single vault RQ with hundreds of sources never blows RESULT_CAP
+    out["paper_coverage"] = []
+    out["paper_coverage_total"] = len(compact_cov)
+    out["paper_coverage_truncated"] = True
+    used = _json_len(out)
+    kept: list[dict[str, Any]] = []
+    for cov in compact_cov:
+        piece = _json_len(cov) + (1 if kept else 0)
+        if used + piece > entry_budget:
+            break
+        kept.append(cov)
+        used += piece
+    out["paper_coverage"] = kept
+    return out
+
+
+def _compact_rq_tracking_mode_b(row: dict[str, Any], *, entry_budget: int) -> dict[str, Any]:
+    out = {k: v for k, v in row.items() if k != "check_sig"}
+    if _json_len(out) > entry_budget and isinstance(out.get("quote_text"), str) and len(out["quote_text"]) > 240:
+        out["quote_text"] = out["quote_text"][:240] + "..."
+        out["quote_text_truncated"] = True
+    return out
+
+
+def _paginate_rq_tracking(
+    data: dict[str, Any],
+    *,
+    offset: Any = None,
+    limit: Any = None,
+    char_budget: int = _LIST_CHAR_BUDGET,
+) -> dict[str, Any]:
+    """Paginate rq_tracking across mode_a_vault_rqs followed by mode_b_paper_rqs within char_budget."""
+    off, lim = _normalize_page_args(offset, limit)
+    mode_a: list[dict[str, Any]] = list(data.get("mode_a_vault_rqs") or [])
+    mode_b: list[dict[str, Any]] = list(data.get("mode_b_paper_rqs") or [])
+    total_a, total_b = len(mode_a), len(mode_b)
+    total = total_a + total_b
+
+    combined: list[tuple[bool, dict[str, Any]]] = [(True, e) for e in mode_a] + [(False, e) for e in mode_b]
+    window = combined[off : (off + lim if lim is not None else None)]
+
+    base_len = len('{"mode_a_vault_rqs":[],"mode_b_paper_rqs":[]}')
+    entry_budget = max(1, char_budget - base_len)
+    page_a: list[dict[str, Any]] = []
+    page_b: list[dict[str, Any]] = []
+    used = base_len
+    shown = 0
+    for is_a, raw_item in window:
+        item = (
+            _compact_rq_tracking_mode_a(raw_item, entry_budget=entry_budget)
+            if is_a
+            else _compact_rq_tracking_mode_b(raw_item, entry_budget=entry_budget)
+        )
+        target = page_a if is_a else page_b
+        piece = _json_len(item) + (1 if target else 0)
+        if shown and used + piece > char_budget:
+            break
+        target.append(item)
+        used += piece
+        shown += 1
+
+    next_offset = off + shown
+    truncated = next_offset < total
+    if offset is None and limit is None and not truncated:
+        return {"mode_a_vault_rqs": page_a, "mode_b_paper_rqs": page_b}
+    return {
+        "total": total,
+        "mode_a_total": total_a,
+        "mode_b_total": total_b,
+        "offset": off,
+        "shown": shown,
+        "truncated": truncated,
+        "next_offset": next_offset if truncated else None,
+        "notice": (
+            f"{shown} of {total} shown (offset={off}; mode_a_vault_rqs: {len(page_a)}/{total_a}, "
+            f"mode_b_paper_rqs: {len(page_b)}/{total_b}); continue with offset={next_offset}"
+            if truncated
+            else f"{shown} of {total} shown (offset={off}; mode_a_vault_rqs: {len(page_a)}/{total_a}, "
+            f"mode_b_paper_rqs: {len(page_b)}/{total_b}, end of list)"
+        ),
+        "mode_a_vault_rqs": page_a,
+        "mode_b_paper_rqs": page_b,
     }
 
 
@@ -637,7 +766,7 @@ def _build_tool_handlers(
 
     def _h_workspace_list(dto: AgentWorkspaceListInput, _ctx: _DispatchCtx) -> Any:
         if dto.kind == "rq_tracking":
-            return synthesis.rq_tracking_summary(ws)
+            return _paginate_rq_tracking(synthesis.rq_tracking_summary(ws), offset=dto.offset, limit=dto.limit)
         ws_builders: dict[str, Callable[[], list[dict[str, Any]]]] = {
             "claim_types": lambda: list(ws.get_settings().get("custom_claim_types", [])),
             "clusters": lambda: [dict(r) for r in ws.db.conn.execute("SELECT * FROM clusters ORDER BY updated_at DESC, id ASC").fetchall()],

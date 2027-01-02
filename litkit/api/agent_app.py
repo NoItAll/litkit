@@ -218,7 +218,7 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec("compare_set", "Add a candidate to a question's comparison and fill one cell, with evidence. A cell the user owns is not overwritten: your value becomes a proposal", AgentCompareInput, mutating=True),
     ToolSpec(
         "workspace_list",
-        "Read workspace-wide summaries/lists: kind='claim_types' | 'clusters' | 'collections' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' | 'reviews' (optional offset/limit for list kinds)",
+        "Read workspace-wide summaries/lists: kind='claim_types' | 'clusters' | 'collections' | 'methods' | 'proposals' | 'questions' | 'rq_tracking' | 'reviews' (optional offset/limit pagination; rq_tracking paginates mode_a_vault_rqs then mode_b_paper_rqs)",
         AgentWorkspaceListInput,
         workspace_wide=True,
     ),

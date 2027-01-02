@@ -50,14 +50,15 @@ from .workspace import Workspace, dump_json, valid_slug
 def rq_tracking_summary(ws: Workspace) -> dict[str, Any]:
     """Two-mode RQ tracking: Mode (a) vault rq- coverage vs Mode (b) papers' own RQs."""
     rqs = list_items(ws, kind="question", active_only=True)
-    cov_rows = [dict(r) for r in ws.db.conn.execute("SELECT * FROM source_rq_coverage WHERE check_state != 'rejected'").fetchall()]
+    cov_rows = [dict(r) for r in ws.db.conn.execute("SELECT * FROM source_rq_coverage WHERE check_state != 'rejected' ORDER BY source_id, rq_id").fetchall()]
     paper_rqs = [dict(r) for r in ws.db.conn.execute(
-        "SELECT pq.*, q.text AS quote_text, q.page AS quote_page FROM source_paper_rqs pq LEFT JOIN quotes q ON q.id = pq.quote_id WHERE pq.check_state != 'rejected' ORDER BY pq.source_id, pq.created_at"
+        "SELECT pq.*, q.text AS quote_text, q.page AS quote_page FROM source_paper_rqs pq LEFT JOIN quotes q ON q.id = pq.quote_id WHERE pq.check_state != 'rejected' ORDER BY pq.source_id, pq.created_at, pq.id"
     ).fetchall()]
     ans_rows = [dict(r) for r in ws.db.conn.execute(
         "SELECT r.src_item_id, r.dst_item_id FROM item_relations r "
         "JOIN items i ON i.id = r.src_item_id "
-        "WHERE r.rel = 'answers' AND i.retracted = 0 AND i.check_state != 'rejected'"
+        "WHERE r.rel = 'answers' AND i.retracted = 0 AND i.check_state != 'rejected' "
+        "ORDER BY r.dst_item_id, r.src_item_id"
     ).fetchall()]
     by_rq_ans: dict[str, list[str]] = {}
     for a in ans_rows:

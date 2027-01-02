@@ -4945,11 +4945,21 @@ class TestAPIAndMCP(unittest.TestCase):
                 self.assertEqual(call("s-bld", "k_read", {"item_id": fn1["id"], "kind": "finding"}).status_code, 400)
                 self.assertEqual(call("s-bld", "k_read", {"impact": "yes"}).status_code, 400)
 
-                # 4. workspace_list covers all 6 kinds + rejects bad kind or offset on rq_tracking
-                for wk in ("clusters", "methods", "proposals", "questions", "rq_tracking", "reviews"):
+                # 4. workspace_list covers all kinds + supports offset/limit on rq_tracking + rejects bad kind/args
+                for wk in ("claim_types", "clusters", "collections", "methods", "proposals", "questions", "rq_tracking", "reviews"):
                     r_w = call("s-bld", "workspace_list", {"kind": wk})
                     self.assertEqual(r_w.status_code, 200, (wk, r_w.text))
-                self.assertEqual(call("s-bld", "workspace_list", {"kind": "rq_tracking", "limit": 5}).status_code, 400)
+                r_rq_paged = call("s-bld", "workspace_list", {"kind": "rq_tracking", "limit": 5})
+                self.assertEqual(r_rq_paged.status_code, 200, r_rq_paged.text)
+                rq_paged = r_rq_paged.json()["result"]
+                self.assertEqual(rq_paged["shown"], 1)
+                self.assertEqual(rq_paged["total"], 1)
+                self.assertEqual(rq_paged["mode_a_total"], 1)
+                self.assertEqual(rq_paged["mode_b_total"], 0)
+                self.assertFalse(rq_paged["truncated"])
+                self.assertIsNone(rq_paged["next_offset"])
+                self.assertEqual(call("s-bld", "workspace_list", {"kind": "rq_tracking", "limit": 0}).status_code, 400)
+                self.assertEqual(call("s-bld", "workspace_list", {"kind": "rq_tracking", "offset": -1}).status_code, 400)
                 self.assertEqual(call("s-bld", "workspace_list", {"kind": "unknown"}).status_code, 400)
 
                 # 5. code_read list / tree / style + validation
@@ -4992,6 +5002,8 @@ class TestAPIAndMCP(unittest.TestCase):
                     ("s-bld", "k_read", {"id": fn1["id"]}),
                     ("s-bld", "k_read", {"item_id": ""}),
                     ("s-bld", "k_read", {"kind": ["finding"]}),
+                    ("s-bld", "workspace_list", {"kind": "rq_tracking", "limit": True}),
+                    ("s-bld", "workspace_list", {"kind": "rq_tracking", "offset": "0"}),
                     ("s-bld", "code_read", {"slug": cb["id"]}),
                     ("s-bld", "code_read", {"codebook_ref": cb["id"], "view": ""}),
                     ("s-bld", "code_read", {"codebook_ref": cb["id"], "view": "style", "max_examples": True}),
@@ -5009,6 +5021,246 @@ class TestAPIAndMCP(unittest.TestCase):
                 ):
                     r_bad = call(sid, tname, bad_args)
                     self.assertEqual(r_bad.status_code, 400, f"expected 400 for {tname}({bad_args}), got {r_bad.status_code}: {r_bad.text}")
+            finally:
+                ws.close()
+
+    def test_workspace_list_rq_tracking_pagination_and_char_budget(self) -> None:
+        """workspace_list(kind='rq_tracking') supports offset/limit across mode_a then mode_b and auto-truncates within 40 KB."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            try:
+                p1_path = Path(tmp) / "p1.pdf"
+                _make_pdf(p1_path, "Paper one investigates spacing effects on long-term retention across three cohorts.")
+                p1 = ingest.ingest_pdf(ws, p1_path, title="Spacing Study", actor="human")
+                q1 = knowledge.add_quote(
+                    ws, p1["id"], "Paper one investigates spacing effects on long-term retention", page=1, actor="human"
+                )
+
+                rq1 = knowledge.create_item(ws, kind="question", statement="Vault RQ 1", actor="human")
+                rq2 = knowledge.create_item(ws, kind="question", statement="Vault RQ 2", actor="human")
+                pq1 = sources.add_paper_rq(ws, p1["id"], "Paper aim 1", quote_id=q1["id"], actor="human")
+                pq2 = sources.add_paper_rq(ws, p1["id"], "Paper aim 2", quote_id=q1["id"], actor="human")
+                pq3 = sources.add_paper_rq(ws, p1["id"], "Paper aim 3", quote_id=q1["id"], actor="human")
+
+                sessions = {"s-bld": SessionInfo(session_id="s-bld", agent="build", model="m/1")}
+                client = TestClient(create_agent_app(ws, session_lookup=sessions.get))
+
+                def call(args: dict):
+                    return client.post(
+                        "/agent-mcp/call",
+                        headers={"X-OpenCode-Session": "s-bld"},
+                        json={"name": "workspace_list", "arguments": args},
+                    )
+
+                # 1. Unpaginated small workspace keeps exact plain 2-key dict shape
+                r_all = call({"kind": "rq_tracking"})
+                self.assertEqual(r_all.status_code, 200, r_all.text)
+                plain = r_all.json()["result"]
+                self.assertEqual(set(plain.keys()), {"mode_a_vault_rqs", "mode_b_paper_rqs"})
+                expected_a = [e["rq"]["id"] for e in plain["mode_a_vault_rqs"]]
+                expected_b = [e["id"] for e in plain["mode_b_paper_rqs"]]
+                self.assertEqual(set(expected_a), {rq1["id"], rq2["id"]})
+                self.assertEqual(set(expected_b), {pq1["id"], pq2["id"], pq3["id"]})
+
+                # 2. Explicit limit=12 (repro case) succeeds with metadata and truncated=False
+                r_12 = call({"kind": "rq_tracking", "limit": 12})
+                self.assertEqual(r_12.status_code, 200, r_12.text)
+                res_12 = r_12.json()["result"]
+                self.assertEqual(res_12["total"], 5)
+                self.assertEqual(res_12["mode_a_total"], 2)
+                self.assertEqual(res_12["mode_b_total"], 3)
+                self.assertEqual(res_12["shown"], 5)
+                self.assertEqual(res_12["offset"], 0)
+                self.assertFalse(res_12["truncated"])
+                self.assertIsNone(res_12["next_offset"])
+
+                # 3. Stepping with limit=2 spans mode_a into mode_b without gaps or duplicates
+                walked_a: list[str] = []
+                walked_b: list[str] = []
+                off: int | None = 0
+                pages = 0
+                while off is not None:
+                    r_pg = call({"kind": "rq_tracking", "offset": off, "limit": 2})
+                    self.assertEqual(r_pg.status_code, 200, r_pg.text)
+                    pg = r_pg.json()["result"]
+                    pages += 1
+                    self.assertLessEqual(pg["shown"], 2)
+                    self.assertEqual(pg["shown"], len(pg["mode_a_vault_rqs"]) + len(pg["mode_b_paper_rqs"]))
+                    walked_a.extend(e["rq"]["id"] for e in pg["mode_a_vault_rqs"])
+                    walked_b.extend(e["id"] for e in pg["mode_b_paper_rqs"])
+                    off = pg["next_offset"]
+                self.assertEqual(pages, 3)
+                self.assertEqual(walked_a, expected_a)
+                self.assertEqual(walked_b, expected_b)
+
+                # 4. Offset past end returns empty lists cleanly
+                r_end = call({"kind": "rq_tracking", "offset": 99, "limit": 5})
+                self.assertEqual(r_end.status_code, 200, r_end.text)
+                end_res = r_end.json()["result"]
+                self.assertEqual(end_res["mode_a_vault_rqs"], [])
+                self.assertEqual(end_res["mode_b_paper_rqs"], [])
+                self.assertEqual(end_res["shown"], 0)
+                self.assertEqual(end_res["total"], 5)
+                self.assertFalse(end_res["truncated"])
+                self.assertIsNone(end_res["next_offset"])
+
+                # 5. Large rq_tracking (>36 KB) auto-truncates safely below 40 KB even without offset/limit,
+                #    and resumes cleanly across pages via next_offset (including an oversized single entry)
+                with ws.db.transaction(actor="human", record_revision=False) as tx:
+                    for i in range(45):
+                        tx.insert_row(
+                            "source_paper_rqs",
+                            {
+                                "id": f"pq-bulk-{i:03d}",
+                                "source_id": p1["id"],
+                                "question": f"Bulk paper research question {i:03d}: " + ("detailed context " * 55),
+                                "quote_id": q1["id"],
+                                "owner": "human",
+                                "origin_actor": "human",
+                                "origin_model": "",
+                                "check_state": "checked",
+                                "check_note": "",
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                            {"id": f"pq-bulk-{i:03d}"},
+                        )
+
+                r_big = call({"kind": "rq_tracking"})
+                self.assertEqual(r_big.status_code, 200, r_big.text)
+                big1 = r_big.json()["result"]
+                self.assertTrue(big1["truncated"])
+                self.assertEqual(big1["total"], 50)
+                self.assertEqual(big1["mode_a_total"], 2)
+                self.assertEqual(big1["mode_b_total"], 48)
+                self.assertEqual(big1["next_offset"], big1["shown"])
+                self.assertIn(f"offset={big1['next_offset']}", big1["notice"])
+                self.assertLess(len(json.dumps(big1, ensure_ascii=False, separators=(",", ":"))), 40_000)
+
+                seen_a = [e["rq"]["id"] for e in big1["mode_a_vault_rqs"]]
+                seen_b = [e["id"] for e in big1["mode_b_paper_rqs"]]
+                nxt = big1["next_offset"]
+                while nxt is not None:
+                    r_nxt = call({"kind": "rq_tracking", "offset": nxt})
+                    self.assertEqual(r_nxt.status_code, 200, r_nxt.text)
+                    pg = r_nxt.json()["result"]
+                    self.assertLess(len(json.dumps(pg, ensure_ascii=False, separators=(",", ":"))), 40_000)
+                    seen_a.extend(e["rq"]["id"] for e in pg["mode_a_vault_rqs"])
+                    seen_b.extend(e["id"] for e in pg["mode_b_paper_rqs"])
+                    nxt = pg["next_offset"]
+                self.assertEqual(len(seen_a), 2)
+                self.assertEqual(len(set(seen_a)), 2)
+                self.assertEqual(len(seen_b), 48)
+                self.assertEqual(len(set(seen_b)), 48)
+
+                # 6. Single oversized mode_a entry (40 papers with ~1 KB passages -> >45 KB raw)
+                #    compacts passages and stays strictly under mcp_proxy.RESULT_CAP (40 KB),
+                #    and extreme 250-paper coverage caps paper_coverage cleanly while preserving all RQs
+                from litkit.api._mcp_handlers import _paginate_rq_tracking
+
+                heavy_cov_40 = [
+                    {
+                        "source_id": f"src-{i:03d}",
+                        "rq_id": "rq-heavy",
+                        "coverage": "addressed",
+                        "note": f"Paper {i} addresses spacing effects.",
+                        "owner": "human",
+                        "origin_actor": "human",
+                        "origin_model": "",
+                        "check_state": "checked",
+                        "check_sig": "sig-deadbeef",
+                        "check_note": "",
+                        "passages": [
+                            {
+                                "id": f"qt-{i:03d}",
+                                "source_id": f"src-{i:03d}",
+                                "text": f"Verbatim passage {i}: " + ("empirical evidence text " * 45),
+                                "page": 3,
+                                "lines_json": "[10, 14]",
+                                "locator": "p. 3",
+                                "speaker": "",
+                                "owner": "human",
+                            }
+                        ],
+                    }
+                    for i in range(40)
+                ]
+                heavy_data = {
+                    "mode_a_vault_rqs": [
+                        {
+                            "rq": {"id": "rq-heavy", "kind": "question", "statement": "Heavy RQ", "current_sig": "sig1", "check_sig": "sig2", "quotes": []},
+                            "answering_items": ["fn-1"],
+                            "paper_coverage": heavy_cov_40,
+                        },
+                        {
+                            "rq": {"id": "rq-second", "kind": "question", "statement": "Second RQ", "quotes": []},
+                            "answering_items": [],
+                            "paper_coverage": [],
+                        },
+                    ],
+                    "mode_b_paper_rqs": [{"id": "pq-1", "question": "Aim 1", "check_sig": "sig3", "quote_text": "q"}],
+                }
+                p_heavy = _paginate_rq_tracking(heavy_data, limit=1)
+                raw_heavy = json.dumps(p_heavy, ensure_ascii=False, separators=(",", ":"))
+                self.assertLess(len(raw_heavy), 40_000)
+                self.assertLess(raw_heavy.index('"next_offset"'), raw_heavy.index('"mode_a_vault_rqs"'))
+                self.assertTrue(p_heavy["truncated"])
+                self.assertEqual(p_heavy["next_offset"], 1)
+                entry0 = p_heavy["mode_a_vault_rqs"][0]
+                self.assertNotIn("current_sig", entry0["rq"])
+                self.assertNotIn("check_sig", entry0["rq"])
+                self.assertTrue(entry0["passages_compacted"])
+                self.assertEqual(len(entry0["paper_coverage"]), 40)
+                self.assertNotIn("check_sig", entry0["paper_coverage"][0])
+                self.assertNotIn("text", entry0["paper_coverage"][0]["passages"][0])
+
+                # Extreme 250-paper coverage caps paper_coverage rows within 40 KB
+                extreme_data = {
+                    "mode_a_vault_rqs": [
+                        {
+                            "rq": {"id": "rq-extreme", "kind": "question", "statement": "Extreme RQ", "quotes": []},
+                            "answering_items": [],
+                            "paper_coverage": [
+                                {**heavy_cov_40[0], "source_id": f"src-x-{i:03d}"}
+                                for i in range(250)
+                            ],
+                        }
+                    ],
+                    "mode_b_paper_rqs": [],
+                }
+                p_ext = _paginate_rq_tracking(extreme_data)
+                raw_ext = json.dumps(p_ext, ensure_ascii=False, separators=(",", ":"))
+                self.assertLess(len(raw_ext), 40_000)
+                ext_entry = p_ext["mode_a_vault_rqs"][0]
+                self.assertTrue(ext_entry["passages_compacted"])
+                self.assertTrue(ext_entry["paper_coverage_truncated"])
+                self.assertEqual(ext_entry["paper_coverage_total"], 250)
+                self.assertLess(len(ext_entry["paper_coverage"]), 250)
+
+                # Oversized mode_b quote_text trims cleanly within 40 KB and strips check_sig
+                huge_b = {
+                    "mode_a_vault_rqs": [],
+                    "mode_b_paper_rqs": [{"id": "pq-huge", "question": "Big table", "check_sig": "s", "quote_text": "z" * 45_000}],
+                }
+                p_hb = _paginate_rq_tracking(huge_b)
+                self.assertLess(len(json.dumps(p_hb, ensure_ascii=False, separators=(",", ":"))), 40_000)
+                self.assertTrue(p_hb["mode_b_paper_rqs"][0]["quote_text_truncated"])
+                self.assertNotIn("check_sig", p_hb["mode_b_paper_rqs"][0])
+
+                # 7. Even when a single unshrinkable entry exceeds a tiny char_budget, pagination still advances
+                oversized = {
+                    "mode_a_vault_rqs": [{"rq": {"id": "rq-huge", "statement": "x" * 1000}}],
+                    "mode_b_paper_rqs": [{"id": "pq-small", "question": "y"}],
+                }
+                p_over = _paginate_rq_tracking(oversized, char_budget=200)
+                self.assertEqual(p_over["shown"], 1)
+                self.assertTrue(p_over["truncated"])
+                self.assertEqual(p_over["next_offset"], 1)
+                p_over2 = _paginate_rq_tracking(oversized, offset=1, char_budget=200)
+                self.assertEqual(p_over2["shown"], 1)
+                self.assertFalse(p_over2["truncated"])
+                self.assertIsNone(p_over2["next_offset"])
+                self.assertEqual([e["id"] for e in p_over2["mode_b_paper_rqs"]], ["pq-small"])
             finally:
                 ws.close()
 

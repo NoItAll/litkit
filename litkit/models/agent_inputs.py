@@ -455,13 +455,12 @@ class AgentKReadInput(_PaginatedInput):
 
 
 class AgentWorkspaceListInput(_PaginatedInput):
-    kind: Literal["claim_types", "clusters", "collections", "methods", "proposals", "questions", "rq_tracking", "reviews"]
-
-    @model_validator(mode="after")
-    def _check_mode(self) -> "AgentWorkspaceListInput":
-        if self.kind == "rq_tracking" and (self.offset is not None or self.limit is not None):
-            raise ValueError("offset/limit are not valid for kind='rq_tracking'")
-        return self
+    kind: Literal["claim_types", "clusters", "collections", "methods", "proposals", "questions", "rq_tracking", "reviews"] = Field(
+        description=(
+            "Workspace summary/list to read (all kinds support optional offset/limit pagination; "
+            "for rq_tracking, offset/limit paginate mode_a_vault_rqs followed by mode_b_paper_rqs)"
+        )
+    )
 
 
 class AgentReviewGridInput(_PaginatedInput):
