@@ -314,6 +314,9 @@ export class WorkspaceStateService {
       try {
         do {
           this.refreshQueued = false;
+          if (Object.keys(this.stances()).length === 0) {
+            void this.loadStances();
+          }
           const seq = ++this.refreshSeq;
           try {
             const [sum, set] = await Promise.all([

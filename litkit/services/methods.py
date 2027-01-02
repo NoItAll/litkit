@@ -14,7 +14,7 @@ from ..db import AuthorityError, promote_record_to_human, require_non_manuscript
 from ..models import Actor, new_provenance, now_iso, short_id
 from ._cascades import _delete_orphaned_compare_cell_proposals, delete_compare_rows_and_cols
 from ._passage import require_usable_quote
-from .knowledge import CRITIQUE, _load_critiques_by_source, _match_critiques
+from .knowledge import _load_critiques_by_source, _match_critiques
 from .sources import get_source
 from .workspace import Workspace, dump_json
 
@@ -199,14 +199,27 @@ def update_method(ws: Workspace, method_id: str, fields: dict[str, Any]) -> dict
                 require_non_manuscript(tx.conn, src_row["id"], what="methods")
                 upd["source_id"] = src_row["id"]
         if "name" in fields:
-            upd["name"] = fields["name"].strip()
+            raw_name = fields["name"]
+            if not isinstance(raw_name, str):
+                raise ValueError("method name must be a string")
+            upd["name"] = raw_name.strip()
             if not _key(upd["name"]):
                 raise ValueError("a method needs a name")
-        for n in [upd.get("name", method["name"]), *fields.get("aliases", [])]:
+        raw_aliases = fields.get("aliases")
+        if "aliases" in fields:
+            if raw_aliases is None:
+                aliases_list: list[str] = []
+            elif isinstance(raw_aliases, list) and all(isinstance(a, str) for a in raw_aliases):
+                aliases_list = raw_aliases
+            else:
+                raise ValueError("method aliases must be a list of strings")
+        else:
+            aliases_list = []
+        for n in [upd.get("name", method["name"]), *aliases_list]:
             if hit := next((r for r in rows if r["id"] != method["id"] and _key(n) and _key(n) in {_key(x) for x in _names(r)}), None):
                 raise ValueError(f"“{hit['name']}” already goes by “{n}”; merge the two instead")
         base = {**method, **upd, **({"aliases_json": "[]"} if "aliases" in fields else {})}
-        upd["aliases_json"] = dump_json(_free_aliases(rows, base, fields.get("aliases", [])))
+        upd["aliases_json"] = dump_json(_free_aliases(rows, base, aliases_list))
         ts = now_iso()
         if upd:
             tx.update_row("methods", {"id": method["id"]}, {**upd, "updated_at": ts})

@@ -172,15 +172,21 @@ export class ScopedNotesController {
     const existingSlug = this.activeNoteSlug() || this.cfg.getPrimaryNoteSlug();
     const targetRef = existingSlug || this.cfg.defaultAppendSlug;
     const pid = this.cfg.scope === 'research' ? this.cfg.getActiveProjectId?.() : '';
-    const res = await this.cfg.api.client.POST('/api/notes/{ref}/append', {
-      params: { path: { ref: targetRef } },
-      body: {
-        text: chunk,
-        create_title: existingSlug ? null : this.cfg.defaultAppendTitle,
-        ...(this.cfg.scope === 'grading' ? { scope: 'grading' as const } : {}),
-        ...(pid ? { project_id: pid } : {}),
-      },
-    });
+    let res: { data?: unknown; error?: unknown };
+    try {
+      res = await this.cfg.api.client.POST('/api/notes/{ref}/append', {
+        params: { path: { ref: targetRef } },
+        body: {
+          text: chunk,
+          create_title: existingSlug ? null : this.cfg.defaultAppendTitle,
+          ...(this.cfg.scope === 'grading' ? { scope: 'grading' as const } : {}),
+          ...(pid ? { project_id: pid } : {}),
+        },
+      });
+    } catch {
+      this.cfg.toast.show(`${this.cfg.appendErrorLabel} — network error`, 'error');
+      return;
+    }
     if (res.error || !res.data) {
       this.cfg.toast.show(extractError(res.error, this.cfg.appendErrorLabel), 'error');
       return;

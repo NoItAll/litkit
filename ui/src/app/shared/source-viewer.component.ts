@@ -1378,10 +1378,13 @@ export class SourceViewerComponent implements OnDestroy {
     });
   }
 
+  private destroyed = false;
+
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.releaseViewerReg?.();
     this.releaseViewerReg = null;
-    this.flushPendingAnnNote();
+    this.flushPendingAnnNote(false);
     this.disconnectScrollObserver();
     this.disconnectPdfResizeObserver();
     if (this.anchorRafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -1471,13 +1474,13 @@ export class SourceViewerComponent implements OnDestroy {
     }
   }
 
-  private flushPendingAnnNote(): void {
+  private flushPendingAnnNote(reload = false): void {
     const annId = this.activeNoteAnnId();
     const ann = this.activeNoteAnn();
     if (annId && ann) {
       const trimmed = this.annPopoverNote.trim();
       if (trimmed !== String(ann['note'] ?? '').trim()) {
-        void this.saveAnnotationNoteById(annId, trimmed);
+        void this.saveAnnotationNoteById(annId, trimmed, reload);
       }
     }
   }
@@ -2855,24 +2858,33 @@ export class SourceViewerComponent implements OnDestroy {
     this.noteFocusTick.update((n) => n + 1);
   }
 
-  private async saveAnnotationNoteById(annId: string, note: string): Promise<void> {
+  private async saveAnnotationNoteById(annId: string, note: string, reload = true): Promise<void> {
+    const sourceIdAtStart = String(this.source()?.['id'] ?? '');
     const ok = await this.annotationsSvc.saveNote(annId, note, { errMsg: 'Could not save note' });
-    if (!ok) return;
+    if (!ok || !reload || this.destroyed) return;
     const sel = this.source();
-    if (sel) await this.loadSourceContent(String(sel['id']));
+    if (sel && String(sel['id'] ?? '') === sourceIdAtStart) {
+      await this.loadSourceContent(String(sel['id']));
+    }
   }
 
   async saveAnnNotePopover(): Promise<void> {
     const annId = this.activeNoteAnnId();
     if (!annId || this.savingAnnPopover()) return;
+    const sourceIdAtStart = String(this.source()?.['id'] ?? '');
     this.savingAnnPopover.set(true);
     try {
       const ok = await this.annotationsSvc.saveNote(annId, this.annPopoverNote, { errMsg: 'Could not save note' });
       if (!ok) return;
-      this.activeNoteAnnId.set('');
-      this.annPopoverNote = '';
+      if (this.activeNoteAnnId() === annId) {
+        this.activeNoteAnnId.set('');
+        this.annPopoverNote = '';
+      }
+      if (this.destroyed) return;
       const sel = this.source();
-      if (sel) await this.loadSourceContent(String(sel['id']));
+      if (sel && String(sel['id'] ?? '') === sourceIdAtStart) {
+        await this.loadSourceContent(String(sel['id']));
+      }
     } finally {
       this.savingAnnPopover.set(false);
     }

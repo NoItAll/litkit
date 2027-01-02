@@ -76,6 +76,9 @@ def _parse_json_dict(raw: bytes) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"ok": False, "error": "unexpected non-object upstream JSON"}
 
 
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 def _http_json(method: str, url: str, token: str, payload: dict[str, Any] | None = None, session_id: str | None = None) -> tuple[int, dict[str, Any]]:
     headers = {"X-Agent-Token": token}
     data: bytes | None = None
@@ -86,15 +89,15 @@ def _http_json(method: str, url: str, token: str, payload: dict[str, Any] | None
         headers["X-Litkit-Session"] = session_id
         headers["X-OpenCode-Session"] = session_id
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(req, timeout=TIMEOUT) as resp:
+        with _OPENER.open(req, timeout=TIMEOUT) as resp:
             raw = resp.read(MAX_LINE + 1)
             if len(raw) > MAX_LINE:
                 return 502, {"ok": False, "error": "upstream response exceeds maximum size"}
             return resp.status, _parse_json_dict(raw)
     except urllib.error.HTTPError as e:
-        return e.code, _parse_json_dict(e.read(MAX_LINE + 1))
+        with e:
+            return e.code, _parse_json_dict(e.read(MAX_LINE + 1))
 
 
 def _reply(msg_id: Any, *, result: Any = None, error: dict[str, Any] | None = None) -> None:
@@ -135,7 +138,13 @@ def handle_message(msg: dict[str, Any], *, base_url: str, token: str) -> tuple[A
         return {"tools": body.get("tools", [])}, None
     if method == "tools/call":
         name = str(params.get("name") or "")
-        arguments = params.get("arguments") or {}
+        raw_arguments = params.get("arguments")
+        if raw_arguments is None:
+            arguments: dict[str, Any] = {}
+        elif isinstance(raw_arguments, dict):
+            arguments = raw_arguments
+        else:
+            return None, {"code": -32602, "message": "tool arguments must be a JSON object"}
         meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
         raw_sid = (
             meta.get("ai.opencode/sessionID")

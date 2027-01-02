@@ -611,6 +611,8 @@ export class NotePaneComponent implements OnDestroy {
     return out;
   });
 
+  private lastEmittedSavedRef: Record<string, unknown> | null = null;
+
   constructor() {
     effect(() => {
       const slug = this.noteSlug();
@@ -824,8 +826,11 @@ export class NotePaneComponent implements OnDestroy {
       ) {
         this.dirty.set(false);
       }
-      this.noteSaved.emit(saved);
-      void this.loadLinkedSources(slug);
+      if (saved !== this.lastEmittedSavedRef) {
+        this.lastEmittedSavedRef = saved;
+        this.noteSaved.emit(saved);
+        void this.loadLinkedSources(slug);
+      }
     });
   }
 
@@ -1456,6 +1461,7 @@ export class NotePaneComponent implements OnDestroy {
       }
     }
     if (!opts?.silent) this.toast.show('Note saved', 'success');
+    this.lastEmittedSavedRef = saved ?? null;
     this.noteSaved.emit(saved);
     if (this.noteSlug() === slug) {
       await this.loadLinkedSources(slug);
@@ -1479,15 +1485,17 @@ export class NotePaneComponent implements OnDestroy {
     if (!slug || this.resolvingConflict()) return;
     this.resolvingConflict.set(true);
     try {
+      const reloaded = await this.reloadFromServer(slug, { force: true });
+      if (!reloaded) {
+        this.toast.show('Could not load latest version from server — your local draft was kept', 'error');
+        return;
+      }
       this.unsaved.clearDraft(slug);
       this.saveConflict.set(false);
       this.saveError.set(false);
       this.dirty.set(false);
-      const reloaded = await this.reloadFromServer(slug, { force: true });
-      if (reloaded) {
-        this.noteSaved.emit(reloaded);
-        this.toast.show('Loaded latest version from server', 'info');
-      }
+      this.noteSaved.emit(reloaded);
+      this.toast.show('Loaded latest version from server', 'info');
     } finally {
       this.resolvingConflict.set(false);
     }

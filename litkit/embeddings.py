@@ -143,9 +143,16 @@ def send(s: SimpleNamespace, path: str, payload: dict | None, read=bytes, timeou
     try:
         req = urllib.request.Request(s.url.rstrip("/") + path, data=data, headers=head, method=method)
         with _open(req, handlers, timeout) as r:
-            return read(r.read())
+            try:
+                raw = r.read(64 * 1024 * 1024 + 1)
+            except TypeError:
+                raw = r.read()
+            if len(raw) > 64 * 1024 * 1024:
+                raise ValueError("embedding server response exceeds 64 MiB limit")
+            return read(raw)
     except urllib.error.HTTPError as e:
-        msg = f"HTTP {e.code}: {e.read().decode(errors='replace')[:200]}"
+        with e:
+            msg = f"HTTP {e.code}: {e.read(4096).decode(errors='replace')[:200]}"
         raise OSError(hide(msg)) from None
     except ValueError as e:
         raise ValueError(hide(e)) from None

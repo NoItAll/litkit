@@ -143,6 +143,7 @@ def create_synth_project(
     if not clean_title:
         raise ValueError("project title cannot be empty")
     final_slug = _unique_project_slug(ws, slug.strip() if slug and slug.strip() else clean_title)
+    cleaned_scope = _clean_chat_scope(scope) or {}
     ts = now_iso()
     pid = short_id("prj", {"slug": final_slug, "ts": ts})
     with ws.db.transaction(actor="human", tool="synth_project_create", summary=f"project {final_slug}") as tx:
@@ -153,7 +154,7 @@ def create_synth_project(
                 "slug": final_slug,
                 "title": clean_title,
                 "description": description.strip(),
-                "scope_json": dump_json(scope or {}),
+                "scope_json": dump_json(cleaned_scope),
                 "created_at": ts,
                 "updated_at": ts,
             },
@@ -527,19 +528,20 @@ def undo_chat_message(
     if sid and has_open_agent_revisions(ws.db, [sid], after_rev_id=after_rev_id, max_rev_id=max_rev_id):
         if guard_active is not None:
             guard_active([sid])
-        undo_res = undo_session(
-            ws.db,
-            [sid],
-            actor="human",
-            after_rev_id=after_rev_id,
-            max_rev_id=max_rev_id,
-        )
-    else:
-        undo_res = {"undone_revisions": [], "reverted_deltas": 0}
 
     ts = now_iso()
     deleted_user_message = False
     with ws.db.transaction(actor="human", record_revision=False) as tx:
+        if sid and has_open_agent_revisions(ws.db, [sid], after_rev_id=after_rev_id, max_rev_id=max_rev_id):
+            undo_res = undo_session(
+                ws.db,
+                [sid],
+                actor="human",
+                after_rev_id=after_rev_id,
+                max_rev_id=max_rev_id,
+            )
+        else:
+            undo_res = {"undone_revisions": [], "reverted_deltas": 0}
         cur = tx.fetch_one("chats", {"id": chat_id})
         if cur is None:
             raise LookupError(f"chat not found: {chat_id}")

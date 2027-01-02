@@ -562,16 +562,25 @@ def filter_code_style_scope(ws: Workspace, sg: dict[str, Any], allowed_set: set[
             ).fetchall()
         }
         if sg.get("id"):
+            nodes = ws.db.conn.execute(
+                "SELECT id, parent_id, check_state FROM code_nodes WHERE codebook_id = ?",
+                (sg["id"],),
+            ).fetchall()
+            rej_ids = coding._rejected_subtree_ids(nodes)
             for r in ws.db.conn.execute(
                 """SELECT ca.code_id, COUNT(*) AS cnt
                    FROM code_assignments ca
                    JOIN code_nodes cn ON cn.id = ca.code_id
                    JOIN quotes q ON q.id = ca.quote_id
-                   WHERE cn.codebook_id = ? AND q.source_id IN (SELECT value FROM json_each(?)) AND ca.check_state != 'rejected' AND q.check_state != 'rejected'
+                   WHERE cn.codebook_id = ? AND q.source_id IN (SELECT value FROM json_each(?))
+                     AND ca.check_state != 'rejected' AND q.check_state != 'rejected'
+                     AND cn.check_state != 'rejected'
                    GROUP BY ca.code_id""",
                 (sg["id"], allowed_json),
             ).fetchall():
-                scoped_direct[str(r["code_id"])] = int(r["cnt"] or 0)
+                cid = str(r["code_id"])
+                if cid not in rej_ids:
+                    scoped_direct[cid] = int(r["cnt"] or 0)
     children_by_pid: dict[str | None, list[str]] = {}
     for c in sg.get("codes") or []:
         children_by_pid.setdefault(c.get("parent_id"), []).append(str(c["id"]))

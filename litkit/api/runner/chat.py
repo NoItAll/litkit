@@ -828,6 +828,7 @@ class ChatMixin:
                         with self.ws.db.transaction(actor="human", record_revision=False) as tx:
                             tx.update_row("chats", {"id": chat_id}, {"model": effective_model or "", "thinking": effective_thinking, "updated_at": now_iso()})
                 elif not model_changed and effective_thinking:
+                    invalidate_session_cache(sid)
                     with self._state_lock:
                         self._chat_thinking[chat_id] = effective_thinking
                     with self.ws.db.transaction(actor="human", record_revision=False) as tx:
@@ -1683,7 +1684,14 @@ class ChatMixin:
                     self.bus.publish({"t": "chat_event", "chat_id": chat_id, "event": {"t": "done"}})
                     if was_deleted or self.ws.db.conn.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone() is None:
                         return {"id": chat_id, "deleted": True, "messages": [], "note": "chat was deleted"}
-                    return notes_chats.get_chat(self.ws, chat_id)
+                    return notes_chats.append_chat_message(
+                        self.ws,
+                        chat_id,
+                        role="assistant",
+                        content="(stopped)",
+                        model=ctx.effective_model or "",
+                        extra={"tools": pre_tools, "thinking": ctx.effective_thinking, "stopped": True, "ts": now_iso()},
+                    )
                 prompt_pkg = self._build_turn_prompt(
                     chat_id,
                     row,

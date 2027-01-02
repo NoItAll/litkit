@@ -17,9 +17,9 @@ also module docstrings, no SQLite extension loading, Angular XSS/CSP rules, npm 
 
 ```text
 Entry / Proxy    __main__.py · cli.py · mcp_proxy.py (stdlib-only in sbx)
-HTTP / Events    api/ (human_app :8765, routes/, agent_app :8766, _scope, _agent_policy, agent_runner, runner/, middleware, events, cli_sock) · agent.py · hub.py
+HTTP / Events    api/ (human_app :8765, routes/, agent_app :8766, _mcp_handlers, _scope, _agent_policy, agent_runner, runner/, middleware, events, cli_sock) · agent.py · hub.py
 Export           export/ (registry, _md, renderers, knowledge, reviews, workspace, bundles) — 25 artifact kinds + scoped/workspace bundles
-Domain Services  services/ (_common, _passage, _pdf_extract, _cascades, workspace, ingest, inbox, pdf_viewer, venues, sources, collections, citations, reading, knowledge, methods, comparisons, coding, proposals, reviews, screening, checking, search, synthesis, clusters, notes_chats, todos, references, chats)
+Domain Services  services/ (_common, _passage, _subproc, _pdf_extract, _cascades, _citation_parser, _proposal_handlers, workspace, ingest, inbox, pdf_viewer, venues, sources, collections, citations, reading, knowledge, methods, comparisons, coding, proposals, reviews, screening, checking, search, synthesis, clusters, notes_chats, todos, references, chats)
 Storage / Index  db/ (schema, connection, guards, revisions, search_store)
 Data Models      models/ (common, entities, agent_inputs) — Pydantic v2 StrictModel
 Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · embeddings · cluster_tree · viz_spec · viz_engine · viz_export
@@ -41,14 +41,14 @@ Core Primitives  grounding · anchor · cleanup · model_spec · docling_md · e
 | DB | `db/revisions.py` | append-only `revisions` queries, chronological `entity_history()`, conflict-safe atomic `undo_session()` |
 | DB | `db/search_store.py` | tokenized FTS5 BM25 (progress-handler deadline) + `embeddings` L2-normalized `float32` BLOB store + epoch-invalidated NumPy matrix cache + RRF hybrid search |
 | Services | `services/workspace.py` | `Workspace` root layout, `safe_child()` symlink/traversal confinement, `escape_prompt_tags()`, `refuse_remote()` |
-| Services | `services/ingest.py`, `_pdf_extract.py`, `inbox.py`, `pdf_viewer.py`, `venues.py`, `citations.py`, `reading.py` | PDF/transcript/manuscript ingestion, venue normalization, inbox staging/filing, PDF PNG rendering; citation inventory & selective sampling |
+| Services | `services/ingest.py`, `_pdf_extract.py`, `_subproc.py`, `inbox.py`, `pdf_viewer.py`, `venues.py`, `citations.py`, `_citation_parser.py`, `reading.py` | PDF/text/manuscript ingest, subprocess cleanup, venues, inbox, PDF PNGs; citation parser & sampling |
 | Services | `services/_common.py`, `_passage.py`, `sources.py`, `collections.py`, `_cascades.py`, `knowledge.py`, `methods.py`, `comparisons.py`, `coding.py` | tree/passage helpers; sources, profiles, collections, cascades, RQs; quotes, items, relations; leaf-only codebooks |
-| Services | `services/proposals.py`, `services/reviews.py`, `services/screening.py` | unified `proposals` queue; reviews, blind diffs, evaluations; shared title+abstract screening & verbatim highlight spans |
+| Services | `services/proposals.py`, `_proposal_handlers.py`, `services/reviews.py`, `services/screening.py` | unified `proposals` queue & domain handlers; reviews, blind diffs, evaluations; shared title+abstract screening & verbatim highlight spans |
 | Services | `services/checking.py` | check queue: unchecked/objected/expired claims grouped by the user's work (plus all unlinked objected claims), `kind_counts`, involved `collections`/`collection_ids`, pending coding & comparison checks, recent AI syntheses & readings, random sample |
 | Services | `services/search.py`, `synthesis.py`, `clusters.py`, `notes_chats.py`, `todos.py`, `references.py`, `chats.py` | scope resolution, embeddings, `glob_sources`, isolated `grep`; dendrogram clusters, RQ tracking, visualizations; notes, TODOs, `[[...]]` refs, marks, chats, Undo |
 | Export | `export/registry.py`, `_md.py`, `renderers.py`, `knowledge.py`, `reviews.py`, `workspace.py`, `bundles.py` | extensible registry for 25 artifact kinds + `export_scoped_bundle` + `export_workspace_bundle`, ZIP-slip validation, `sanitize_gfm()`, formula-safe `csv_cell()` |
 | API | `api/human_app.py`, `api/routes/` | `:8765` FastAPI app factory + domain routers (`workspace`, `sources`, `knowledge`, `reviews`, `coding`, `synthesis`, `notes`, `agent`; SPA + SSE + exports; runtime docs disabled) |
-| API | `api/agent_app.py`, `_scope.py`, `_agent_policy.py` | `:8766` FastAPI app mounting ONLY `/agent-mcp/tools` and `/agent-mcp/call` with `X-OpenCode-Session` verification on `/call`, per-agent allowlists, serialized write lock for mutating tools |
+| API | `api/agent_app.py`, `_mcp_handlers.py`, `_scope.py`, `_agent_policy.py` | `:8766` FastAPI app mounting ONLY `/agent-mcp/tools` and `/agent-mcp/call` with `X-OpenCode-Session` verification on `/call`, per-agent allowlists, domain MCP handlers, serialized write lock for mutating tools |
 | API | `api/agent_runner.py`, `api/runner/` | `AgentRunner` coordinator + helpers (`policy`, `prompt_context`, `jobs`, `chat`, `briefs`, `_oneshot`, `helpers`, `helper_*`): OpenCode jobs, live chat turns, session policy, model routing |
 | API | `api/middleware.py`, `events.py`, `cli_sock.py` | `HumanSecurityMiddleware` (Host, cookie, CSRF, CSP nonce, body caps); bounded SSE `EventBus` (32 subs, 256 queue, 6 h cap); `/tmp/litdesk-cli/sock` (`0700` dir, `0600` sock) |
 | Integration | `agent.py`, `hub.py`, `cli.py`, `__main__.py`, `mcp_proxy.py` | OpenCode v2 client & event hub; dual-port `serve`, offline `openapi`, CLI & UDS proxy; stdlib stdio MCP proxy |

@@ -465,8 +465,8 @@ class JobsMixin:
                     model=relaunch_model,
                     _inbox_chain=inbox_chain + 1,
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                RUNNER_LOGGER.warning("inbox relaunch failed (chain=%d): %s", inbox_chain + 1, exc)
             finally:
                 with self._inbox_lock:
                     if self._inbox_launching:
@@ -591,7 +591,8 @@ class JobsMixin:
             job = self.start_job(cmd="verify", text=batch_text, model=None)
             if read_job_id:
                 with self._state_lock:
-                    self._read_verify_jobs.setdefault(read_job_id, set()).add(job["id"])
+                    if read_job_id in self._read_verify_jobs:
+                        self._read_verify_jobs[read_job_id].add(job["id"])
             if not job.get("already_running"):
                 record_session_parent(self.ws.db, job["session_id"], read_sid)  # Undo of the read includes the warnings
             if self._is_job_stopped(read_job_id):
@@ -667,6 +668,8 @@ class JobsMixin:
                     continue
                 cmd_text = f"{src['id']} --only {','.join(keys)}"
                 job = self.start_job(cmd="read", text=cmd_text)
+                with self._state_lock:
+                    self._read_verify_jobs.setdefault(job["id"], set())
                 try:
                     while True:
                         with self._state_lock:
@@ -748,5 +751,5 @@ class JobsMixin:
             with self._state_lock:
                 self._stopped_jobs.discard(job_id)
             return already_ended
-        self.bus.publish({"t": "job", "id": job_id, "status": "stopped"})
+        self.bus.publish({"t": "job", "id": job_id, "status": "stopped", "cmd": row["cmd"]})
         return self._hydrate_job_row(updated, keep_tools_json=True)

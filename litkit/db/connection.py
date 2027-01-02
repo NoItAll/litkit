@@ -614,6 +614,9 @@ class Database:
         record_revision: bool = True,
     ):
         """Run an atomic BEGIN IMMEDIATE transaction (or SAVEPOINT when nested), recording deltas on commit."""
+        notify_rev_id = 0
+        notify_tables: set[str] = set()
+        notify_listeners: list[Callable[[int, set[str]], None]] = []
         with self._lock:
             is_outer = self._tx_depth == 0
             sp_name = f"sp_{self._tx_depth}"
@@ -690,8 +693,12 @@ class Database:
                 if "embeddings" in committed_tables:
                     self._embeddings_epoch += 1
                 if committed_tables:
-                    for fn in list(self._listeners):
-                        fn(rev_id, set(committed_tables))
+                    notify_rev_id = rev_id
+                    notify_tables = committed_tables
+                    notify_listeners = list(self._listeners)
+        if notify_tables:
+            for fn in notify_listeners:
+                fn(notify_rev_id, set(notify_tables))
 
     def checkpoint(self) -> None:
         with self._lock:

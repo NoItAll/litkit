@@ -2,20 +2,15 @@
 from __future__ import annotations
 
 import difflib
-import hashlib
 import json
 import re
 import secrets
-from collections.abc import Callable
 from typing import Any
 
 from .. import grounding
-from ..db import AuthorityError, JSON_EACH_SQL, delete_search_unit, has_open_agent_revisions, index_note, json_id_array, promote_record_to_human, require_non_manuscript, require_write_permission, undo_session
-from ..model_spec import parse_model_spec, parse_thinking_variant
+from ..db import AuthorityError, JSON_EACH_SQL, delete_search_unit, index_note, json_id_array, promote_record_to_human, require_non_manuscript, require_write_permission
 from ..models import Actor, forbid_user_keys, new_provenance, now_iso, short_id
 from . import knowledge as knowledge_svc
-from . import reviews as reviews_svc
-from . import synthesis as synthesis_svc
 from ._common import tree_descendants, tree_path, truncate_label
 from ._passage import require_usable_quote
 from .chats import (
@@ -53,7 +48,7 @@ from .references import (
     resolve_reference,
     suggest_references,
 )
-from .sources import _hydrate_sources_batch, descendant_collection_ids, get_source, list_collections
+from .sources import _hydrate_sources_batch, descendant_collection_ids, get_source
 from .workspace import Workspace, dump_json, refuse_remote, slugify, unique_slug
 
 
@@ -947,6 +942,7 @@ def set_note_marks(ws: Workspace, note_ref: str, marks: list[dict[str, Any]], *,
     marks handed back (`sentence`, `stale`) keep theirs.
     """
     forbid_user_keys(marks, "marks")
+    refuse_remote(marks, where="note_marks")
     row = ws.db.conn.execute("SELECT * FROM notes WHERE (id = ? OR slug = ?) AND scope = 'research'", (note_ref, note_ref)).fetchone()
     if row is None:
         raise LookupError(f"note not found: {note_ref}")

@@ -805,6 +805,23 @@ def assign_passage(
     cb = _get_codebook_row(ws, codebook_ref)
     src = get_source(ws, source_ref)
     require_non_manuscript(ws.db.conn, src["id"], what="coding")
+    clean_text = " ".join(text.split())
+    if not clean_text:
+        raise ValueError("quote text cannot be empty")
+
+    # Verify verbatim passage & compute PDF rects BEFORE opening the BEGIN IMMEDIATE write transaction.
+    from .knowledge import _verify_quote_full
+
+    is_transcript = src["kind"] == "transcript"
+    verified_quote = _verify_quote_full(
+        ws,
+        src,
+        clean_text,
+        None if is_transcript else page,
+        lines=lines if is_transcript else None,
+        speaker=speaker,
+        actor="human",
+    )
 
     target_code_id = code_id
     with ws.db.transaction(actor="human", tool="code_passage", summary=f"code passage in {src['slug']}") as tx:
@@ -844,11 +861,12 @@ def assign_passage(
         q = add_quote(
             ws,
             src["id"],
-            text,
-            locator_type="line" if src["kind"] == "transcript" else "page",
-            page=None if src["kind"] == "transcript" else page,
-            lines=lines if src["kind"] == "transcript" else None,
+            clean_text,
+            locator_type="line" if is_transcript else "page",
+            page=None if is_transcript else page,
+            lines=lines if is_transcript else None,
             speaker=speaker,
+            _verified=verified_quote,
             actor="human",
         )
         assignment = assign_code(ws, cb["id"], q["id"], target_code_id, note=note, actor="human")

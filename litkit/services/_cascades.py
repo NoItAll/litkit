@@ -395,13 +395,21 @@ def _delete_orphaned_proposals(
         drop = False
         if ttype == "item" and tid in deleted_item_ids:
             drop = True
+        elif deleted_quote_ids and kind == "edit" and ttype == "item":
+            try:
+                after = json.loads(r["after_json"] or "{}")
+            except (ValueError, TypeError):
+                after = {}
+            if isinstance(after, dict) and isinstance(after.get("quote_ids"), list):
+                if any(isinstance(q, str) and q in deleted_quote_ids for q in after["quote_ids"]):
+                    drop = True
         elif kind == "link" or ttype == "link":
             if tid in deleted_item_ids:
                 drop = True
             else:
                 try:
                     after = json.loads(r["after_json"] or "{}")
-                except Exception:
+                except (ValueError, TypeError):
                     after = {}
                 if isinstance(after, dict):
                     if str(after.get("src_item_id") or "") in deleted_item_ids or str(after.get("dst_item_id") or "") in deleted_item_ids:
@@ -412,8 +420,16 @@ def _delete_orphaned_proposals(
                 drop = True
         elif source_refs and ttype in ("source", "card", "collections") and tid in source_refs:
             drop = True
-        elif source_refs and ttype == "profile" and ":" in tid and tid.split(":", 1)[0] in source_refs:
-            drop = True
+        elif ttype == "profile":
+            if source_refs and ":" in tid and tid.split(":", 1)[0] in source_refs:
+                drop = True
+            elif deleted_quote_ids:
+                try:
+                    after = json.loads(r["after_json"] or "{}")
+                except (ValueError, TypeError):
+                    after = {}
+                if isinstance(after, dict) and str(after.get("quote_id") or "") in deleted_quote_ids:
+                    drop = True
         elif deleted_quote_ids and ttype == "code_assignment" and ":" in tid and tid.split(":", 1)[1] in deleted_quote_ids:
             drop = True
         elif source_refs and (kind == "inclusion" or ttype in ("inclusion", "review_inclusion")) and ":" in tid:

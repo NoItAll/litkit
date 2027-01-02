@@ -280,11 +280,13 @@ class OpenCode:
 
     def check(self, timeout=4):
         """Lightweight connection & auth check via GET /api/info only (never creates a session or calls a model)."""
+        with self._connection_lock:
+            url, username, password_set = self.url, self.username, self.password_set
         base = {
-            "url": _hide_url(self.url),
-            "username": self.username,
-            "password_set": self.password_set,
-            "sandbox": sandbox(self.url),
+            "url": _hide_url(url),
+            "username": username,
+            "password_set": password_set,
+            "sandbox": sandbox(url),
             "endpoint": "GET /api/info",
         }
 
@@ -534,7 +536,8 @@ class OpenCode:
         return data if isinstance(data, dict) else {}
 
     def close_stream(self):
-        s, self._stream = self._stream, None
+        with self._connection_lock:
+            s, self._stream = self._stream, None
         if not s:
             return
         # Calling HTTPResponse.close() deadlocks if events() is blocked in readinto(); shut down the socket to wake it.
@@ -548,7 +551,8 @@ class OpenCode:
 
     def events(self):
         with self._req("GET", "/api/event", timeout=15) as r:
-            self._stream = r
+            with self._connection_lock:
+                self._stream = r
             sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
             if sock is not None:
                 with contextlib.suppress(Exception):
@@ -566,8 +570,9 @@ class OpenCode:
                                 yield ev
                         data = []
             finally:
-                if self._stream is r:
-                    self._stream = None
+                with self._connection_lock:
+                    if self._stream is r:
+                        self._stream = None
 
 
 def last_answer(messages):

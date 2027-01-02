@@ -50,7 +50,6 @@ export class NoteTreeController {
   readonly renamingFolderId = signal('');
   readonly renamingFolderBusy = signal(false);
   renameFolderName = '';
-  renameFolderParentId = '';
 
   readonly confirmDeleteFolderId = signal('');
   readonly deletingFolderId = signal('');
@@ -173,24 +172,16 @@ export class NoteTreeController {
     }
   }
 
-  eligibleFolderParents(folderId: string): NoteFolderNode[] {
-    const folders = this.cfg.getNoteFolders();
-    const blocked = folderDescendantIds(folders, folderId);
-    return folders.filter((f) => !blocked.has(f.id));
-  }
-
   startRenameFolder(folder: NoteFolderNode, ev?: Event): void {
     ev?.stopPropagation();
     this.confirmDeleteFolderId.set('');
     this.renamingFolderId.set(folder.id);
     this.renameFolderName = folder.name;
-    this.renameFolderParentId = folder.parent_id ?? '';
   }
 
   cancelRenameFolder(): void {
     this.renamingFolderId.set('');
     this.renameFolderName = '';
-    this.renameFolderParentId = '';
   }
 
   async submitRenameFolder(folderId: string): Promise<void> {

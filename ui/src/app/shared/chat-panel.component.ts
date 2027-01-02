@@ -2034,11 +2034,6 @@ export class ChatPanelComponent implements OnDestroy {
     }
     this.stop.emit();
     if (cid && !isDraftChatId(cid) && !this.sending()) {
-      try {
-        await this.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: cid } } });
-      } catch {
-        // Ignore stop errors
-      }
       this.ws.clearChatStream(cid);
       void this.reconcileChatFromServer(cid);
     }

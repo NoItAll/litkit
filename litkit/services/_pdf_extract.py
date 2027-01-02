@@ -706,6 +706,9 @@ finally:
 """
 
 
+from ._subproc import cleanup_subprocess as _cleanup_pdf_proc
+
+
 def _run_pdf_worker(
     pdf_path: Path,
     *,
@@ -758,15 +761,12 @@ def _run_pdf_worker(
         return data
     except subprocess.TimeoutExpired as exc:
         if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.wait()
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    stream.close()
+            _cleanup_pdf_proc(proc)
         raise PdfUnreadableError("This PDF could not be read in time") from exc
+    except BaseException:
+        if proc is not None:
+            _cleanup_pdf_proc(proc)
+        raise
     finally:
         _PDF_SEM.release()
 
@@ -1095,6 +1095,8 @@ def ensure_source_page_labels(ws: Workspace, ref: str) -> None:
             p1_timeout = float(_ingest_attr("PDF_PAGE1_TIMEOUT_SEC", PDF_PAGE1_TIMEOUT_SEC))
             res = worker(pdf_path, mode="labels", timeout_sec=p1_timeout)
             labels = normalize_pdf_page_labels(res.get("page_labels"), int(row["pages"] or res.get("pages") or 0))
+        except TimeoutError:
+            return
         except Exception:
             labels = []
     try:

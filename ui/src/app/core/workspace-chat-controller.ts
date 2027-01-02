@@ -71,7 +71,7 @@ export class WorkspaceChatController {
   renameChatTitle = '';
 
   private loadSeq = 0;
-  private readonly patchChains = new Map<string, Promise<void>>();
+  private readonly patchChains = new Map<string, Promise<unknown>>();
   private readonly patchSeq = new Map<string, number>();
   private activeDraftCancel: { cancelled: boolean } | null = null;
 
@@ -177,18 +177,26 @@ export class WorkspaceChatController {
     if (!chatId || !nextTitle || this.renamingChatBusy()) return;
     this.renamingChatBusy.set(true);
     try {
-      await this.patchChatById(chatId, { title: nextTitle });
-      this.cancelRenameChat();
-      this.cfg.toast.show('Chat renamed', 'success');
+      const ok = await this.patchChatById(chatId, { title: nextTitle });
+      if (ok) {
+        this.cancelRenameChat();
+        this.cfg.toast.show('Chat renamed', 'success');
+      }
     } finally {
       this.renamingChatBusy.set(false);
     }
   }
 
   async deleteChat(chatId: string): Promise<void> {
-    const res = await this.cfg.api.client.DELETE('/api/chats/{chat_id}', {
-      params: { path: { chat_id: chatId } },
-    });
+    let res: { error?: unknown };
+    try {
+      res = await this.cfg.api.client.DELETE('/api/chats/{chat_id}', {
+        params: { path: { chat_id: chatId } },
+      });
+    } catch {
+      this.cfg.toast.show('Delete failed — network error', 'error');
+      return;
+    }
     if (res.error) {
       this.cfg.toast.show(extractError(res.error, 'Delete failed'), 'error');
       return;
@@ -232,11 +240,11 @@ export class WorkspaceChatController {
     return next;
   }
 
-  async patchChatById(chatId: string, patch: WorkspaceChatPatch): Promise<void> {
-    if (!chatId) return;
+  async patchChatById(chatId: string, patch: WorkspaceChatPatch): Promise<boolean> {
+    if (!chatId) return false;
     if (chatId === DRAFT_CHAT_ID) {
       this.draftChat.update((c) => (c ? this.applyLocalPatch(c, patch) : c));
-      return;
+      return true;
     }
     const seq = (this.patchSeq.get(chatId) ?? 0) + 1;
     this.patchSeq.set(chatId, seq);
@@ -245,7 +253,7 @@ export class WorkspaceChatController {
       list.map((c) => (String(c['id']) === chatId ? this.applyLocalPatch(c, patch) : c)),
     );
 
-    const handleFailure = (message: string) => {
+    const handleFailure = (message: string): false => {
       this.cfg.toast.show(message, 'error');
       if (seq === this.patchSeq.get(chatId)) {
         void this.cfg.reloadChats();
@@ -254,20 +262,20 @@ export class WorkspaceChatController {
           this.chatSyncRev.update((v) => v + 1);
         }
       }
+      return false;
     };
 
     const prevChain = this.patchChains.get(chatId) ?? Promise.resolve();
     const run = prevChain
       .catch(() => {})
-      .then(async () => {
+      .then(async (): Promise<boolean> => {
         try {
           const res = await this.cfg.api.client.PATCH('/api/chats/{chat_id}', {
             params: { path: { chat_id: chatId } },
             body: patch,
           });
           if (res.error) {
-            handleFailure(extractError(res.error, 'Could not update chat'));
-            return;
+            return handleFailure(extractError(res.error, 'Could not update chat'));
           }
           if (res.data && seq === this.patchSeq.get(chatId)) {
             ++this.loadSeq;
@@ -282,15 +290,19 @@ export class WorkspaceChatController {
               this.syncModelFromActiveChat();
             }
           }
+          return true;
         } catch {
-          handleFailure('Could not update chat');
+          return handleFailure('Could not update chat');
         }
       });
 
     this.patchChains.set(chatId, run);
-    await run;
-    if (this.patchChains.get(chatId) === run) {
-      this.patchChains.delete(chatId);
+    try {
+      return await run;
+    } finally {
+      if (this.patchChains.get(chatId) === run) {
+        this.patchChains.delete(chatId);
+      }
     }
   }
 
@@ -662,6 +674,7 @@ export class WorkspaceChatController {
       chatId &&
         (this.sendingChatIds().has(chatId) ||
           this.cfg.ws?.activeChatStream(chatId)?.running ||
+          this.cfg.ws?.activeChatIds().includes(chatId) ||
           this.activeChat()?.['running']),
     );
     if (!chatId || !isActive) return;
@@ -679,13 +692,17 @@ export class WorkspaceChatController {
       this.cfg.toast.show('Stopped generation', 'info');
       return;
     }
-    const res = await this.cfg.api.client.POST('/api/chats/{chat_id}/stop', {
-      params: { path: { chat_id: chatId } },
-    });
-    if (res.error) {
-      this.cfg.toast.show(extractError(res.error, 'Could not stop turn'), 'error');
-      return;
+    try {
+      const res = await this.cfg.api.client.POST('/api/chats/{chat_id}/stop', {
+        params: { path: { chat_id: chatId } },
+      });
+      if (res.error) {
+        this.cfg.toast.show(extractError(res.error, 'Could not stop turn'), 'error');
+        return;
+      }
+      this.cfg.toast.show('Stopped generation', 'info');
+    } catch {
+      this.cfg.toast.show('Could not stop turn — network error', 'error');
     }
-    this.cfg.toast.show('Stopped generation', 'info');
   }
 }

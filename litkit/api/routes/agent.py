@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from typing import Any, Literal
 
@@ -364,6 +365,24 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
             jobs_list = matched[offset:needed]
 
         conn = ws.db.conn
+        root_sids = [str(j.get("session_id") or "").strip() for j in jobs_list if str(j.get("session_id") or "").strip()]
+        tree_by_root: dict[str, list[str]] = {}
+        all_tree_sids: set[str] = set()
+        for sid in dict.fromkeys(root_sids):
+            tree = session_tree(conn, [sid])
+            tree_by_root[sid] = tree
+            all_tree_sids.update(tree)
+        rev_counts_by_sid: dict[str, tuple[int, int]] = {}
+        if all_tree_sids:
+            for cr in conn.execute(
+                "SELECT session_id, COUNT(*) AS total, "
+                "SUM(CASE WHEN reverted_by_rev_id IS NULL THEN 1 ELSE 0 END) AS open_cnt "
+                "FROM revisions WHERE actor = 'agent' "
+                "AND session_id IN (SELECT value FROM json_each(?)) "
+                "GROUP BY session_id",
+                (json.dumps(sorted(all_tree_sids)),),
+            ).fetchall():
+                rev_counts_by_sid[str(cr["session_id"])] = (int(cr["total"] or 0), int(cr["open_cnt"] or 0))
         for j in jobs_list:
             j["is_grading"] = _is_grading_job(j)
             sid = str(j.get("session_id") or "").strip()
@@ -371,15 +390,12 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
                 j["open_revisions"] = 0
                 j["undone"] = False
                 continue
-            tree = session_tree(conn, [sid])
-            ph = ", ".join("?" for _ in tree)
-            counts = conn.execute(
-                f"SELECT COUNT(*) AS total, SUM(CASE WHEN reverted_by_rev_id IS NULL THEN 1 ELSE 0 END) AS open_cnt "
-                f"FROM revisions WHERE actor = 'agent' AND session_id IN ({ph})",
-                tree,
-            ).fetchone()
-            total = int(counts["total"] or 0) if counts else 0
-            open_cnt = int(counts["open_cnt"] or 0) if counts else 0
+            total = 0
+            open_cnt = 0
+            for tsid in tree_by_root.get(sid, ()):
+                t_tot, t_open = rev_counts_by_sid.get(tsid, (0, 0))
+                total += t_tot
+                open_cnt += t_open
             j["open_revisions"] = open_cnt
             j["undone"] = total > 0 and open_cnt == 0
         return jobs_list

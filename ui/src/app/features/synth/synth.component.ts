@@ -419,8 +419,6 @@ export class SynthComponent implements OnDestroy {
   set newFolderParentId(v: string) { this.store.newFolderParentId = v; }
   get renameFolderName(): string { return this.store.renameFolderName; }
   set renameFolderName(v: string) { this.store.renameFolderName = v; }
-  get renameFolderParentId(): string { return this.store.renameFolderParentId; }
-  set renameFolderParentId(v: string) { this.store.renameFolderParentId = v; }
   get newSidebarNoteFolderId(): string { return this.store.newSidebarNoteFolderId; }
   set newSidebarNoteFolderId(v: string) { this.store.newSidebarNoteFolderId = v; }
   get newProjectTitle(): string { return this.store.newProjectTitle; }
@@ -485,7 +483,6 @@ export class SynthComponent implements OnDestroy {
   toggleFolderCollapse(folderId: string): void { this.store.toggleFolderCollapse(folderId); }
   toggleCreateFolder(parentId: string | null = null): void { this.store.toggleCreateFolder(parentId); }
   createNoteFolder(): Promise<void> { return this.store.createNoteFolder(); }
-  eligibleFolderParents(folderId: string): NoteFolderNode[] { return this.store.eligibleFolderParents(folderId); }
   startRenameFolder(folder: NoteFolderNode, ev?: Event): void { this.store.startRenameFolder(folder, ev); }
   cancelRenameFolder(): void { this.store.cancelRenameFolder(); }
   submitRenameFolder(folderId: string): Promise<void> { return this.store.submitRenameFolder(folderId); }

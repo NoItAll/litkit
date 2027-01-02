@@ -1185,7 +1185,9 @@ def attach_manuscript_body(
                             payload = json.loads(ef["payload_json"] or "{}")
                         except Exception:
                             payload = {}
-                        q_text = str(payload.get("claim_quote") or payload.get("thesis_quote") or "").strip()
+                        q_text = str(
+                            payload.get("claim_quote") or payload.get("thesis_quote") or payload.get("quote") or ""
+                        ).strip()
                         if q_text:
                             needle = grounding.fold(q_text, lines=is_line_body)
                             still_present = bool(needle and grounding.find(new_folded, needle) >= 0)

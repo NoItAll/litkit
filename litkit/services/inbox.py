@@ -476,8 +476,8 @@ def _persist_inbox_unreadable(ws: Workspace, item_path: Path, st: os.stat_result
             pass
 
 
-def _read_inbox_page1_checked(p: Path) -> tuple[str, dict[str, Any], str]:
-    """Read page 1 text and metadata for an inbox item inside the isolated PDF worker; return (text, meta, error)."""
+def _read_inbox_page1_checked(p: Path) -> tuple[str, dict[str, Any], str, bool]:
+    """Read page 1 text and metadata for an inbox item inside the isolated PDF worker; return (text, meta, error, transient)."""
     from .ingest import _decode_transcript_prefix
 
     if p.suffix.lower() == ".pdf":
@@ -485,17 +485,19 @@ def _read_inbox_page1_checked(p: Path) -> tuple[str, dict[str, Any], str]:
             _check_pdf_header(p)
             worker = _ingest_attr("_run_pdf_worker", _run_pdf_worker)
             res = worker(p, mode="page1")
-            return str(res.get("page1") or ""), dict(res.get("pdf_meta") or {}), ""
-        except (PdfUnreadableError, ValueError, TimeoutError) as exc:
-            return "", {}, str(exc) or "could not be read"
+            return str(res.get("page1") or ""), dict(res.get("pdf_meta") or {}), "", False
+        except TimeoutError as exc:
+            return "", {}, str(exc) or "PDF worker pool busy", True
+        except (PdfUnreadableError, ValueError) as exc:
+            return "", {}, str(exc) or "could not be read", False
         except Exception:
-            return "", {}, f"{p.name} could not be read"
+            return "", {}, f"{p.name} could not be read", False
     try:
-        return _decode_transcript_prefix(p, INBOX_PAGE1_CAP), {}, ""
+        return _decode_transcript_prefix(p, INBOX_PAGE1_CAP), {}, "", False
     except ValueError as exc:
-        return "", {}, str(exc) or f"{p.name} could not be read"
+        return "", {}, str(exc) or f"{p.name} could not be read", False
     except Exception:
-        return "", {}, f"{p.name} could not be read"
+        return "", {}, f"{p.name} could not be read", False
 
 
 def _build_inbox_item(ws: Workspace, p: Path) -> dict[str, Any]:
@@ -511,11 +513,12 @@ def _build_inbox_item(ws: Workspace, p: Path) -> dict[str, Any]:
     receipt = _read_receipt(ws, p)
     default_kind = "transcript" if p.suffix.lower() in (".txt", ".md") else "paper"
     unreadable_reason = _receipt_unreadable_for(receipt, st)
+    transient_error = False
     if unreadable_reason:
         page1, pdf_meta = "", {}
     else:
-        page1, pdf_meta, unreadable_reason = _read_inbox_page1_checked(p)
-        if unreadable_reason:
+        page1, pdf_meta, unreadable_reason, transient_error = _read_inbox_page1_checked(p)
+        if unreadable_reason and not transient_error:
             _persist_inbox_unreadable(ws, p, st, unreadable_reason)
             rp_mtime = rp.stat().st_mtime_ns if (rp.is_file() and not rp.is_symlink()) else rp_mtime
             cache_key = (str(p), st.st_mtime_ns, st.st_size, rp_mtime, existing_venues)
@@ -546,10 +549,11 @@ def _build_inbox_item(ws: Workspace, p: Path) -> dict[str, Any]:
         "suggested_meta": suggested_meta,
         "_raw_meta": raw_meta,
     }
-    with _INBOX_CACHE_LOCK:
-        if len(_INBOX_ITEM_CACHE) >= _INBOX_CACHE_MAX:
-            _INBOX_ITEM_CACHE.pop(next(iter(_INBOX_ITEM_CACHE)))
-        _INBOX_ITEM_CACHE[cache_key] = item
+    if not transient_error:
+        with _INBOX_CACHE_LOCK:
+            if len(_INBOX_ITEM_CACHE) >= _INBOX_CACHE_MAX:
+                _INBOX_ITEM_CACHE.pop(next(iter(_INBOX_ITEM_CACHE)))
+            _INBOX_ITEM_CACHE[cache_key] = item
     return copy.deepcopy(item)
 
 

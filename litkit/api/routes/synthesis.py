@@ -32,9 +32,6 @@ class ClusterBuildBody(StrictModel):
     scope: ScopeSpec | None = None
 
 
-ClusterCreateBody = ClusterBuildBody
-
-
 class ClusterRenameBody(StrictModel):
     title: str
 

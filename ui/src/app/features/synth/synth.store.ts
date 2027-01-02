@@ -294,8 +294,6 @@ export class SynthStore implements OnDestroy {
   set newFolderParentId(v: string) { this.noteTree.newFolderParentId = v; }
   get renameFolderName(): string { return this.noteTree.renameFolderName; }
   set renameFolderName(v: string) { this.noteTree.renameFolderName = v; }
-  get renameFolderParentId(): string { return this.noteTree.renameFolderParentId; }
-  set renameFolderParentId(v: string) { this.noteTree.renameFolderParentId = v; }
   get newSidebarNoteFolderId(): string { return this.noteTree.newNoteFolderId; }
   set newSidebarNoteFolderId(v: string) { this.noteTree.newNoteFolderId = v; }
   get newSidebarNoteTitle(): string { return this.noteTree.newNoteTitle; }
@@ -624,6 +622,7 @@ export class SynthStore implements OnDestroy {
   private handleTableRefresh(tables: string[] | null): void {
     const mode = untracked(() => this.sidebarMode());
     if (tables && tables.length > 0) {
+      if (tables.every((t) => t === 'jobs')) return;
       if (tables.every((t) => t === 'notes' || t === 'note_versions' || t === 'note_folders')) {
         if (this.notesCtrl.shouldSkipSseReload(tables)) return;
         void this.reloadNotesOnly();
@@ -916,9 +915,8 @@ export class SynthStore implements OnDestroy {
         this.applyNotesList(notesRes.data as Record<string, unknown>[]);
       } else if (this.notesCtrl.isSavingActive()) {
         this.notesCtrl.markPendingReload();
-      } else {
-        void this.reloadNotesOnly();
       }
+      // If notesSeq is stale, a newer notes load is already in flight; ignore this older response.
     } else if (this.notesCtrl.isCurrentLoadSeq(notesSeq) && !this.notesCtrl.isSavingActive()) {
       const errMsg = notesRes?.error
         ? extractError(notesRes.error, 'Could not load notes')
@@ -1031,7 +1029,6 @@ export class SynthStore implements OnDestroy {
   toggleFolderCollapse(folderId: string): void { this.noteTree.toggleFolderCollapse(folderId); }
   toggleCreateFolder(parentId: string | null = null): void { this.noteTree.toggleCreateFolder(parentId); }
   createNoteFolder(): Promise<void> { return this.noteTree.createNoteFolder(); }
-  eligibleFolderParents(folderId: string): NoteFolderNode[] { return this.noteTree.eligibleFolderParents(folderId); }
   startRenameFolder(folder: NoteFolderNode, ev?: Event): void { this.noteTree.startRenameFolder(folder, ev); }
   cancelRenameFolder(): void { this.noteTree.cancelRenameFolder(); }
   submitRenameFolder(folderId: string): Promise<void> { return this.noteTree.submitRenameFolder(folderId); }

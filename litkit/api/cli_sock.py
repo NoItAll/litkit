@@ -13,7 +13,9 @@ from typing import Any
 CLI_SOCK_DIR = Path("/tmp/litdesk-cli")
 CLI_SOCK_PATH = CLI_SOCK_DIR / "sock"
 MAX_FRAME = 2 * 1024 * 1024
+MAX_RESPONSE = 64 * 1024 * 1024
 READ_TIMEOUT = 10.0
+WRITE_TIMEOUT = 30.0
 
 
 class _ThreadingUnixServer(socketserver.ThreadingUnixStreamServer):
@@ -24,6 +26,7 @@ class _ThreadingUnixServer(socketserver.ThreadingUnixStreamServer):
 class _Handler(socketserver.StreamRequestHandler):
     def _send(self, payload: bytes) -> None:
         try:
+            self.connection.settimeout(WRITE_TIMEOUT)
             self.wfile.write(payload)
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
@@ -116,7 +119,11 @@ def call_cli_socket(
             s.sendall(payload)
             s.shutdown(socket.SHUT_WR)
             chunks: list[bytes] = []
+            total = 0
             while data := s.recv(65536):
+                total += len(data)
+                if total > MAX_RESPONSE:
+                    return {"exit": 1, "stdout": "", "stderr": "CLI socket response exceeds maximum size"}
                 chunks.append(data)
             return json.loads(b"".join(chunks).decode("utf-8"))
     except (FileNotFoundError, ConnectionRefusedError):

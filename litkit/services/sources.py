@@ -1319,7 +1319,16 @@ def add_paper_rq(ws: Workspace, ref: str, question: str, *, quote_id: str | None
             require_write_permission(existing, actor, entity=f"paper RQ {pq_id}")
             eff_quote_id = quote_id if quote_id is not None else existing["quote_id"]
             eff_sig = canonical_digest({"question": clean_q, "quote_id": eff_quote_id})
-            row = tx.update_row("source_paper_rqs", {"id": pq_id}, {"question": clean_q, "quote_id": eff_quote_id, "owner": prov.owner, "updated_at": prov.updated_at})
+            upd_fields: dict[str, Any] = {
+                "question": clean_q,
+                "quote_id": eff_quote_id,
+                "owner": prov.owner,
+                "updated_at": prov.updated_at,
+            }
+            if actor == "agent":
+                upd_fields["check_state"] = "unchecked"
+                upd_fields["check_sig"] = None
+            row = tx.update_row("source_paper_rqs", {"id": pq_id}, upd_fields)
             if actor == "human":
                 clear_note = "" if existing["check_state"] == "rejected" else None
                 row = promote_record_to_human(tx, "source_paper_rqs", {"id": pq_id}, check_sig=eff_sig, check_note=clear_note, cascade_quote_ids=(eff_quote_id,) if eff_quote_id else (), ts=prov.updated_at)

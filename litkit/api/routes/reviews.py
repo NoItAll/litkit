@@ -168,11 +168,16 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
         ev = reviews.get_evaluation(ws, ref)
         ms = ev.get("manuscript")
         if ms and ms.get("id"):
-            ingest.ensure_source_page_labels(ws, ms["id"])
+            missing_ids: list[str] = []
+            if int(ms.get("pages") or 0) > 0 and ms.get("page_labels_json") is None:
+                missing_ids.append(str(ms["id"]))
             for att in ev.get("attachments") or []:
-                if att.get("id") and int(att.get("pages") or 0) > 0:
-                    ingest.ensure_source_page_labels(ws, att["id"])
-            return reviews.get_evaluation(ws, ref)
+                if att.get("id") and int(att.get("pages") or 0) > 0 and att.get("page_labels_json") is None:
+                    missing_ids.append(str(att["id"]))
+            if missing_ids:
+                for sid in missing_ids:
+                    ingest.ensure_source_page_labels(ws, sid)
+                return reviews.get_evaluation(ws, ref)
         return ev
 
     @router.delete("/api/dossiers/{ref}")
@@ -266,8 +271,11 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
     @router.patch("/api/reviews/{ref}")
     def api_update_review(ref: str, body: ReviewUpdateBody) -> dict[str, Any]:
         shared = _eval_meta_kwargs(body)
+        has_review_fields = any(
+            x is not None for x in (body.questions, body.criteria, body.columns, body.appraisal, body.scope)
+        )
         if body.follows_source_id is not None or body.clear_follows:
-            return reviews.update_evaluation_meta(
+            updated = reviews.update_evaluation_meta(
                 ws,
                 ref,
                 follows_source_id=body.follows_source_id,
@@ -275,6 +283,18 @@ def build_router(ctx: HumanAppContext) -> APIRouter:
                 actor="human",
                 **shared,
             )["evaluation"]
+            if not has_review_fields:
+                return updated
+            return reviews.update_review(
+                ws,
+                ref,
+                questions=body.questions,
+                criteria=body.criteria,
+                columns=body.columns,
+                appraisal=body.appraisal,
+                scope=dump_scope(body.scope),
+                actor="human",
+            )
         return reviews.update_review(
             ws,
             ref,

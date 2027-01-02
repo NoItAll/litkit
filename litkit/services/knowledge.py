@@ -37,7 +37,6 @@ from .sources import (
     format_page_ref,
     get_source,
     open_basis_objection,
-    resolve_page_labels,
     resolve_source_page_labels,
     unlink_quote_references,
 )
@@ -60,7 +59,6 @@ _NOTE_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
 _NOTE_FIGURE_PREFIX_RE = re.compile(r"^(?:map|compare):\s*", re.I)
 _MIN_AGENT_QUOTE_CHARS = 10
 _MIN_AGENT_QUOTE_WORDS = 2
-_match_dehyphenated_candidates = _passage.match_dehyphenated
 
 
 class OpenObjectionError(ValueError):
@@ -421,6 +419,7 @@ def add_quote(
     label: str = "",
     note: str = "",
     verify_verbatim: bool = True,
+    _verified: dict[str, Any] | None = None,
     actor: Actor = "human",
     model: str | None = None,
     session_id: str | None = None,
@@ -435,7 +434,7 @@ def add_quote(
     occ_count = 1
     is_first_occurrence = True
     if verify_verbatim:
-        v = _verify_quote_full(
+        v = _verified if _verified is not None else _verify_quote_full(
             ws, src, clean, page, lines=lines, speaker=speaker, block_id=block_id, actor=actor
         )
         clean, page, rects = v["text"], v["page"], v["rects"]
@@ -1382,6 +1381,11 @@ def update_item(
             stance=eff_fields.get("stance"),
             model_type=eff_fields["model_type"] if "model_type" in eff_fields else _UNSET,
         )
+        eff_synthesized = (
+            bool(eff_fields["synthesized"])
+            if "synthesized" in eff_fields and isinstance(eff_fields["synthesized"], bool)
+            else bool(existing.get("synthesized"))
+        )
         if quote_ids is not None:
             clean_qids: list[str] | None = list(dict.fromkeys(quote_ids))
             if existing["kind"] in ("cited", "finding") and not clean_qids:
@@ -1390,9 +1394,13 @@ def update_item(
                 _validate_item_quotes(ws, clean_qids, kind=existing["kind"], source_id=existing["source_id"], actor=actor)
             elif actor == "agent":
                 claims = tx.conn.execute("SELECT dst_item_id FROM item_relations WHERE src_item_id = ? AND rel IN ('supports', 'contests')", (item_id,))
-                _require_grounded(tx, existing["kind"], [], [r["dst_item_id"] for r in claims.fetchall()])
+                _require_grounded(tx, existing["kind"], [], [r["dst_item_id"] for r in claims.fetchall()], synthesized=eff_synthesized)
         else:
             clean_qids = None
+            if actor == "agent" and eff_synthesized and not bool(existing.get("synthesized")):
+                cur_q = [r["quote_id"] for r in tx.conn.execute("SELECT quote_id FROM item_quotes WHERE item_id = ?", (item_id,)).fetchall()]
+                claims = tx.conn.execute("SELECT dst_item_id FROM item_relations WHERE src_item_id = ? AND rel IN ('supports', 'contests')", (item_id,))
+                _require_grounded(tx, existing["kind"], cur_q, [r["dst_item_id"] for r in claims.fetchall()], synthesized=True)
         old_sig = compute_item_sig(ws, item_id)
         updates: dict[str, Any] = {"updated_at": now_iso()}
         for k, v in eff_fields.items():
@@ -1605,7 +1613,7 @@ def unlink_items(ws: Workspace, src_id: str, rel: str, dst_id: str, *, actor: Ac
         src = tx.fetch_one("items", {"id": src_id})
         if src is not None:
             require_write_permission(src, actor, entity=f"item {src_id}")
-            if actor == "agent" and rel in ("supports", "contests") and src["kind"] in DERIVED:
+            if actor == "agent" and rel in ("supports", "contests") and (src["kind"] in DERIVED or bool(src.get("synthesized"))):
                 cur_q = [r["quote_id"] for r in tx.conn.execute("SELECT quote_id FROM item_quotes WHERE item_id = ?", (src_id,)).fetchall()]
                 rem_claims = [
                     r["dst_item_id"]
@@ -1615,7 +1623,7 @@ def unlink_items(ws: Workspace, src_id: str, rel: str, dst_id: str, *, actor: Ac
                         (src_id, rel, dst_id),
                     ).fetchall()
                 ]
-                _require_grounded(tx, src["kind"], cur_q, rem_claims)
+                _require_grounded(tx, src["kind"], cur_q, rem_claims, synthesized=bool(src.get("synthesized")))
         keep_sig = actor == "human" and _keep_sig(ws, src)
         tx.delete_row("item_relations", {"src_item_id": src_id, "rel": rel, "dst_item_id": dst_id})
         if rel == "contests":

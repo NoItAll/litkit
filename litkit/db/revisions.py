@@ -142,14 +142,21 @@ def _root_session(tx: Tx, session_id: str) -> str:
     while session_id not in seen:
         seen.add(session_id)
         row = tx.conn.execute("SELECT parent_id FROM session_parents WHERE session_id = ?", (session_id,)).fetchone()
-        if row is not None:
-            session_id = row["parent_id"]
+        if row is None:
+            break
+        session_id = row["parent_id"]
     return session_id
 
 
 def entity_history(db: Database, table: str, pk_value: str, *, pk_col: str = "id") -> list[dict[str, Any]]:
     """Chronological revisions touching `(table, {pk_col: pk_value})`."""
-    rows = db.conn.execute("SELECT * FROM revisions ORDER BY rev_id ASC").fetchall()
+    # Pre-filter with JSON-encoded substrings to avoid parsing unrelated deltas_json rows.
+    tbl_tok = json.dumps(table, ensure_ascii=False)
+    val_tok = json.dumps(pk_value, ensure_ascii=False)
+    rows = db.conn.execute(
+        "SELECT * FROM revisions WHERE instr(deltas_json, ?) > 0 AND instr(deltas_json, ?) > 0 ORDER BY rev_id ASC",
+        (tbl_tok, val_tok),
+    ).fetchall()
     out: list[dict[str, Any]] = []
     for r in rows:
         matched = [

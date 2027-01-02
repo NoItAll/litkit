@@ -79,6 +79,7 @@ def _register_exception_handlers(app: FastAPI, ws: Workspace) -> None:
         (OverflowError, 400),
         (sqlite3.IntegrityError, 400),
         (AuthorityError, 403),
+        (PermissionError, 403),
         (ManuscriptError, 400),
         (knowledge.OpenObjectionError, 409),
         (TimeoutError, 504),

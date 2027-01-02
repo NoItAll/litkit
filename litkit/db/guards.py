@@ -142,10 +142,13 @@ def require_quote_writable(
             raise AuthorityError(
                 f"quote {quote_id} is the only backing quote for item {sole_item[0]}; agents cannot delete it"
             )
-        for kind, min_claims in (("synthesized", 2), ("model", 1)):
+        for label, where_clause, min_claims in (
+            ("synthesized", "(i.kind = 'synthesized' OR i.synthesized = 1)", 2),
+            ("model", "(i.kind = 'model' AND COALESCE(i.synthesized, 0) = 0)", 1),
+        ):
             ungrounded = conn.execute(
-                "SELECT iq.item_id FROM item_quotes iq JOIN items i ON i.id = iq.item_id "
-                "WHERE iq.quote_id = ? AND i.kind = ? "
+                f"SELECT iq.item_id FROM item_quotes iq JOIN items i ON i.id = iq.item_id "
+                f"WHERE iq.quote_id = ? AND {where_clause} "
                 "AND NOT EXISTS (SELECT 1 FROM item_quotes iq2 WHERE iq2.item_id = iq.item_id AND iq2.quote_id != ?) "
                 "AND ("
                 "  SELECT COUNT(DISTINCT r.dst_item_id) FROM item_relations r "
@@ -153,11 +156,11 @@ def require_quote_writable(
                 "  WHERE r.src_item_id = iq.item_id AND r.rel IN ('supports', 'contests') "
                 "  AND d.kind != 'question' AND d.retracted = 0 AND d.check_state != 'rejected'"
                 ") < ? LIMIT 1",
-                (quote_id, kind, quote_id, min_claims),
+                (quote_id, quote_id, min_claims),
             ).fetchone()
             if ungrounded is not None:
                 raise AuthorityError(
-                    f"quote {quote_id} is required to keep {kind} item {ungrounded[0]} grounded; agents cannot delete it"
+                    f"quote {quote_id} is required to keep {label} item {ungrounded[0]} grounded; agents cannot delete it"
                 )
         sole_cell = conn.execute(
             "SELECT e.row_id, e.column_id FROM compare_evidence e "

@@ -328,27 +328,22 @@ class ScreeningHelperMixin:
                 out.append(sid)
         return out
 
-    def start_suggest_collections_job(
+    def _start_collection_bg_job(
         self,
-        source_ids: list[str],
         *,
-        model: str | None = None,
+        match_key: str,
+        args_text: str,
+        meta: list[dict[str, Any]],
+        model: str | None,
+        run_fn: Any,
+        format_done: Any,
+        extra_return: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Start a tracked background job on Desk matching selected sources to existing collections."""
-        all_cols = sources.list_collections(self.ws)
-        if not all_cols:
-            raise ValueError("No collections exist yet.")
-        clean_ids = self._resolve_non_manuscript_source_ids(source_ids)
-        if not clean_ids:
-            raise ValueError("Select at least one non-manuscript source to match to collections.")
-        match_key = f"suggest:{','.join(sorted(clean_ids))}"
+        """Deduplicate, insert, and launch a background `assign-collections` local job with unified finalization."""
         eff_model, _ = self._helper_model_and_status(model, check_opencode=False)
-        total = len(clean_ids)
-        args_text = f"Match {total} {'source' if total == 1 else 'sources'} to collections"
         ts = now_iso()
         jid = short_id("job", {"cmd": "assign-collections", "match_key": match_key, "ts": ts, "nonce": uuid.uuid4().hex})
         job_sid = f"coljob-{jid}"
-        meta = [{"kind": "suggest_collections", "match_key": match_key, "total": total}]
         with self.ws.db.transaction(actor="human", record_revision=False) as tx:
             existing = self._find_running_collection_job(match_key, conn=tx.conn)
             if existing is not None:
@@ -373,20 +368,9 @@ class ScreeningHelperMixin:
 
         def _worker() -> None:
             try:
-                res = self.suggest_collections_batch(
-                    clean_ids,
-                    model=model,
-                    job_id=jid,
-                    session_id=job_sid,
-                )
+                res = run_fn(jid, job_sid)
                 stopped = self._is_job_stopped(jid)
-                created_cnt = len(res.get("created") or [])
-                out_md = (
-                    f"Stopped after matching {created_cnt} collection suggestion(s)."
-                    if stopped
-                    else f"Queued {created_cnt} collection suggestion(s) on Desk across {total} source(s)."
-                )
-                self._finalize_local_job(jid, "assign-collections", "stopped" if stopped else "done", out_md)
+                self._finalize_local_job(jid, "assign-collections", "stopped" if stopped else "done", format_done(res, stopped))
             except Exception as e:  # noqa: BLE001
                 stopped = self._is_job_stopped(jid)
                 self._finalize_local_job(
@@ -397,7 +381,36 @@ class ScreeningHelperMixin:
                 )
 
         threading.Thread(target=_worker, name=f"litkit-coljob-{jid}", daemon=True).start()
-        return {**row, "tools": meta, "total": total}
+        return {**row, "tools": meta, **(extra_return or {})}
+
+    def start_suggest_collections_job(
+        self,
+        source_ids: list[str],
+        *,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a tracked background job on Desk matching selected sources to existing collections."""
+        all_cols = sources.list_collections(self.ws)
+        if not all_cols:
+            raise ValueError("No collections exist yet.")
+        clean_ids = self._resolve_non_manuscript_source_ids(source_ids)
+        if not clean_ids:
+            raise ValueError("Select at least one non-manuscript source to match to collections.")
+        match_key = f"suggest:{','.join(sorted(clean_ids))}"
+        total = len(clean_ids)
+        return self._start_collection_bg_job(
+            match_key=match_key,
+            args_text=f"Match {total} {'source' if total == 1 else 'sources'} to collections",
+            meta=[{"kind": "suggest_collections", "match_key": match_key, "total": total}],
+            model=model,
+            run_fn=lambda jid, job_sid: self.suggest_collections_batch(clean_ids, model=model, job_id=jid, session_id=job_sid),
+            format_done=lambda res, stopped: (
+                f"Stopped after matching {len(res.get('created') or [])} collection suggestion(s)."
+                if stopped
+                else f"Queued {len(res.get('created') or [])} collection suggestion(s) on Desk across {total} source(s)."
+            ),
+            extra_return={"total": total},
+        )
 
     def start_scan_collection_job(
         self,
@@ -425,76 +438,28 @@ class ScreeningHelperMixin:
             if not candidate_refs:
                 raise ValueError(f"No eligible non-member sources to scan for {col['name']}.")
             match_key = f"scan:{col['id']}:{short_id('s', sorted(candidate_refs))}"
-        eff_model, _ = self._helper_model_and_status(model, check_opencode=False)
         total = len(candidate_refs)
-        args_text = f"Scan “{col['name']}” ({total} {'source' if total == 1 else 'sources'})"
-        ts = now_iso()
-        jid = short_id("job", {"cmd": "assign-collections", "match_key": match_key, "ts": ts, "nonce": uuid.uuid4().hex})
-        job_sid = f"coljob-{jid}"
-        meta = [{
-            "kind": "scan_collection",
-            "match_key": match_key,
-            "collection_id": col["id"],
-            "collection_name": col["name"],
-            "total": total,
-        }]
-        with self.ws.db.transaction(actor="human", record_revision=False) as tx:
-            existing = self._find_running_collection_job(match_key, conn=tx.conn)
-            if existing is not None:
-                return {**existing, "already_running": True, "message": "Already running"}
-            row = tx.insert_row(
-                "jobs",
-                {
-                    "id": jid,
-                    "cmd": "assign-collections",
-                    "args_text": args_text,
-                    "status": "running",
-                    "session_id": job_sid,
-                    "model": eff_model or "heuristic",
-                    "started_at": ts,
-                    "ended_at": None,
-                    "output_md": "",
-                    "tools_json": dump_json(meta),
-                },
-                {"id": jid},
-            )
-        self.bus.publish({"t": "job", "id": jid, "status": "running", "cmd": "assign-collections"})
-
-        def _worker() -> None:
-            try:
-                res = self.scan_collection_sources(
-                    col["id"],
-                    source_ids=candidate_refs,
-                    model=model,
-                    job_id=jid,
-                    session_id=job_sid,
-                )
-                stopped = self._is_job_stopped(jid)
-                matched_cnt = int(res.get("matched") or 0)
-                scanned_cnt = int(res.get("scanned") or 0)
-                out_md = (
-                    f"Stopped after scanning {scanned_cnt} of {total} source(s) for “{col['name']}” ({matched_cnt} matched)."
-                    if stopped
-                    else f"Scanned {scanned_cnt} source(s) for “{col['name']}”; queued {matched_cnt} suggestion(s) on Desk."
-                )
-                self._finalize_local_job(jid, "assign-collections", "stopped" if stopped else "done", out_md)
-            except Exception as e:  # noqa: BLE001
-                stopped = self._is_job_stopped(jid)
-                self._finalize_local_job(
-                    jid,
-                    "assign-collections",
-                    "stopped" if stopped else "error",
-                    "Stopped." if stopped else str(e),
-                )
-
-        threading.Thread(target=_worker, name=f"litkit-coljob-{jid}", daemon=True).start()
-        return {
-            **row,
-            "tools": meta,
-            "collection_id": col["id"],
-            "collection_name": col["name"],
-            "total": total,
-        }
+        return self._start_collection_bg_job(
+            match_key=match_key,
+            args_text=f"Scan “{col['name']}” ({total} {'source' if total == 1 else 'sources'})",
+            meta=[{
+                "kind": "scan_collection",
+                "match_key": match_key,
+                "collection_id": col["id"],
+                "collection_name": col["name"],
+                "total": total,
+            }],
+            model=model,
+            run_fn=lambda jid, job_sid: self.scan_collection_sources(
+                col["id"], source_ids=candidate_refs, model=model, job_id=jid, session_id=job_sid
+            ),
+            format_done=lambda res, stopped: (
+                f"Stopped after scanning {int(res.get('scanned') or 0)} of {total} source(s) for “{col['name']}” ({int(res.get('matched') or 0)} matched)."
+                if stopped
+                else f"Scanned {int(res.get('scanned') or 0)} source(s) for “{col['name']}”; queued {int(res.get('matched') or 0)} suggestion(s) on Desk."
+            ),
+            extra_return={"collection_id": col["id"], "collection_name": col["name"], "total": total},
+        )
 
     def suggest_collections_batch(
         self,
@@ -1105,7 +1070,12 @@ class ScreeningHelperMixin:
                 matched_exc = sorted(
                     t for t in exclude_tokens if t in src_tokens or any(screening.token_stem_match(t, st) for st in src_tokens)
                 )
-                if not target_tokens or matched_inc:
+                if matched_exc and not matched_inc:
+                    decision = "exclude"
+                    reason_txt = screening.pick_verbatim_reason_from_abstract(
+                        abstract_text, matched_exc, max_sentences=2, max_chars=500
+                    ) or f"Matches exclusion terms: {', '.join(matched_exc[:6])}."
+                elif not target_tokens or matched_inc:
                     decision = "include"
                     reason_txt = screening.pick_verbatim_reason_from_abstract(
                         abstract_text, matched_inc, max_sentences=2, max_chars=500
@@ -1116,11 +1086,6 @@ class ScreeningHelperMixin:
                             if matched_inc
                             else "Included for full review (when in doubt, include)."
                         )
-                elif matched_exc:
-                    decision = "exclude"
-                    reason_txt = screening.pick_verbatim_reason_from_abstract(
-                        abstract_text, matched_exc, max_sentences=2, max_chars=500
-                    ) or f"Matches exclusion terms: {', '.join(matched_exc[:6])}."
                 else:
                     decision = "exclude"
                     reason_txt = (

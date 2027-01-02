@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any
 
+from .. import viz_export
 from ..services import coding, notes_chats, sources, synthesis
 from ..services.workspace import Workspace
 from ._md import (
@@ -124,7 +125,8 @@ def export_cluster(
 
 def export_viz(ws: Workspace, ref: str) -> ExportBundle:
     data = synthesis.render_viz(ws, ref, fmt="layout")
-    svg = synthesis.render_viz(ws, ref, fmt="svg")
+    layout = data["layout"]
+    svg = viz_export.export_svg(layout)
     meta = data["meta"]
     slug = meta["slug"]
     spec = data["spec"]
@@ -141,7 +143,7 @@ def export_viz(ws: Workspace, ref: str) -> ExportBundle:
     b.add_text(f"{slug}.svg", svg, sanitize_md=False)
     b.add_text(f"{slug}.json", json.dumps(data, ensure_ascii=False, indent=2), sanitize_md=False)
     if spec.get("kind") in ("graph", "hierarchy", "flow"):
-        b.add_text(f"{slug}.graphml", synthesis.render_viz(ws, ref, fmt="graphml"), sanitize_md=False)
+        b.add_text(f"{slug}.graphml", viz_export.export_graphml(layout), sanitize_md=False)
     return b
 
 

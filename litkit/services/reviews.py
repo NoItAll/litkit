@@ -1181,6 +1181,30 @@ def record_eval_finding(
     sig = canonical_digest({"category": category, "verdict_kind": verdict_kind, "payload": payload})
     fid = short_id("ev", {"review_id": rev["id"], "sig": sig}, length=8)
     prov = new_provenance(actor, model)
+    # Pre-check write permissions and verify verbatim quotes BEFORE acquiring BEGIN IMMEDIATE write lock.
+    if actor == "agent":
+        pre_linked: dict[str, Any] | None = None
+        if cit_id:
+            pre_crow = ws.db.conn.execute(
+                "SELECT id, source_id, finding_id FROM manuscript_citations WHERE id = ?",
+                (cit_id,),
+            ).fetchone()
+            if pre_crow is None:
+                raise LookupError(f"manuscript citation not found: {cit_id}")
+            if pre_crow["source_id"] != rev["manuscript_source_id"]:
+                raise ValueError(f"citation {cit_id} does not belong to manuscript {rev['manuscript_source_id']}")
+            if pre_crow["finding_id"]:
+                pre_linked_row = ws.db.conn.execute(
+                    "SELECT * FROM evaluation_findings WHERE id = ?", (pre_crow["finding_id"],)
+                ).fetchone()
+                pre_linked = dict(pre_linked_row) if pre_linked_row is not None else None
+        pre_by_id_row = ws.db.conn.execute("SELECT * FROM evaluation_findings WHERE id = ?", (fid,)).fetchone()
+        pre_by_id = dict(pre_by_id_row) if pre_by_id_row is not None else None
+        if pre_linked:
+            require_write_permission(pre_linked, actor, entity=f"evaluation finding {pre_linked['id']}")
+        if pre_by_id and (pre_linked is None or pre_by_id["id"] != pre_linked["id"]):
+            require_write_permission(pre_by_id, actor, entity=f"evaluation finding {pre_by_id['id']}")
+        _verify_eval_payload_quotes(ws, rev, payload, cit_id)
     with ws.db.transaction(actor=actor, session_id=session_id, tool="eval_record", summary=f"eval finding {fid}") as tx:
         linked_existing: dict[str, Any] | None = None
         crow = None
@@ -1201,8 +1225,6 @@ def record_eval_finding(
         if by_id and (linked_existing is None or by_id["id"] != linked_existing["id"]):
             require_write_permission(by_id, actor, entity=f"evaluation finding {by_id['id']}")
         existing = linked_existing or by_id
-        if actor == "agent":
-            _verify_eval_payload_quotes(ws, rev, payload, cit_id)
         if existing:
             clean_ai_comment = ai_comment.strip()
             upd: dict[str, Any] = {

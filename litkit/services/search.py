@@ -143,19 +143,27 @@ def _collect_cluster_item_sources(conn: Any, ids: set[str], item_ids: set[str]) 
     )
 
 
+def _as_str_list(val: Any) -> list[str]:
+    if not val:
+        return []
+    if isinstance(val, str):
+        return [val]
+    return [str(x) for x in val if x]
+
+
 def resolve_scope(ws: Workspace, spec: dict[str, Any] | None) -> list[str] | None:
     """Resolve collections (incl. sub-collections) ∪ sources ∪ clusters ∪ codebooks ∪ studies ∪ reviews -> non-manuscript source_ids."""
     if not spec:
         return None
-    cols = spec.get("collections") or []
-    srcs = spec.get("sources") or []
-    clusters = spec.get("clusters") or []
-    codebooks = spec.get("codebooks") or []
-    studies = spec.get("studies") or []
+    cols = _as_str_list(spec.get("collections"))
+    srcs = _as_str_list(spec.get("sources"))
+    clusters = _as_str_list(spec.get("clusters"))
+    codebooks = _as_str_list(spec.get("codebooks"))
+    studies = _as_str_list(spec.get("studies"))
     review = spec.get("review")
-    reviews_list = list(spec.get("reviews") or [])
-    if review and review not in reviews_list:
-        reviews_list.append(review)
+    reviews_list = _as_str_list(spec.get("reviews"))
+    if review and str(review) not in reviews_list:
+        reviews_list.append(str(review))
     if not any((cols, srcs, clusters, codebooks, studies, reviews_list)):
         return None
 
@@ -580,7 +588,8 @@ def search_workspace(
     if qvec is None and eff_sem_w > 0.0:
         try:
             qvec = emb_client.embed([str(query)[:MAX_EMBED_CHARS]], query=True, s=s)[0]
-        except Exception:
+        except Exception as exc:
+            logger.warning("search_workspace: query embedding failed (%s); falling back to lexical search", exc)
             qvec = None
     stats: dict[str, int] = {}
     dim_mismatch = False
@@ -1079,25 +1088,7 @@ def grep_workspace(
     return _run_grep_worker(pattern, units, ignore_case=ignore_case, limit=limit, timeout_sec=timeout_sec)
 
 
-def _cleanup_grep_proc(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
+from ._subproc import cleanup_subprocess as _cleanup_grep_proc
 
 
 def _run_grep_worker(

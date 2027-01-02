@@ -22,10 +22,9 @@ from ..models import Actor, canonical_digest, compute_check_state, new_provenanc
 from ._cascades import delete_compare_rows_and_cols
 from ._passage import require_usable_quote
 from .collections import source_collection_map
-from .knowledge import BUILTIN_CLAIM_TYPES, CRITIQUE, DERIVED, get_item
+from .knowledge import BUILTIN_CLAIM_TYPES, DERIVED, get_item
 from .methods import _resolve, get_method
-from .sources import get_source
-from .workspace import CUSTOM_CLAIM_TYPE_SLUG_RE, Workspace, dump_json
+from .workspace import CUSTOM_CLAIM_TYPE_SLUG_RE, Workspace
 
 TYPES = ("explanation", "process", "method")
 VALUES = ("yes", "partly", "no", "not_addressed")
@@ -589,7 +588,10 @@ class _PendingComparisonLoader:
             return {}
         direct_quotes: dict[str, set[str]] = defaultdict(set)
         all_known = dict(items_by_id)
-        derived_frontier = {iid for iid in item_ids if iid in all_known and all_known[iid]["kind"] in DERIVED}
+        derived_frontier = {
+            iid for iid in item_ids
+            if iid in all_known and (all_known[iid]["kind"] in DERIVED or bool(all_known[iid].get("synthesized")))
+        }
         rel_below: dict[str, list[str]] = defaultdict(list)
         visited_derived: set[str] = set()
         while derived_frontier:
@@ -608,7 +610,7 @@ class _PendingComparisonLoader:
                     next_ids.add(rel["dst_item_id"])
             if next_ids:
                 for ir in self.conn.execute(
-                    f"""SELECT id, kind, model_type, claim_type, source_id FROM items
+                    f"""SELECT id, kind, model_type, claim_type, source_id, synthesized FROM items
                        WHERE id IN ({JSON_EACH_SQL}) AND retracted = 0 AND check_state != 'rejected'""",
                     (json_id_array(sorted(next_ids)),),
                 ).fetchall():
@@ -617,7 +619,7 @@ class _PendingComparisonLoader:
                 dst
                 for src in batch
                 for dst in rel_below.get(src, ())
-                if dst in all_known and all_known[dst]["kind"] in DERIVED and dst not in visited_derived
+                if dst in all_known and (all_known[dst]["kind"] in DERIVED or bool(all_known[dst].get("synthesized"))) and dst not in visited_derived
             }
         if all_known:
             for qr in self.conn.execute(
@@ -645,7 +647,7 @@ class _PendingComparisonLoader:
                 if it.get("source_id"):
                     srcs.add(it["source_id"])
                 srcs.update(direct_quotes.get(cur, ()))
-                if it["kind"] in DERIVED:
+                if it["kind"] in DERIVED or bool(it.get("synthesized")):
                     stack.extend(rel_below.get(cur, ()))
             out[root] = srcs
         return out
@@ -669,7 +671,7 @@ class _PendingComparisonLoader:
         items_by_id: dict[str, dict[str, Any]] = {}
         if item_ids:
             for ir in self.conn.execute(
-                f"SELECT id, kind, model_type, claim_type, source_id FROM items WHERE id IN ({JSON_EACH_SQL})",
+                f"SELECT id, kind, model_type, claim_type, source_id, synthesized FROM items WHERE id IN ({JSON_EACH_SQL})",
                 (json_id_array(sorted(item_ids)),),
             ).fetchall():
                 items_by_id[ir["id"]] = dict(ir)

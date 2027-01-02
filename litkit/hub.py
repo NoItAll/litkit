@@ -53,6 +53,7 @@ class Hub:
         self._recently_stopped = {}
         self._sending = {}
         self._prior_top = {}
+        self._settle_timers = {}
         self.compacting = set()
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -120,6 +121,11 @@ class Hub:
     def close(self):
         """End the event thread (tests, shutdown)."""
         self.closed = True
+        with self.lock:
+            timers = list(self._settle_timers.values())
+            self._settle_timers.clear()
+        for t in timers:
+            t.cancel()
         self.reconnect()
 
     def start(self):
@@ -141,12 +147,16 @@ class Hub:
             self._last_thinking.pop(sid, None)
             self._prior_top.pop(sid, None)
             self.compacting.discard(sid)
+            timer = self._settle_timers.pop(sid, None)
             self.busy = {s: r for s, r in self.busy.items() if r != sid}
+        if timer is not None:
+            timer.cancel()
 
     def forget(self, sid):
         if not sid:
             return
         wake_qs = []
+        timers = []
         with self.lock:
             gone = {sid}
             changed = True
@@ -171,9 +181,13 @@ class Hub:
                 self._sending.pop(s, None)
                 self._prior_top.pop(s, None)
                 self.compacting.discard(s)
+                if (timer := self._settle_timers.pop(s, None)) is not None:
+                    timers.append(timer)
             self.busy = {s: r for s, r in self.busy.items() if s not in gone and r not in gone}
             self.asked = {f: s for f, s in self.asked.items() if s not in gone}
             self.asked_info = {f: v for f, v in self.asked_info.items() if f in self.asked}
+        for timer in timers:
+            timer.cancel()
         for q in wake_qs:
             q.put({"t": "idle"})
 
@@ -194,6 +208,7 @@ class Hub:
                 self.listeners.pop(sid, None)
 
     def emit(self, sid, ev):
+        cb = None
         with self.lock:
             log = self.backlog[sid]
             if len(log) < 20000:
@@ -204,9 +219,10 @@ class Hub:
                 self.model_policy.pop(sid, None)
                 self._last_thinking.pop(sid, None)
                 self._prior_top.pop(sid, None)
+                cb = self.on_idle.pop(sid, None)
         for q in qs:
             q.put(ev)
-        if ev["t"] == "idle" and (cb := self.on_idle.pop(sid, None)):
+        if cb is not None:
             threading.Thread(target=cb, daemon=True).start()
 
     def root(self, sid):
@@ -252,14 +268,14 @@ class Hub:
             top = root in self.busy
         for s in kids:
             self._interrupt(s)
-        if not top:
-            self.emit(root, {"t": "idle"})
         res, ok = None, False
         try:
             res = self.oc.interrupt(root)
             ok = isinstance(res, dict) and bool(res.get("interrupted"))
         finally:
-            if top and not ok:
+            if not top:
+                self.emit(root, {"t": "idle"})
+            elif not ok:
                 with self.lock:
                     self.busy.pop(root, None)
                 self.emit(root, {"t": "idle"})
@@ -441,12 +457,19 @@ class Hub:
             with contextlib.suppress(Exception):
                 self.on_settled("question", fid, r)
 
-    def settle_permission(self, pid):
+    def settle_permission(self, pid, *, cached_only=False):
         """Mark a permission request settled so re-syncs never re-surface it."""
+        if not isinstance(pid, str) or not pid:
+            return
         with self.lock:
             self.settled.append(pid)
-            self.asked.pop(pid, None)
+            sid = self.asked.pop(pid, None)
             self.asked_info.pop(pid, None)
+        if sid:
+            r = self._cached_root(sid) if cached_only else self.root(sid)
+            self.emit(r, {"t": "permission-done", "id": pid})
+            with contextlib.suppress(Exception):
+                self.on_settled("permission", pid, r)
 
     def _resync(self, dropped):
         """On (re)connecting, GET /api/form and /api/permission/request are the truth (missed questions and permission
@@ -600,8 +623,6 @@ class Hub:
             return self._compaction(typ.rsplit(".", 1)[1], p, sid, root)
         if typ.startswith("session.execution."):
             return self._execution(typ.rsplit(".", 1)[1], p, sid, root)
-        if len(self.tools) > 20000:
-            self.tools.clear()
         sub_agent = None
         if sid != root:
             with self.lock:
@@ -612,15 +633,23 @@ class Hub:
 
     def _convert_tool(self, typ, p, msg, pre, root):
         call = f"{msg}:{p.get('id')}"
-        name, title = self.tools.get(call, (pre + (p.get("name") or "tool"), ""))
         if typ == "session.tool.input.started":
-            self.tools[call] = (pre + (p.get("name") or "tool"), "")
+            with self.lock:
+                self.tools[call] = (pre + (p.get("name") or "tool"), "")
+                while len(self.tools) > 20000:
+                    self.tools.pop(next(iter(self.tools)), None)
             return self._maybe_thinking(root) if root else None
         if typ.startswith("session.tool.input."):
             return self._maybe_thinking(root) if root else None
-        if typ == "session.tool.called":
-            title = _title(p.get("input"))
-            self.tools[call] = (name, title)
+        with self.lock:
+            name, title = self.tools.get(call, (pre + (p.get("name") or "tool"), ""))
+            if typ == "session.tool.called":
+                title = _title(p.get("input"))
+                self.tools[call] = (name, title)
+                while len(self.tools) > 20000:
+                    self.tools.pop(next(iter(self.tools)), None)
+            elif typ in ("session.tool.success", "session.tool.failed"):
+                self.tools.pop(call, None)
         status = {
             "session.tool.called": "running",
             "session.tool.success": "completed",
@@ -860,10 +889,18 @@ class Hub:
             return
         if sid == root or stop:
             return self.emit(root, {"t": "idle"})
-        threading.Timer(self.SETTLE, self._settled, (root, gen)).start()
+        timer = threading.Timer(self.SETTLE, self._settled, (root, gen))
+        timer.daemon = True
+        with self.lock:
+            prev = self._settle_timers.pop(root, None)
+            self._settle_timers[root] = timer
+        if prev is not None:
+            prev.cancel()
+        timer.start()
 
     def _settled(self, root, gen):
         with self.lock:
-            quiet = self.gen[root] == gen and root not in self.busy.values()
+            self._settle_timers.pop(root, None)
+            quiet = (not self.closed) and (root in self.gen) and self.gen[root] == gen and root not in self.busy.values()
         if quiet:
             self.emit(root, {"t": "idle"})

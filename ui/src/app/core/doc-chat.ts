@@ -568,6 +568,9 @@ export class DocChatController {
         ch = created.data as ChatRecord;
         chatId = String(ch['id'] ?? '').trim();
         createdOnServer = Boolean(chatId);
+        if (createdOnServer) {
+          this.cfg.ws.migrateChatState?.(initialDraftId, chatId);
+        }
       }
       if (!chatId || isDraftChatId(chatId)) return;
 
@@ -653,7 +656,10 @@ export class DocChatController {
       return;
     }
     try {
-      await this.cfg.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: String(ch['id']) } } });
+      const res = await this.cfg.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: String(ch['id']) } } });
+      if (res.error) {
+        this.cfg.toast.show(extractError(res.error, 'Could not stop chat'), 'error');
+      }
     } catch {
       this.cfg.toast.show('Could not stop chat', 'error');
     }

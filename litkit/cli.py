@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import errno
 import fnmatch
 import io
 import json
+import logging
 import os
 import secrets
 import signal
@@ -202,13 +204,18 @@ def _workspace_dir(args: argparse.Namespace) -> Path:
 
 def _opencode_session_lookup(opencode_url: str) -> Any:
     base = opencode_url.rstrip("/")
+    opener = _http_opener()
+    logger = logging.getLogger("litkit.cli.session_lookup")
 
     def lookup(sid: str) -> SessionInfo | None:
         if not isinstance(sid, str) or not SID_RE.match(sid):
             return None
         try:
             req = urllib.request.Request(f"{base}/api/session/{sid}", method="GET")
-            opener = _http_opener()
+            pw = os.environ.get("OPENCODE_SERVER_PASSWORD") or ""
+            if pw:
+                user = (os.environ.get("OPENCODE_SERVER_USERNAME") or "opencode").strip() or "opencode"
+                req.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode())
             with opener.open(req, timeout=5) as r:
                 raw = json.loads(r.read(1024 * 1024).decode("utf-8"))
             if not isinstance(raw, dict):
@@ -258,7 +265,8 @@ def _opencode_session_lookup(opencode_url: str) -> Any:
             parent = data.get("parentID")
             parent_id = parent if isinstance(parent, str) and SID_RE.match(parent) and parent != sid else None
             return SessionInfo(session_id=sid, agent=agent, model=model_str, allowed_tools=allowed, parent_id=parent_id)
-        except Exception:
+        except Exception as exc:
+            logger.debug("OpenCode session lookup failed for %s: %s", sid, exc)
             return None
 
     return lookup

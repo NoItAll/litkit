@@ -153,7 +153,6 @@ CODE = set("""text txt plain python py python3 ipython pycon r julia matlab octa
 console powershell js javascript jsx ts typescript tsx json yaml yml toml xml html css scss md markdown latex tex bibtex
 bib c cpp c++ cs csharp java kotlin scala swift go rust ruby perl php lua haskell ocaml elixir erlang clojure lisp scheme
 stan fortran diff ini dockerfile makefile""".split()) | {""}
-WJ = "\u2060"
 
 
 def _remote(target):

@@ -1727,6 +1727,7 @@ export class PapersStore {
     this.docChat.reset({ keepQueryChatKey: true });
     this.deletePlan.set(null);
     this.suggestedCols.set([]);
+    this.sourceVisualizations.set([]);
     await this.invokeRefreshReaderPanels(sid);
     if (this.loadedSourceId !== sid) return;
     const queryEdit = this.queryParamMap()?.get('edit');
@@ -1764,7 +1765,7 @@ export class PapersStore {
         this.api.client.GET('/api/synthesis/viz'),
       ]);
       if (seq !== this.readerPanelSeq || this.loadedSourceId !== sourceId) return;
-      const firstErr = det.error || items.error || scodes.error || quotes.error || methods.error;
+      const firstErr = det.error || items.error || scodes.error || quotes.error || methods.error || vizs.error;
       if (firstErr) this.readerPanelError.set(extractError(firstErr, 'Could not load source panel data'));
       if (det.data) this.selectedDetail.set(det.data as Record<string, unknown>);
       if (items.data) this.sourceClaims.set(items.data as Record<string, unknown>[]);

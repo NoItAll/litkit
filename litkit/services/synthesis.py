@@ -9,8 +9,8 @@ from typing import Any, Literal
 
 import networkx as nx
 
-from .. import cluster_tree, viz_engine, viz_export, viz_spec
-from ..db import AuthorityError, JSON_EACH_SQL, embed_key, json_id_array, require_non_manuscript, promote_record_to_human, require_write_permission
+from .. import viz_engine, viz_export, viz_spec
+from ..db import AuthorityError, JSON_EACH_SQL, json_id_array, require_non_manuscript, promote_record_to_human, require_write_permission
 from ..models import Actor, forbid_user_keys, new_provenance, now_iso, short_id
 from ._common import truncate_label
 from .clusters import (
@@ -41,10 +41,9 @@ from .clusters import (
     rename_cluster,
     resolve_cluster_seeds,
 )
-from .knowledge import get_item, list_items
+from .knowledge import list_items
 from .references import parse_wikilink_prefix
-from .search import embedding_settings, resolve_scope
-from .sources import format_page_ref, get_source, resolve_page_labels, resolve_source_page_labels
+from .sources import format_page_ref, get_source, resolve_source_page_labels
 from .workspace import Workspace, dump_json, valid_slug
 
 
@@ -323,6 +322,24 @@ def apply_viz_patch(
     )
 
 
+def _normalize_grading_viz_scope(ws: Workspace, scope: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate and canonicalize `manuscript_ids` inside a grading visualization scope dict."""
+    if not isinstance(scope, dict) or scope.get("manuscript_ids") is None:
+        return scope
+    raw_mids = scope.get("manuscript_ids")
+    if not isinstance(raw_mids, list):
+        raise ValueError("grading visualization scope.manuscript_ids must be a list")
+    norm_mids: list[str] = []
+    for mid in raw_mids:
+        ms_src = get_source(ws, str(mid))
+        if ms_src["kind"] != "manuscript":
+            raise ValueError("grading visualization scope.manuscript_ids can only reference manuscript sources")
+        root_mid = str(ms_src.get("parent_source_id") or ms_src["id"])
+        if root_mid not in norm_mids:
+            norm_mids.append(root_mid)
+    return {**scope, "manuscript_ids": norm_mids}
+
+
 def save_viz(
     ws: Workspace,
     slug: str,
@@ -349,19 +366,7 @@ def save_viz(
             if src["kind"] != "manuscript":
                 raise ValueError("grading visualizations can only attach to manuscript sources")
             source_id = str(src["id"])
-        if isinstance(scope, dict) and scope.get("manuscript_ids") is not None:
-            raw_mids = scope.get("manuscript_ids")
-            if not isinstance(raw_mids, list):
-                raise ValueError("grading visualization scope.manuscript_ids must be a list")
-            norm_mids: list[str] = []
-            for mid in raw_mids:
-                ms_src = get_source(ws, str(mid))
-                if ms_src["kind"] != "manuscript":
-                    raise ValueError("grading visualization scope.manuscript_ids can only reference manuscript sources")
-                root_mid = str(ms_src.get("parent_source_id") or ms_src["id"])
-                if root_mid not in norm_mids:
-                    norm_mids.append(root_mid)
-            scope = {**scope, "manuscript_ids": norm_mids}
+        scope = _normalize_grading_viz_scope(ws, scope)
     else:
         if source_id:
             source_id = str(get_source(ws, source_id)["id"])
@@ -445,6 +450,11 @@ def patch_viz(
             "approved_at": (existing["approved_at"] or prov.approved_at) if actor == "human" else existing["approved_at"],
         }
         if scope is not None:
+            ex_scope = str(existing["scope"] or "research")
+            if ex_scope == "grading":
+                scope = _normalize_grading_viz_scope(ws, scope)
+            elif isinstance(scope, dict) and scope.get("manuscript_ids") is not None:
+                raise ValueError("manuscript_ids is only valid on grading visualizations")
             updates["scope_json"] = dump_json(scope)
         return tx.update_row("visualizations", {"id": existing["id"]}, updates)
 
