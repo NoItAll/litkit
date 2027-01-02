@@ -680,9 +680,9 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
     const pPick = comp.docChat.onSmallModelChange('litellm/mock-fast');
     const pReset = comp.docChat.onSmallModelChange('');
     await new Promise((r) => setTimeout(r, 0));
-    expect(patchResolvers).toHaveLength(2);
+    expect(patchResolvers).toHaveLength(1);
 
-    // Superseded pick PATCH resolves first -> must NOT clear smallModelTouchedChatId
+    // Superseded pick PATCH resolves first -> must NOT clear smallModelTouchedChatId, and advances queue to reset PATCH
     patchResolvers[0](
       new Response(JSON.stringify({ id: 'gchat-race', source_id: 'ms-1', scope: { small_model: 'litellm/mock-fast' }, messages: [] }), {
         status: 200,
@@ -690,6 +690,8 @@ describe('GradingComponent — manuscript chat Secondary LLM (TEST-M2)', () => {
       }),
     );
     await pPick;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(patchResolvers).toHaveLength(2);
 
     const baseEv = {
       content: 'Audit citations',

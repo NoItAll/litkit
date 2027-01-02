@@ -3,6 +3,7 @@ import { FormsModule } from '@angular/forms';
 import { ApiService } from '../core/api.service';
 import {
   COMPACT_SLASH_OPT,
+  type ChatContextUsage,
   type ChatVizEvent,
   type ContextPageChip,
   DEFAULT_SLASH_MODES,
@@ -10,9 +11,10 @@ import {
   type SlashOptionGroup,
   type SlashOptionKind,
   VIZ_SLASH_OPT,
+  computeChatContextUsage,
   extractMsgVizEvents,
+  formatLibrarySummary,
   formatMsgRotationNotice,
-  formatTokens,
   groupContextPageChips,
   groupSlashModes,
   isPermissionToolError,
@@ -29,8 +31,9 @@ import { EventsService } from '../core/events.service';
 import { formatPageRef } from '../core/page-labels';
 import { type ReferenceSuggestion, fetchReferenceSuggestions } from '../core/reference-suggest';
 import { ToastService } from '../core/toast.service';
-import { capitalize, citedItems, extractError, shortModelName } from '../core/ui-utils';
+import { capitalize, extractError, shortModelName } from '../core/ui-utils';
 import { ChatLiveStream, ChatLiveTool, QueuedChatMessage, WorkspaceStateService } from '../core/workspace-state.service';
+import { ChatContextBarComponent } from './chat-context-bar.component';
 import { ChatContextPopoverComponent } from './chat-context-popover.component';
 import { ChatLinkPopoverComponent } from './chat-link-popover.component';
 import { ChatMessageListComponent } from './chat-message-list.component';
@@ -41,6 +44,7 @@ import {
   ChatOptionsPopoverComponent,
 } from './chat-options-popover.component';
 import { ChatPageContextPopoverComponent } from './chat-page-context-popover.component';
+import { ChatQueueTrayComponent } from './chat-queue-tray.component';
 
 export {
   type ContextPageChip,
@@ -97,140 +101,41 @@ interface PendingSend {
   standalone: true,
   imports: [
     FormsModule,
+    ChatContextBarComponent,
     ChatContextPopoverComponent,
     ChatLinkPopoverComponent,
     ChatMessageListComponent,
     ChatModelPopoverComponent,
     ChatOptionsPopoverComponent,
     ChatPageContextPopoverComponent,
+    ChatQueueTrayComponent,
   ],
   template: `
     <div class="chat-shell">
       @if (showContextBar()) {
-        <div class="context-bar">
-          @for (chip of contextChips(); track $index) {
-            <span class="chip">{{ chip }}</span>
-          }
-
-          @if (isDocChat()) {
-            @if (totalPages() > 0 && currentPage()) {
-              <button
-                type="button"
-                class="chip ctx-toggle-chip"
-                [class.ctx-chip-on]="includeCurrentPage()"
-                [disabled]="isRunning() || !chat()"
-                (click)="toggleIncludeCurrentPage()"
-                [title]="includeCurrentPage()
-                  ? 'Current page text (' + currentPageLabel() + ') is loaded into chat context — click to turn off'
-                  : 'Click to automatically include the text of the current page (' + currentPageLabel() + ') in chat context'"
-              >
-                {{ includeCurrentPage() ? '✓ ' : '+ ' }}Current page ({{ currentPageLabel() }})
-              </button>
-            } @else if (totalPages() === 0) {
-              <button
-                type="button"
-                class="chip ctx-toggle-chip"
-                [class.ctx-chip-on]="includeCurrentPage()"
-                [disabled]="isRunning() || !chat()"
-                (click)="toggleIncludeCurrentPage()"
-                [title]="includeCurrentPage()
-                  ? 'Full document text is loaded into chat context — click to turn off'
-                  : 'Click to include document text in chat context'"
-              >
-                {{ includeCurrentPage() ? '✓ ' : '+ ' }}Document text
-              </button>
-            }
-
-            @for (chip of contextPageChips(); track chip.key) {
-              <span class="chip linked-chip page-chip">
-                <span class="page-chip-lbl">{{ chip.label }}</span>
-                <button
-                  type="button"
-                  class="linked-chip-x"
-                  [disabled]="isRunning() || !chat()"
-                  (click)="removeContextPages(chip.pages)"
-                  [attr.aria-label]="'Remove ' + chip.label"
-                >
-                  ×
-                </button>
-              </span>
-            }
-
-            @if (totalPages() > 0) {
-              <button
-                type="button"
-                class="chip ctx-toggle-chip"
-                [class.ctx-chip-on]="pageContextMenuOpen()"
-                [attr.aria-expanded]="pageContextMenuOpen()"
-                [disabled]="isRunning() || !chat()"
-                (click)="togglePageContextMenu($event)"
-                title="Load whole pages (e.g. 1, 3-5) or choose annotations for chat context"
-              >
-                + Pages
-              </button>
-            }
-
-            @if (annotations().length > 0 || mode() === 'manuscript') {
-              @if (includeAnnotations()) {
-                <span class="chip linked-chip ann-ctx-chip">
-                  <button
-                    type="button"
-                    class="linked-chip-open"
-                    [attr.aria-expanded]="pageContextMenuOpen()"
-                    [disabled]="isRunning() || !chat()"
-                    (click)="togglePageContextMenu($event)"
-                    [title]="mode() === 'manuscript' && annotations().length === 0
-                      ? 'Dossier annotations & margin notes are loaded in chat — click × to exclude'
-                      : 'Your annotations & notes are loaded in chat — click to choose specific annotations or × to exclude'"
-                  >
-                    Annotations@if (annotations().length > 0) { ({{ activeAnnotationsCountLabel() }})}
-                  </button>
-                  <button
-                    type="button"
-                    class="linked-chip-x"
-                    [disabled]="isRunning() || !chat()"
-                    (click)="onToggleIncludeAnnotations(false)"
-                    aria-label="Exclude annotations from chat"
-                    title="Exclude annotations from chat"
-                  >
-                    ×
-                  </button>
-                </span>
-              } @else {
-                <button
-                  type="button"
-                  class="chip ctx-toggle-chip"
-                  [disabled]="isRunning() || !chat()"
-                  (click)="onToggleIncludeAnnotations(true)"
-                  title="Include your annotations & margin notes in chat context"
-                >
-                  + Annotations@if (annotations().length > 0) { ({{ annotations().length }})}
-                </button>
-              }
-            }
-          }
-
-          @for (ref of visibleLinkedRefs(); track ref) {
-            <span class="chip linked-chip">
-              <button
-                type="button"
-                class="linked-chip-open"
-                (click)="citeModal.openTarget(ref)"
-                [title]="'Inspect ' + ref"
-              >
-                {{ linkedLabel(ref) }}
-              </button>
-              <button
-                type="button"
-                class="linked-chip-x"
-                (click)="removeLinkedRef(ref)"
-                aria-label="Unlink item"
-              >
-                ×
-              </button>
-            </span>
-          }
-        </div>
+        <lk-chat-context-bar
+          [mode]="mode()"
+          [isDocChat]="isDocChat()"
+          [disabled]="isRunning() || !chat()"
+          [contextChips]="contextChips()"
+          [totalPages]="totalPages()"
+          [currentPage]="currentPage()"
+          [currentPageLabel]="currentPageLabel()"
+          [includeCurrentPage]="includeCurrentPage()"
+          [contextPageChips]="contextPageChips()"
+          [pageContextMenuOpen]="pageContextMenuOpen()"
+          [annotationsCount]="annotations().length"
+          [includeAnnotations]="includeAnnotations()"
+          [activeAnnotationsCountLabel]="activeAnnotationsCountLabel()"
+          [visibleLinkedRefs]="visibleLinkedRefs()"
+          [linkedLabel]="linkedLabelBound"
+          (toggleIncludeCurrentPage)="toggleIncludeCurrentPage()"
+          (removeContextPages)="removeContextPages($event)"
+          (togglePageContextMenu)="togglePageContextMenu($event)"
+          (toggleIncludeAnnotations)="onToggleIncludeAnnotations($event)"
+          (openLinkedRef)="citeModal.openTarget($event)"
+          (removeLinkedRef)="removeLinkedRef($event)"
+        />
       }
 
       <div class="messages-wrap">
@@ -414,74 +319,20 @@ interface PendingSend {
         }
 
         @if (queuedMessages().length > 0) {
-          <div class="queue-tray" role="region" aria-label="Queued chat messages">
-            <div class="queue-tray-head">
-              <span class="queue-tray-title">
-                Queued ({{ queuedMessages().length }})@if (queuePaused()) { <span class="queue-paused-tag">Paused</span>}
-              </span>
-              <div class="queue-tray-actions">
-                @if (queuePaused() || !isRunning()) {
-                  <button
-                    type="button"
-                    class="ghost sm queue-act-btn"
-                    [disabled]="isRunning()"
-                    (click)="resumeQueue()"
-                    title="Send the next queued message now"
-                  >
-                    Send next
-                  </button>
-                }
-                <button
-                  type="button"
-                  class="ghost sm queue-act-btn"
-                  (click)="clearQueue()"
-                  title="Remove all queued messages"
-                >
-                  Clear
-                </button>
-              </div>
-            </div>
-            <ul class="queue-list">
-              @for (q of queuedMessages(); track q.id; let idx = $index) {
-                <li class="queue-item">
-                  <span class="queue-idx mono muted">{{ idx + 1 }}.</span>
-                  <span class="queue-text" [title]="q.rawDraft">
-                    @if (isVizCommandText(q.content)) {
-                      <span class="slash-bubble-tag queue-stance subagent-tag" title="Invokes the visualizer subagent">Subagent · /viz</span>
-                    }
-                    @if (q.stance && q.stance !== 'discuss' && q.stance !== 'ask') {
-                      <span class="stance-tag slash-bubble-tag queue-stance mode-tag" title="Discussion mode">Mode · /{{ q.stance }}</span>
-                    }
-                    <span>{{ isVizCommandText(q.content) ? stripVizCommandText(q.content) : q.content }}</span>
-                  </span>
-                  <div class="queue-item-btns">
-                    <button
-                      type="button"
-                      class="ghost sm queue-item-btn"
-                      (click)="editQueuedMessage(q)"
-                      title="Move back into composer to edit"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      class="ghost sm queue-item-btn"
-                      (click)="removeQueuedMessage(q.id)"
-                      aria-label="Remove queued message"
-                      title="Remove from queue"
-                    >
-                      ×
-                    </button>
-                  </div>
-                </li>
-              }
-            </ul>
-          </div>
+          <lk-chat-queue-tray
+            [queuedMessages]="queuedMessages()"
+            [queuePaused]="queuePaused()"
+            [isRunning]="isRunning()"
+            (resumeQueue)="resumeQueue()"
+            (clearQueue)="clearQueue()"
+            (editQueued)="editQueuedMessage($event)"
+            (removeQueued)="removeQueuedMessage($event)"
+          />
         }
 
         @if (chat() && activeOptionsCount() > 0) {
           <div class="active-options-bar" role="group" aria-label="Active chat options">
-            @if ((mode() === 'reader' || mode() === 'manuscript') && fullSource()) {
+            @if (isDocChat() && fullSource()) {
               <span class="active-opt-chip active-opt-warn">
                 <button
                   type="button"
@@ -529,7 +380,7 @@ interface PendingSend {
               </span>
             }
 
-            @if ((mode() === 'reader' || mode() === 'manuscript') && searchLibrary()) {
+            @if (isDocChat() && searchLibrary()) {
               <span class="active-opt-chip">
                 <button
                   type="button"
@@ -692,14 +543,6 @@ interface PendingSend {
       border-radius: var(--radius);
       overflow: hidden;
     }
-    .context-bar {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.35rem;
-      padding: 0.5rem 0.85rem;
-      border-bottom: 1px solid var(--border);
-      background: var(--surface-2);
-    }
     .messages-wrap {
       position: relative;
       flex: 1 1 auto;
@@ -715,26 +558,6 @@ interface PendingSend {
       display: flex;
       flex-direction: column;
       gap: 0.95rem;
-    }
-    .slash-bubble-tag {
-      display: inline-flex;
-      align-items: center;
-      padding: 0.04rem 0.38rem;
-      border-radius: 999px;
-      font-family: var(--font-mono);
-      font-size: 0.69rem;
-      font-weight: 650;
-      line-height: 1.35;
-      margin-bottom: 0;
-    }
-    .slash-bubble-tag.mode-tag {
-      background: var(--surface);
-      color: var(--accent);
-      border: 1px solid var(--border);
-    }
-    .slash-bubble-tag.subagent-tag {
-      background: var(--ai-bg);
-      color: var(--ai-fg);
     }
     .composer {
       position: relative;
@@ -871,12 +694,6 @@ interface PendingSend {
       font-weight: 700;
       line-height: 1.3;
     }
-    .opt-sec-meta {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: baseline;
-      gap: 0.35rem;
-    }
     .options-lbl {
       overflow: hidden;
       text-overflow: ellipsis;
@@ -912,7 +729,7 @@ interface PendingSend {
       color: var(--ai-fg);
       border-color: var(--ai-fg);
     }
-    .active-opt-open, .active-opt-lbl {
+    .active-opt-open {
       min-height: 0;
       padding: 0;
       border: 0;
@@ -951,145 +768,10 @@ interface PendingSend {
       font-size: 0.8rem;
       line-height: 1.35;
     }
-    .queue-tray {
-      display: flex;
-      flex-direction: column;
-      gap: 0.25rem;
-      padding: 0.35rem 0.5rem;
-      border: 1px solid var(--border);
-      border-radius: var(--radius-sm);
-      background: var(--surface);
-      font-size: 0.78rem;
-    }
-    .queue-tray-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.4rem;
-    }
-    .queue-tray-title {
-      font-weight: 620;
-      color: var(--muted);
-      display: inline-flex;
-      align-items: center;
-      gap: 0.35rem;
-    }
-    .queue-paused-tag {
-      padding: 0.02rem 0.35rem;
-      border-radius: 999px;
-      background: var(--warn-bg);
-      color: var(--warn-fg);
-      font-size: 0.7rem;
-      font-weight: 600;
-    }
-    .queue-tray-actions {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.2rem;
-    }
-    .queue-act-btn, .queue-item-btn {
-      min-height: 22px;
-      padding: 0.08rem 0.38rem;
-      font-size: 0.73rem;
-    }
-    .queue-list {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 0.2rem;
-      max-height: 112px;
-      overflow-y: auto;
-    }
-    .queue-item {
-      display: flex;
-      align-items: center;
-      gap: 0.35rem;
-      padding: 0.2rem 0.3rem;
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-    }
-    .queue-idx { font-size: 0.72rem; flex: 0 0 auto; }
-    .queue-text {
-      flex: 1 1 auto;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      color: var(--text);
-    }
-    .queue-stance { margin-bottom: 0; margin-right: 0.3rem; }
-    .queue-item-btns {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.15rem;
-      flex: 0 0 auto;
-    }
-    .linked-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.2rem;
-      padding: 0.1rem 0.35rem 0.1rem 0.5rem;
-      background: var(--accent-soft);
-      color: var(--accent);
-      border-color: var(--border);
-      max-width: 220px;
-    }
-    .linked-chip-open {
-      min-height: 0;
-      padding: 0;
-      border: 0;
-      background: transparent;
-      color: inherit;
-      font-size: 0.76rem;
-      font-weight: 550;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      max-width: 180px;
-    }
-    .linked-chip-open:hover { text-decoration: underline; background: transparent; }
-    .linked-chip-x {
-      min-height: 16px;
-      min-width: 16px;
-      padding: 0;
-      border: 0;
-      border-radius: 50%;
-      background: transparent;
-      color: var(--muted);
-      font-size: 0.82rem;
-      line-height: 1;
-    }
-    .linked-chip-x:hover { color: var(--danger-fg); background: var(--danger-bg); }
     .ctx-trigger { font-size: 0.72rem; padding: 0.15rem 0.45rem; color: var(--muted); }
     .ctx-trigger.ctx-warn { color: var(--warn-fg, #b45309); border-color: var(--warn-border, rgba(217, 119, 6, 0.45)); }
     .ctx-trigger.ctx-danger { color: var(--danger-fg); border-color: var(--danger-fg); background: var(--danger-bg); }
     .compact-trigger { font-size: 0.72rem; padding: 0.15rem 0.45rem; }
-    .ctx-toggle-chip {
-      cursor: pointer;
-      border-style: dashed;
-      background: var(--surface);
-      color: var(--muted);
-      font-size: 0.75rem;
-      min-height: 22px;
-      padding: 0.08rem 0.48rem;
-    }
-    .ctx-toggle-chip:not(:disabled):hover {
-      border-color: var(--accent);
-      color: var(--accent);
-      background: var(--accent-soft);
-    }
-    .ctx-toggle-chip.ctx-chip-on {
-      border-style: solid;
-      border-color: var(--accent);
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 560;
-    }
-    .page-chip { max-width: 150px; }
-    .page-chip-lbl { font-size: 0.75rem; font-weight: 550; white-space: nowrap; }
-    .ann-ctx-chip { background: var(--surface); color: var(--text); border-color: var(--border-strong); }
   `],
 })
 export class ChatPanelComponent implements OnDestroy {
@@ -1099,7 +781,6 @@ export class ChatPanelComponent implements OnDestroy {
   private readonly ws = inject(WorkspaceStateService);
   private readonly toast = inject(ToastService);
   readonly String = String;
-  readonly Math = Math;
 
   readonly chat = input<Record<string, unknown> | null>(null);
   readonly mode = input<'reader' | 'synth' | 'manuscript' | 'grading'>('synth');
@@ -1164,7 +845,6 @@ export class ChatPanelComponent implements OnDestroy {
     const cid = this.chatId();
     return cid ? (this.ws.chatErrors()[cid] ?? '') : '';
   });
-  readonly citedItems = citedItems;
   /** The reply whose citations are drawn as a map. */
   readonly mapped = signal<Record<string, unknown> | null>(null);
   readonly mappedAlso = signal<string[]>([]);
@@ -1193,6 +873,7 @@ export class ChatPanelComponent implements OnDestroy {
   readonly isAnnotationSelectedBound = (id: string): boolean => this.isAnnotationSelected(id);
   readonly formatAnnotationLocBound = (ann: Record<string, unknown>): string => this.formatAnnotationLoc(ann);
   readonly formatVariantBound = (v: string): string => this.formatVariant(v);
+  readonly linkedLabelBound = (ref: string): string => this.linkedLabel(ref);
 
   readonly pageRangeDraft = signal('');
   readonly annPickerOpen = signal(false);
@@ -1207,8 +888,9 @@ export class ChatPanelComponent implements OnDestroy {
   readonly libSourceOptions = signal<ChatLibSourceOption[]>([]);
   readonly libSourceQuery = signal('');
   private libOptionsLoaded = false;
-  private libOptionsInFlight = false;
+  private libOptionsReqSeq = 0;
   private libOptionsFailed = false;
+  private destroyed = false;
   readonly linkQuery = signal('');
   readonly linkKindFilter = signal('');
   readonly linkSuggestions = signal<ReferenceSuggestion[]>([]);
@@ -1484,41 +1166,28 @@ export class ChatPanelComponent implements OnDestroy {
       .slice(0, 40);
   });
 
-  readonly librarySummary = computed<string>(() => {
-    if (!this.searchLibrary()) return '';
-    const cols = this.libraryCollections();
-    const srcs = this.librarySources();
-    if (cols.length === 0 && srcs.length === 0) return 'Library: All';
-    const parts: string[] = [];
-    if (cols.length === 1) {
-      const found = this.libCollectionOptions().find((c) => c.id === cols[0] || c.name === cols[0] || c.path === cols[0]);
-      parts.push(found ? found.name : '1 col');
-    } else if (cols.length > 1) {
-      parts.push(`${cols.length} cols`);
-    }
-    if (srcs.length === 1) {
-      const found = this.libSourceOptions().find((s) => s.id === srcs[0] || s.slug === srcs[0]);
-      parts.push(found ? found.slug : '1 source');
-    } else if (srcs.length > 1) {
-      parts.push(`${srcs.length} sources`);
-    }
-    return `Library: ${parts.join(' · ')}`;
-  });
+  readonly librarySummary = computed<string>(() =>
+    formatLibrarySummary({
+      searchLibrary: this.searchLibrary(),
+      collections: this.libraryCollections(),
+      sources: this.librarySources(),
+      collectionOptions: this.libCollectionOptions(),
+      sourceOptions: this.libSourceOptions(),
+    }),
+  );
 
   readonly activeOptionsCount = computed<number>(() => {
     if (this.mode() === 'grading') return 0;
     let count = 0;
     if (this.propose()) count += 1;
-    if (this.mode() === 'reader' || this.mode() === 'manuscript') {
+    if (this.isDocChat()) {
       if (this.fullSource()) count += 1;
       if (this.searchLibrary()) count += 1;
     }
     return count;
   });
 
-  readonly hasSlowOption = computed<boolean>(
-    () => (this.mode() === 'reader' || this.mode() === 'manuscript') && this.fullSource(),
-  );
+  readonly hasSlowOption = computed<boolean>(() => this.isDocChat() && this.fullSource());
 
   readonly compactModelLabel = computed<string>(() => {
     const raw = this.effectiveModelId();
@@ -1560,81 +1229,16 @@ export class ChatPanelComponent implements OnDestroy {
     return m ? shortModelName(m) : 'Secondary LLM';
   });
 
-  readonly contextUsage = computed<{
-    tokens: number;
-    limit: number | null;
-    pct: number | null;
-    input: number;
-    output: number;
-    cacheRead: number;
-    estimated: boolean;
-    rotated: boolean;
-    carriedMessages: number;
-    totalMessages: number;
-    hasBrief: boolean;
-    compactedAt: string;
-    level: 'ok' | 'warn' | 'danger';
-    label: string;
-    title: string;
-  } | null>(() => {
-    const ch = this.effectiveChat();
-    if (!ch) return null;
-    const liveU = this.liveStream()?.usage ?? null;
-    const useLive = Boolean(liveU && liveU.tokens > 0);
-    const saved = (ch['context_usage'] as Record<string, unknown> | null | undefined) ?? null;
-    const savedTokens = Number(saved?.['tokens'] ?? 0);
-    let tokens = 0;
-    let estimated = false;
-    if (useLive && liveU) {
-      tokens = liveU.tokens;
-      estimated = Boolean(liveU.estimated);
-    } else if (Number.isFinite(savedTokens) && savedTokens > 0) {
-      tokens = savedTokens;
-      estimated = Boolean(saved?.['estimated']);
-    } else if (!saved?.['compacted']) {
-      // Fallback estimate for legacy chats that have messages predating persisted context_usage
-      let msgChars = 0;
-      for (const m of this.messages()) {
-        if (m['role'] === 'user' || m['role'] === 'assistant') {
-          msgChars += String(m['content'] ?? '').length;
-        }
-      }
-      if (msgChars > 0) {
-        tokens = Math.max(1, Math.round(msgChars / 4));
-        estimated = true;
-      }
-    }
-    const savedLim = Number(saved?.['limit'] ?? 0);
-    const savedModel = String(saved?.['model'] ?? '').trim();
+  readonly contextUsage = computed<ChatContextUsage | null>(() => {
     const effModel = this.effectiveModelId();
-    const modelLim = this.ws.modelContextLimit(effModel);
-    const canUseSavedLim = this.ws.models().length === 0 || !savedModel || savedModel === effModel;
-    const limit = modelLim ?? (canUseSavedLim && Number.isFinite(savedLim) && savedLim > 0 ? Math.round(savedLim) : null);
-    const pct = limit ? Math.round((tokens / limit) * 100) : null;
-    const level: 'ok' | 'warn' | 'danger' = pct !== null && pct >= 90 ? 'danger' : pct !== null && pct >= 75 ? 'warn' : 'ok';
-    const prefix = estimated && tokens > 0 ? '~' : '';
-    const tokText = tokens > 0 ? this.formatTokens(tokens) : '0';
-    const label = limit ? `${prefix}${tokText} / ${this.formatTokens(limit)}` : `${prefix}${tokText} tok`;
-    const title = limit
-      ? `Context size: ${prefix}${Math.round(tokens).toLocaleString()} / ${limit.toLocaleString()} tokens (${pct}%)`
-      : `Context size: ${prefix}${Math.round(tokens).toLocaleString()} tokens`;
-    return {
-      tokens: Math.round(tokens),
-      limit,
-      pct,
-      input: useLive && liveU ? Number(liveU.input ?? 0) : Number(saved?.['input'] ?? 0),
-      output: useLive && liveU ? Number(liveU.output ?? 0) : Number(saved?.['output'] ?? 0),
-      cacheRead: useLive && liveU ? Number(liveU.cache_read ?? 0) : Number(saved?.['cache_read'] ?? 0),
-      estimated,
-      rotated: Boolean(saved?.['rotated']),
-      carriedMessages: Number(saved?.['carried_messages'] ?? 0) || 0,
-      totalMessages: Number(saved?.['total_messages'] ?? 0) || 0,
-      hasBrief: Boolean(saved?.['has_brief']),
-      compactedAt: String(saved?.['compacted_at'] ?? ''),
-      level,
-      label,
-      title,
-    };
+    return computeChatContextUsage({
+      chat: this.effectiveChat(),
+      messages: this.messages(),
+      liveUsage: this.liveStream()?.usage ?? null,
+      effectiveModelId: effModel,
+      modelContextLimit: this.ws.modelContextLimit(effModel),
+      modelsCount: this.ws.models().length,
+    });
   });
 
   readonly composerPlaceholder = computed(() => {
@@ -1758,26 +1362,22 @@ export class ChatPanelComponent implements OnDestroy {
       }
       this.libOptionsLoaded = false;
       this.libOptionsFailed = false;
-      if (
-        this.optionsMenuOpen() &&
-        (this.mode() === 'reader' || this.mode() === 'manuscript') &&
-        this.searchLibrary()
-      ) {
+      if (this.optionsMenuOpen() && this.isDocChat() && this.searchLibrary()) {
         void this.loadLibraryScopeOptions();
       }
     });
 
     effect(() => {
-      const m = this.mode();
+      const isDoc = this.isDocChat();
       const sl = this.searchLibrary();
       const cols = this.libraryCollections();
       const srcs = this.librarySources();
       if (
-        (m === 'reader' || m === 'manuscript') &&
+        isDoc &&
         sl &&
         (cols.length > 0 || srcs.length > 0) &&
         !this.libOptionsLoaded &&
-        !this.libOptionsInFlight &&
+        !this.libScopeLoading() &&
         !this.libOptionsFailed
       ) {
         void this.loadLibraryScopeOptions();
@@ -1942,6 +1542,7 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     if (this.linkTimer) {
       clearTimeout(this.linkTimer);
       this.linkTimer = null;
@@ -1960,22 +1561,35 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   private scheduleReconcilePoll(chatId: string, delayMs = 3000): void {
+    if (this.destroyed) return;
     if (this.reconcilePollTimer) {
       clearTimeout(this.reconcilePollTimer);
       this.reconcilePollTimer = null;
     }
     this.reconcilePollTimer = setTimeout(() => {
       this.reconcilePollTimer = null;
-      if (this.chatId() !== chatId || this.sending()) return;
+      if (this.destroyed || this.chatId() !== chatId || this.sending()) return;
       void this.reconcileChatFromServer(chatId);
     }, delayMs);
   }
 
+  private applySyncedChat(chatId: string, updated: Record<string, unknown>, fromBase: Record<string, unknown> | null): void {
+    if (this.chatId() === chatId) {
+      this.syncedOverrideFromBase = fromBase;
+      this.syncedChatOverride.set(updated);
+    }
+    this.chatUpdated.emit(updated);
+    if (this.hasChatCaughtUp(this.chat(), updated)) {
+      this.syncedOverrideFromBase = null;
+      this.syncedChatOverride.set(null);
+    }
+  }
+
   private async reconcileChatFromServer(chatId: string): Promise<void> {
-    if (!chatId || isDraftChatId(chatId)) return;
+    if (this.destroyed || !chatId || isDraftChatId(chatId)) return;
     const seq = ++this.reconcileSeq;
     const rescheduleOnError = () => {
-      if (seq === this.reconcileSeq && this.chatId() === chatId && !this.sending()) {
+      if (!this.destroyed && seq === this.reconcileSeq && this.chatId() === chatId && !this.sending()) {
         const delay = this.reconcileBackoffMs;
         this.reconcileBackoffMs = Math.min(15_000, this.reconcileBackoffMs * 2);
         this.scheduleReconcilePoll(chatId, delay);
@@ -1987,7 +1601,7 @@ export class ChatPanelComponent implements OnDestroy {
       if (ch?.['kind']) query.kind = String(ch['kind']);
       if (ch?.['source_id']) query.source_id = String(ch['source_id']);
       const res = await this.api.client.GET('/api/chats', { params: { query } });
-      if (seq !== this.reconcileSeq || this.chatId() !== chatId) return;
+      if (this.destroyed || seq !== this.reconcileSeq || this.chatId() !== chatId) return;
       if (res.error || !res.data) {
         rescheduleOnError();
         return;
@@ -2000,13 +1614,7 @@ export class ChatPanelComponent implements OnDestroy {
       const found = (res.data as Record<string, unknown>[]).find((c) => String(c['id'] ?? '') === chatId);
       if (!found) return;
       if (!this.hasChatCaughtUp(this.chat(), found)) {
-        this.syncedOverrideFromBase = null;
-        this.syncedChatOverride.set(found);
-        this.chatUpdated.emit(found);
-        if (this.hasChatCaughtUp(this.chat(), found)) {
-          this.syncedOverrideFromBase = null;
-          this.syncedChatOverride.set(null);
-        }
+        this.applySyncedChat(chatId, found, null);
       }
       if (Boolean(found['running']) && !this.sending()) {
         this.scheduleReconcilePoll(chatId);
@@ -2035,10 +1643,14 @@ export class ChatPanelComponent implements OnDestroy {
     this.stop.emit();
     if (cid && !isDraftChatId(cid) && !this.sending()) {
       try {
-        await this.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: cid } } });
-      } catch {
-        // Ignore stop errors
+        const res = await this.api.client.POST('/api/chats/{chat_id}/stop', { params: { path: { chat_id: cid } } });
+        if (res.error) {
+          this.toast.show(extractError(res.error, 'Could not stop chat'), 'error');
+        }
+      } catch (err) {
+        this.toast.show(extractError(err, 'Could not stop chat'), 'error');
       }
+      if (this.destroyed) return;
       this.ws.clearChatStream(cid);
       void this.reconcileChatFromServer(cid);
     }
@@ -2102,15 +1714,7 @@ export class ChatPanelComponent implements OnDestroy {
           pending.prevCount = Math.max(0, pending.prevCount - removed);
         }
         if (updated && String(updated['id'] ?? '') === cid) {
-          if (this.chatId() === cid) {
-            this.syncedOverrideFromBase = this.chat();
-            this.syncedChatOverride.set(updated);
-          }
-          this.chatUpdated.emit(updated);
-          if (this.hasChatCaughtUp(this.chat(), updated)) {
-            this.syncedOverrideFromBase = null;
-            this.syncedChatOverride.set(null);
-          }
+          this.applySyncedChat(cid, updated, this.chat());
         }
         const undone = (data['undone_revisions'] as unknown[] | undefined)?.length ?? 0;
         const deletedTurn = Boolean(data['deleted_user_message']);
@@ -2179,12 +1783,7 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   toggleOptionsMenu(ev: Event): void {
-    if (
-      this.toggleMenu('options', ev) &&
-      (this.mode() === 'reader' || this.mode() === 'manuscript') &&
-      this.searchLibrary() &&
-      !this.libOptionsLoaded
-    ) {
+    if (this.toggleMenu('options', ev) && this.isDocChat() && this.searchLibrary() && !this.libOptionsLoaded) {
       this.libOptionsFailed = false;
       void this.loadLibraryScopeOptions();
     }
@@ -2339,16 +1938,10 @@ export class ChatPanelComponent implements OnDestroy {
         return;
       }
       const updated = res.data as Record<string, unknown>;
-      if (this.chatId() === cid) {
-        this.syncedOverrideFromBase = this.chat();
-        this.syncedChatOverride.set(updated);
+      if (!this.destroyed) {
+        this.applySyncedChat(cid, updated, this.chat());
+        this.toast.show('Chat history compacted', 'success');
       }
-      this.chatUpdated.emit(updated);
-      if (this.hasChatCaughtUp(this.chat(), updated)) {
-        this.syncedOverrideFromBase = null;
-        this.syncedChatOverride.set(null);
-      }
-      this.toast.show('Chat history compacted', 'success');
     } catch {
       const msg = 'Could not compact chat history — network error';
       this.ws.setChatError(cid, msg);
@@ -2403,8 +1996,7 @@ export class ChatPanelComponent implements OnDestroy {
   }
 
   private async loadLibraryScopeOptions(): Promise<void> {
-    if (this.libOptionsInFlight) return;
-    this.libOptionsInFlight = true;
+    const seq = ++this.libOptionsReqSeq;
     this.libOptionsFailed = false;
     this.libScopeLoading.set(true);
     try {
@@ -2412,6 +2004,7 @@ export class ChatPanelComponent implements OnDestroy {
         this.api.client.GET('/api/collections'),
         this.api.client.GET('/api/sources', { params: { query: { include_manuscripts: false } } }),
       ]);
+      if (this.destroyed || seq !== this.libOptionsReqSeq) return;
       if (cRes.error || sRes.error) {
         this.libOptionsFailed = true;
         return;
@@ -2434,10 +2027,13 @@ export class ChatPanelComponent implements OnDestroy {
       this.libSourceOptions.set(srcs);
       this.libOptionsLoaded = true;
     } catch {
-      this.libOptionsFailed = true;
+      if (!this.destroyed && seq === this.libOptionsReqSeq) {
+        this.libOptionsFailed = true;
+      }
     } finally {
-      this.libOptionsInFlight = false;
-      this.libScopeLoading.set(false);
+      if (!this.destroyed && seq === this.libOptionsReqSeq) {
+        this.libScopeLoading.set(false);
+      }
     }
   }
 
@@ -2475,7 +2071,7 @@ export class ChatPanelComponent implements OnDestroy {
         kind: this.linkKindFilter() || undefined,
         limit: 25,
       });
-      if (seq !== this.linkReqSeq) return;
+      if (this.destroyed || seq !== this.linkReqSeq) return;
       if (res) {
         this.linkSuggestions.set(res.items);
         this.labelCache.update((m) => {
@@ -2487,9 +2083,9 @@ export class ChatPanelComponent implements OnDestroy {
         });
       }
     } catch {
-      if (seq === this.linkReqSeq) this.linkSuggestions.set([]);
+      if (!this.destroyed && seq === this.linkReqSeq) this.linkSuggestions.set([]);
     } finally {
-      if (seq === this.linkReqSeq) this.linkLoading.set(false);
+      if (!this.destroyed && seq === this.linkReqSeq) this.linkLoading.set(false);
     }
   }
 
@@ -2510,9 +2106,6 @@ export class ChatPanelComponent implements OnDestroy {
     this.ws.setChatDraft(this.chatId(), text);
   }
 
-  readonly isPermissionToolError = isPermissionToolError;
-  readonly isSubagentTool = isSubagentTool;
-  readonly toolDetailTitle = toolDetailTitle;
   readonly isVizCommandText = isVizCommandText;
   readonly stripVizCommandText = stripVizCommandText;
 
@@ -2568,7 +2161,6 @@ export class ChatPanelComponent implements OnDestroy {
     return formatMsgRotationNotice(m);
   }
 
-  readonly formatTokens = formatTokens;
   readonly shortModel = shortModelName;
 
   onDraftInput(val: string): void {
@@ -2588,30 +2180,42 @@ export class ChatPanelComponent implements OnDestroy {
     this.slashIndex.set(0);
   }
 
-  pickSlashMode(opt: SlashModeOption): void {
-    const typedSlash = this.slashQuery() !== null;
+  private applySlashSelection(
+    opt: SlashModeOption,
+    opts: { clearDraftOnAction: boolean; preserveDraftForViz: boolean; insertModePrefix: boolean; focusComposer: boolean },
+  ): void {
     this.slashButtonOpen.set(false);
     if (opt.isAction && opt.key === 'compact') {
-      if (typedSlash) this.setDraft('');
+      if (opts.clearDraftOnAction) this.setDraft('');
       void this.compactChat();
       return;
     }
     if (opt.key === 'viz') {
       const cur = this.draft().trim();
-      const next = typedSlash || !cur ? '/viz ' : `/viz ${cur}`;
-      this.setDraft(next);
+      this.setDraft(opts.preserveDraftForViz && cur ? `/viz ${cur}` : '/viz ');
       queueMicrotask(() => this.draftInput()?.nativeElement.focus());
       return;
     }
-    if (typedSlash) {
-      // User typed /... -> insert command prefix for either one-shot prompt or immediate Enter to switch mode
+    if (opts.insertModePrefix) {
       this.setDraft(`${opt.command} `);
     } else {
-      // User clicked toolbar mode menu -> switch sticky mode immediately
+      if (opts.clearDraftOnAction) this.setDraft('');
       this.stanceChange.emit(opt.key);
       this.toast.show(opt.key === 'discuss' ? 'Discuss mode' : `${opt.label} mode active`, 'info');
     }
-    queueMicrotask(() => this.draftInput()?.nativeElement.focus());
+    if (opts.focusComposer) {
+      queueMicrotask(() => this.draftInput()?.nativeElement.focus());
+    }
+  }
+
+  pickSlashMode(opt: SlashModeOption): void {
+    const typedSlash = this.slashQuery() !== null;
+    this.applySlashSelection(opt, {
+      clearDraftOnAction: typedSlash,
+      preserveDraftForViz: !typedSlash,
+      insertModePrefix: typedSlash,
+      focusComposer: true,
+    });
   }
 
   private parseLeadingSlash(raw: string): { mode: string | null; rest: string } {
@@ -2652,39 +2256,24 @@ export class ChatPanelComponent implements OnDestroy {
         const picked = list[this.slashIndex()] ?? list[0];
         if (this.slashButtonOpen() && this.slashQuery() === null && picked) {
           ev.preventDefault();
-          this.slashButtonOpen.set(false);
-          if (picked.isAction && picked.key === 'compact') {
-            void this.compactChat();
-            return;
-          }
-          if (picked.key === 'viz') {
-            const cur = this.draft().trim();
-            this.setDraft(cur ? `/viz ${cur}` : '/viz ');
-            queueMicrotask(() => this.draftInput()?.nativeElement.focus());
-            return;
-          }
-          this.stanceChange.emit(picked.key);
-          this.toast.show(picked.key === 'discuss' ? 'Discuss mode' : `${picked.label} mode active`, 'info');
+          this.applySlashSelection(picked, {
+            clearDraftOnAction: false,
+            preserveDraftForViz: true,
+            insertModePrefix: false,
+            focusComposer: false,
+          });
           return;
         }
         const parsed = this.parseLeadingSlash(this.draft().trim());
         // If user typed a partial slash like "/cr" or "/co" + Enter, run action or switch sticky mode directly
         if (this.slashQuery() !== null && !parsed.mode && picked) {
           ev.preventDefault();
-          this.slashButtonOpen.set(false);
-          if (picked.isAction && picked.key === 'compact') {
-            this.setDraft('');
-            void this.compactChat();
-            return;
-          }
-          if (picked.key === 'viz') {
-            this.setDraft('/viz ');
-            queueMicrotask(() => this.draftInput()?.nativeElement.focus());
-            return;
-          }
-          this.setDraft('');
-          this.stanceChange.emit(picked.key);
-          this.toast.show(picked.key === 'discuss' ? 'Discuss mode' : `${picked.label} mode active`, 'info');
+          this.applySlashSelection(picked, {
+            clearDraftOnAction: true,
+            preserveDraftForViz: false,
+            insertModePrefix: false,
+            focusComposer: false,
+          });
           return;
         }
       }

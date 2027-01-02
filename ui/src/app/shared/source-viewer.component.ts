@@ -14,7 +14,7 @@ import {
   viewChildren,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { AnnotationsService, HL_COLORS, type HlColor } from '../core/annotations.service';
+import { AnnotationsService, type HlColor } from '../core/annotations.service';
 import { ApiService } from '../core/api.service';
 import { EventsService, watchEventsTables } from '../core/events.service';
 import {
@@ -44,12 +44,37 @@ import {
   resolveVisualLineInWords,
 } from '../core/pdf-word-geometry';
 import { highlightSearchTerms } from '../core/search-highlight';
+import {
+  type AutoSelectMode,
+  DEFAULT_PDF_ZOOM,
+  MAX_PDF_ZOOM,
+  MIN_PDF_FIT_WIDTH_PX,
+  MIN_PDF_ZOOM,
+  PDF_AUTOFIT_STORAGE_KEY,
+  PDF_BASE_WIDTH_PX,
+  PDF_ZOOM_STEP,
+  PDF_ZOOM_STORAGE_KEY,
+  type PdfLayout,
+  type SourceSearchHit,
+  type ViewerMode,
+  clampPdfZoom,
+  computeAutoFitWidthPx,
+  extractTextSelectionFromRange,
+  localDehyphenatedSearch,
+  mapAnnotationsByLine,
+  parsePageAspectRatio,
+  persistAutoMode,
+  readAutoFitDefault,
+  readAutoModeDefault,
+  readZoomDefault,
+} from '../core/source-viewer-helpers';
 import { ToastService } from '../core/toast.service';
-import { capitalize, extractError, isMacPlatform } from '../core/ui-utils';
+import { extractError, isMacPlatform } from '../core/ui-utils';
 import { WorkspaceStateService } from '../core/workspace-state.service';
 import { AnnotationNotePopoverComponent } from './annotation-note-popover.component';
 import { SourcePageStageComponent } from './source-page-stage.component';
 import { SourceSearchBarComponent } from './source-search-bar.component';
+import { SourceSelectionBarComponent } from './source-selection-bar.component';
 import {
   SourceTextViewComponent,
   type SourceTextLineRow,
@@ -58,77 +83,21 @@ import {
 
 export type { HlColor } from '../core/annotations.service';
 export { findQuoteMatchInRows } from '../core/pdf-word-geometry';
-export type ViewerMode = 'paper' | 'grading';
-export type AutoSelectMode = 'off' | 'note' | 'code';
-type PdfLayout = 'scroll' | 'page';
-
-export const MIN_PDF_ZOOM = 50;
-export const MAX_PDF_ZOOM = 300;
-export const DEFAULT_PDF_ZOOM = 100;
-export const PDF_ZOOM_STEP = 10;
-export const PDF_BASE_WIDTH_PX = 720;
-export const MIN_PDF_FIT_WIDTH_PX = 200;
-export const PDF_ZOOM_STORAGE_KEY = 'litkit-pdf-zoom';
-export const PDF_AUTOFIT_STORAGE_KEY = 'litkit-pdf-autofit';
-
-export function clampPdfZoom(raw: number): number {
-  if (!Number.isFinite(raw)) return DEFAULT_PDF_ZOOM;
-  return Math.max(MIN_PDF_ZOOM, Math.min(MAX_PDF_ZOOM, Math.round(raw)));
-}
-
-export function parsePageAspectRatio(css: string): number {
-  const parts = String(css ?? '').split('/');
-  if (parts.length === 2) {
-    const w = Number(parts[0].trim());
-    const h = Number(parts[1].trim());
-    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
-      return w / h;
-    }
-  }
-  return 8.5 / 11;
-}
-
-export function computeAutoFitWidthPx(opts: {
-  containerWidth: number;
-  containerHeight: number;
-  layout: PdfLayout;
-  aspectRatio: number;
-  padX?: number;
-  padY?: number;
-}): number | null {
-  const padX = Number.isFinite(opts.padX) ? Math.max(0, opts.padX!) : 32;
-  const padY = Number.isFinite(opts.padY) ? Math.max(0, opts.padY!) : 32;
-  const availW = opts.containerWidth - padX - 4;
-  if (!Number.isFinite(availW) || availW <= 0) return null;
-  if (opts.layout === 'page' && Number.isFinite(opts.containerHeight) && opts.containerHeight > 0) {
-    const availH = opts.containerHeight - padY - 4;
-    if (availH > 0) {
-      const ratio = Number.isFinite(opts.aspectRatio) && opts.aspectRatio > 0 ? opts.aspectRatio : 8.5 / 11;
-      const byHeight = availH * ratio;
-      return Math.max(MIN_PDF_FIT_WIDTH_PX, Math.floor(Math.min(availW, byHeight)));
-    }
-  }
-  return Math.max(MIN_PDF_FIT_WIDTH_PX, Math.floor(availW));
-}
-
-function readZoomDefault(): number {
-  try {
-    const saved = localStorage.getItem(PDF_ZOOM_STORAGE_KEY);
-    if (!saved) return DEFAULT_PDF_ZOOM;
-    const parsed = Number(saved);
-    return Number.isFinite(parsed) ? clampPdfZoom(parsed) : DEFAULT_PDF_ZOOM;
-  } catch {
-    return DEFAULT_PDF_ZOOM;
-  }
-}
-
-function readAutoFitDefault(): boolean {
-  try {
-    return localStorage.getItem(PDF_AUTOFIT_STORAGE_KEY) !== '0';
-  } catch {
-    return true;
-  }
-}
+export {
+  type AutoSelectMode,
+  DEFAULT_PDF_ZOOM,
+  MAX_PDF_ZOOM,
+  MIN_PDF_FIT_WIDTH_PX,
+  MIN_PDF_ZOOM,
+  PDF_AUTOFIT_STORAGE_KEY,
+  PDF_BASE_WIDTH_PX,
+  PDF_ZOOM_STEP,
+  PDF_ZOOM_STORAGE_KEY,
+  type ViewerMode,
+  clampPdfZoom,
+  computeAutoFitWidthPx,
+  parsePageAspectRatio,
+} from '../core/source-viewer-helpers';
 
 export interface SourceSelectionEvent {
   text: string;
@@ -162,19 +131,6 @@ export interface SourceJumpTarget {
   seq: number;
 }
 
-interface SourceSearchHit {
-  index: number;
-  page: number | null;
-  line: number | null;
-  snippet: string;
-  match_start: number;
-  match_end: number;
-  score?: number | null;
-  cosine?: number | null;
-  section?: string;
-  block_id?: string;
-}
-
 interface SearchOrigin {
   viewMode: 'pdf' | 'text';
   pdfLayout: PdfLayout;
@@ -185,19 +141,6 @@ interface SearchOrigin {
   focusedLine: number | null;
 }
 
-const AUTO_NOTE_STORAGE_KEY = 'litkit-auto-note';
-const AUTO_MODE_STORAGE_KEY = 'litkit-auto-mode';
-
-function readAutoModeDefault(): AutoSelectMode {
-  try {
-    const saved = localStorage.getItem(AUTO_MODE_STORAGE_KEY);
-    if (saved === 'off' || saved === 'note' || saved === 'code') return saved;
-    return localStorage.getItem(AUTO_NOTE_STORAGE_KEY) === '0' ? 'off' : 'note';
-  } catch {
-    return 'note';
-  }
-}
-
 @Component({
   selector: 'lk-source-viewer',
   standalone: true,
@@ -206,6 +149,7 @@ function readAutoModeDefault(): AutoSelectMode {
     AnnotationNotePopoverComponent,
     SourcePageStageComponent,
     SourceSearchBarComponent,
+    SourceSelectionBarComponent,
     SourceTextViewComponent,
   ],
   template: `
@@ -368,116 +312,23 @@ function readAutoModeDefault(): AutoSelectMode {
           />
         }
 
-        <div
-          class="selection-bar row between"
-          [class.has-selection]="selectionReady()"
-          role="toolbar"
-          aria-label="Reading and text selection actions"
-        >
-          <div class="row hl-tools">
-            <div class="row hl-dots" [class.hl-dots-muted]="effectiveAutoMode() === 'code'" role="group" aria-label="Arm annotation color">
-              @for (c of hlColors; track c) {
-                <button
-                  type="button"
-                  [class]="'hl-dot dot-' + c + (armedColor() === c ? ' armed' : '')"
-                  [title]="selectionReady() ? 'Annotate selection ' + c : (armedColor() === c ? 'Disarm ' + c + ' annotation tool (Esc)' : 'Arm ' + c + ' annotation tool (turns off Auto-code)')"
-                  [attr.aria-pressed]="!selectionReady() && armedColor() === c"
-                  (click)="onBarColorClick(sel, c)"
-                >
-                  <span class="sr-only">{{ selectionReady() ? 'Annotate ' + c : c }}</span>
-                </button>
-              }
-            </div>
-            @if (!selectionReady()) {
-              <span class="tools-sep" aria-hidden="true"></span>
-              <div class="seg auto-mode-seg" role="radiogroup" aria-label="Mutually exclusive auto mode">
-                <button
-                  type="button"
-                  role="radio"
-                  [class.active]="effectiveAutoMode() === 'off'"
-                  [attr.aria-checked]="effectiveAutoMode() === 'off'"
-                  (click)="setAutoMode('off')"
-                  title="Manual selection actions"
-                >
-                  Off
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  [class.active]="effectiveAutoMode() === 'note'"
-                  [attr.aria-checked]="effectiveAutoMode() === 'note'"
-                  (click)="setAutoMode('note')"
-                  title="Open note popover after annotating (disjoint from Auto-code)"
-                >
-                  Auto-note
-                </button>
-                @if (mode() === 'paper') {
-                  <button
-                    type="button"
-                    role="radio"
-                    [class.active]="effectiveAutoMode() === 'code'"
-                    [attr.aria-checked]="effectiveAutoMode() === 'code'"
-                    (click)="setAutoMode('code')"
-                    title="Drag text to code directly without annotating (disjoint from Auto-note and annotation colors)"
-                  >
-                    Auto-code
-                  </button>
-                }
-              </div>
-            }
-          </div>
-
-          @if (selectionReady()) {
-            <div class="row sel-active-slot">
-              <span class="sel-preview muted">“{{ selectionPreview() }}”</span>
-              <div class="row sel-actions">
-                <button
-                  type="button"
-                  class="sm primary"
-                  (click)="emitDiscuss()"
-                  title="Send this passage to Chat to discuss it"
-                >
-                  Discuss…
-                </button>
-                @if (mode() === 'paper') {
-                  <button type="button" class="sm" (click)="emitCodeSelection()" title="Assign a codebook label to this passage">+ Code</button>
-                  <button type="button" class="sm" (click)="emitCreateClaim()" title="Create a grounded claim backed by this verbatim passage">+ Claim</button>
-                } @else {
-                  <button
-                    type="button"
-                    class="sm"
-                    (click)="emitAddComment()"
-                    title="Add a review note for this passage (opens Review notes tab)"
-                  >
-                    + Review note
-                  </button>
-                  <button
-                    type="button"
-                    class="ghost sm"
-                    (click)="emitCheckCitation()"
-                    title="Match this passage against scanned citations or check it in Grading Chat"
-                  >
-                    Check citation
-                  </button>
-                }
-                <button type="button" class="ghost sm" (click)="copySelection()">Copy</button>
-                <button type="button" class="ghost sm" (click)="clearWordSelection()" aria-label="Clear selection">✕</button>
-              </div>
-            </div>
-          } @else {
-            <span class="sel-idle-hint muted">
-              @if (crossPageHint()) {
-                Selections stay on one page
-              } @else if (effectiveAutoMode() === 'code') {
-                Auto-code active — drag text to code directly (no annotation) · Esc to turn off
-              } @else if (armedColor(); as ac) {
-                {{ capitalize(ac) }} annotation tool armed{{ effectiveAutoMode() === 'note' ? ' (Auto-note)' : '' }} — drag text to annotate · Esc to disarm
-              } @else {
-                {{ mode() === 'grading' ? 'Select text to annotate, discuss, add a review note, or check a citation' : 'Select text to annotate, code, discuss, or create a claim' }}
-              }
-            </span>
-          }
-        </div>
+        <lk-source-selection-bar
+          [mode]="mode()"
+          [selectionReady]="selectionReady()"
+          [selectionPreview]="selectionPreview()"
+          [armedColor]="armedColor()"
+          [effectiveAutoMode]="effectiveAutoMode()"
+          [crossPageHint]="crossPageHint()"
+          (colorClick)="onBarColorClick(sel, $event)"
+          (autoModeChange)="setAutoMode($event)"
+          (discuss)="emitDiscuss()"
+          (code)="emitCodeSelection()"
+          (createClaim)="emitCreateClaim()"
+          (addComment)="emitAddComment()"
+          (checkCitation)="emitCheckCitation()"
+          (copy)="copySelection()"
+          (clearSelection)="clearWordSelection()"
+        />
 
         @if (activeNoteAnn(); as ann) {
           <lk-annotation-note-popover
@@ -644,62 +495,6 @@ function readAutoModeDefault(): AutoSelectMode {
     .fit-btn { margin-left: 0.15rem; font-size: 0.76rem; }
     .active-btn { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 
-    .hl-dots { gap: 0.28rem; transition: opacity 120ms ease; }
-    .hl-dots-muted { opacity: 0.45; }
-    .hl-dots-muted:hover { opacity: 0.9; }
-    .tools-sep { width: 1px; height: 16px; background: var(--border-strong); margin: 0 0.15rem; }
-    .auto-mode-seg button { font-size: 0.73rem; min-height: 24px; padding: 0.08rem 0.48rem; }
-    .hl-dot {
-      position: relative;
-      width: 18px;
-      height: 18px;
-      min-height: 18px;
-      padding: 0;
-      border-radius: 50%;
-      border: 1.5px solid var(--border-strong);
-      cursor: pointer;
-    }
-    .hl-dot.armed { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--accent); border-color: var(--accent); }
-    .dot-yellow { background: #ffd600; }
-    .dot-green { background: #34c269; }
-    .dot-red { background: #e85555; }
-    .dot-blue { background: #4a8df0; }
-
-    .selection-bar {
-      flex: 0 0 40px;
-      height: 40px;
-      min-height: 40px;
-      max-height: 40px;
-      padding: 0 0.8rem;
-      background: var(--surface-2);
-      border-bottom: 1px solid var(--border);
-      gap: 0.65rem;
-      overflow: hidden;
-      flex-wrap: nowrap;
-      transition: background-color 120ms ease, border-color 120ms ease;
-    }
-    .selection-bar.has-selection { background: var(--surface); border-bottom-color: var(--accent); }
-    .hl-tools { flex: 0 0 auto; gap: 0.3rem; flex-wrap: nowrap; }
-    .sel-idle-hint {
-      font-size: 0.79rem;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      text-align: right;
-      min-width: 0;
-    }
-    .sel-active-slot { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 0.5rem; flex-wrap: nowrap; }
-    .sel-preview {
-      font-family: var(--font-read);
-      font-size: 0.8rem;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      min-width: 0;
-      max-width: 190px;
-    }
-    .sel-actions { gap: 0.25rem; flex: 0 0 auto; flex-wrap: nowrap; }
-
     .pdf-scroll {
       flex: 1 1 auto;
       min-height: 0;
@@ -725,10 +520,8 @@ export class SourceViewerComponent implements OnDestroy {
 
   readonly String = String;
   readonly Number = Number;
-  readonly Math = Math;
   readonly minZoom = MIN_PDF_ZOOM;
   readonly maxZoom = MAX_PDF_ZOOM;
-  readonly hlColors = HL_COLORS;
   readonly docSearchShortcut = isMacPlatform() ? '⌘F' : 'Ctrl+F';
   readonly formatSeparatorBound = (pg: number): string => this.formatSeparator(pg);
   readonly formatHitLocBound = (hit: { page: number | null; line: number | null }): string =>
@@ -988,83 +781,9 @@ export class SourceViewerComponent implements OnDestroy {
     });
   });
 
-  readonly annotationsByLine = computed<Map<number, Record<string, unknown>[]>>(() => {
-    const map = new Map<number, Record<string, unknown>[]>();
-    const lines = this.displayLines();
-    if (lines.length === 0) return map;
-    const blocksById = new Map<string, Record<string, unknown>>();
-    for (const b of this.sourceBlocks()) {
-      const bid = String(b['block_id'] ?? '');
-      if (bid) blocksById.set(bid, b);
-    }
-    const maxLineNo = lines.reduce((acc, r) => (r.lineNo > acc ? r.lineNo : acc), 0);
-    const addToRange = (start: number, end: number, ann: Record<string, unknown>) => {
-      const lo = Math.max(1, start);
-      const hi = Math.min(maxLineNo, Math.max(lo, end));
-      for (let ln = lo; ln <= hi; ln++) {
-        let list = map.get(ln);
-        if (!list) {
-          list = [];
-          map.set(ln, list);
-        }
-        list.push(ann);
-      }
-    };
-    const rangeMatchesPage = (start: number, end: number, pageNo: number): boolean => {
-      const hi = Math.max(start, end);
-      let matched = false;
-      for (const r of lines) {
-        if (r.lineNo >= start && r.lineNo <= hi) {
-          if (r.pageNo !== pageNo) return false;
-          matched = true;
-        }
-      }
-      return matched;
-    };
-    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    for (const a of this.annotations()) {
-      const annPage = Number(a['page'] ?? 0);
-      const hasRects = Array.isArray(a['rects']) && a['rects'].length > 0;
-      const sec = String(a['section'] ?? '').trim();
-      const secMatch = sec.match(/^l\.(\d+)(?:[-–](\d+))?$/);
-      if (secMatch) {
-        const secStart = Number(secMatch[1]);
-        const secEnd = secMatch[2] ? Number(secMatch[2]) : secStart;
-        const canUseSec = !(annPage >= 1) || (!hasRects && rangeMatchesPage(secStart, secEnd, annPage));
-        if (canUseSec) {
-          addToRange(secStart, secEnd, a);
-          continue;
-        }
-      }
-      const bid = String(a['block_id'] ?? '').trim();
-      if (bid && blocksById.has(bid)) {
-        const blk = blocksById.get(bid)!;
-        const ls = Number(blk['line_start'] ?? 0);
-        const le = Number(blk['line_end'] ?? ls);
-        if (ls >= 1) {
-          addToRange(ls, le, a);
-          continue;
-        }
-      }
-      const needle = norm(String(a['text'] ?? ''));
-      if (!needle) continue;
-      const scoped = annPage >= 1 ? lines.filter((r) => r.pageNo === annPage) : lines;
-      const searchRows = scoped.length > 0 ? scoped : lines;
-      const shortNeedle = needle.length > 48 ? needle.slice(0, 48).trim() : needle;
-      const matchedLines: number[] = [];
-      for (const r of searchRows) {
-        const lnNorm = norm(r.text);
-        if (!lnNorm) continue;
-        if (lnNorm.includes(shortNeedle) || (lnNorm.length >= 16 && needle.includes(lnNorm))) {
-          matchedLines.push(r.lineNo);
-        }
-      }
-      if (matchedLines.length > 0) {
-        addToRange(matchedLines[0], matchedLines[matchedLines.length - 1], a);
-      }
-    }
-    return map;
-  });
+  readonly annotationsByLine = computed<Map<number, Record<string, unknown>[]>>(() =>
+    mapAnnotationsByLine(this.displayLines(), this.sourceBlocks(), this.annotations()),
+  );
 
   readonly selectionPreview = computed(() => {
     const t = this.selectionText().trim().replace(/\s+/g, ' ');
@@ -1161,11 +880,7 @@ export class SourceViewerComponent implements OnDestroy {
         this.pendingLineJump.set(null);
         this.pendingScrollTarget = null;
         this.suppressScrollSyncUntil = 0;
-        this.wordsRequested.clear();
-        this.pageWordsMap.set({});
-        this.pageWordLinesMap.set({});
-        this.pageAspectRatioCss.set('8.5 / 11');
-        this.pageAspectRatios.set({});
+        this.resetPdfCaches();
         this.clearWordSelection();
         this.searchOpen.set(false);
         this.searchOrigin = null;
@@ -1184,20 +899,10 @@ export class SourceViewerComponent implements OnDestroy {
         const initPages = new Set<number>();
         for (let p = 1; p <= Math.min(3, maxPg); p++) initPages.add(p);
         this.loadedPages.set(initPages);
-        this.decodedPages.set(new Set());
-        this.failedPageImages.set(new Set());
-        this.pageImageRetry.set({});
         void this.loadSourceContent(sid);
       } else if (nextVer && this.loadedSourceVersion && nextVer !== this.loadedSourceVersion) {
         this.loadedSourceVersion = nextVer;
-        this.wordsRequested.clear();
-        this.pageWordsMap.set({});
-        this.pageWordLinesMap.set({});
-        this.decodedPages.set(new Set());
-        this.failedPageImages.set(new Set());
-        this.pageImageRetry.set({});
-        this.pageAspectRatioCss.set('8.5 / 11');
-        this.pageAspectRatios.set({});
+        this.resetPdfCaches();
         this.clearWordSelection();
         const hasPdf = this.hasPdfPages(sel!);
         const maxPg = Math.max(1, Number(sel!['pages'] ?? 1));
@@ -1219,14 +924,7 @@ export class SourceViewerComponent implements OnDestroy {
       lastSeenRefreshTick = tick;
       const sid = String(this.source()?.['id'] ?? '');
       if (tick > 0 && sid) {
-        this.wordsRequested.clear();
-        this.pageWordsMap.set({});
-        this.pageWordLinesMap.set({});
-        this.decodedPages.set(new Set());
-        this.failedPageImages.set(new Set());
-        this.pageImageRetry.set({});
-        this.pageAspectRatioCss.set('8.5 / 11');
-        this.pageAspectRatios.set({});
+        this.resetPdfCaches();
         this.mediaVersionBump.update((n) => n + 1);
         void this.loadSourceContent(sid);
       }
@@ -1474,15 +1172,28 @@ export class SourceViewerComponent implements OnDestroy {
     }
   }
 
-  private flushPendingAnnNote(reload = true): void {
+  private resetPdfCaches(): void {
+    this.wordsRequested.clear();
+    this.pageWordsMap.set({});
+    this.pageWordLinesMap.set({});
+    this.decodedPages.set(new Set());
+    this.failedPageImages.set(new Set());
+    this.pageImageRetry.set({});
+    this.pageAspectRatioCss.set('8.5 / 11');
+    this.pageAspectRatios.set({});
+  }
+
+  private hasDirtyAnnNote(): { id: string; trimmed: string } | null {
     const annId = this.activeNoteAnnId();
     const ann = this.activeNoteAnn();
-    if (annId && ann) {
-      const trimmed = this.annPopoverNote.trim();
-      if (trimmed !== String(ann['note'] ?? '').trim()) {
-        void this.saveAnnotationNoteById(annId, trimmed, reload);
-      }
-    }
+    if (!annId || !ann) return null;
+    const trimmed = this.annPopoverNote.trim();
+    return trimmed !== String(ann['note'] ?? '').trim() ? { id: annId, trimmed } : null;
+  }
+
+  private flushPendingAnnNote(reload = true): void {
+    const dirty = this.hasDirtyAnnNote();
+    if (dirty) void this.saveAnnotationNoteById(dirty.id, dirty.trimmed, reload);
   }
 
   private scheduleJump(fn: () => void, delayMs: number): void {
@@ -1574,7 +1285,7 @@ export class SourceViewerComponent implements OnDestroy {
       const res = await this.api.client.GET('/api/sources/{ref}/text', {
         params: { path: { ref: sourceId } },
       });
-      if (this.loadedSourceId !== sourceId || seq !== this.contentReqSeq) return;
+      if (this.destroyed || this.loadedSourceId !== sourceId || seq !== this.contentReqSeq) return;
       if (res.error || !res.data) {
         const msg = extractError(res.error, 'Could not load source text');
         this.contentError.set(msg);
@@ -1594,7 +1305,7 @@ export class SourceViewerComponent implements OnDestroy {
       this.annotationsChange.emit(anns);
       this.contentLoadedForId.set(sourceId);
     } catch (err) {
-      if (this.loadedSourceId === sourceId && seq === this.contentReqSeq) {
+      if (!this.destroyed && this.loadedSourceId === sourceId && seq === this.contentReqSeq) {
         const msg = extractError(err, 'Could not load source text');
         this.contentError.set(msg);
         this.pendingQuoteJump.set(null);
@@ -1711,19 +1422,21 @@ export class SourceViewerComponent implements OnDestroy {
     this.page.set(clamped);
     this.ensurePagesLoaded(clamped);
     this.clearWordSelection();
-    this.pendingScrollTarget = {
-      page: clamped,
-      yFrac: yFrac !== null && Number.isFinite(yFrac) ? Math.max(0, Math.min(1, yFrac)) : null,
-      quote,
-      expiresAt: Date.now() + 2500,
-    };
     if (this.pdfLayout() === 'scroll') {
+      this.pendingScrollTarget = {
+        page: clamped,
+        yFrac: yFrac !== null && Number.isFinite(yFrac) ? Math.max(0, Math.min(1, yFrac)) : null,
+        quote,
+        expiresAt: Date.now() + 2500,
+      };
       this.suppressScrollSync(450);
       this.scheduleJump(() => {
         const target = this.pendingScrollTarget;
         const resolvedY = target && target.page === clamped ? target.yFrac : yFrac;
         this.scrollPageToPosition(clamped, resolvedY, 'smooth');
       }, 20);
+    } else {
+      this.pendingScrollTarget = null;
     }
     return clamped;
   }
@@ -1979,7 +1692,7 @@ export class SourceViewerComponent implements OnDestroy {
         'GET',
         `/api/sources/${encodeURIComponent(sourceId)}/words/${pageNum}${qs}`,
       );
-      if (this.loadedSourceId !== sourceId || this.sourceContentVersion() !== ver) {
+      if (this.destroyed || this.loadedSourceId !== sourceId || this.sourceContentVersion() !== ver) {
         this.wordsRequested.delete(key);
         return;
       }
@@ -2359,36 +2072,6 @@ export class SourceViewerComponent implements OnDestroy {
     }
   }
 
-  private localDehyphenatedSearch(q: string): SourceSearchHit[] {
-    const lines = this.displayLines();
-    if (lines.length === 0) return [];
-    const norm = (s: string) => s.toLowerCase().replace(/-\s+/g, '');
-    const needle = norm(q);
-    if (!needle) return [];
-    const hits: SourceSearchHit[] = [];
-    for (let i = 0; i < lines.length && hits.length < 200; i++) {
-      const cur = lines[i];
-      const next = lines[i + 1];
-      const combined = cur.text.trimEnd().endsWith('-') && next
-        ? `${cur.text.trimEnd().slice(0, -1)}${next.text.trimStart()}`
-        : cur.text;
-      const pos = combined.toLowerCase().indexOf(needle);
-      if (pos >= 0) {
-        const start = Math.max(0, pos - 40);
-        const end = Math.min(combined.length, pos + needle.length + 60);
-        hits.push({
-          index: hits.length,
-          page: cur.pageNo,
-          line: cur.lineNo,
-          snippet: combined.slice(start, end),
-          match_start: pos - start,
-          match_end: pos - start + needle.length,
-        });
-      }
-    }
-    return hits;
-  }
-
   async runPaperSearch(sel: Record<string, unknown>, jumpToFirst: boolean): Promise<void> {
     if (this.searchTimer !== null) {
       clearTimeout(this.searchTimer);
@@ -2408,7 +2091,7 @@ export class SourceViewerComponent implements OnDestroy {
       const res = await this.api.client.GET('/api/sources/{ref}/search', {
         params: { path: { ref: sid }, query: { q, limit: useSemantic ? 30 : 200, semantic: useSemantic } },
       });
-      if (seq !== this.searchReqSeq || this.loadedSourceId !== sid) return;
+      if (this.destroyed || seq !== this.searchReqSeq || this.loadedSourceId !== sid) return;
       if (res.error) {
         this.resetSearchResults();
         this.toast.show(extractError(res.error, 'Document search failed'), 'error');
@@ -2424,7 +2107,7 @@ export class SourceViewerComponent implements OnDestroy {
         const unindexed = useSemantic ? Number(d['unindexed'] ?? 0) : 0;
         const timedOut = Boolean(d['timed_out']);
         if (!useSemantic && hits.length === 0) {
-          const fallback = this.localDehyphenatedSearch(q);
+          const fallback = localDehyphenatedSearch(this.displayLines(), q);
           if (fallback.length > 0) {
             hits = fallback;
             total = fallback.length;
@@ -2450,12 +2133,12 @@ export class SourceViewerComponent implements OnDestroy {
         }
       }
     } catch {
-      if (seq === this.searchReqSeq && this.loadedSourceId === sid) {
+      if (!this.destroyed && seq === this.searchReqSeq && this.loadedSourceId === sid) {
         this.resetSearchResults();
         this.toast.show('Document search failed', 'error');
       }
     } finally {
-      if (seq === this.searchReqSeq) this.paperSearchBusy.set(false);
+      if (!this.destroyed && seq === this.searchReqSeq) this.paperSearchBusy.set(false);
     }
   }
 
@@ -2521,12 +2204,7 @@ export class SourceViewerComponent implements OnDestroy {
     if (clamped === 'code') {
       this.armedColor.set(null);
     }
-    try {
-      localStorage.setItem(AUTO_MODE_STORAGE_KEY, clamped);
-      localStorage.setItem(AUTO_NOTE_STORAGE_KEY, clamped === 'note' ? '1' : '0');
-    } catch {
-      // Ignore storage errors
-    }
+    persistAutoMode(clamped);
   }
 
   annotationsForPage(pg: number): Record<string, unknown>[] {
@@ -2540,7 +2218,7 @@ export class SourceViewerComponent implements OnDestroy {
     if (words.length === 0) return;
     const pt = this.svgNormPoint(ev);
     if (!pt) return;
-    const idx = this.findWordIndex(pt[0], pt[1], words, true);
+    const idx = findWordIndex(pt[0], pt[1], words, true);
     if (idx < 0) {
       this.clearWordSelection();
       return;
@@ -2568,7 +2246,7 @@ export class SourceViewerComponent implements OnDestroy {
     if (!this.dragMoved && Math.hypot(ev.clientX - this.dragStartClientX, ev.clientY - this.dragStartClientY) > 4) {
       this.dragMoved = true;
     }
-    const idx = this.findWordIndex(pt[0], pt[1], words, false);
+    const idx = findWordIndex(pt[0], pt[1], words, false);
     if (idx >= 0 && (idx !== this.dragEndIdx || this.dragMoved)) {
       if (idx !== this.dragEndIdx) this.dragMoved = true;
       this.dragEndIdx = idx;
@@ -2580,12 +2258,29 @@ export class SourceViewerComponent implements OnDestroy {
     if (this.dragging) this.finishWordDrag();
   }
 
+  private commitSelectionAction(browserSelection?: Selection | null): void {
+    if (!this.selectionText().trim()) return;
+    if (this.effectiveAutoMode() === 'code') {
+      browserSelection?.removeAllRanges();
+      this.emitCodeSelection();
+      return;
+    }
+    const armed = this.armedColor();
+    const sel = this.source();
+    if (armed && sel) {
+      browserSelection?.removeAllRanges();
+      void this.createHighlightFromSelection(sel, armed);
+    } else {
+      this.selectionReady.set(true);
+    }
+  }
+
   onSvgDblClick(ev: MouseEvent, pg: number): void {
     const words = this.pageWordsMap()[pg] ?? [];
     if (words.length === 0) return;
     const pt = this.svgNormPoint(ev);
     if (!pt) return;
-    const idx = this.findWordIndex(pt[0], pt[1], words, true);
+    const idx = findWordIndex(pt[0], pt[1], words, true);
     if (idx < 0) return;
     this.dragPage = pg;
     this.dragStartIdx = idx;
@@ -2593,15 +2288,7 @@ export class SourceViewerComponent implements OnDestroy {
     this.selectionPage.set(pg);
     this.selectionLine.set(null);
     this.updateDragPreview(words);
-    if (!this.selectionText().trim()) return;
-    if (this.effectiveAutoMode() === 'code') {
-      this.emitCodeSelection();
-      return;
-    }
-    const armed = this.armedColor();
-    const sel = this.source();
-    if (armed && sel) void this.createHighlightFromSelection(sel, armed);
-    else this.selectionReady.set(true);
+    this.commitSelectionAction();
   }
 
   private finishWordDrag(): void {
@@ -2614,15 +2301,7 @@ export class SourceViewerComponent implements OnDestroy {
     }
     if (this.dragStartIdx < 0 || this.dragEndIdx < 0 || words.length === 0) return;
     this.updateDragPreview(words);
-    if (!this.selectionText().trim()) return;
-    if (this.effectiveAutoMode() === 'code') {
-      this.emitCodeSelection();
-      return;
-    }
-    const armed = this.armedColor();
-    const sel = this.source();
-    if (armed && sel) void this.createHighlightFromSelection(sel, armed);
-    else this.selectionReady.set(true);
+    this.commitSelectionAction();
   }
 
   private updateDragPreview(words: WordBox[]): void {
@@ -2686,74 +2365,29 @@ export class SourceViewerComponent implements OnDestroy {
     ];
   }
 
-  private findWordIndex(nx: number, ny: number, words: WordBox[], requireNearWord: boolean): number {
-    return findWordIndex(nx, ny, words, requireNearWord);
-  }
-
   onTextMouseUp(): void {
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
       if (this.selectionReady()) this.clearWordSelection();
       return;
     }
-    const range = selection.getRangeAt(0);
     const container = this.textScrollContainer()?.nativeElement;
-    if (!container || !container.contains(range.commonAncestorContainer)) return;
-
-    const startEl = range.startContainer instanceof HTMLElement ? range.startContainer : range.startContainer.parentElement;
-    const endEl = range.endContainer instanceof HTMLElement ? range.endContainer : range.endContainer.parentElement;
-    if (startEl?.closest('.fig-vlm-block') && endEl?.closest('.fig-vlm-block')) {
+    if (!container) return;
+    const extracted = extractTextSelectionFromRange(selection.getRangeAt(0), container);
+    if (extracted === 'ignore') return;
+    if (!extracted) {
       this.clearWordSelection();
       return;
     }
 
-    const frag = range.cloneContents();
-    frag
-      .querySelectorAll('.fig-vlm-block, .text-page-sep, .line-no, .line-codes, .line-speaker')
-      .forEach((el) => el.remove());
-    const bodies = Array.from(frag.querySelectorAll('.line-body'));
-    if (bodies.length === 0 && (startEl?.closest('.fig-vlm-block') || endEl?.closest('.fig-vlm-block'))) {
-      this.clearWordSelection();
-      return;
-    }
-    const txt = (bodies.length > 0 ? bodies.map((el) => el.textContent ?? '').join('\n') : (frag.textContent ?? '')).trim();
-    if (!txt) {
-      this.clearWordSelection();
-      return;
-    }
-
-    const startLineEl = startEl?.closest<HTMLElement>('.text-line[data-line]');
-    const endLineEl = endEl?.closest<HTMLElement>('.text-line[data-line]');
-    const primaryLineEl = startLineEl ?? endLineEl;
-    const startLine = primaryLineEl ? (Number(primaryLineEl.dataset['line'] ?? 0) || null) : null;
-    let endLine = endLineEl ? (Number(endLineEl.dataset['line'] ?? 0) || startLine) : startLine;
-    // Triple-click places endContainer at offset 0 of the next line; step back by 1 line.
-    if (startLine && endLine && endLine > startLine && range.endOffset === 0) {
-      endLine -= 1;
-    }
-    const linePage = primaryLineEl?.dataset['page'] ? (Number(primaryLineEl.dataset['page']) || null) : null;
-    const speaker = primaryLineEl?.dataset['speaker'] ?? '';
-
-    this.selectionPage.set(linePage);
-    this.selectionLine.set(startLine);
-    this.selectionEndLine.set(endLine);
-    this.selectionSpeaker.set(speaker);
-    this.selectionText.set(txt);
+    this.selectionPage.set(extracted.page);
+    this.selectionLine.set(extracted.startLine);
+    this.selectionEndLine.set(extracted.endLine);
+    this.selectionSpeaker.set(extracted.speaker);
+    this.selectionText.set(extracted.text);
     this.selectedRects.set([]);
     if (this.searchOpen()) this.searchCommitted = true;
-    if (this.effectiveAutoMode() === 'code') {
-      selection.removeAllRanges();
-      this.emitCodeSelection();
-      return;
-    }
-    const armed = this.armedColor();
-    const sel = this.source();
-    if (armed && sel) {
-      selection.removeAllRanges();
-      void this.createHighlightFromSelection(sel, armed);
-    } else {
-      this.selectionReady.set(true);
-    }
+    this.commitSelectionAction(selection);
   }
 
   clearWordSelection(): void {
@@ -2795,40 +2429,18 @@ export class SourceViewerComponent implements OnDestroy {
     });
   }
 
-  emitDiscuss(): void {
+  private emitSelectionAction(emitter: { emit(value: SourceSelectionEvent): void }): void {
     const payload = this.buildSelectionPayload();
     if (!payload.text) return;
     this.clearWordSelection();
-    this.discussSelection.emit(payload);
+    emitter.emit(payload);
   }
 
-  emitCodeSelection(): void {
-    const payload = this.buildSelectionPayload();
-    if (!payload.text) return;
-    this.clearWordSelection();
-    this.codeSelection.emit(payload);
-  }
-
-  emitCreateClaim(): void {
-    const payload = this.buildSelectionPayload();
-    if (!payload.text) return;
-    this.clearWordSelection();
-    this.createClaim.emit(payload);
-  }
-
-  emitAddComment(): void {
-    const payload = this.buildSelectionPayload();
-    if (!payload.text) return;
-    this.clearWordSelection();
-    this.addComment.emit(payload);
-  }
-
-  emitCheckCitation(): void {
-    const payload = this.buildSelectionPayload();
-    if (!payload.text) return;
-    this.clearWordSelection();
-    this.checkCitation.emit(payload);
-  }
+  emitDiscuss(): void { this.emitSelectionAction(this.discussSelection); }
+  emitCodeSelection(): void { this.emitSelectionAction(this.codeSelection); }
+  emitCreateClaim(): void { this.emitSelectionAction(this.createClaim); }
+  emitAddComment(): void { this.emitSelectionAction(this.addComment); }
+  emitCheckCitation(): void { this.emitSelectionAction(this.checkCitation); }
 
   async copySelection(): Promise<void> {
     const txt = this.selectionText().trim();
@@ -2844,13 +2456,9 @@ export class SourceViewerComponent implements OnDestroy {
 
   openAnnNotePopover(ann: Record<string, unknown>): void {
     const nextId = String(ann['id']);
-    const prevAnn = this.activeNoteAnn();
-    const prevId = this.activeNoteAnnId();
-    if (prevId && prevId !== nextId && prevAnn) {
-      const prevTrimmed = this.annPopoverNote.trim();
-      if (prevTrimmed !== String(prevAnn['note'] ?? '').trim()) {
-        void this.saveAnnotationNoteById(prevId, prevTrimmed);
-      }
+    const dirty = this.hasDirtyAnnNote();
+    if (dirty && dirty.id !== nextId) {
+      void this.saveAnnotationNoteById(dirty.id, dirty.trimmed);
     }
     this.activeNoteAnnId.set(nextId);
     this.confirmDeleteAnnId.set('');
@@ -2858,14 +2466,19 @@ export class SourceViewerComponent implements OnDestroy {
     this.noteFocusTick.update((n) => n + 1);
   }
 
+  private async reloadIfSameSource(sourceIdAtStart: string): Promise<void> {
+    if (this.destroyed || !sourceIdAtStart) return;
+    const sel = this.source();
+    if (sel && String(sel['id'] ?? '') === sourceIdAtStart) {
+      await this.loadSourceContent(sourceIdAtStart);
+    }
+  }
+
   private async saveAnnotationNoteById(annId: string, note: string, reload = true): Promise<void> {
     const sourceIdAtStart = String(this.source()?.['id'] ?? '');
     const ok = await this.annotationsSvc.saveNote(annId, note, { errMsg: 'Could not save note' });
-    if (!ok || !reload || this.destroyed) return;
-    const sel = this.source();
-    if (sel && String(sel['id'] ?? '') === sourceIdAtStart) {
-      await this.loadSourceContent(String(sel['id']));
-    }
+    if (!ok || !reload) return;
+    await this.reloadIfSameSource(sourceIdAtStart);
   }
 
   async saveAnnNotePopover(): Promise<void> {
@@ -2880,19 +2493,14 @@ export class SourceViewerComponent implements OnDestroy {
         this.activeNoteAnnId.set('');
         this.annPopoverNote = '';
       }
-      if (this.destroyed) return;
-      const sel = this.source();
-      if (sel && String(sel['id'] ?? '') === sourceIdAtStart) {
-        await this.loadSourceContent(String(sel['id']));
-      }
+      await this.reloadIfSameSource(sourceIdAtStart);
     } finally {
       this.savingAnnPopover.set(false);
     }
   }
 
   closeAnnNotePopover(saveIfChanged: boolean): void {
-    const ann = this.activeNoteAnn();
-    if (saveIfChanged && ann && this.annPopoverNote.trim() !== String(ann['note'] ?? '').trim()) {
+    if (saveIfChanged && this.hasDirtyAnnNote()) {
       void this.saveAnnNotePopover();
       return;
     }
@@ -2930,6 +2538,7 @@ export class SourceViewerComponent implements OnDestroy {
         params: { path: { ref: sourceId } },
         body: { page: targetPage, rects, text, color, note: '', block_id: blockId, section },
       });
+      if (this.destroyed) return;
       if (res.error) {
         this.toast.show(extractError(res.error, 'Could not save annotation'), 'error');
         return;
@@ -2937,11 +2546,11 @@ export class SourceViewerComponent implements OnDestroy {
       const created = res.data as Record<string, unknown>;
       if (this.loadedSourceId !== sourceId) return;
       await this.loadSourceContent(sourceId);
-      if (this.loadedSourceId === sourceId && this.effectiveAutoMode() === 'note' && created) {
+      if (!this.destroyed && this.loadedSourceId === sourceId && this.effectiveAutoMode() === 'note' && created) {
         this.openAnnNotePopover(created);
       }
     } catch {
-      this.toast.show('Could not save annotation', 'error');
+      if (!this.destroyed) this.toast.show('Could not save annotation', 'error');
     }
   }
 
@@ -2959,7 +2568,7 @@ export class SourceViewerComponent implements OnDestroy {
     const seq = ++this.annRefreshSeq;
     try {
       const res = await this.api.client.GET('/api/sources/{ref}/text', { params: { path: { ref: sourceId } } });
-      if (seq !== this.annRefreshSeq || String(this.source()?.['id'] ?? '') !== sourceId || res.error || !res.data) return;
+      if (this.destroyed || seq !== this.annRefreshSeq || String(this.source()?.['id'] ?? '') !== sourceId || res.error || !res.data) return;
       const d = res.data as Record<string, unknown>;
       const anns = (d['annotations'] as Record<string, unknown>[]) ?? [];
       this.annotations.set(anns);
@@ -2971,32 +2580,44 @@ export class SourceViewerComponent implements OnDestroy {
 
   async approveAnnotation(annId: string): Promise<void> {
     if (!annId || this.savingAnnPopover()) return;
+    const sourceIdAtStart = String(this.source()?.['id'] ?? '');
     this.savingAnnPopover.set(true);
     try {
       const ok = await this.annotationsSvc.approve(annId);
-      if (!ok) return;
+      if (!ok || this.destroyed) return;
       this.toast.show('Annotation promoted to yours', 'success');
-      const sel = this.source();
-      if (sel) await this.loadSourceContent(String(sel['id']));
+      await this.reloadIfSameSource(sourceIdAtStart);
     } finally {
       this.savingAnnPopover.set(false);
     }
   }
 
   async recolorAnnotation(annId: string, color: HlColor): Promise<void> {
-    const ok = await this.annotationsSvc.recolor(annId, color, { errMsg: 'Could not recolor annotation' });
-    if (!ok) return;
-    const sel = this.source();
-    if (sel) await this.loadSourceContent(String(sel['id']));
+    if (!annId || this.savingAnnPopover()) return;
+    const sourceIdAtStart = String(this.source()?.['id'] ?? '');
+    this.savingAnnPopover.set(true);
+    try {
+      const ok = await this.annotationsSvc.recolor(annId, color, { errMsg: 'Could not recolor annotation' });
+      if (!ok) return;
+      await this.reloadIfSameSource(sourceIdAtStart);
+    } finally {
+      this.savingAnnPopover.set(false);
+    }
   }
 
   async deleteAnnotation(annId: string): Promise<void> {
+    if (!annId || this.savingAnnPopover()) return;
+    const sourceIdAtStart = String(this.source()?.['id'] ?? '');
     this.confirmDeleteAnnId.set('');
-    const ok = await this.annotationsSvc.remove(annId);
-    if (!ok) return;
-    if (this.activeNoteAnnId() === annId) this.activeNoteAnnId.set('');
-    const sel = this.source();
-    if (sel) await this.loadSourceContent(String(sel['id']));
+    this.savingAnnPopover.set(true);
+    try {
+      const ok = await this.annotationsSvc.remove(annId);
+      if (!ok || this.destroyed) return;
+      if (this.activeNoteAnnId() === annId) this.activeNoteAnnId.set('');
+      await this.reloadIfSameSource(sourceIdAtStart);
+    } finally {
+      this.savingAnnPopover.set(false);
+    }
   }
 
   onAnnotationPrimaryAction(ann: Record<string, unknown>): void {
@@ -3005,6 +2626,4 @@ export class SourceViewerComponent implements OnDestroy {
     this.annPopoverNote = '';
     this.annotationAction.emit(ann);
   }
-
-  readonly capitalize = capitalize;
 }

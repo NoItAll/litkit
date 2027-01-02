@@ -3194,6 +3194,38 @@ class TestContextUsagePermissionAuditAndNoAbstract(unittest.TestCase):
         self.assertIn("job-read-67", runner._read_verify_jobs)
         self.assertIn(f"jv-{item['id']}", runner._read_verify_jobs["job-read-67"])
 
+    def test_extracted_chat_session_and_prompt_helpers(self) -> None:
+        from litkit.api.runner.chat_session import resolve_model_context_limit, resolve_model_thinking
+        from litkit.api.runner.chat_turn_prompt import build_usage_record, parse_context_state
+
+        self.assertEqual(parse_context_state("not-json"), {})
+        self.assertEqual(parse_context_state('{"sid":"s1","k":1}', expected_sid="s2"), {})
+        self.assertEqual(parse_context_state('{"sid":"s1","k":1}', expected_sid="s1"), {"sid": "s1", "k": 1})
+
+        est = build_usage_record(
+            None,
+            est_tokens=42,
+            est_input=30,
+            est_output=12,
+            model_limit=1000,
+            model="m/1",
+            rotated=True,
+            has_brief=False,
+            extra={"compacted": True},
+        )
+        self.assertTrue(est["estimated"])
+        self.assertEqual(est["tokens"], 42)
+        self.assertEqual(est["limit"], 1000)
+        self.assertTrue(est["compacted"])
+
+        fake_oc = mock.MagicMock()
+        fake_oc.models.return_value = [{"id": "m/1", "variants": ["low", "high"], "context_limit": 128000}]
+        cache: dict[str, object] = {}
+        self.assertEqual(resolve_model_thinking(fake_oc, "m/1", "high", cache=cache), "high")
+        self.assertEqual(resolve_model_thinking(fake_oc, "m/1", "max", cache=cache), "")
+        self.assertEqual(resolve_model_context_limit(fake_oc, "m/1", cache=cache), 128000)
+        self.assertEqual(fake_oc.models.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

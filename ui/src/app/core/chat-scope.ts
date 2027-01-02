@@ -125,45 +125,58 @@ export function mergeChatMetadata(
 }
 
 /**
- * Sequenced optimistic scope patcher shared by PapersComponent and GradingComponent.
+ * Serialized optimistic scope patcher shared by PapersComponent and GradingComponent.
  *
- * - Maintains a monotonic sequence counter per chat ID so rapid A -> B updates cannot race out of order.
+ * - Serializes PATCH /api/chats/{chat_id} requests per chat ID so concurrent clicks can never
+ *   commit out of order on the server and clobber newer keys.
+ * - Coalesces intermediate queued patches when every key they touch has already been superseded
+ *   by a newer queued patch for the same chat.
  * - Optimistically updates both the active chat signal and the corresponding chat list entry.
  * - Merges only `scope` (and `updated_at`) on resolve, never clobbering `messages`.
- * - Rolls back only the patched `scope` keys on error, never restoring a stale full-chat snapshot.
+ * - Rolls back only still-live patched keys to the last server-confirmed scope on error,
+ *   never restoring a stale full-chat snapshot or clobbering concurrent disjoint keys.
  */
 export class ChatScopePatcher {
-  private readonly seqByChat = new Map<string, number>();
+  private nextSeq = 0;
+  private readonly chatSeq = new Map<string, number>();
+  private readonly keySeqByChat = new Map<string, Map<string, number>>();
+  private readonly tailByChat = new Map<string, { promise: Promise<void>; done: boolean }>();
+  private readonly committedScopeByChat = new Map<string, Record<string, unknown>>();
 
   constructor(private readonly opts: ChatScopePatcherOptions) {}
 
-  async patchScope(req: ChatScopePatchRequest): Promise<boolean> {
+  patchScope(req: ChatScopePatchRequest): Promise<boolean> {
     const ch = this.opts.getChat();
-    if (!ch) return false;
+    if (!ch) return Promise.resolve(false);
     if (isDraftChat(ch)) {
       this.opts.setChat({
         ...ch,
         scope: applyScopePatch(asRecord(ch['scope']) ?? {}, req.patch),
       });
-      return true;
+      return Promise.resolve(true);
     }
     const chatId = String(ch['id'] ?? '').trim();
-    if (!chatId) return false;
+    if (!chatId) return Promise.resolve(false);
     const startContextKey = this.opts.getContextKey ? this.opts.getContextKey() : '';
 
     const prevScope = asRecord(ch['scope']) ?? {};
     const patchedKeys = Object.keys(req.patch);
-    const prevValues: Record<string, { existed: boolean; value: unknown }> = {};
-    for (const key of patchedKeys) {
-      prevValues[key] = {
-        existed: Object.prototype.hasOwnProperty.call(prevScope, key),
-        value: prevScope[key],
-      };
+    const prevEntry = this.tailByChat.get(chatId);
+    const prevTail = prevEntry && !prevEntry.done ? prevEntry.promise : null;
+    if (!prevTail) {
+      this.committedScopeByChat.set(chatId, { ...prevScope });
     }
 
-    const nextScope = applyScopePatch(prevScope, req.patch);
-    const seq = (this.seqByChat.get(chatId) ?? 0) + 1;
-    this.seqByChat.set(chatId, seq);
+    const seq = ++this.nextSeq;
+    this.chatSeq.set(chatId, seq);
+    let keySeq = this.keySeqByChat.get(chatId);
+    if (!keySeq) {
+      keySeq = new Map<string, number>();
+      this.keySeqByChat.set(chatId, keySeq);
+    }
+    for (const key of patchedKeys) {
+      keySeq.set(key, seq);
+    }
 
     const applyOptimistic = (target: ChatRecord): ChatRecord => ({
       ...target,
@@ -173,69 +186,118 @@ export class ChatScopePatcher {
     this.opts.setChat(applyOptimistic(ch));
     this.opts.updateChatList(chatId, applyOptimistic);
 
-    const rollback = (toastMessage: string): false => {
-      if (this.seqByChat.get(chatId) !== seq) return false;
-      const revertScope = (target: ChatRecord): ChatRecord => {
-        const curScope = { ...(asRecord(target['scope']) ?? {}) };
-        for (const key of patchedKeys) {
-          const prev = prevValues[key];
-          if (prev.existed) curScope[key] = prev.value;
-          else delete curScope[key];
+    let entry!: { promise: Promise<void>; done: boolean };
+    const runPatch = async (): Promise<boolean> => {
+      try {
+        const liveKeys = () => {
+          const map = this.keySeqByChat.get(chatId);
+          return patchedKeys.filter((k) => map?.get(k) === seq);
+        };
+        const allSuperseded = () => patchedKeys.length > 0 && liveKeys().length === 0;
+
+        // Skip redundant network dispatch when every patched key was already superseded while queued.
+        if (allSuperseded()) {
+          return false;
         }
-        return { ...target, scope: curScope };
-      };
-      const contextStillActive = !this.opts.getContextKey || this.opts.getContextKey() === startContextKey;
-      if (contextStillActive) {
-        this.opts.updateChatList(chatId, revertScope);
+
+        const committed = this.committedScopeByChat.get(chatId) ?? prevScope;
+        const bodyScope = applyScopePatch(committed, req.patch);
+
+        const rollback = (toastMessage: string): false => {
+          const keysToRevert = liveKeys();
+          if (patchedKeys.length > 0 && keysToRevert.length === 0) {
+            return false;
+          }
+          const baseCommitted = this.committedScopeByChat.get(chatId) ?? prevScope;
+          const revertScope = (target: ChatRecord): ChatRecord => {
+            const curScope = { ...(asRecord(target['scope']) ?? {}) };
+            for (const key of keysToRevert) {
+              if (Object.prototype.hasOwnProperty.call(baseCommitted, key)) {
+                curScope[key] = baseCommitted[key];
+              } else {
+                delete curScope[key];
+              }
+            }
+            return { ...target, scope: curScope };
+          };
+          const contextStillActive =
+            !this.opts.getContextKey || this.opts.getContextKey() === startContextKey;
+          if (contextStillActive) {
+            this.opts.updateChatList(chatId, revertScope);
+          }
+          const curActive = this.opts.getChat();
+          const stillActive =
+            contextStillActive &&
+            Boolean(curActive && String(curActive['id'] ?? '') === chatId);
+          if (stillActive && curActive) {
+            this.opts.setChat(revertScope(curActive));
+            req.rollbackSignals?.();
+          }
+          this.opts.toast.show(toastMessage, 'error');
+          return false;
+        };
+
+        try {
+          const res = await this.opts.api.client.PATCH('/api/chats/{chat_id}', {
+            params: { path: { chat_id: chatId } },
+            body: { scope: bodyScope },
+          });
+          if (res.error) {
+            return rollback(extractError(res.error, req.errorMessage));
+          }
+          const serverData = res.data as ChatRecord | undefined;
+          const serverScope = serverData ? (asRecord(serverData['scope']) ?? bodyScope) : bodyScope;
+          this.committedScopeByChat.set(chatId, { ...serverScope });
+
+          if (allSuperseded()) {
+            return false;
+          }
+          if (serverData && this.chatSeq.get(chatId) === seq) {
+            const mergeScope = (target: ChatRecord): ChatRecord => {
+              const next: ChatRecord = { ...target, scope: serverScope };
+              if (serverData['updated_at'] !== undefined) {
+                next['updated_at'] = serverData['updated_at'];
+              }
+              return next;
+            };
+            const contextStillActive =
+              !this.opts.getContextKey || this.opts.getContextKey() === startContextKey;
+            if (contextStillActive) {
+              this.opts.updateChatList(chatId, mergeScope);
+            }
+            const curActive = this.opts.getChat();
+            const stillActive =
+              contextStillActive &&
+              Boolean(curActive && String(curActive['id'] ?? '') === chatId);
+            if (stillActive && curActive) {
+              this.opts.setChat(mergeScope(curActive));
+            }
+          }
+          return true;
+        } catch {
+          return rollback(`${req.errorMessage} — network error`);
+        }
+      } finally {
+        if (entry) {
+          entry.done = true;
+          if (this.tailByChat.get(chatId) === entry) {
+            this.tailByChat.delete(chatId);
+            this.committedScopeByChat.delete(chatId);
+            this.keySeqByChat.delete(chatId);
+          }
+        }
       }
-      const curActive = this.opts.getChat();
-      const stillActive =
-        contextStillActive &&
-        Boolean(curActive && String(curActive['id'] ?? '') === chatId);
-      if (stillActive && curActive) {
-        this.opts.setChat(revertScope(curActive));
-        req.rollbackSignals?.();
-      }
-      this.opts.toast.show(toastMessage, 'error');
-      return false;
     };
 
-    try {
-      const res = await this.opts.api.client.PATCH('/api/chats/{chat_id}', {
-        params: { path: { chat_id: chatId } },
-        body: { scope: nextScope },
-      });
-      if (res.error) {
-        return rollback(extractError(res.error, req.errorMessage));
-      }
-      if (this.seqByChat.get(chatId) !== seq) {
-        return false;
-      }
-      if (res.data) {
-        const serverData = res.data as ChatRecord;
-        const serverScope = asRecord(serverData['scope']) ?? {};
-        const mergeScope = (target: ChatRecord): ChatRecord => {
-          const next: ChatRecord = { ...target, scope: serverScope };
-          if (serverData['updated_at'] !== undefined) {
-            next['updated_at'] = serverData['updated_at'];
-          }
-          return next;
-        };
-        const contextStillActive = !this.opts.getContextKey || this.opts.getContextKey() === startContextKey;
-        if (contextStillActive) {
-          this.opts.updateChatList(chatId, mergeScope);
-        }
-        const curActive = this.opts.getChat();
-        const stillActive =
-          contextStillActive &&
-          Boolean(curActive && String(curActive['id'] ?? '') === chatId);
-        if (stillActive && curActive) {
-          this.opts.setChat(mergeScope(curActive));
-        }
-      }
-      return true;
-    } catch {
-      return rollback(`${req.errorMessage} — network error`);
-    }
+    const resultPromise = prevTail ? prevTail.then(runPatch) : runPatch();
+    entry = {
+      promise: resultPromise.then(
+        () => undefined,
+        () => undefined,
+      ),
+      done: false,
+    };
+    this.tailByChat.set(chatId, entry);
+    return resultPromise;
   }
 }

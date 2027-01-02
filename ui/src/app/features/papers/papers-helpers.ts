@@ -399,3 +399,47 @@ export function resolveUploadCollections(
   }
   return { resolved, newNames };
 }
+
+export function filterValidRects(raw: unknown): number[][] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const rects = (raw as number[][]).filter((r) => Array.isArray(r) && r.length >= 4);
+  return rects.length > 0 ? rects : undefined;
+}
+
+export function readStorage(key: string): string {
+  try {
+    return typeof localStorage !== 'undefined' ? (localStorage.getItem(key) ?? '') : '';
+  } catch {
+    return '';
+  }
+}
+
+export function writeStorage(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, value);
+  } catch {
+    /* ignore storage quota / privacy mode errors */
+  }
+}
+
+export function buildInboxFileBody(item: Record<string, unknown>, draft: InboxDraft): {
+  title: string;
+  year: number | null;
+  slug: string | null;
+  authors: string[];
+  venue: string;
+  doi: string;
+  use_filename: boolean;
+} {
+  const sugg = (item['suggested_meta'] as Record<string, unknown> | undefined) ?? {};
+  const yrNum = draft.year.trim() ? Number(draft.year.trim()) : null;
+  return {
+    title: draft.title.trim(),
+    year: yrNum && Number.isFinite(yrNum) ? yrNum : null,
+    slug: draft.slug.trim() || null,
+    authors: (sugg['authors'] as string[] | undefined) ?? [],
+    venue: String(sugg['venue'] ?? ''),
+    doi: String(sugg['doi'] ?? ''),
+    use_filename: !draft.title.trim(),
+  };
+}

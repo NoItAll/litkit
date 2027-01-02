@@ -343,3 +343,117 @@ export function groupSlashModes(flat: ReadonlyArray<SlashModeOption>): SlashOpti
   }
   return groups;
 }
+
+export interface ChatContextUsage {
+  tokens: number;
+  limit: number | null;
+  pct: number | null;
+  input: number;
+  output: number;
+  cacheRead: number;
+  estimated: boolean;
+  rotated: boolean;
+  carriedMessages: number;
+  totalMessages: number;
+  hasBrief: boolean;
+  compactedAt: string;
+  level: 'ok' | 'warn' | 'danger';
+  label: string;
+  title: string;
+}
+
+export function computeChatContextUsage(opts: {
+  chat: Record<string, unknown> | null;
+  messages: ReadonlyArray<Record<string, unknown>>;
+  liveUsage: {
+    tokens: number;
+    input?: number;
+    output?: number;
+    cache_read?: number;
+    estimated?: boolean;
+  } | null;
+  effectiveModelId: string;
+  modelContextLimit: number | null;
+  modelsCount: number;
+}): ChatContextUsage | null {
+  const { chat, messages, liveUsage, effectiveModelId, modelContextLimit, modelsCount } = opts;
+  if (!chat) return null;
+  const useLive = Boolean(liveUsage && liveUsage.tokens > 0);
+  const saved = (chat['context_usage'] as Record<string, unknown> | null | undefined) ?? null;
+  const savedTokens = Number(saved?.['tokens'] ?? 0);
+  let tokens = 0;
+  let estimated = false;
+  if (useLive && liveUsage) {
+    tokens = liveUsage.tokens;
+    estimated = Boolean(liveUsage.estimated);
+  } else if (Number.isFinite(savedTokens) && savedTokens > 0) {
+    tokens = savedTokens;
+    estimated = Boolean(saved?.['estimated']);
+  } else if (!saved?.['compacted']) {
+    let msgChars = 0;
+    for (const m of messages) {
+      if (m['role'] === 'user' || m['role'] === 'assistant') {
+        msgChars += String(m['content'] ?? '').length;
+      }
+    }
+    if (msgChars > 0) {
+      tokens = Math.max(1, Math.round(msgChars / 4));
+      estimated = true;
+    }
+  }
+  const savedLim = Number(saved?.['limit'] ?? 0);
+  const savedModel = String(saved?.['model'] ?? '').trim();
+  const canUseSavedLim = modelsCount === 0 || !savedModel || savedModel === effectiveModelId;
+  const limit = modelContextLimit ?? (canUseSavedLim && Number.isFinite(savedLim) && savedLim > 0 ? Math.round(savedLim) : null);
+  const pct = limit ? Math.round((tokens / limit) * 100) : null;
+  const level: 'ok' | 'warn' | 'danger' = pct !== null && pct >= 90 ? 'danger' : pct !== null && pct >= 75 ? 'warn' : 'ok';
+  const prefix = estimated && tokens > 0 ? '~' : '';
+  const tokText = tokens > 0 ? formatTokens(tokens) : '0';
+  const label = limit ? `${prefix}${tokText} / ${formatTokens(limit)}` : `${prefix}${tokText} tok`;
+  const title = limit
+    ? `Context size: ${prefix}${Math.round(tokens).toLocaleString()} / ${limit.toLocaleString()} tokens (${pct}%)`
+    : `Context size: ${prefix}${Math.round(tokens).toLocaleString()} tokens`;
+  return {
+    tokens: Math.round(tokens),
+    limit,
+    pct,
+    input: useLive && liveUsage ? Number(liveUsage.input ?? 0) : Number(saved?.['input'] ?? 0),
+    output: useLive && liveUsage ? Number(liveUsage.output ?? 0) : Number(saved?.['output'] ?? 0),
+    cacheRead: useLive && liveUsage ? Number(liveUsage.cache_read ?? 0) : Number(saved?.['cache_read'] ?? 0),
+    estimated,
+    rotated: Boolean(saved?.['rotated']),
+    carriedMessages: Number(saved?.['carried_messages'] ?? 0) || 0,
+    totalMessages: Number(saved?.['total_messages'] ?? 0) || 0,
+    hasBrief: Boolean(saved?.['has_brief']),
+    compactedAt: String(saved?.['compacted_at'] ?? ''),
+    level,
+    label,
+    title,
+  };
+}
+
+export function formatLibrarySummary(opts: {
+  searchLibrary: boolean;
+  collections: readonly string[];
+  sources: readonly string[];
+  collectionOptions: ReadonlyArray<{ id: string; name: string; path: string }>;
+  sourceOptions: ReadonlyArray<{ id: string; slug: string }>;
+}): string {
+  if (!opts.searchLibrary) return '';
+  const { collections: cols, sources: srcs } = opts;
+  if (cols.length === 0 && srcs.length === 0) return 'Library: All';
+  const parts: string[] = [];
+  if (cols.length === 1) {
+    const found = opts.collectionOptions.find((c) => c.id === cols[0] || c.name === cols[0] || c.path === cols[0]);
+    parts.push(found ? found.name : '1 col');
+  } else if (cols.length > 1) {
+    parts.push(`${cols.length} cols`);
+  }
+  if (srcs.length === 1) {
+    const found = opts.sourceOptions.find((s) => s.id === srcs[0] || s.slug === srcs[0]);
+    parts.push(found ? found.slug : '1 source');
+  } else if (srcs.length > 1) {
+    parts.push(`${srcs.length} sources`);
+  }
+  return `Library: ${parts.join(' · ')}`;
+}
